@@ -1,0 +1,115 @@
+"""Flask D-Day web server exposing /, /warmup, /balance, /solve, and /health."""
+
+from __future__ import annotations
+
+import base64
+import logging
+import secrets
+from typing import Any
+
+import flask.cli
+from flask import Flask, Response, jsonify, render_template, request
+
+from .config import (
+    BACKUP_MODEL,
+    DEFAULT_PROFILE,
+    DEFAULT_SEARCH_MODE,
+    MODEL_PROFILES,
+    PRIMARY_MODEL,
+    load_api_key,
+)
+from .solver import QuizSolver
+from .sumopod_client import SumoPodClient, get_model_caps
+
+flask.cli.show_server_banner = lambda *args: None
+logging.getLogger("werkzeug").setLevel(logging.ERROR)
+
+
+def create_app(
+    solver: QuizSolver | None = None,
+    session_token: str | None = None,
+    default_profile: str = DEFAULT_PROFILE,
+    default_search_mode: str = DEFAULT_SEARCH_MODE,
+) -> tuple[Flask, str, QuizSolver]:
+    """Create and configure the Flask app, session token, and QuizSolver."""
+    if solver is None:
+        api_key = load_api_key(allow_interactive=True)
+        client = SumoPodClient(api_key=api_key)
+        solver = QuizSolver(client=client)
+
+    token = session_token or secrets.token_urlsafe(16)
+    app = Flask(__name__, template_folder="templates")
+
+    def _is_authorized() -> bool:
+        return (
+            request.args.get("t") == token
+            or request.headers.get("X-Session-Token") == token
+        )
+
+    @app.route("/health")
+    def health() -> tuple[Any, int]:
+        return jsonify({"ok": True, "primary_model": PRIMARY_MODEL, "backup_model": BACKUP_MODEL}), 200
+
+    @app.route("/")
+    def index() -> Response:
+        if request.args.get("t") != token:
+            return Response(
+                "Akses ditolak. Gunakan URL bertoken dari output terminal/Colab.",
+                status=403,
+            )
+        html = render_template(
+            "index.html",
+            session_token=token,
+            profiles=MODEL_PROFILES,
+            default_profile=default_profile,
+            default_search_mode=default_search_mode,
+        )
+        return Response(html, mimetype="text/html")
+
+    @app.route("/warmup", methods=["POST"])
+    def warmup() -> tuple[Any, int]:
+        if not _is_authorized():
+            return jsonify({"error": "unauthorized"}), 403
+        try:
+            ok, codes, ms, bal = solver.client.warmup_pool()
+            return jsonify({"ok": ok, "ms": ms, "codes": codes, "balance": bal}), (200 if ok else 400)
+        except Exception as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 500
+
+    @app.route("/balance", methods=["GET"])
+    def balance() -> tuple[Any, int]:
+        if not _is_authorized():
+            return jsonify({"error": "unauthorized"}), 403
+        try:
+            bal = solver.client.fetch_balance()
+            bal["model_caps"] = {
+                PRIMARY_MODEL: get_model_caps(PRIMARY_MODEL).to_dict(),
+                BACKUP_MODEL: get_model_caps(BACKUP_MODEL).to_dict(),
+            }
+            return jsonify(bal), 200
+        except Exception as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 500
+
+    @app.route("/solve", methods=["POST"])
+    def solve() -> tuple[Any, int]:
+        if not _is_authorized():
+            return jsonify({"error": "unauthorized"}), 403
+        payload = request.get_json(silent=True) or {}
+        if "image" not in payload:
+            return jsonify({"error": "Data gambar kosong"}), 400
+
+        raw_image = str(payload["image"])
+        b64_img = raw_image.split(",", 1)[1] if "," in raw_image else raw_image
+        img_bytes = base64.b64decode(b64_img)
+
+        body, status = solver.solve_card_image(
+            img_bytes=img_bytes,
+            source=payload.get("source", "manual"),
+            profile_key=payload.get("profile", default_profile),
+            search_mode=payload.get("search_mode", default_search_mode),
+            stop_on_spectator=bool(payload.get("stop_on_spectator", True)),
+            bypass_cache=(payload.get("source", "manual") != "auto"),
+        )
+        return jsonify(body), status
+
+    return app, token, solver

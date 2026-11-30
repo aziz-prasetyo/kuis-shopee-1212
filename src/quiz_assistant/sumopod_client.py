@@ -1,0 +1,801 @@
+"""SumoPod AI OpenAI-SDK + httpx client with isolated per-model capabilities and balance tracking."""
+
+from __future__ import annotations
+
+import base64
+import json
+import re
+import threading
+import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass, field
+from typing import Any
+
+import httpx
+import openai
+from openai import OpenAI
+
+from .config import (
+    ALL_KNOWN_MODELS,
+    BACKUP_MODEL,
+    CIRCUIT_BREAKER_COOLDOWN_SEC,
+    CONNECT_TIMEOUT_SEC,
+    HARD_DEADLINE_SEC,
+    KEEPALIVE_EXPIRY_SEC,
+    PRIMARY_MODEL,
+    RATE_LIMIT_COOLDOWN_SEC,
+    SUMOPOD_BASE_URL,
+    SUMOPOD_USER_INFO_URL,
+)
+from .ocr_guard import extract_high_contrast_text
+from .prompts import (
+    RESPONSE_FORMAT_JSON_OBJECT,
+    RESPONSE_FORMAT_JSON_SCHEMA,
+    TIER_SCORE_MAP,
+    USER_VISION_PROMPT,
+    build_ocr_fallback_user_prompt,
+    build_system_prompt,
+)
+
+STATE_LOCK = threading.Lock()
+
+
+@dataclass
+class ModelCapabilities:
+    """Isolated capability flags per model ID (degraded independently on HTTP 400)."""
+
+    json_schema: bool = True
+    json_object: bool = True
+    vision: bool = True
+    thinking: bool = True
+    reasoning_effort: bool = True
+    search: bool = True
+    read_url: bool = True
+    disabled: bool = False
+
+    def to_dict(self) -> dict[str, bool]:
+        return asdict(self)
+
+
+@dataclass
+class ModelRuntimeState:
+    """Runtime health, latency EMA, and circuit-breaker cooldown per model ID."""
+
+    cooldown_until: float = 0.0
+    consecutive_503: int = 0
+    ema_ms: float = 1500.0
+    call_times: deque[float] = field(default_factory=deque)
+    session_calls: int = 0
+    failovers_from: int = 0
+    failovers_to: int = 0
+    last_error: str = ""
+
+
+MODEL_CAPS: dict[str, ModelCapabilities] = {
+    m: ModelCapabilities() for m in ALL_KNOWN_MODELS
+}
+MODEL_STATE: dict[str, ModelRuntimeState] = {
+    m: ModelRuntimeState() for m in ALL_KNOWN_MODELS
+}
+
+
+def get_model_caps(model_id: str) -> ModelCapabilities:
+    """Return a copy of the isolated ModelCapabilities for model_id."""
+    with STATE_LOCK:
+        caps = MODEL_CAPS.setdefault(model_id, ModelCapabilities())
+        return ModelCapabilities(**asdict(caps))
+
+
+def reset_model_caps(model_id: str | None = None) -> None:
+    """Reset capability flags and runtime cooldowns for one or all models."""
+    with STATE_LOCK:
+        targets = [model_id] if model_id else list(set(MODEL_CAPS.keys()) | set(ALL_KNOWN_MODELS))
+        for m in targets:
+            MODEL_CAPS[m] = ModelCapabilities()
+            MODEL_STATE[m] = ModelRuntimeState()
+
+
+def get_model_state_snapshot(model_id: str) -> dict[str, Any]:
+    """Return thread-safe runtime metrics for a model."""
+    now = time.time()
+    with STATE_LOCK:
+        st = MODEL_STATE.setdefault(model_id, ModelRuntimeState())
+        while st.call_times and (now - st.call_times[0]) > 60.0:
+            st.call_times.popleft()
+        caps = MODEL_CAPS.setdefault(model_id, ModelCapabilities())
+        return {
+            "model": model_id,
+            "short": "tencent" if ":tencent" in model_id else "v4.1-flash",
+            "total": st.session_calls,
+            "rpm": len(st.call_times),
+            "ema_ms": int(round(st.ema_ms)),
+            "cooldown_sec": max(0.0, round(st.cooldown_until - now, 1)),
+            "consecutive_503": st.consecutive_503,
+            "failovers_from": st.failovers_from,
+            "failovers_to": st.failovers_to,
+            "caps": caps.to_dict(),
+        }
+
+
+def is_model_in_cooldown(model_id: str) -> tuple[bool, float]:
+    """Return (in_cooldown, remaining_seconds) for model_id."""
+    now = time.time()
+    with STATE_LOCK:
+        st = MODEL_STATE.setdefault(model_id, ModelRuntimeState())
+        rem = st.cooldown_until - now
+        if rem > 0:
+            return True, rem
+        return False, 0.0
+
+
+def record_call_start(model_id: str) -> None:
+    """Increment per-minute and session counters when dispatching an API call."""
+    now = time.time()
+    with STATE_LOCK:
+        st = MODEL_STATE.setdefault(model_id, ModelRuntimeState())
+        while st.call_times and (now - st.call_times[0]) > 60.0:
+            st.call_times.popleft()
+        st.call_times.append(now)
+        st.session_calls += 1
+
+
+def record_success(model_id: str, elapsed_ms: float) -> None:
+    """Reset consecutive 503 counter and update latency EMA."""
+    with STATE_LOCK:
+        st = MODEL_STATE.setdefault(model_id, ModelRuntimeState())
+        st.consecutive_503 = 0
+        st.cooldown_until = 0.0
+        st.last_error = ""
+        st.ema_ms = 0.65 * st.ema_ms + 0.35 * elapsed_ms
+
+
+def record_transient_error(
+    model_id: str,
+    status_code: int | None = None,
+    error_msg: str = "",
+) -> bool:
+    """Record 429/502/503/connection failure; return True if 90s circuit breaker tripped."""
+    now = time.time()
+    tripped = False
+    with STATE_LOCK:
+        st = MODEL_STATE.setdefault(model_id, ModelRuntimeState())
+        st.last_error = error_msg[:160]
+        if status_code == 429:
+            st.cooldown_until = max(st.cooldown_until, now + RATE_LIMIT_COOLDOWN_SEC)
+        elif status_code in (503, 502) or status_code is None:
+            st.consecutive_503 += 1
+            if st.consecutive_503 >= 2:
+                st.cooldown_until = max(st.cooldown_until, now + CIRCUIT_BREAKER_COOLDOWN_SEC)
+                tripped = True
+    return tripped
+
+
+def record_failover(from_model: str, to_model: str) -> None:
+    """Track failover counters across primary and backup models."""
+    with STATE_LOCK:
+        MODEL_STATE.setdefault(from_model, ModelRuntimeState()).failovers_from += 1
+        MODEL_STATE.setdefault(to_model, ModelRuntimeState()).failovers_to += 1
+
+
+def degrade_model_caps_on_400(
+    model_id: str,
+    error_text: str,
+    used_features: dict[str, bool],
+) -> tuple[bool, str]:
+    """Degrade ONLY model_id's capabilities on HTTP 400. Return (can_retry, degraded_feature)."""
+    low = (error_text or "").lower()
+
+    keyword_order: list[tuple[str, tuple[str, ...]]] = [
+        ("read_url", ("read_url", "deepseek_read_url", "fetch")),
+        ("search", ("web_search", "deepseek_web_search", "search", "tool")),
+        ("json_schema", ("json_schema", "response_format", "schema", "strict")),
+        ("json_object", ("json_object", "response_format")),
+        ("reasoning_effort", ("reasoning_effort", "effort")),
+        ("thinking", ("thinking", "extra_body")),
+        ("vision", ("image", "vision", "image_url", "multimodal")),
+    ]
+
+    with STATE_LOCK:
+        caps = MODEL_CAPS.setdefault(model_id, ModelCapabilities())
+
+        for feat, hints in keyword_order:
+            if used_features.get(feat) and getattr(caps, feat) and any(h in low for h in hints):
+                setattr(caps, feat, False)
+                return True, feat
+
+        fallback_ladder = (
+            "read_url",
+            "search",
+            "json_schema",
+            "json_object",
+            "reasoning_effort",
+            "thinking",
+            "vision",
+        )
+        for feat in fallback_ladder:
+            if used_features.get(feat) and getattr(caps, feat):
+                setattr(caps, feat, False)
+                return True, feat
+
+        caps.disabled = True
+        return False, "disabled"
+
+
+def extract_status_code(exc: BaseException) -> int | None:
+    """Extract HTTP status code from OpenAI or httpx exceptions."""
+    code = getattr(exc, "status_code", None)
+    if isinstance(code, int):
+        return code
+    resp = getattr(exc, "response", None)
+    if resp is not None:
+        rc = getattr(resp, "status_code", None)
+        if isinstance(rc, int):
+            return rc
+    return None
+
+
+def is_transient_error(exc: BaseException) -> bool:
+    """Return True if exc is transient (503/502/429 or fast connect/timeout error)."""
+    code = extract_status_code(exc)
+    if code in (429, 502, 503):
+        return True
+    transient_types = (
+        openai.APIConnectionError,
+        openai.APITimeoutError,
+        httpx.ConnectError,
+        httpx.ConnectTimeout,
+        httpx.ReadTimeout,
+        httpx.RemoteProtocolError,
+    )
+    return isinstance(exc, transient_types)
+
+
+def _as_dict(obj: Any) -> dict[str, Any]:
+    if obj is None:
+        return {}
+    if isinstance(obj, dict):
+        return obj
+    dump = getattr(obj, "model_dump", None)
+    if callable(dump):
+        try:
+            dumped = dump()
+            if isinstance(dumped, dict):
+                return dumped
+        except Exception:
+            pass
+    return {}
+
+
+def _get_field(obj: Any, key: str, default: Any = None) -> Any:
+    if obj is None:
+        return default
+    if isinstance(obj, dict):
+        return obj.get(key, default)
+    val = getattr(obj, key, None)
+    if val is not None:
+        return val
+    extra = getattr(obj, "model_extra", None)
+    if isinstance(extra, dict) and key in extra:
+        return extra[key]
+    dumped = _as_dict(obj)
+    return dumped.get(key, default)
+
+
+def extract_completion_parts(response: Any) -> dict[str, Any]:
+    """Defensively extract content, reasoning_content, search metadata, and tokens."""
+    choices = _get_field(response, "choices") or []
+    choice0 = choices[0] if choices else None
+    msg = _get_field(choice0, "message")
+
+    raw_content = _get_field(msg, "content", "")
+    if isinstance(raw_content, list):
+        parts_txt = []
+        for item in raw_content:
+            if isinstance(item, str):
+                parts_txt.append(item)
+            elif isinstance(item, dict) and item.get("text"):
+                parts_txt.append(str(item["text"]))
+        content = "".join(parts_txt).strip()
+    else:
+        content = str(raw_content or "").strip()
+
+    reasoning_content = str(_get_field(msg, "reasoning_content", "") or "").strip()
+
+    search_sources: list[dict[str, Any]] = []
+    search_used = False
+
+    for container in (msg, choice0, response):
+        for key in ("annotations", "citations", "search_results", "web_search", "tool_calls"):
+            val = _get_field(container, key)
+            if not val:
+                continue
+            if key == "tool_calls" and isinstance(val, list):
+                for tc in val:
+                    tc_type = str(_get_field(tc, "type", "") or "").lower()
+                    fn_name = str(_get_field(_get_field(tc, "function"), "name", "") or "").lower()
+                    if "search" in tc_type or "url" in tc_type or "search" in fn_name:
+                        search_used = True
+            elif isinstance(val, list) and len(val) > 0:
+                search_used = True
+                for item in val:
+                    if isinstance(item, dict):
+                        search_sources.append(item)
+                    else:
+                        dumped = _as_dict(item)
+                        if dumped:
+                            search_sources.append(dumped)
+            elif isinstance(val, dict) and val:
+                search_used = True
+                search_sources.append(val)
+
+    usage = _get_field(response, "usage")
+    in_tok = int(_get_field(usage, "prompt_tokens", 0) or 0)
+    out_tok = int(_get_field(usage, "completion_tokens", 0) or 0)
+    details = _get_field(usage, "completion_tokens_details")
+    thoughts_tok = int(_get_field(details, "reasoning_tokens", 0) or 0)
+    if thoughts_tok == 0 and reasoning_content:
+        thoughts_tok = max(1, len(reasoning_content) // 4)
+
+    return {
+        "content": content,
+        "reasoning_content": reasoning_content,
+        "search_used": search_used,
+        "search_sources": search_sources,
+        "in_tok": in_tok,
+        "out_tok": out_tok,
+        "thoughts": thoughts_tok,
+    }
+
+
+def parse_answer_text(raw_text: str) -> tuple[str, str, str]:
+    """Parse plain single-line answer like 'B. Tulus' into (letter, body, full)."""
+    cleaned = re.sub(r"[*_`#]", "", raw_text or "").strip()
+    first_line = next((ln.strip() for ln in cleaned.splitlines() if ln.strip()), "")
+    m = re.match(
+        r"^(?:(?:Opsi|Option|Answer|Jawaban)\s*[:\-]?\s*)?([A-Da-d])(?:\s*[\.\)\:\-]\s*(.*))?$",
+        first_line,
+        re.I,
+    )
+    if m:
+        letter = m.group(1).upper()
+        body = (m.group(2) or "").strip()
+        full = f"{letter}. {body}" if body else letter
+        return letter, body, full
+    return "", first_line, (first_line or "Tidak terbaca")
+
+
+def _tier_to_score(tier_raw: Any, default: str = "HIGH_LOGIC") -> tuple[str, int]:
+    t = str(tier_raw or "").strip().upper()
+    if t in TIER_SCORE_MAP:
+        return t, TIER_SCORE_MAP[t]
+    return default, TIER_SCORE_MAP[default]
+
+
+def parse_quiz_response(raw_text: str) -> dict[str, Any]:
+    """Resiliently parse JSON or plain-text model output into standardized fields."""
+    raw = (raw_text or "").strip()
+    if raw.startswith("```"):
+        raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.I | re.S).strip()
+
+    question = ""
+    options: dict[str, str] = {}
+    domain = ""
+    reasoning = ""
+    tier_name = "HIGH_LOGIC"
+    self_conf = TIER_SCORE_MAP["HIGH_LOGIC"]
+    letter = ""
+    body = ""
+
+    parsed_obj: dict[str, Any] | None = None
+    try:
+        candidate = json.loads(raw)
+        if isinstance(candidate, dict):
+            parsed_obj = candidate
+    except Exception:
+        m_brace = re.search(r"\{.*\}", raw, flags=re.S)
+        if m_brace:
+            try:
+                candidate = json.loads(m_brace.group(0))
+                if isinstance(candidate, dict):
+                    parsed_obj = candidate
+            except Exception:
+                parsed_obj = None
+
+    if parsed_obj is not None:
+        question = str(parsed_obj.get("question", "") or "").strip()
+        raw_opts = parsed_obj.get("options") or {}
+        if isinstance(raw_opts, dict):
+            for k in ("A", "B", "C", "D"):
+                v = str(raw_opts.get(k, "") or "").strip()
+                if v:
+                    options[k] = v
+        domain = str(parsed_obj.get("domain", "") or "").strip()
+        reasoning = str(parsed_obj.get("reasoning", "") or "").strip()
+        tier_name, self_conf = _tier_to_score(parsed_obj.get("confidence_tier"), default="HIGH_LOGIC")
+        ltr = str(parsed_obj.get("letter", "") or "").strip().upper()[:1]
+        if ltr in ("A", "B", "C", "D"):
+            letter = ltr
+        body = str(parsed_obj.get("text", "") or "").strip()
+    else:
+        m_ltr = re.search(r'"letter"\s*:\s*"([A-Da-d])"', raw)
+        if m_ltr:
+            letter = m_ltr.group(1).upper()
+            m_txt = re.search(r'"text"\s*:\s*"([^"]*)', raw)
+            body = m_txt.group(1).strip() if m_txt else ""
+            m_q = re.search(r'"question"\s*:\s*"([^"]*)', raw)
+            if m_q:
+                question = m_q.group(1).strip()
+            m_r = re.search(r'"reasoning"\s*:\s*"([^"]*)', raw)
+            if m_r:
+                reasoning = m_r.group(1).strip()
+            m_t = re.search(r'"confidence_tier"\s*:\s*"([A-Z_]+)"', raw)
+            if m_t:
+                tier_name, self_conf = _tier_to_score(m_t.group(1), default="MODERATE_UNCERTAIN")
+        else:
+            letter, body, _ = parse_answer_text(raw)
+            tier_name, self_conf = "MODERATE_UNCERTAIN", TIER_SCORE_MAP["MODERATE_UNCERTAIN"]
+
+    if letter in options and not body:
+        body = options[letter]
+    full = f"{letter}. {body}" if (letter and body) else (letter or body or "Tidak terbaca")
+    return {
+        "question": question,
+        "options": options,
+        "domain": domain,
+        "reasoning": reasoning,
+        "confidence_tier": tier_name,
+        "self_confidence": self_conf,
+        "letter": letter,
+        "text": body,
+        "answer": full,
+    }
+
+
+def _extract_numeric_field(data: dict[str, Any], *keys: str) -> float | None:
+    containers = [data]
+    for sub in ("user_info", "data", "key_info", "info", "account"):
+        nested = data.get(sub)
+        if isinstance(nested, dict):
+            containers.append(nested)
+    for box in containers:
+        for k in keys:
+            val = box.get(k)
+            if val is not None and val != "":
+                try:
+                    return float(val)
+                except (TypeError, ValueError):
+                    pass
+    return None
+
+
+def parse_user_info_balance(
+    data: dict[str, Any],
+    session_start_spend: float | None = None,
+) -> dict[str, Any]:
+    """Compute balance = max_budget - spend and session_spend from /v2/user/info."""
+    max_budget = _extract_numeric_field(data, "max_budget", "budget", "total_budget")
+    spend = _extract_numeric_field(data, "spend", "total_spend", "used_budget")
+    explicit_balance = _extract_numeric_field(data, "balance", "remaining_balance", "remaining")
+    rpm_limit = _extract_numeric_field(data, "rpm_limit", "max_rpm")
+    tpm_limit = _extract_numeric_field(data, "tpm_limit", "max_tpm")
+
+    if max_budget is not None and spend is not None:
+        balance: float | None = round(max_budget - spend, 6)
+    elif explicit_balance is not None:
+        balance = round(explicit_balance, 6)
+    else:
+        balance = None
+
+    if spend is not None and session_start_spend is not None:
+        session_spend: float | None = round(max(0.0, spend - session_start_spend), 6)
+    else:
+        session_spend = 0.0 if spend is not None else None
+
+    return {
+        "ok": True,
+        "max_budget": max_budget,
+        "spend": spend,
+        "balance": balance,
+        "session_spend": session_spend,
+        "rpm_limit": int(rpm_limit) if rpm_limit is not None else None,
+        "tpm_limit": int(tpm_limit) if tpm_limit is not None else None,
+        "raw": data,
+    }
+
+
+class SumoPodClient:
+    """Thread-safe SumoPod AI client using official OpenAI SDK + shared httpx keep-alive pool."""
+
+    def __init__(
+        self,
+        api_key: str,
+        base_url: str = SUMOPOD_BASE_URL,
+        user_info_url: str = SUMOPOD_USER_INFO_URL,
+        http_client: httpx.Client | None = None,
+        openai_client: OpenAI | None = None,
+    ) -> None:
+        self.api_key = api_key
+        self.base_url = base_url.rstrip("/")
+        self.user_info_url = user_info_url
+        self._owns_http = http_client is None
+        self._http = http_client or httpx.Client(
+            limits=httpx.Limits(
+                max_connections=12,
+                max_keepalive_connections=6,
+                keepalive_expiry=KEEPALIVE_EXPIRY_SEC,
+            ),
+            timeout=httpx.Timeout(
+                connect=CONNECT_TIMEOUT_SEC,
+                read=HARD_DEADLINE_SEC,
+                write=2.0,
+                pool=CONNECT_TIMEOUT_SEC,
+            ),
+        )
+        self._client = openai_client or OpenAI(
+            api_key=self.api_key,
+            base_url=self.base_url,
+            http_client=self._http,
+            max_retries=0,
+        )
+        self._balance_lock = threading.Lock()
+        self._session_start_spend: float | None = None
+        self._last_balance: dict[str, Any] | None = None
+
+    def close(self) -> None:
+        if self._owns_http:
+            try:
+                self._http.close()
+            except Exception:
+                pass
+
+    def _build_fresh_openai(self, read_timeout: float) -> tuple[OpenAI, httpx.Client]:
+        fresh_http = httpx.Client(
+            headers={"Connection": "close"},
+            limits=httpx.Limits(max_connections=2, max_keepalive_connections=0),
+            timeout=httpx.Timeout(
+                connect=CONNECT_TIMEOUT_SEC,
+                read=max(0.5, read_timeout),
+                write=2.0,
+                pool=CONNECT_TIMEOUT_SEC,
+            ),
+        )
+        fresh_openai = OpenAI(
+            api_key=self.api_key,
+            base_url=self.base_url,
+            http_client=fresh_http,
+            max_retries=0,
+        )
+        return fresh_openai, fresh_http
+
+    def _build_request_kwargs(
+        self,
+        model_id: str,
+        caps: ModelCapabilities,
+        img_bytes: bytes | None,
+        b64_img: str | None,
+        mime_type: str,
+        profile: dict[str, Any],
+        search_mode: str,
+        read_timeout: float,
+    ) -> tuple[dict[str, Any], dict[str, bool], bool]:
+        use_vision = bool(b64_img) and caps.vision
+        ocr_fallback = False
+
+        if use_vision:
+            user_content: Any = [
+                {
+                    "type": "image_url",
+                    "image_url": {
+                        "url": f"data:{mime_type};base64,{b64_img}",
+                        "detail": profile.get("image_detail", "high"),
+                    },
+                },
+                {"type": "text", "text": USER_VISION_PROMPT},
+            ]
+        elif img_bytes is not None:
+            ocr_fallback = True
+            ocr_text = extract_high_contrast_text(img_bytes)
+            user_content = build_ocr_fallback_user_prompt(ocr_text)
+        else:
+            user_content = USER_VISION_PROMPT
+
+        json_mode = caps.json_schema or caps.json_object
+        sys_prompt = build_system_prompt(
+            search_mode=search_mode,
+            json_mode=json_mode,
+            ocr_text_mode=ocr_fallback,
+        )
+
+        kwargs: dict[str, Any] = {
+            "model": model_id,
+            "messages": [
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": user_content},
+            ],
+            "max_tokens": int(profile.get("max_tokens", 1536)),
+            "timeout": max(0.8, float(read_timeout)),
+        }
+
+        used_features: dict[str, bool] = {
+            "vision": use_vision,
+            "json_schema": False,
+            "json_object": False,
+            "thinking": False,
+            "reasoning_effort": False,
+            "search": False,
+            "read_url": False,
+        }
+
+        if caps.json_schema:
+            kwargs["response_format"] = RESPONSE_FORMAT_JSON_SCHEMA
+            used_features["json_schema"] = True
+        elif caps.json_object:
+            kwargs["response_format"] = RESPONSE_FORMAT_JSON_OBJECT
+            used_features["json_object"] = True
+
+        extra_body: dict[str, Any] = {}
+        thinking_enabled = bool(profile.get("thinking_enabled", True))
+        if caps.thinking:
+            extra_body["thinking"] = {"type": "enabled" if thinking_enabled else "disabled"}
+            used_features["thinking"] = True
+            effort = profile.get("reasoning_effort")
+            if thinking_enabled and effort and caps.reasoning_effort:
+                extra_body["reasoning_effort"] = effort
+                used_features["reasoning_effort"] = True
+
+        if extra_body:
+            kwargs["extra_body"] = extra_body
+
+        if search_mode in ("auto", "always") and caps.search:
+            tools: list[dict[str, str]] = [{"type": "deepseek_web_search"}]
+            used_features["search"] = True
+            if caps.read_url:
+                tools.append({"type": "deepseek_read_url"})
+                used_features["read_url"] = True
+            kwargs["tools"] = tools
+
+        return kwargs, used_features, ocr_fallback
+
+    def complete_quiz(
+        self,
+        model_id: str,
+        img_bytes: bytes | None,
+        profile: dict[str, Any],
+        search_mode: str = "auto",
+        hard_deadline: float | None = None,
+        fresh_connection: bool = False,
+        mime_type: str = "image/jpeg",
+        b64_img: str | None = None,
+    ) -> dict[str, Any]:
+        """Invoke SumoPod chat completion with isolated HTTP 400 degradation."""
+        if b64_img is None and img_bytes is not None:
+            b64_img = base64.b64encode(img_bytes).decode("ascii")
+
+        deadline = hard_deadline or (time.time() + float(profile.get("hard_deadline_sec", HARD_DEADLINE_SEC)))
+        max_400_retries = 6
+
+        for _ in range(max_400_retries):
+            caps = get_model_caps(model_id)
+            if caps.disabled:
+                raise RuntimeError(f"Model {model_id} disabled after repeated HTTP 400 rejections")
+
+            remaining = deadline - time.time()
+            if remaining <= 0.35:
+                raise TimeoutError(f"Hard deadline reached before calling {model_id}")
+            read_to = min(float(profile.get("read_timeout_sec", 6.8)), max(0.8, remaining - 0.15))
+
+            kwargs, used_features, ocr_fallback = self._build_request_kwargs(
+                model_id=model_id,
+                caps=caps,
+                img_bytes=img_bytes,
+                b64_img=b64_img,
+                mime_type=mime_type,
+                profile=profile,
+                search_mode=search_mode,
+                read_timeout=read_to,
+            )
+
+            fresh_http: httpx.Client | None = None
+            client_to_use = self._client
+            if fresh_connection:
+                client_to_use, fresh_http = self._build_fresh_openai(read_to)
+
+            record_call_start(model_id)
+            t0 = time.time()
+            try:
+                response = client_to_use.chat.completions.create(**kwargs)
+            except Exception as exc:
+                status = extract_status_code(exc)
+                if status == 400:
+                    can_retry, degraded = degrade_model_caps_on_400(model_id, str(exc), used_features)
+                    print(
+                        f"[400-DEGRADE] {model_id} disabled '{degraded}' (can_retry={can_retry}): {str(exc)[:120]}",
+                        flush=True,
+                    )
+                    if can_retry and (deadline - time.time()) > 0.9:
+                        continue
+                raise
+            finally:
+                if fresh_http is not None:
+                    try:
+                        fresh_http.close()
+                    except Exception:
+                        pass
+
+            dt = time.time() - t0
+            record_success(model_id, dt * 1000.0)
+
+            parts = extract_completion_parts(response)
+            if not parts["content"]:
+                raise RuntimeError(f"Empty completion content from {model_id}")
+
+            parsed = parse_quiz_response(parts["content"])
+            parsed.update(
+                {
+                    "model": model_id,
+                    "dt": dt,
+                    "thoughts": parts["thoughts"],
+                    "reasoning_content": parts["reasoning_content"],
+                    "in_tok": parts["in_tok"],
+                    "out_tok": parts["out_tok"],
+                    "search_used": parts["search_used"],
+                    "search_sources": parts["search_sources"],
+                    "ocr_fallback": ocr_fallback,
+                    "json_fallback": not (used_features["json_schema"] or used_features["json_object"]),
+                    "fresh_connection": fresh_connection,
+                    "used_vision": used_features["vision"],
+                }
+            )
+            return parsed
+
+        raise RuntimeError(f"Exhausted HTTP 400 degradation retries for {model_id}")
+
+    def fetch_balance(self, timeout: float = 3.0) -> dict[str, Any]:
+        """Fetch live balance via GET /v2/user/info (balance = max_budget - spend)."""
+        headers = {"Authorization": f"Bearer {self.api_key}"}
+        resp = self._http.get(self.user_info_url, headers=headers, timeout=timeout)
+        resp.raise_for_status()
+        data = resp.json()
+        with self._balance_lock:
+            parsed = parse_user_info_balance(data, session_start_spend=self._session_start_spend)
+            if parsed["spend"] is not None and self._session_start_spend is None:
+                self._session_start_spend = float(parsed["spend"])
+                parsed["session_spend"] = 0.0
+            self._last_balance = parsed
+            return parsed
+
+    def get_cached_balance(self) -> dict[str, Any] | None:
+        with self._balance_lock:
+            return dict(self._last_balance) if self._last_balance else None
+
+    def warmup_pool(self, concurrency: int = 3) -> tuple[bool, list[int], int, dict[str, Any] | None]:
+        """Warm TLS keep-alive sockets with 0 LLM token usage and refresh balance."""
+        t0 = time.time()
+
+        def _ping() -> int:
+            r = self._http.get(
+                self.user_info_url,
+                headers={"Authorization": f"Bearer {self.api_key}"},
+                timeout=httpx.Timeout(connect=CONNECT_TIMEOUT_SEC, read=2.5, write=1.5, pool=1.2),
+            )
+            if r.status_code == 200:
+                try:
+                    data = r.json()
+                    with self._balance_lock:
+                        parsed = parse_user_info_balance(data, session_start_spend=self._session_start_spend)
+                        if parsed["spend"] is not None and self._session_start_spend is None:
+                            self._session_start_spend = float(parsed["spend"])
+                            parsed["session_spend"] = 0.0
+                        self._last_balance = parsed
+                except Exception:
+                    pass
+            return r.status_code
+
+        with ThreadPoolExecutor(max_workers=concurrency) as pool:
+            futs = [pool.submit(_ping) for _ in range(concurrency)]
+            codes = [f.result(timeout=4.5) for f in futs]
+
+        ms = int((time.time() - t0) * 1000)
+        ok = all(c == 200 for c in codes)
+        return ok, codes, ms, self.get_cached_balance()

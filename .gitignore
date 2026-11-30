@@ -27,3 +27,10 @@ env/
 Thumbs.db
 .vscode/
 .idea/
+
+# Quiz Assistant runtime & tests
+cloudflared
+cloudflared.log
+*.log
+benchmark_soal/
+.pytest_cache/

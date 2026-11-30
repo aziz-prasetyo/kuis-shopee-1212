@@ -1,0 +1,1150 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8">
+  <title>Asisten Kuis 12.12 — DeepSeek V4.1 Flash</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      font-family: system-ui, -apple-system, sans-serif;
+      background: #080d1a;
+      color: #f8fafc;
+      margin: 0;
+      padding: 12px;
+    }
+    .wrap { max-width: 560px; margin: 0 auto; }
+    .topbar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 8px;
+      font-size: 12px;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .badges { display: flex; gap: 5px; align-items: center; flex-wrap: wrap; }
+    .badge {
+      padding: 3px 8px;
+      border-radius: 999px;
+      background: #1e293b;
+      color: #4ade80;
+      font-weight: 700;
+      font-size: 11px;
+    }
+    .badge.clock { color: #fbbf24; font-family: ui-monospace, monospace; }
+    .badge.balance { color: #38bdf8; font-family: ui-monospace, monospace; cursor: pointer; }
+    .badge.live { background: #dc2626; color: #fff; }
+    .badge.err { color: #f87171; }
+
+    .result-card {
+      background: #111827;
+      border: 2px solid #334155;
+      border-radius: 14px;
+      padding: 14px;
+      margin-bottom: 10px;
+      text-align: center;
+      min-height: 150px;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      transition: border-color 0.08s, background 0.08s;
+    }
+    .result-card.opt-A { border-color: #3b82f6; background: #0d1e3b; }
+    .result-card.opt-B { border-color: #f59e0b; background: #2e1f09; }
+    .result-card.opt-C { border-color: #22c55e; background: #0a2a17; }
+    .result-card.opt-D { border-color: #a855f7; background: #251038; }
+    .result-card.opt-WARN { border-color: #eab308; background: #2b2307; }
+    .result-card.opt-ERR { border-color: #ef4444; background: #2c1010; }
+    .result-card.low-conf { border-style: dashed; border-color: #facc15 !important; }
+
+    #meta { font-size: 11.5px; color: #94a3b8; margin-bottom: 6px; }
+    .ans-row {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 14px;
+    }
+    #letterBox {
+      display: none;
+      min-width: 72px;
+      height: 72px;
+      line-height: 72px;
+      border-radius: 14px;
+      font-size: 44px;
+      font-weight: 900;
+      color: #fff;
+      text-align: center;
+      flex-shrink: 0;
+    }
+    .opt-A #letterBox { display: inline-block; background: #2563eb; }
+    .opt-B #letterBox { display: inline-block; background: #d97706; }
+    .opt-C #letterBox { display: inline-block; background: #16a34a; }
+    .opt-D #letterBox { display: inline-block; background: #9333ea; }
+    #answerText {
+      font-size: 27px;
+      font-weight: 800;
+      color: #f8fafc;
+      word-break: break-word;
+    }
+    .conf-row {
+      margin-top: 7px;
+      display: none;
+      justify-content: center;
+      align-items: center;
+      gap: 8px;
+    }
+    .conf-pill {
+      padding: 2px 10px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      font-weight: 800;
+    }
+    .conf-high { background: #14532d; color: #86efac; }
+    .conf-mid { background: #713f12; color: #fde047; }
+    .conf-low { background: #7f1d1d; color: #fca5a5; }
+    #reasoningBox {
+      margin-top: 7px;
+      font-size: 12.5px;
+      color: #cbd5e1;
+      background: rgba(15, 23, 42, 0.55);
+      border-radius: 8px;
+      padding: 6px 10px;
+      display: none;
+      line-height: 1.35;
+    }
+
+    .mode-bar {
+      display: grid;
+      grid-template-columns: 1fr 1fr 1fr;
+      gap: 6px;
+      margin-bottom: 8px;
+    }
+    .mode-btn {
+      padding: 9px 6px;
+      font-size: 12px;
+      font-weight: 700;
+      border-radius: 9px;
+      background: #1e293b;
+      color: #94a3b8;
+      border: 1px solid #334155;
+      cursor: pointer;
+    }
+    .mode-btn.active {
+      background: #0284c7;
+      color: #fff;
+      border-color: #38bdf8;
+    }
+
+    .btn-row { display: flex; gap: 7px; margin-bottom: 8px; }
+    button {
+      border: none;
+      border-radius: 10px;
+      font-weight: 700;
+      cursor: pointer;
+      color: #fff;
+      transition: opacity 0.12s, transform 0.05s;
+    }
+    button:active { transform: scale(0.99); }
+    button:disabled { opacity: 0.42; cursor: not-allowed; }
+
+    #btnSolve {
+      width: 100%;
+      padding: 14px;
+      font-size: 17px;
+      background: #16a34a;
+      margin-bottom: 8px;
+    }
+    #btnShare { flex: 1.3; padding: 10px; font-size: 13px; background: #2563eb; }
+    #btnWarmup { flex: 1; padding: 10px; font-size: 13px; background: #334155; }
+    #btnNewSession { padding: 10px 11px; font-size: 12px; background: #475569; }
+
+    .panel {
+      background: #111827;
+      border: 1px solid #1e293b;
+      border-radius: 12px;
+      padding: 10px 12px;
+      margin-bottom: 8px;
+      font-size: 12px;
+    }
+    .controls-grid {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 6px;
+    }
+    .controls-grid label {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      cursor: pointer;
+      color: #e2e8f0;
+    }
+    select {
+      background: #1e293b;
+      color: #f8fafc;
+      border: 1px solid #334155;
+      border-radius: 6px;
+      padding: 4px 7px;
+      font-size: 11px;
+      max-width: 100%;
+    }
+    .sliders {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+      margin-top: 6px;
+      color: #94a3b8;
+      font-size: 11px;
+    }
+    .sliders input[type="range"] { width: 100%; }
+    #autoStatus {
+      font-size: 11px;
+      color: #38bdf8;
+      margin-top: 6px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    .quota-bar {
+      display: flex;
+      justify-content: space-between;
+      font-size: 10.5px;
+      color: #94a3b8;
+      margin-top: 6px;
+      padding-top: 6px;
+      border-top: 1px solid #1e293b;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .preview-wrap {
+      background: #020617;
+      border-radius: 10px;
+      padding: 8px;
+      text-align: center;
+      min-height: 110px;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+    }
+    .video-stage {
+      position: relative;
+      display: inline-block;
+      line-height: 0;
+    }
+    #video {
+      display: block;
+      max-width: 100%;
+      max-height: 230px;
+      border-radius: 6px;
+      background: #000;
+    }
+    #cropOverlay {
+      position: absolute;
+      left: 4%;
+      right: 4%;
+      border: 2px solid #22c55e;
+      background: rgba(34, 197, 94, 0.08);
+      pointer-events: none;
+      display: none;
+      transition: top 0.08s, height 0.08s;
+    }
+    #cropOverlay.manual {
+      border-color: #ef4444;
+      background: rgba(239, 68, 68, 0.08);
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="topbar">
+      <strong>Kuis 12.12 — DeepSeek V4.1 Flash</strong>
+      <div class="badges">
+        <span id="balanceBadge" class="badge balance" title="Klik untuk segarkan saldo SumoPod">Saldo: --</span>
+        <span id="clockBadge" class="badge clock">12:12 --:--</span>
+        <span id="healthBadge" class="badge">Siap</span>
+      </div>
+    </div>
+
+    <div id="resultCard" class="result-card">
+      <div id="meta">Klik "Pilih Layar HP" lalu parkir kursor mouse di luar jendela HP</div>
+      <div class="ans-row">
+        <span id="letterBox"></span>
+        <span id="answerText">-</span>
+      </div>
+      <div class="conf-row" id="confRow">
+        <span class="conf-pill conf-high" id="confBadge">Keyakinan: -</span>
+      </div>
+      <div id="reasoningBox"></div>
+    </div>
+
+    <div class="mode-bar">
+      <button class="mode-btn active" id="modeAuto" onclick="setAppMode('AUTO')">1. Auto Penuh</button>
+      <button class="mode-btn" id="modeSemi" onclick="setAppMode('SEMI')">2. Semi-Auto</button>
+      <button class="mode-btn" id="modeManual" onclick="setAppMode('MANUAL')">3. Manual Penuh</button>
+    </div>
+
+    <button id="btnSolve" disabled>JAWAB SEKARANG (SPASI)</button>
+
+    <div class="btn-row">
+      <button id="btnShare">Pilih Layar HP</button>
+      <button id="btnWarmup">Warm-up (0 Kuota)</button>
+      <button id="btnNewSession" title="Reset hitungan 0/10 & detektor">Reset 0/10</button>
+    </div>
+
+    <div class="panel">
+      <div class="controls-grid">
+        <label><input type="checkbox" id="autoCardToggle" checked> Auto-Kunci Kartu Putih (Anti-Chat)</label>
+        <label><input type="checkbox" id="stopSpecToggle" checked> Stop jika Penonton</label>
+      </div>
+      <div class="controls-grid">
+        <select id="profileSelect" style="flex:1.5;" title="Profil Model DeepSeek / Failover">
+          {% for key, prof in profiles.items() %}
+          <option value="{{ key }}"{% if key == default_profile %} selected{% endif %}>{{ prof.label }}</option>
+          {% endfor %}
+        </select>
+        <select id="searchModeSelect" style="flex:0.8;" title="Kebijakan Web Search">
+          <option value="auto"{% if default_search_mode == 'auto' %} selected{% endif %}>Search: Auto</option>
+          <option value="always"{% if default_search_mode == 'always' %} selected{% endif %}>Search: Always</option>
+          <option value="off"{% if default_search_mode == 'off' %} selected{% endif %}>Search: Off</option>
+        </select>
+      </div>
+      <div class="controls-grid">
+        <select id="ttsMode" style="width:100%;">
+          <option value="full" selected>Suara: Huruf + Jawaban (Auto ID/EN)</option>
+          <option value="fast_letter">Suara: Super Cepat (Huruf Saja)</option>
+          <option value="off">Suara: Mati (Ding saja)</option>
+        </select>
+      </div>
+
+      <div id="autoStatus">AUTO PENUH (stabilisasi 500ms): hubungkan layar HP dulu...</div>
+
+      <div class="sliders">
+        <div>
+          Batas Atas Manual: <span id="topVal">26</span>%
+          <input type="range" id="cropTop" min="10" max="45" value="26">
+        </div>
+        <div>
+          Batas Bawah Manual: <span id="botVal">69</span>%
+          <input type="range" id="cropBot" min="55" max="85" value="69">
+        </div>
+      </div>
+
+      <div class="quota-bar" id="quotaBar">
+        <span><strong>Soal: 0/10</strong></span>
+        <span>v4.1-flash: 0</span>
+        <span>:tencent: 0</span>
+        <span>Sesi: --</span>
+      </div>
+    </div>
+
+    <div class="preview-wrap">
+      <div class="video-stage">
+        <video id="video" autoplay playsinline muted></video>
+        <div id="cropOverlay"></div>
+      </div>
+    </div>
+
+    <canvas id="scanCanvas" width="100" height="160" style="display:none;"></canvas>
+    <canvas id="detectCanvas" width="96" height="96" style="display:none;"></canvas>
+    <canvas id="sendCanvas" style="display:none;"></canvas>
+  </div>
+
+  <script>
+    const SESSION_TOKEN = {{ session_token | tojson }};
+
+    const video = document.getElementById('video');
+    const cropOverlay = document.getElementById('cropOverlay');
+    const scanCanvas = document.getElementById('scanCanvas');
+    const scCtx = scanCanvas.getContext('2d', { willReadFrequently: true });
+    const detectCanvas = document.getElementById('detectCanvas');
+    const dCtx = detectCanvas.getContext('2d', { willReadFrequently: true });
+    const sendCanvas = document.getElementById('sendCanvas');
+    const sCtx = sendCanvas.getContext('2d');
+
+    const btnShare = document.getElementById('btnShare');
+    const btnWarmup = document.getElementById('btnWarmup');
+    const btnSolve = document.getElementById('btnSolve');
+    const btnNewSession = document.getElementById('btnNewSession');
+    const autoCardToggle = document.getElementById('autoCardToggle');
+    const stopSpecToggle = document.getElementById('stopSpecToggle');
+    const profileSelect = document.getElementById('profileSelect');
+    const searchModeSelect = document.getElementById('searchModeSelect');
+    const ttsModeEl = document.getElementById('ttsMode');
+    const cropTopEl = document.getElementById('cropTop');
+    const cropBotEl = document.getElementById('cropBot');
+    const topValEl = document.getElementById('topVal');
+    const botValEl = document.getElementById('botVal');
+
+    const resultCard = document.getElementById('resultCard');
+    const letterBox = document.getElementById('letterBox');
+    const answerText = document.getElementById('answerText');
+    const confRow = document.getElementById('confRow');
+    const confBadge = document.getElementById('confBadge');
+    const reasoningBox = document.getElementById('reasoningBox');
+    const metaEl = document.getElementById('meta');
+    const balanceBadge = document.getElementById('balanceBadge');
+    const clockBadge = document.getElementById('clockBadge');
+    const healthBadge = document.getElementById('healthBadge');
+    const quotaBar = document.getElementById('quotaBar');
+    const autoStatusEl = document.getElementById('autoStatus');
+
+    const DEFAULT_BTN_TEXT = "JAWAB SEKARANG (SPASI)";
+    const FETCH_TIMEOUT_MS = 8800;
+    const STABLE_DURATION_MS = 500;
+
+    const savedTop = localStorage.getItem('kuis_v7_top');
+    const savedBot = localStorage.getItem('kuis_v7_bot');
+    if (savedTop) cropTopEl.value = savedTop;
+    if (savedBot) cropBotEl.value = savedBot;
+
+    let appMode = "AUTO";
+    let isSolving = false;
+    let manualBlockedUntil = 0;
+    let streamActive = false;
+    let currentStream = null;
+    let audioCtx = null;
+    let solvedCount = 0;
+
+    let activeTopPct = +cropTopEl.value;
+    let activeBotPct = +cropBotEl.value;
+    let autoCardLocked = false;
+
+    let fsmState = "READY";
+    let lastSolvedAt = 0;
+    let lastSolvedGrid = null;
+    let prevGrid = null;
+    let stableSince = 0;
+    let resultTicks = 0;
+
+    let lastStats = null;
+    let lastBalance = null;
+
+    function resetSession(resetCounter = false, msg = null) {
+      fsmState = "READY";
+      lastSolvedGrid = null;
+      prevGrid = null;
+      stableSince = 0;
+      resultTicks = 0;
+      if (resetCounter) {
+        solvedCount = 0;
+        updateQuotaUI(null, null);
+      }
+      if (msg) autoStatusEl.textContent = msg;
+    }
+
+    function applyOverlayBox(topPct, botPct, isAuto) {
+      activeTopPct = topPct;
+      activeBotPct = botPct;
+      cropOverlay.style.top = topPct + "%";
+      cropOverlay.style.height = Math.max(10, botPct - topPct) + "%";
+      cropOverlay.className = isAuto ? "" : "manual";
+    }
+
+    function syncManualSliders() {
+      const t = +cropTopEl.value;
+      const b = +cropBotEl.value;
+      topValEl.textContent = t;
+      botValEl.textContent = b;
+      localStorage.setItem('kuis_v7_top', t);
+      localStorage.setItem('kuis_v7_bot', b);
+      if (!autoCardToggle.checked || !autoCardLocked) {
+        applyOverlayBox(t, b, false);
+      }
+    }
+
+    cropTopEl.oninput = () => {
+      if (+cropTopEl.value >= +cropBotEl.value - 15) cropTopEl.value = +cropBotEl.value - 15;
+      syncManualSliders();
+    };
+    cropBotEl.oninput = () => {
+      if (+cropBotEl.value <= +cropTopEl.value + 15) cropBotEl.value = +cropTopEl.value + 15;
+      syncManualSliders();
+    };
+    autoCardToggle.onchange = () => {
+      if (!autoCardToggle.checked) {
+        autoCardLocked = false;
+        syncManualSliders();
+      }
+    };
+    syncManualSliders();
+
+    function setAppMode(mode) {
+      initAudio();
+      appMode = mode;
+      document.getElementById('modeAuto').classList.toggle('active', mode === 'AUTO');
+      document.getElementById('modeSemi').classList.toggle('active', mode === 'SEMI');
+      document.getElementById('modeManual').classList.toggle('active', mode === 'MANUAL');
+
+      if (mode === 'AUTO') {
+        resetSession(false, streamActive ? "AUTO PENUH (500ms): siaga memantau kartu soal..." : "AUTO PENUH: hubungkan layar HP dulu...");
+      } else if (mode === 'SEMI') {
+        resetSession(false, "SEMI-AUTO: tekan SPASI atau klik JAWAB SEKARANG saat soal tampil");
+      } else {
+        resetSession(false, "MANUAL PENUH: kendali penuh (cooldown 0.4d)");
+      }
+    }
+    window.setAppMode = setAppMode;
+
+    btnNewSession.onclick = () => {
+      initAudio();
+      resetSession(true, appMode === 'AUTO' ? "Sesi direset (0/10) -> SIAP memantau soal..." : "Sesi direset (0/10)");
+      resultCard.className = "result-card";
+      letterBox.textContent = "";
+      answerText.textContent = "-";
+      confRow.style.display = "none";
+      reasoningBox.style.display = "none";
+      reasoningBox.textContent = "";
+      metaEl.textContent = "Sesi baru siap (0/10)";
+    };
+
+    function initAudio() {
+      if (!audioCtx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (AC) audioCtx = new AC();
+      }
+      if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+    }
+
+    function playDing(freq = 940) {
+      try {
+        initAudio();
+        if (!audioCtx) return;
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(freq, audioCtx.currentTime);
+        gain.gain.setValueAtTime(0.12, audioCtx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.13);
+        osc.connect(gain);
+        gain.connect(audioCtx.destination);
+        osc.start();
+        osc.stop(audioCtx.currentTime + 0.14);
+      } catch {}
+    }
+
+    function speakAnswer(letter, text, ttsLang = "id", confPct = 90) {
+      playDing(confPct < 70 ? 660 : 940);
+      const mode = ttsModeEl.value;
+      if (mode === "off" || !('speechSynthesis' in window)) return;
+      try {
+        window.speechSynthesis.cancel();
+        window.speechSynthesis.resume();
+        const isFastLetter = (mode === "fast_letter" && letter);
+        const phrase = isFastLetter
+          ? `${letter}! ${letter}!`
+          : (letter ? `${letter}. ${text}` : text);
+        const utter = new SpeechSynthesisUtterance(phrase);
+        utter.lang = isFastLetter ? 'id-ID' : (ttsLang === 'en' ? 'en-US' : 'id-ID');
+        utter.rate = isFastLetter ? 1.45 : 1.30;
+        window.speechSynthesis.speak(utter);
+      } catch {}
+    }
+
+    function updateBalanceUI(bal) {
+      if (!bal) return;
+      lastBalance = bal;
+      if (typeof bal.balance === 'number') {
+        balanceBadge.textContent = `Saldo: $${bal.balance.toFixed(4)}`;
+        balanceBadge.className = bal.balance > 0.05 ? "badge balance" : "badge err";
+      } else {
+        balanceBadge.textContent = "Saldo: N/A";
+      }
+    }
+
+    function updateQuotaUI(stats, balance) {
+      if (stats) lastStats = stats;
+      if (balance) updateBalanceUI(balance);
+      const pr = (lastStats && lastStats.primary) || { short: "v4.1-flash", total: 0, rpm: 0, ema_ms: 0 };
+      const bk = (lastStats && lastStats.backup) || { short: "tencent", total: 0, failovers_to: 0 };
+      const sessSpend = (lastBalance && typeof lastBalance.session_spend === 'number')
+        ? `$${lastBalance.session_spend.toFixed(4)}`
+        : "--";
+      quotaBar.innerHTML =
+        `<span><strong>Soal: ${solvedCount}/10</strong></span>` +
+        `<span>${pr.short}: ${pr.total} (${pr.ema_ms}ms)</span>` +
+        `<span>${bk.short}: ${bk.total} (FO:${bk.failovers_to || 0})</span>` +
+        `<span>Sesi: ${sessSpend}</span>`;
+    }
+
+    async function refreshBalance() {
+      try {
+        const r = await fetch('/balance', {
+          headers: { 'X-Session-Token': SESSION_TOKEN },
+          cache: 'no-store'
+        });
+        if (r.ok) {
+          const d = await r.json();
+          updateQuotaUI(null, d);
+        }
+      } catch {}
+    }
+    balanceBadge.onclick = () => { refreshBalance(); };
+
+    async function runWarmup(silent = false) {
+      if (!silent) {
+        btnWarmup.disabled = true;
+        btnWarmup.textContent = "Menghangatkan...";
+      }
+      try {
+        const r = await fetch('/warmup', {
+          method: 'POST',
+          headers: { 'X-Session-Token': SESSION_TOKEN },
+          cache: 'no-store'
+        });
+        const d = await r.json();
+        if (d.balance) updateQuotaUI(null, d.balance);
+        if (d.ok) {
+          healthBadge.textContent = `TLS ${d.ms}ms`;
+          healthBadge.className = "badge";
+          if (!silent) metaEl.textContent = `Soket TLS hangat & API Key valid (${d.ms}ms, 0 kuota)`;
+        } else {
+          healthBadge.textContent = "Cek API Key";
+          healthBadge.className = "badge err";
+          if (!silent) metaEl.textContent = d.error || "Warm-up gagal";
+        }
+      } catch (e) {
+        healthBadge.textContent = "Koneksi Putus";
+        healthBadge.className = "badge err";
+        if (!silent) metaEl.textContent = "Warm-up gagal: " + e.message;
+      } finally {
+        if (!silent) {
+          btnWarmup.disabled = false;
+          btnWarmup.textContent = "Warm-up (0 Kuota)";
+        }
+      }
+    }
+
+    btnWarmup.onclick = () => { initAudio(); runWarmup(false); };
+    runWarmup(true);
+
+    const prewarmedMarks = new Set();
+    setInterval(() => {
+      const now = new Date();
+      const target = new Date(now);
+      target.setHours(12, 12, 0, 0);
+      const diffSec = Math.floor((target - now) / 1000);
+
+      if (diffSec > 0 && diffSec <= 3600) {
+        const mm = String(Math.floor(diffSec / 60)).padStart(2, '0');
+        const ss = String(diffSec % 60).padStart(2, '0');
+        clockBadge.textContent = `12:12 -${mm}:${ss}`;
+        clockBadge.className = "badge clock";
+        if ((diffSec === 45 || diffSec === 20 || diffSec === 7) && !prewarmedMarks.has(diffSec)) {
+          prewarmedMarks.add(diffSec);
+          runWarmup(true);
+        }
+      } else if (diffSec <= 0 && diffSec >= -600) {
+        clockBadge.textContent = "LIVE 12:12";
+        clockBadge.className = "badge live";
+      } else {
+        const hh = String(now.getHours()).padStart(2, '0');
+        const mm = String(now.getMinutes()).padStart(2, '0');
+        const ss = String(now.getSeconds()).padStart(2, '0');
+        clockBadge.textContent = `${hh}:${mm}:${ss}`;
+        clockBadge.className = "badge clock";
+      }
+    }, 1000);
+
+    setInterval(() => {
+      if (!isSolving) runWarmup(true);
+    }, 15000);
+
+    btnShare.onclick = async () => {
+      initAudio();
+      try {
+        if (currentStream) {
+          currentStream.getTracks().forEach(t => t.stop());
+          currentStream = null;
+        }
+        const stream = await navigator.mediaDevices.getDisplayMedia({
+          video: { frameRate: 20 },
+          audio: false
+        });
+        currentStream = stream;
+        video.srcObject = stream;
+        await video.play();
+        streamActive = true;
+        cropOverlay.style.display = "block";
+        btnSolve.disabled = false;
+        btnSolve.textContent = DEFAULT_BTN_TEXT;
+        metaEl.textContent = "Layar terhubung. Parkir kursor mouse di luar jendela HP!";
+        if (appMode === 'AUTO') resetSession(false, "AUTO PENUH (500ms): memantau kartu soal...");
+
+        stream.getVideoTracks()[0].onended = () => {
+          streamActive = false;
+          currentStream = null;
+          cropOverlay.style.display = "none";
+          btnSolve.disabled = true;
+          metaEl.textContent = "Berbagi layar dihentikan.";
+        };
+      } catch (err) {
+        metaEl.textContent = "Gagal akses layar: " + err.message;
+      }
+    };
+
+    function detectWhiteCardBounds() {
+      const W = 100, H = 160;
+      scCtx.drawImage(video, 0, 0, W, H);
+      const data = scCtx.getImageData(0, 0, W, H).data;
+
+      const yMin = 24;
+      const yMax = 124;
+      const rowFlags = new Uint8Array(H);
+      const marginFlags = new Uint8Array(H);
+
+      for (let y = yMin; y <= yMax; y++) {
+        let leftWhite = 0;
+        let rightWhite = 0;
+        let bgCount = 0;
+
+        for (let x = 5; x <= 94; x++) {
+          const idx = (y * W + x) * 4;
+          const r = data[idx], g = data[idx + 1], b = data[idx + 2];
+          const maxC = r > g ? (r > b ? r : b) : (g > b ? g : b);
+          const minC = r < g ? (r < b ? r : b) : (g < b ? g : b);
+          const chroma = maxC - minC;
+          const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+
+          const isOrangeBg = (r > 185 && (r - b) > 60);
+          const isBlueBg = (b > 170 && (b - r) > 55);
+          if (isOrangeBg || isBlueBg) {
+            bgCount++;
+          } else if (luma > 195 && chroma < 45) {
+            if (x <= 15) leftWhite++;
+            if (x >= 84) rightWhite++;
+          }
+        }
+
+        const hasMargins = (leftWhite >= 2 && rightWhite >= 2);
+        if (hasMargins) marginFlags[y] = 1;
+        if (hasMargins && (bgCount / 90) < 0.48) {
+          rowFlags[y] = 1;
+        }
+      }
+
+      const closed = new Uint8Array(rowFlags);
+      for (let y = yMin + 1; y <= yMax - 1; y++) {
+        if (closed[y] === 0 && marginFlags[y] === 1 && closed[y - 1] === 1) {
+          let nextValid = -1;
+          for (let k = 1; k <= 3 && (y + k) <= yMax; k++) {
+            if (rowFlags[y + k] === 1) { nextValid = y + k; break; }
+            if (marginFlags[y + k] === 0) break;
+          }
+          if (nextValid !== -1) {
+            for (let j = y; j < nextValid; j++) closed[j] = 1;
+          }
+        }
+      }
+
+      let bestStart = -1, bestLen = 0;
+      let curStart = -1, curLen = 0;
+      for (let y = yMin; y <= yMax; y++) {
+        if (closed[y] === 1) {
+          if (curStart === -1) curStart = y;
+          curLen++;
+          if (curLen > bestLen) {
+            bestLen = curLen;
+            bestStart = curStart;
+          }
+        } else {
+          curStart = -1;
+          curLen = 0;
+        }
+      }
+
+      if (bestLen >= 42) {
+        const topPct = Math.max(16, Math.floor((bestStart / H) * 100));
+        const botPct = Math.min(77, Math.ceil(((bestStart + bestLen) / H) * 100));
+        return { found: true, topPct, botPct };
+      }
+      return { found: false };
+    }
+
+    function syncAutoCardNow() {
+      if (!autoCardToggle.checked) return;
+      const bounds = detectWhiteCardBounds();
+      if (bounds.found) {
+        autoCardLocked = true;
+        if (Math.abs(bounds.topPct - activeTopPct) >= 1 || Math.abs(bounds.botPct - activeBotPct) >= 1) {
+          applyOverlayBox(bounds.topPct, bounds.botPct, true);
+        } else {
+          cropOverlay.className = "";
+        }
+      } else {
+        autoCardLocked = false;
+        applyOverlayBox(+cropTopEl.value, +cropBotEl.value, false);
+      }
+    }
+
+    function getActiveCropCoords() {
+      const vw = video.videoWidth;
+      const vh = video.videoHeight;
+      const sy = Math.floor(vh * (activeTopPct / 100));
+      const sh = Math.max(40, Math.floor(vh * ((activeBotPct - activeTopPct) / 100)));
+      const sx = Math.floor(vw * 0.04);
+      const sw = Math.max(40, Math.floor(vw * 0.92));
+      return { vw, vh, sx, sw, sy, sh };
+    }
+
+    function analyzeCardFrame() {
+      const { sx, sw, sy, sh } = getActiveCropCoords();
+      dCtx.drawImage(video, sx, sy, sw, sh, 0, 0, 96, 96);
+      const img = dCtx.getImageData(0, 0, 96, 96).data;
+
+      let whiteCount = 0;
+      let resultColorCount = 0;
+      let inkCount = 0;
+      let totalLuma = 0;
+      const inkGrid = new Uint16Array(16 * 16);
+
+      const yInkStart = 21;
+      const yResultStart = 25;
+
+      for (let y = 0; y < 96; y++) {
+        const cellY = Math.floor(y / 6);
+        for (let x = 0; x < 96; x++) {
+          const idx = (y * 96 + x) * 4;
+          const r = img[idx], g = img[idx + 1], b = img[idx + 2];
+          const maxC = r > g ? (r > b ? r : b) : (g > b ? g : b);
+          const minC = r < g ? (r < b ? r : b) : (g < b ? g : b);
+          const chroma = maxC - minC;
+          const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+          totalLuma += luma;
+
+          if (y >= yInkStart) {
+            if (r > 205 && g > 205 && b > 205 && chroma < 35) {
+              whiteCount++;
+            }
+            if (luma < 130 && chroma < 40) {
+              inkCount++;
+              const cellX = Math.floor(x / 6);
+              inkGrid[cellY * 16 + cellX]++;
+            }
+          }
+
+          if (y >= yResultStart) {
+            const isStrongGreen = (g > 85 && (g - r) >= 20 && (g - b) >= 10);
+            const isStrongRed = (r > 165 && (r - g) >= 35 && (r - b) >= 30 && Math.abs(g - b) < 35);
+            if (isStrongGreen || isStrongRed) {
+              resultColorCount++;
+            }
+          }
+        }
+      }
+
+      const inkAreaPx = 96 * (96 - yInkStart);
+      const resAreaPx = 96 * (96 - yResultStart);
+      return {
+        avgLuma: totalLuma / (96 * 96),
+        whiteRatio: whiteCount / inkAreaPx,
+        resultRatio: resultColorCount / resAreaPx,
+        inkCount,
+        inkGrid
+      };
+    }
+
+    function gridDiff(a, b) {
+      if (!a || !b || a.length !== b.length) return 1.0;
+      let diffSum = 0, totalSum = 0;
+      for (let i = 0; i < a.length; i++) {
+        diffSum += Math.abs(a[i] - b[i]);
+        totalSum += a[i] + b[i];
+      }
+      if (totalSum < 35) return 0.0;
+      return diffSum / totalSum;
+    }
+
+    let scanTickMod = 0;
+    function runDetectionTick() {
+      if (!streamActive || video.readyState < 2 || video.videoWidth === 0) return;
+
+      scanTickMod = (scanTickMod + 1) % 3;
+      if (autoCardToggle.checked && scanTickMod === 0) {
+        syncAutoCardNow();
+      }
+
+      if (appMode !== 'AUTO') return;
+
+      const info = analyzeCardFrame();
+      const whitePct = Math.round(info.whiteRatio * 100);
+      const resPct = (info.resultRatio * 100).toFixed(1);
+      const lockTag = autoCardLocked ? `LOCK(${activeTopPct}-${activeBotPct}%)` : "MANUAL";
+
+      if (info.avgLuma < 5) {
+        stableSince = 0;
+        autoStatusEl.textContent = `LAYAR HITAM | cek jendela HP`;
+        return;
+      }
+
+      const isResultOrBlank = (info.resultRatio >= 0.004) || (info.whiteRatio < 0.22);
+      const isCleanQuestion = (info.whiteRatio >= 0.32) && (info.resultRatio < 0.003) && (info.inkCount >= 30) && (info.inkCount <= 3800);
+      const dSolved = gridDiff(info.inkGrid, lastSolvedGrid);
+      const dSolvedPct = Math.round(dSolved * 100);
+
+      if (fsmState === "WAIT_RESULT") {
+        if (isResultOrBlank) {
+          resultTicks++;
+          if (resultTicks >= 2) {
+            fsmState = "ARMED";
+            resultTicks = 0;
+            stableSince = 0;
+            prevGrid = null;
+          }
+          autoStatusEl.textContent = `[#${solvedCount}/10 ${lockTag}] HASIL | H/M:${resPct}%`;
+          return;
+        }
+        resultTicks = 0;
+
+        if (!isSolving && isCleanQuestion && (Date.now() - lastSolvedAt >= 3500) && dSolved >= 0.26) {
+          const dPrev = gridDiff(info.inkGrid, prevGrid);
+          prevGrid = info.inkGrid;
+          if (dPrev < 0.12) {
+            if (stableSince === 0) stableSince = Date.now();
+            const heldMs = Date.now() - stableSince;
+            if (heldMs >= STABLE_DURATION_MS) {
+              stableSince = 0;
+              syncAutoCardNow();
+              const freshInfo = analyzeCardFrame();
+              if (freshInfo.resultRatio >= 0.003) return;
+              lastSolvedGrid = freshInfo.inkGrid;
+              lastSolvedAt = Date.now();
+              fsmState = "WAIT_RESULT";
+              autoStatusEl.textContent = `SOAL BARU (${heldMs}ms) | Beda:${dSolvedPct}%`;
+              solveNow("auto", freshInfo.inkGrid);
+              return;
+            }
+            autoStatusEl.textContent = `[#${solvedCount}/10 ${lockTag}] STABILISASI ${heldMs}/${STABLE_DURATION_MS}ms`;
+            return;
+          } else {
+            stableSince = 0;
+          }
+        } else {
+          stableSince = 0;
+          prevGrid = info.inkGrid;
+        }
+        autoStatusEl.textContent = `[#${solvedCount}/10 ${lockTag}] TUNGGU_HASIL | Putih:${whitePct}% Beda:${dSolvedPct}%`;
+        return;
+      }
+
+      if (isSolving) {
+        autoStatusEl.textContent = `[#${solvedCount}/10 ${lockTag}] MENALAR...`;
+        return;
+      }
+
+      if (!isCleanQuestion) {
+        stableSince = 0;
+        prevGrid = null;
+        const lbl = fsmState === "ARMED" ? "SIAP_SOAL_BARU" : "MENUNGGU_KARTU";
+        autoStatusEl.textContent = `[#${solvedCount}/10 ${lockTag}] ${lbl} | Putih:${whitePct}% H/M:${resPct}%`;
+        return;
+      }
+
+      const minDiff = (fsmState === "ARMED") ? 0.18 : 0.0;
+      if (lastSolvedGrid && dSolved < minDiff) {
+        stableSince = 0;
+        prevGrid = info.inkGrid;
+        autoStatusEl.textContent = `[#${solvedCount}/10 ${lockTag}] SIAGA | Beda:${dSolvedPct}%`;
+        return;
+      }
+
+      const dPrev = gridDiff(info.inkGrid, prevGrid);
+      prevGrid = info.inkGrid;
+      if (dPrev < 0.12) {
+        if (stableSince === 0) stableSince = Date.now();
+        const heldMs = Date.now() - stableSince;
+        if (heldMs >= STABLE_DURATION_MS) {
+          stableSince = 0;
+          resultTicks = 0;
+          syncAutoCardNow();
+          const freshInfo = analyzeCardFrame();
+          if (freshInfo.resultRatio >= 0.003) return;
+          lastSolvedGrid = freshInfo.inkGrid;
+          lastSolvedAt = Date.now();
+          fsmState = "WAIT_RESULT";
+          autoStatusEl.textContent = `TERKUNCI STABIL (${heldMs}ms) | Beda:${dSolvedPct}%`;
+          solveNow("auto", freshInfo.inkGrid);
+          return;
+        }
+        autoStatusEl.textContent = `[#${solvedCount}/10 ${lockTag}] STABILISASI ${heldMs}/${STABLE_DURATION_MS}ms | Beda:${dSolvedPct}%`;
+      } else {
+        stableSince = 0;
+      }
+    }
+
+    try {
+      const workerBlob = new Blob(["setInterval(() => postMessage(1), 60);"], { type: "application/javascript" });
+      const timerWorker = new Worker(URL.createObjectURL(workerBlob));
+      timerWorker.onmessage = runDetectionTick;
+    } catch {
+      setInterval(runDetectionTick, 60);
+    }
+
+    async function solveNow(source = "manual", capturedGrid = null) {
+      if (isSolving || !streamActive || video.readyState < 2 || video.videoWidth === 0) return;
+      if (source === "manual" && Date.now() < manualBlockedUntil) return;
+
+      if (source === "manual") {
+        syncAutoCardNow();
+      }
+      const preCheck = capturedGrid ? { avgLuma: 100, inkGrid: capturedGrid } : analyzeCardFrame();
+      if (preCheck.avgLuma < 5) {
+        resultCard.className = "result-card opt-ERR";
+        letterBox.textContent = "";
+        answerText.textContent = "Layar Hitam";
+        confRow.style.display = "none";
+        reasoningBox.style.display = "none";
+        metaEl.textContent = "Pastikan layar HP menyala & tidak di-minimize (0 kuota)";
+        return;
+      }
+
+      isSolving = true;
+      btnSolve.disabled = true;
+      btnSolve.textContent = "Menalar...";
+      resultCard.className = "result-card";
+      letterBox.textContent = "";
+      answerText.textContent = "...";
+      confRow.style.display = "none";
+      reasoningBox.style.display = "none";
+      reasoningBox.textContent = "";
+      metaEl.textContent = `DeepSeek V4.1 (${profileSelect.options[profileSelect.selectedIndex].text})...`;
+
+      if (source === "manual") {
+        lastSolvedGrid = preCheck.inkGrid;
+        lastSolvedAt = Date.now();
+        fsmState = "WAIT_RESULT";
+        resultTicks = 0;
+        stableSince = 0;
+      }
+
+      const t0 = performance.now();
+      const ctrl = new AbortController();
+      const tid = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
+
+      try {
+        const { sx, sw, sy, sh } = getActiveCropCoords();
+        const scale = sh > 1280 ? (1280 / sh) : 1.0;
+        sendCanvas.width = Math.max(1, Math.floor(sw * scale));
+        sendCanvas.height = Math.max(1, Math.floor(sh * scale));
+        sCtx.drawImage(video, sx, sy, sw, sh, 0, 0, sendCanvas.width, sendCanvas.height);
+
+        const dataUrl = sendCanvas.toDataURL('image/jpeg', 0.94);
+
+        const res = await fetch('/solve', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Session-Token': SESSION_TOKEN
+          },
+          body: JSON.stringify({
+            image: dataUrl,
+            source,
+            profile: profileSelect.value,
+            search_mode: searchModeSelect.value,
+            stop_on_spectator: stopSpecToggle.checked
+          }),
+          cache: 'no-store',
+          signal: ctrl.signal
+        });
+
+        const raw = await res.text();
+        const elapsed = ((performance.now() - t0) / 1000).toFixed(2);
+
+        let data;
+        try { data = JSON.parse(raw); } catch { throw new Error(`HTTP ${res.status}`); }
+        if (data.stats || data.balance) updateQuotaUI(data.stats, data.balance);
+
+        if (data.ignored) {
+          fsmState = "ARMED";
+          if (data.spectator) {
+            resultCard.className = "result-card opt-WARN";
+            letterBox.textContent = "";
+            answerText.textContent = "Mode Penonton";
+            confRow.style.display = "none";
+            reasoningBox.style.display = "none";
+            metaEl.textContent = `${data.reason} (${elapsed}d | 0 kuota)`;
+          } else {
+            autoStatusEl.textContent = `[SIAGA 0-KUOTA] ${data.reason}`;
+          }
+          return;
+        }
+
+        if (!res.ok || data.error) {
+          throw new Error(data.error || `HTTP ${res.status}`);
+        }
+
+        solvedCount++;
+        updateQuotaUI(data.stats, data.balance);
+
+        const letter = data.letter || "";
+        const text = data.text || data.answer;
+        const lang = data.lang || "id";
+        const ttsLang = data.tts_lang || "id";
+        const confPct = typeof data.confidence_pct === 'number' ? data.confidence_pct : 80;
+
+        resultCard.className = (letter ? `result-card opt-${letter}` : "result-card") + (confPct < 70 ? " low-conf" : "");
+        letterBox.textContent = letter;
+        answerText.textContent = letter ? text : data.answer;
+
+        confRow.style.display = "flex";
+        if (confPct >= 85) {
+          confBadge.className = "conf-pill conf-high";
+          confBadge.textContent = `Keyakinan: ${confPct}% (Sangat Kuat)`;
+        } else if (confPct >= 70) {
+          confBadge.className = "conf-pill conf-mid";
+          confBadge.textContent = `Keyakinan: ${confPct}% (Cukup Kuat)`;
+        } else {
+          confBadge.className = "conf-pill conf-low";
+          confBadge.textContent = `WASPADA: Keyakinan ${confPct}% (Cek Layar!)`;
+        }
+
+        if (data.reasoning) {
+          reasoningBox.textContent = data.reasoning;
+          reasoningBox.style.display = "block";
+        } else {
+          reasoningBox.style.display = "none";
+        }
+
+        const langTag = lang.toUpperCase();
+        const specTag = data.spectator ? " [PENONTON]" : "";
+        const decTag = data.decision ? ` [${data.decision}]` : "";
+        const webTag = data.search_used ? " +WEB" : "";
+        const thTag = data.thoughts ? ` think=${data.thoughts}` : "";
+        metaEl.textContent = `#${solvedCount}/10 [${langTag}]${decTag}${webTag} | ${elapsed}d (Guard ${data.ocr_ms}ms + LLM ${data.llm_ms}ms${thTag}) | ${data.model}${specTag}`;
+        speakAnswer(letter, text, ttsLang, confPct);
+        refreshBalance();
+      } catch (err) {
+        resultCard.className = "result-card opt-ERR";
+        letterBox.textContent = "";
+        answerText.textContent = "Error";
+        confRow.style.display = "none";
+        reasoningBox.style.display = "none";
+        metaEl.textContent = err.name === 'AbortError'
+          ? `Timeout ${FETCH_TIMEOUT_MS / 1000}d. Tekan SPASI!`
+          : err.message;
+        playDing(320);
+      } finally {
+        clearTimeout(tid);
+        isSolving = false;
+        manualBlockedUntil = Date.now() + (appMode === 'MANUAL' ? 400 : 750);
+        if (streamActive) {
+          btnSolve.disabled = false;
+          btnSolve.textContent = DEFAULT_BTN_TEXT;
+        }
+      }
+    }
+
+    btnSolve.onclick = () => { initAudio(); solveNow("manual"); };
+
+    window.addEventListener('keydown', (e) => {
+      if ((e.code === 'Space' || e.code === 'Enter') && !isSolving && !btnSolve.disabled) {
+        const tag = (e.target && e.target.tagName) || "";
+        if (tag === "INPUT" || tag === "SELECT") return;
+        e.preventDefault();
+        initAudio();
+        solveNow("manual");
+      }
+    });
+  </script>
+</body>
+</html>

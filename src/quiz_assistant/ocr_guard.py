@@ -1,0 +1,389 @@
+"""Zero-quota local OCR guard (PersistentTesseract), visual dHash, and language detection."""
+
+from __future__ import annotations
+
+import ctypes
+import ctypes.util
+import hashlib
+import io
+import os
+import re
+import shutil
+import subprocess
+import threading
+import time
+
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont, ImageOps
+
+SPECTATOR_HINTS = (
+    "hanya pemain aktif",
+    "mode penonton",
+    "tonton sampai akhir",
+    "spectator mode",
+    "active players only",
+)
+
+NON_QUIZ_HINTS = (
+    "dimulai dalam",
+    "kuis dimulai",
+    "mulai dalam",
+    "sudah dipasang",
+    "mode latihan selesai",
+    "total hadiah koin",
+    "hadiah koin berlimpah",
+    "menunggu kuis",
+    "menunggu pemain",
+    "bersiap-siap",
+    "selamat kamu",
+    "kamu belum menang",
+    "jawabanmu salah",
+    "jawabanmu benar",
+    "kamu tereliminasi",
+    "klaim koin",
+    "hasil akhir kuis",
+    "total pemenang",
+    "practice mode finished",
+    "starting in",
+    "waiting for quiz",
+)
+
+EN_CUES = {
+    "what", "which", "who", "whom", "whose", "where", "when", "why", "how",
+    "the", "is", "are", "was", "were", "does", "do", "did", "has", "have",
+    "had", "can", "could", "would", "should", "will", "not", "except",
+    "following", "called", "known", "means", "meaning", "opposite", "synonym",
+    "antonym", "capital", "largest", "smallest", "fastest", "first", "many",
+    "much", "there", "their", "this", "that", "these", "those", "from",
+    "with", "between", "into", "about", "after", "before", "under", "over",
+    "true", "false", "correct", "sentence", "word", "verb", "noun", "plural",
+    "you", "your", "youre", "dont", "cant", "wont", "never", "gonna", "love",
+    "heart", "song", "lyrics", "quote", "world", "life", "time", "night",
+    "light", "star", "stars", "sky", "fire", "rain", "dream", "baby", "just",
+    "like", "make", "take", "give", "break", "come", "back", "down", "away",
+    "prime", "number", "numbers", "idiom", "difficult", "situation", "bravely",
+}
+
+ID_CUES = {
+    "apa", "apakah", "siapa", "siapakah", "dimana", "kapan", "mengapa",
+    "kenapa", "bagaimana", "berapa", "manakah", "yang", "adalah", "ialah",
+    "merupakan", "disebut", "berikut", "kecuali", "bukan", "tidak", "pada",
+    "untuk", "dengan", "dari", "dalam", "terbesar", "terkecil", "tertinggi",
+    "terpanjang", "pertama", "ibukota", "negara", "kota", "alat", "hewan",
+    "tumbuhan", "sebuah", "antara", "oleh", "sebagai", "memiliki", "menjadi",
+    "berarti", "sinonim", "antonim", "lawan", "kata", "bahasa", "indonesia",
+    "lanjutan", "lirik", "lagu", "kutipan", "istilah", "arti", "makna",
+    "penyanyi", "judul", "film", "peribahasa", "kepanjangan", "singkatan",
+    "harga", "diskon", "posisi", "lomba", "provinsi", "planet", "baku",
+}
+
+
+class PersistentTesseract:
+    """Wrapper libtesseract in-memory khusus guard 0-kuota (<75ms, 0 subprocess)."""
+
+    def __init__(self, lang: str) -> None:
+        self.lib = None
+        self.handle = None
+        self.lock = threading.Lock()
+        self.ready = False
+
+        candidates = [
+            ctypes.util.find_library("tesseract"),
+            "/usr/lib/x86_64-linux-gnu/libtesseract.so.5",
+            "/usr/lib/x86_64-linux-gnu/libtesseract.so.4",
+            "/usr/lib/aarch64-linux-gnu/libtesseract.so.5",
+            "/usr/lib/aarch64-linux-gnu/libtesseract.so.4",
+        ]
+        lib = None
+        for path in candidates:
+            if not path:
+                continue
+            try:
+                lib = ctypes.CDLL(path)
+                break
+            except OSError:
+                continue
+
+        if lib is None:
+            return
+
+        try:
+            lib.TessBaseAPICreate.restype = ctypes.c_void_p
+            lib.TessBaseAPIInit3.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
+            lib.TessBaseAPIInit3.restype = ctypes.c_int
+            lib.TessBaseAPISetPageSegMode.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            lib.TessBaseAPISetVariable.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
+            lib.TessBaseAPISetVariable.restype = ctypes.c_int
+            lib.TessBaseAPISetImage.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+            ]
+            lib.TessBaseAPIGetUTF8Text.argtypes = [ctypes.c_void_p]
+            lib.TessBaseAPIGetUTF8Text.restype = ctypes.c_void_p
+            lib.TessDeleteText.argtypes = [ctypes.c_void_p]
+            lib.TessBaseAPIClear.argtypes = [ctypes.c_void_p]
+            if hasattr(lib, "TessBaseAPISetSourceResolution"):
+                lib.TessBaseAPISetSourceResolution.argtypes = [ctypes.c_void_p, ctypes.c_int]
+
+            handle = lib.TessBaseAPICreate()
+            if not handle:
+                return
+            rc = lib.TessBaseAPIInit3(handle, None, lang.encode("utf-8"))
+            if rc != 0:
+                return
+
+            lib.TessBaseAPISetPageSegMode(handle, 6)
+            lib.TessBaseAPISetVariable(handle, b"tessedit_do_invert", b"0")
+            lib.TessBaseAPISetVariable(handle, b"user_defined_dpi", b"150")
+
+            self.lib = lib
+            self.handle = handle
+            if self._self_test():
+                self.ready = True
+        except Exception:
+            self.ready = False
+
+    def _self_test(self) -> bool:
+        img = Image.new("L", (280, 60), color=255)
+        draw = ImageDraw.Draw(img)
+        font = None
+        for fpath in (
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        ):
+            if os.path.exists(fpath):
+                try:
+                    font = ImageFont.truetype(fpath, 26)
+                    break
+                except Exception:
+                    pass
+        if font is None:
+            arr = np.ascontiguousarray(np.asarray(img, dtype=np.uint8))
+            _ = self.recognize(arr)
+            return True
+        draw.text((16, 14), "Shopee Quiz 123", fill=0, font=font)
+        arr = np.ascontiguousarray(np.asarray(img, dtype=np.uint8))
+        out = self.recognize(arr).lower()
+        return ("shopee" in out) or ("quiz" in out) or ("123" in out)
+
+    def recognize(self, gray_u8: np.ndarray) -> str:
+        arr = np.ascontiguousarray(gray_u8, dtype=np.uint8)
+        h, w = arr.shape
+        with self.lock:
+            self.lib.TessBaseAPISetImage(self.handle, arr.ctypes.data, w, h, 1, w)
+            if hasattr(self.lib, "TessBaseAPISetSourceResolution"):
+                self.lib.TessBaseAPISetSourceResolution(self.handle, 150)
+            ptr = self.lib.TessBaseAPIGetUTF8Text(self.handle)
+            text = ""
+            if ptr:
+                text = ctypes.string_at(ptr).decode("utf-8", errors="ignore")
+                self.lib.TessDeleteText(ptr)
+            self.lib.TessBaseAPIClear(self.handle)
+            return text
+
+
+class OCRGuardEngine:
+    """Lazy-initialized bilingual OCR engine (in-memory libtesseract + subprocess fallback)."""
+
+    def __init__(self) -> None:
+        self._init_lock = threading.Lock()
+        self._initialized = False
+        self.available = False
+        self.lang = "eng"
+        self.fast_ocr: PersistentTesseract | None = None
+
+    def ensure_initialized(self) -> None:
+        if self._initialized:
+            return
+        with self._init_lock:
+            if self._initialized:
+                return
+            self._init_internal()
+            self._initialized = True
+
+    def _init_internal(self) -> None:
+        if shutil.which("tesseract") is None:
+            self.available = False
+            return
+
+        langs: set[str] = set()
+        try:
+            out = subprocess.check_output(
+                ["tesseract", "--list-langs"],
+                stderr=subprocess.DEVNULL,
+                timeout=3.0,
+            ).decode(errors="ignore")
+            langs = {ln.strip() for ln in out.splitlines() if ln.strip()}
+        except Exception:
+            langs = set()
+
+        if "ind" in langs and "eng" in langs:
+            self.lang = "ind+eng"
+        elif "ind" in langs:
+            self.lang = "ind"
+        else:
+            self.lang = "eng"
+
+        self.available = True
+        fast = PersistentTesseract(self.lang)
+        if fast.ready:
+            self.fast_ocr = fast
+
+    def recognize_image(self, im_gray: Image.Image, timeout: float = 1.4) -> str:
+        self.ensure_initialized()
+        if not self.available:
+            return ""
+        if self.fast_ocr is not None:
+            gray_u8 = np.asarray(im_gray, dtype=np.uint8)
+            return self.fast_ocr.recognize(gray_u8)
+
+        buf = io.BytesIO()
+        im_gray.save(buf, format="PNG", compress_level=0)
+        proc = subprocess.run(
+            [
+                "tesseract",
+                "stdin",
+                "stdout",
+                "--psm",
+                "6",
+                "--oem",
+                "1",
+                "-l",
+                self.lang,
+                "-c",
+                "tessedit_do_invert=0",
+            ],
+            input=buf.getvalue(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout,
+        )
+        return proc.stdout.decode("utf-8", errors="ignore")
+
+
+_OCR_ENGINE = OCRGuardEngine()
+
+
+def get_ocr_engine() -> OCRGuardEngine:
+    """Return the shared lazy-initialized OCRGuardEngine."""
+    _OCR_ENGINE.ensure_initialized()
+    return _OCR_ENGINE
+
+
+def has_tesseract() -> bool:
+    """Return True if local Tesseract OCR is available."""
+    return get_ocr_engine().available
+
+
+def classify_ocr_text(raw_text: str) -> tuple[int, bool, bool]:
+    """Classify OCR text into (compact_len, is_spectator, is_non_quiz)."""
+    raw_lower = (raw_text or "").lower()
+    is_spectator = any(h in raw_lower for h in SPECTATOR_HINTS)
+    is_non_quiz = any(h in raw_lower for h in NON_QUIZ_HINTS)
+    compact_len = len(re.sub(r"\s+", " ", raw_text or "").strip())
+    return compact_len, is_spectator, is_non_quiz
+
+
+def run_local_ocr_guard(img_bytes: bytes) -> tuple[int, bool, bool, int]:
+    """Run zero-quota OCR guard and return (compact_len, is_spectator, is_non_quiz, ocr_ms)."""
+    t0 = time.time()
+    engine = get_ocr_engine()
+    if not engine.available:
+        return 0, False, False, 0
+
+    try:
+        im = Image.open(io.BytesIO(img_bytes)).convert("L")
+        im = ImageOps.autocontrast(im, cutoff=1)
+        w, h = im.size
+        if h > 440 or h < 340:
+            scale = 400 / max(1, h)
+            im = im.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.BILINEAR)
+        raw_text = engine.recognize_image(im)
+        compact_len, is_spectator, is_non_quiz = classify_ocr_text(raw_text)
+        ocr_ms = int((time.time() - t0) * 1000)
+        return compact_len, is_spectator, is_non_quiz, ocr_ms
+    except Exception:
+        return 0, False, False, int((time.time() - t0) * 1000)
+
+
+def extract_high_contrast_text(img_bytes: bytes) -> str:
+    """Extract higher-resolution autocontrasted OCR text for Vision->OCR fallback."""
+    engine = get_ocr_engine()
+    if not engine.available:
+        return ""
+    try:
+        im = Image.open(io.BytesIO(img_bytes)).convert("L")
+        im = ImageOps.autocontrast(im, cutoff=2)
+        w, h = im.size
+        if h < 640:
+            scale = 640 / max(1, h)
+            im = im.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.BICUBIC)
+        raw_text = engine.recognize_image(im, timeout=2.0)
+        lines = [re.sub(r"\s+", " ", ln).strip() for ln in raw_text.splitlines()]
+        return "\n".join(ln for ln in lines if ln)
+    except Exception:
+        return ""
+
+
+def compute_visual_cache_key(img_bytes: bytes) -> str:
+    """Compute perceptual dHash over the question body (ignoring top 24% timer area)."""
+    try:
+        im = Image.open(io.BytesIO(img_bytes)).convert("L")
+        w, h = im.size
+        body = im.crop((int(w * 0.04), int(h * 0.24), int(w * 0.96), int(h * 0.96)))
+        small = np.asarray(body.resize((17, 16), Image.BILINEAR), dtype=np.int16)
+        diff = (small[:, 1:] > small[:, :-1]).flatten()
+        bits = "".join("1" if b else "0" for b in diff)
+        return hashlib.sha1(bits.encode("ascii")).hexdigest()[:16]
+    except Exception:
+        return hashlib.sha1(img_bytes).hexdigest()[:16]
+
+
+def detect_lang_profile(text: str) -> str:
+    """Detect whether question text is 'en', 'id', or 'mix'."""
+    words = re.findall(r"[a-z]+(?:'[a-z]+)?", (text or "").lower())
+    clean_words = [w.replace("'", "") for w in words]
+    en_score = sum(1 for w in clean_words if w in EN_CUES)
+    id_score = sum(1 for w in clean_words if w in ID_CUES)
+    if re.search(r"\b[a-z]+'(?:t|s|re|ve|ll|m|d)\b", (text or "").lower()):
+        en_score += 2
+
+    if en_score >= 2 and id_score >= 2:
+        return "mix"
+    if en_score >= 2 and en_score > id_score:
+        return "en"
+    return "id"
+
+
+def detect_tts_lang(answer_body: str, question_lang: str) -> str:
+    """Detect TTS voice language ('en' or 'id') from the winning answer text."""
+    low = (answer_body or "").lower().strip()
+    if not low or re.fullmatch(r"[\d\s.,%+\-/:°]+", low):
+        return "en" if question_lang == "en" else "id"
+
+    words = re.findall(r"[a-z]+(?:'[a-z]+)?", low)
+    if not words:
+        return "id"
+
+    clean_words = [w.replace("'", "") for w in words]
+    en_s = sum(1 for w in clean_words if w in EN_CUES)
+    id_s = sum(1 for w in clean_words if w in ID_CUES)
+
+    if re.search(r"'[tsmd]|'(?:re|ve|ll)\b", low):
+        en_s += 2
+    if re.search(r"\b(?:the|of|to|and|in|on|for|my|me|it|is|be|we|no|up|out)\b", low):
+        en_s += 1
+    if re.search(r"(?:tion|sion|ment|ness|ould|ight|tch|wh|th|ph|sh|ck|ee|oo)\b|(?:ing|ed)\b", low):
+        en_s += 1
+    if re.search(r"(?:nya|kan|lah|kah)\b|\b(?:dan|di|ke|yg|atau|dari|untuk|yang|pada)\b|ng|ny", low):
+        id_s += 1
+
+    if en_s > id_s:
+        return "en"
+    if id_s > en_s:
+        return "id"
+    return "en" if question_lang == "en" else "id"

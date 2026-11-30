@@ -1,0 +1,449 @@
+"""Unit tests for DeepSeek V4.1 Flash SumoPod quiz assistant."""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+import time
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import httpx
+import openai
+from PIL import Image, ImageDraw
+
+from quiz_assistant.benchmark import (
+    GROUND_TRUTH_SET_A,
+    UNSEEN_SET_B,
+    crop_and_encode,
+    detect_white_card_bounds_py,
+    render_synthetic_shopee_screen,
+)
+from quiz_assistant.config import BACKUP_MODEL, PRIMARY_MODEL, get_profile
+from quiz_assistant.ocr_guard import (
+    classify_ocr_text,
+    compute_visual_cache_key,
+    detect_lang_profile,
+    detect_tts_lang,
+)
+from quiz_assistant.prompts import build_system_prompt
+from quiz_assistant.server import create_app
+from quiz_assistant.solver import QuizSolver, compute_calibrated_confidence
+from quiz_assistant.sumopod_client import (
+    SumoPodClient,
+    extract_completion_parts,
+    get_model_caps,
+    is_model_in_cooldown,
+    parse_quiz_response,
+    parse_user_info_balance,
+    reset_model_caps,
+)
+
+
+def _make_dummy_jpeg_bytes() -> bytes:
+    img = Image.new("RGB", (300, 400), color=(255, 255, 255))
+    draw = ImageDraw.Draw(img)
+    draw.text((20, 120), "Sample Quiz Card", fill=(0, 0, 0))
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG")
+    return buf.getvalue()
+
+
+def _make_fake_response(
+    content: str,
+    reasoning_content: str = "",
+    annotations: list | None = None,
+    use_model_extra: bool = False,
+):
+    if use_model_extra:
+        class _Msg:
+            def __init__(self):
+                self.content = content
+                self.model_extra = {"reasoning_content": reasoning_content}
+                if annotations is not None:
+                    self.model_extra["annotations"] = annotations
+
+            def model_dump(self):
+                d = {"content": self.content, "reasoning_content": reasoning_content}
+                if annotations is not None:
+                    d["annotations"] = annotations
+                return d
+
+        msg = _Msg()
+    else:
+        msg = SimpleNamespace(
+            content=content,
+            reasoning_content=reasoning_content,
+            annotations=annotations or [],
+        )
+
+    usage = SimpleNamespace(
+        prompt_tokens=120,
+        completion_tokens=45,
+        completion_tokens_details=SimpleNamespace(reasoning_tokens=18 if reasoning_content else 0),
+    )
+    return SimpleNamespace(
+        choices=[SimpleNamespace(message=msg)],
+        usage=usage,
+    )
+
+
+def _make_status_error(status_code: int, message: str = "error") -> openai.APIStatusError:
+    req = httpx.Request("POST", "https://ai.sumopod.com/v1/chat/completions")
+    resp = httpx.Response(status_code=status_code, request=req, text=message)
+    return openai.APIStatusError(message=message, response=resp, body={"error": message})
+
+
+def test_parse_quiz_response_variants() -> None:
+    # 1. Clean JSON
+    raw_json = json.dumps(
+        {
+            "question": "Ibu kota Australia?",
+            "options": {"A": "Sydney", "B": "Melbourne", "C": "Canberra", "D": "Perth"},
+            "domain": "GEOGRAPHY_HISTORY_CULTURE",
+            "reasoning": "Canberra adalah ibu kota resmi Australia.",
+            "confidence_tier": "VERIFIED_FACT",
+            "letter": "C",
+            "text": "Canberra",
+        }
+    )
+    p1 = parse_quiz_response(f"```json\n{raw_json}\n```")
+    assert p1["letter"] == "C"
+    assert p1["text"] == "Canberra"
+    assert p1["confidence_tier"] == "VERIFIED_FACT"
+    assert p1["self_confidence"] == 96
+    assert p1["answer"] == "C. Canberra"
+
+    # 2. Partial/truncated JSON regex fallback
+    truncated = '{"question": "Siapa penemu telepon?", "letter": "C", "text": "Bell", "confidence_tier": "HIGH_LOGIC"'
+    p2 = parse_quiz_response(truncated)
+    assert p2["letter"] == "C"
+    assert p2["text"] == "Bell"
+    assert p2["self_confidence"] == 89
+
+    # 3. Plain single-line fallback
+    p3 = parse_quiz_response("Jawaban: B. Tulus")
+    assert p3["letter"] == "B"
+    assert p3["text"] == "Tulus"
+    assert p3["confidence_tier"] == "MODERATE_UNCERTAIN"
+
+
+def test_extract_completion_parts_defensive() -> None:
+    resp = _make_fake_response(
+        content='{"letter": "B", "text": "Venus"}',
+        reasoning_content="Checking greenhouse effect on Venus.",
+        annotations=[{"type": "url_citation", "url": "https://example.com"}],
+        use_model_extra=True,
+    )
+    parts = extract_completion_parts(resp)
+    assert parts["content"] == '{"letter": "B", "text": "Venus"}'
+    assert parts["reasoning_content"] == "Checking greenhouse effect on Venus."
+    assert parts["search_used"] is True
+    assert len(parts["search_sources"]) == 1
+    assert parts["thoughts"] == 18
+
+
+def test_isolated_capability_degradation_on_400() -> None:
+    reset_model_caps()
+    fake_openai = MagicMock()
+
+    seen_payloads: list[dict] = []
+
+    def _side_effect(**kwargs):
+        seen_payloads.append(kwargs)
+        model = kwargs["model"]
+        if model == BACKUP_MODEL:
+            # Reject tools -> then json_schema -> then vision
+            if "tools" in kwargs:
+                raise _make_status_error(400, "tools deepseek_web_search not supported")
+            if kwargs.get("response_format", {}).get("type") == "json_schema":
+                raise _make_status_error(400, "response_format json_schema unsupported")
+            content = kwargs["messages"][1]["content"]
+            if isinstance(content, list):
+                raise _make_status_error(400, "image_url vision unsupported")
+            return _make_fake_response(
+                json.dumps(
+                    {
+                        "question": "Test OCR",
+                        "options": {"A": "1", "B": "2", "C": "3", "D": "4"},
+                        "domain": "LOGIC_NUMERICAL_REASONING",
+                        "reasoning": "OCR fallback worked.",
+                        "confidence_tier": "HIGH_LOGIC",
+                        "letter": "B",
+                        "text": "2",
+                    }
+                )
+            )
+        return _make_fake_response('{"letter":"A","text":"1","confidence_tier":"VERIFIED_FACT"}')
+
+    fake_openai.chat.completions.create.side_effect = _side_effect
+    client = SumoPodClient(api_key="sk-test", openai_client=fake_openai)
+    try:
+        res = client.complete_quiz(
+            model_id=BACKUP_MODEL,
+            img_bytes=_make_dummy_jpeg_bytes(),
+            profile=get_profile("deepseek_tencent"),
+            search_mode="auto",
+        )
+        assert res["letter"] == "B"
+        assert res["ocr_fallback"] is True
+
+        backup_caps = get_model_caps(BACKUP_MODEL)
+        assert backup_caps.search is False
+        assert backup_caps.json_schema is False
+        assert backup_caps.vision is False
+        assert backup_caps.json_object is True
+
+        # Primary model capabilities must remain 100% untouched
+        primary_caps = get_model_caps(PRIMARY_MODEL)
+        assert primary_caps.search is True
+        assert primary_caps.json_schema is True
+        assert primary_caps.vision is True
+        assert primary_caps.thinking is True
+    finally:
+        client.close()
+        reset_model_caps()
+
+
+def test_failover_and_90s_circuit_breaker(monkeypatch) -> None:
+    reset_model_caps()
+    fake_openai = MagicMock()
+    fresh_openai = MagicMock()
+
+    valid_json = json.dumps(
+        {
+            "question": "Planet terpanas?",
+            "options": {"A": "Merkurius", "B": "Venus", "C": "Mars", "D": "Jupiter"},
+            "domain": "SCIENCE_TECH",
+            "reasoning": "Atmosfer CO2 Venus memicu efek rumah kaca ekstrem.",
+            "confidence_tier": "VERIFIED_FACT",
+            "letter": "B",
+            "text": "Venus",
+        }
+    )
+
+    fake_openai.chat.completions.create.side_effect = _make_status_error(503, "upstream overloaded")
+    fresh_openai.chat.completions.create.return_value = _make_fake_response(valid_json)
+
+    client = SumoPodClient(api_key="sk-test", openai_client=fake_openai)
+    monkeypatch.setattr(
+        client,
+        "_build_fresh_openai",
+        lambda read_timeout: (fresh_openai, MagicMock()),
+    )
+
+    solver = QuizSolver(client=client)
+    img_bytes = _make_dummy_jpeg_bytes()
+
+    try:
+        # 1st 503 -> immediate failover to :tencent on fresh socket
+        body1, status1 = solver.solve_card_image(img_bytes=img_bytes, source="manual", bypass_cache=True)
+        assert status1 == 200
+        assert body1["model"] == BACKUP_MODEL
+        assert body1["decision"] == "FAILOVER-TENCENT"
+        assert body1["failover_used"] is True
+        assert fresh_openai.chat.completions.create.call_count == 1
+        assert fresh_openai.chat.completions.create.call_args.kwargs["model"] == BACKUP_MODEL
+
+        # 2nd 503 -> trips 90s circuit breaker on primary
+        body2, status2 = solver.solve_card_image(img_bytes=img_bytes, source="manual", bypass_cache=True)
+        assert status2 == 200
+        assert body2["decision"] == "FAILOVER-TENCENT"
+        in_cd, rem = is_model_in_cooldown(PRIMARY_MODEL)
+        assert in_cd is True
+        assert rem > 60.0
+
+        # 3rd call -> skips primary altogether and routes directly to :tencent
+        fake_openai.chat.completions.create.reset_mock()
+        fake_openai.chat.completions.create.side_effect = None
+        fake_openai.chat.completions.create.return_value = _make_fake_response(valid_json)
+
+        body3, status3 = solver.solve_card_image(img_bytes=img_bytes, source="manual", bypass_cache=True)
+        assert status3 == 200
+        assert body3["decision"] == "FAILOVER-COOLDOWN"
+        assert body3["model"] == BACKUP_MODEL
+        assert fake_openai.chat.completions.create.call_args.kwargs["model"] == BACKUP_MODEL
+    finally:
+        client.close()
+        reset_model_caps()
+
+
+def test_failover_skipped_when_insufficient_remaining_time() -> None:
+    reset_model_caps()
+    fake_openai = MagicMock()
+
+    def _slow_503(**kwargs):
+        time.sleep(0.05)
+        raise _make_status_error(503, "slow 503")
+
+    fake_openai.chat.completions.create.side_effect = _slow_503
+    client = SumoPodClient(api_key="sk-test", openai_client=fake_openai)
+    solver = QuizSolver(client=client)
+
+    from quiz_assistant import config as cfg
+
+    orig_profiles = cfg.MODEL_PROFILES["deepseek_primary"]["hard_deadline_sec"]
+    cfg.MODEL_PROFILES["deepseek_primary"]["hard_deadline_sec"] = 1.5
+    try:
+        body, status = solver.solve_card_image(
+            img_bytes=_make_dummy_jpeg_bytes(),
+            source="manual",
+            profile_key="deepseek_primary",
+            bypass_cache=True,
+        )
+        assert status == 500
+        assert "error" in body
+        assert fake_openai.chat.completions.create.call_count == 1
+    finally:
+        cfg.MODEL_PROFILES["deepseek_primary"]["hard_deadline_sec"] = orig_profiles
+        client.close()
+        reset_model_caps()
+
+
+def test_confidence_calibration() -> None:
+    p1, d1 = compute_calibrated_confidence("VERIFIED_FACT", "PRIMARY", search_used=True)
+    assert p1 == 98
+    assert "Web" in d1
+
+    p2, _ = compute_calibrated_confidence("HIGH_LOGIC", "FAILOVER-TENCENT", ocr_fallback=True, json_fallback=True)
+    assert p2 == 89 - 6 - 8
+
+    p3, _ = compute_calibrated_confidence("LOW_GUESS", "PRIMARY")
+    assert p3 == 55
+
+
+def test_zero_leakage_prompt_audit() -> None:
+    prompts = [
+        build_system_prompt(search_mode=sm, json_mode=jm, ocr_text_mode=om)
+        for sm in ("auto", "always", "off")
+        for jm in (True, False)
+        for om in (True, False)
+    ]
+    combined = "\n".join(prompts).lower()
+
+    forbidden_snippets = [
+        "kukira kita akan bersama",
+        "hati-hati di jalan",
+        "bohemian rhapsody",
+        "bite the bullet",
+        "kasur - rusak",
+        "sasando",
+        "uruguay",
+        "canberra",
+        "christopher nolan",
+        "alexander graham bell",
+        "susi susanti",
+        "kota hujan",
+        "arachnida",
+        "rp80.000",
+    ]
+    for item in UNSEEN_SET_B:
+        forbidden_snippets.append(item["question"].lower()[:28])
+    for gt in GROUND_TRUTH_SET_A.values():
+        forbidden_snippets.append(gt["explanation"].lower()[:28])
+
+    for snippet in forbidden_snippets:
+        assert snippet not in combined, f"Leaked benchmark snippet found in prompt: {snippet}"
+
+
+def test_white_card_cropper_active_and_spectator() -> None:
+    for item in (UNSEEN_SET_B[0], UNSEEN_SET_B[1]):
+        screen = render_synthetic_shopee_screen(item)
+        found, top_pct, bot_pct = detect_white_card_bounds_py(screen)
+        assert found is True
+        assert 16 <= top_pct <= 35
+        assert 55 <= bot_pct <= 77
+        jpg, tag = crop_and_encode(screen, auto_crop=True)
+        assert len(jpg) > 1000
+        assert tag.startswith("LOCK(")
+
+
+def test_visual_dhash_timer_invariance_and_ocr_classifier() -> None:
+    img1 = render_synthetic_shopee_screen(UNSEEN_SET_B[0])
+    img2 = img1.copy()
+    # Mutate only the top 15% status/header area (should keep identical dHash)
+    draw = ImageDraw.Draw(img2)
+    draw.rectangle([20, 40, 200, 90], fill=(10, 10, 10))
+
+    b1, _ = crop_and_encode(img1, auto_crop=False)
+    b2, _ = crop_and_encode(img2, auto_crop=False)
+    assert compute_visual_cache_key(b1) == compute_visual_cache_key(b2)
+
+    clen, is_spec, is_non = classify_ocr_text("Mode Penonton - Hanya pemain aktif yang bisa menjawab")
+    assert clen > 20
+    assert is_spec is True
+    assert is_non is False
+
+    _, is_spec2, is_non2 = classify_ocr_text("Kuis dimulai dalam 00:15")
+    assert is_spec2 is False
+    assert is_non2 is True
+
+    assert detect_lang_profile("Which of the following numbers is NOT a prime number?") == "en"
+    assert detect_lang_profile("Manakah penulisan kata baku yang benar?") == "id"
+    assert detect_tts_lang("Face a difficult situation bravely", "en") == "en"
+    assert detect_tts_lang("Nusa Tenggara Timur", "id") == "id"
+
+
+def test_balance_calculation_and_flask_routes() -> None:
+    bal = parse_user_info_balance(
+        {"max_budget": 10.0, "spend": 2.35, "rpm_limit": 120, "tpm_limit": 200000},
+        session_start_spend=2.10,
+    )
+    assert bal["balance"] == 7.65
+    assert bal["session_spend"] == 0.25
+    assert bal["rpm_limit"] == 120
+
+    fake_http = MagicMock()
+    fake_resp = MagicMock()
+    fake_resp.status_code = 200
+    fake_resp.json.return_value = {"max_budget": 5.0, "spend": 1.25}
+    fake_http.get.return_value = fake_resp
+
+    fake_openai = MagicMock()
+    fake_openai.chat.completions.create.return_value = _make_fake_response(
+        json.dumps(
+            {
+                "question": "Test",
+                "options": {"A": "Alpha", "B": "Beta", "C": "Gamma", "D": "Delta"},
+                "domain": "SCIENCE_TECH",
+                "reasoning": "Verified.",
+                "confidence_tier": "VERIFIED_FACT",
+                "letter": "A",
+                "text": "Alpha",
+            }
+        )
+    )
+
+    client = SumoPodClient(api_key="sk-test", http_client=fake_http, openai_client=fake_openai)
+    solver = QuizSolver(client=client)
+    app, token, _ = create_app(solver=solver, session_token="tok123")
+    test_client = app.test_client()
+
+    # Unauthorized requests blocked
+    assert test_client.get("/").status_code == 403
+    assert test_client.get("/balance").status_code == 403
+    assert test_client.post("/warmup").status_code == 403
+
+    # Authorized index, balance, warmup, solve
+    r_idx = test_client.get(f"/?t={token}")
+    assert r_idx.status_code == 200
+    assert b"DeepSeek V4.1 Flash" in r_idx.data
+    assert b"searchModeSelect" in r_idx.data
+
+    r_bal = test_client.get("/balance", headers={"X-Session-Token": token})
+    assert r_bal.status_code == 200
+    assert r_bal.get_json()["balance"] == 3.75
+
+    r_warm = test_client.post("/warmup", headers={"X-Session-Token": token})
+    assert r_warm.status_code == 200
+    assert r_warm.get_json()["ok"] is True
+
+    b64 = base64.b64encode(_make_dummy_jpeg_bytes()).decode("ascii")
+    r_solve = test_client.post(
+        "/solve",
+        headers={"X-Session-Token": token},
+        json={"image": f"data:image/jpeg;base64,{b64}", "source": "manual"},
+    )
+    assert r_solve.status_code == 200
+    assert r_solve.get_json()["letter"] == "A"
