@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import base64
-import io
 import json
 import sys
 import time
@@ -28,8 +27,13 @@ from quiz_assistant.config import (
     SUMOPOD_USER_INFO_URL,
     load_api_key,
 )
-from quiz_assistant.prompts import RESPONSE_FORMAT_JSON_OBJECT, RESPONSE_FORMAT_JSON_SCHEMA
-from quiz_assistant.sumopod_client import extract_completion_parts, parse_user_info_balance
+from quiz_assistant.prompts import (
+    RESPONSE_FORMAT_JSON_OBJECT,
+    RESPONSE_FORMAT_JSON_SCHEMA,
+    WEB_SEARCH_TOOL,
+)
+from quiz_assistant.sumopod_client import _parse_web_search_query, extract_completion_parts, parse_user_info_balance
+from quiz_assistant.web_search import web_search
 
 
 def _probe_balance(http: httpx.Client, api_key: str) -> dict[str, Any]:
@@ -70,13 +74,13 @@ def _probe_json_format(client: OpenAI, model_id: str, fmt: dict[str, Any], label
                 },
             ],
             response_format=fmt,
-            max_tokens=300,
+            max_tokens=400,
             timeout=12.0,
         )
         ms = int((time.time() - t0) * 1000)
         parts = extract_completion_parts(resp)
         json.loads(parts["content"])
-        return {"ok": True, "ms": ms, "detail": f"{label} OK"}
+        return {"ok": True, "ms": ms, "detail": f"{label} OK (in={parts['in_tok']}, out={parts['out_tok']})"}
     except Exception as exc:
         return {"ok": False, "ms": int((time.time() - t0) * 1000), "detail": f"{label} FAIL: {str(exc)[:110]}"}
 
@@ -101,12 +105,20 @@ def _probe_vision(client: OpenAI, model_id: str, b64_img: str) -> dict[str, Any]
                     ],
                 }
             ],
-            max_tokens=160,
+            extra_body={"thinking": {"type": "enabled"}, "reasoning_effort": "low"},
+            max_tokens=640,
             timeout=15.0,
         )
         ms = int((time.time() - t0) * 1000)
         parts = extract_completion_parts(resp)
-        return {"ok": bool(parts["content"]), "ms": ms, "detail": parts["content"][:70]}
+        preview = parts["content"][:60] or "(empty content)"
+        return {
+            "ok": bool(parts["content"]),
+            "ms": ms,
+            "detail": (
+                f"in={parts['in_tok']}, out={parts['out_tok']}, think={parts['thoughts']}: {preview}"
+            ),
+        }
     except Exception as exc:
         return {"ok": False, "ms": int((time.time() - t0) * 1000), "detail": str(exc)[:110]}
 
@@ -126,7 +138,7 @@ def _probe_thinking_stream(client: OpenAI, model_id: str) -> dict[str, Any]:
                 }
             ],
             extra_body={"thinking": {"type": "enabled"}, "reasoning_effort": "low"},
-            max_tokens=400,
+            max_tokens=512,
             stream=True,
             timeout=15.0,
         )
@@ -168,40 +180,85 @@ def _probe_thinking_stream(client: OpenAI, model_id: str) -> dict[str, Any]:
         }
 
 
-def _probe_search_tools(client: OpenAI, model_id: str) -> dict[str, Any]:
-    for label, tools in (
-        ("web_search+read_url", [{"type": "deepseek_web_search"}, {"type": "deepseek_read_url"}]),
-        ("web_search_only", [{"type": "deepseek_web_search"}]),
-    ):
-        t0 = time.time()
-        try:
-            resp = client.chat.completions.create(
-                model=model_id,
-                messages=[
-                    {
-                        "role": "user",
-                        "content": "Use web search to verify who directed the 2023 film Oppenheimer. Reply in 1 short sentence.",
-                    }
-                ],
-                tools=tools,
-                extra_body={"thinking": {"type": "enabled"}, "reasoning_effort": "low"},
-                max_tokens=300,
-                timeout=18.0,
-            )
+def _probe_function_tool_loop(client: OpenAI, model_id: str) -> dict[str, Any]:
+    """Probe standard OpenAI Client-Side Function Calling (web_search) + Turn 2 completion."""
+    t0 = time.time()
+    messages: list[dict[str, Any]] = [
+        {
+            "role": "system",
+            "content": "You have a `web_search` function tool. Call it to verify facts, then reply in JSON.",
+        },
+        {
+            "role": "user",
+            "content": 'Use web_search to verify who directed the 2023 film "Oppenheimer", then return JSON {"director": "..."}.',
+        },
+    ]
+    try:
+        resp1 = client.chat.completions.create(
+            model=model_id,
+            messages=messages,
+            tools=[WEB_SEARCH_TOOL],
+            tool_choice="auto",
+            extra_body={"thinking": {"type": "enabled"}, "reasoning_effort": "low"},
+            max_tokens=512,
+            timeout=15.0,
+        )
+        parts1 = extract_completion_parts(resp1)
+        tool_calls = parts1.get("tool_calls") or []
+        if not tool_calls:
             ms = int((time.time() - t0) * 1000)
-            parts = extract_completion_parts(resp)
             return {
-                "ok": bool(parts["content"]),
+                "ok": bool(parts1["content"]),
                 "ms": ms,
-                "mode": label,
-                "search_meta": parts["search_used"],
-                "detail": f"{label} (meta={parts['search_used']}): {parts['content'][:60]}",
+                "mode": "direct_no_call",
+                "detail": f"No tool call emitted ({ms}ms): {parts1['content'][:60]}",
             }
-        except Exception as exc:
-            err = str(exc)[:100]
-            if label == "web_search_only":
-                return {"ok": False, "ms": int((time.time() - t0) * 1000), "mode": "none", "search_meta": False, "detail": err}
-    return {"ok": False, "ms": 0, "mode": "none", "search_meta": False, "detail": "unreachable"}
+
+        tc0 = tool_calls[0]
+        query = _parse_web_search_query(tc0["function"]["arguments"]) or "Oppenheimer 2023 film director"
+        sr = web_search(query=query, max_results=3, timeout=1.6, max_chars=600)
+
+        assistant_msg: dict[str, Any] = {
+            "role": "assistant",
+            "content": parts1["content"] or "",
+            "tool_calls": tool_calls,
+        }
+        if parts1["reasoning_content"]:
+            assistant_msg["reasoning_content"] = parts1["reasoning_content"]
+
+        turn2_messages = messages + [assistant_msg]
+        for idx, tc in enumerate(tool_calls):
+            turn2_messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": tc["id"],
+                    "content": sr["summary"] if idx == 0 else "Skipped extra call.",
+                }
+            )
+
+        resp2 = client.chat.completions.create(
+            model=model_id,
+            messages=turn2_messages,
+            response_format=RESPONSE_FORMAT_JSON_OBJECT,
+            extra_body={"thinking": {"type": "enabled"}, "reasoning_effort": "low"},
+            max_tokens=400,
+            timeout=15.0,
+        )
+        parts2 = extract_completion_parts(resp2)
+        ms = int((time.time() - t0) * 1000)
+        return {
+            "ok": bool(parts2["content"]),
+            "ms": ms,
+            "mode": f"fn+{sr['provider']}",
+            "detail": f"2-turn OK ({sr['provider']} {sr['elapsed_ms']}ms, q='{query}'): {parts2['content'][:60]}",
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "ms": int((time.time() - t0) * 1000),
+            "mode": "none",
+            "detail": str(exc)[:110],
+        }
 
 
 def run_probe(models: tuple[str, ...] = ALL_KNOWN_MODELS, allow_interactive: bool = True) -> dict[str, Any]:
@@ -213,10 +270,10 @@ def run_probe(models: tuple[str, ...] = ALL_KNOWN_MODELS, allow_interactive: boo
     client = OpenAI(api_key=api_key, base_url=SUMOPOD_BASE_URL, http_client=http, max_retries=0)
 
     try:
-        print("=" * 102)
+        print("=" * 108)
         print("SUMOPOD AI CAPABILITY & LATENCY PROBE (DeepSeek V4.1 Flash)")
         print(f"Base URL: {SUMOPOD_BASE_URL} | User Info: {SUMOPOD_USER_INFO_URL}")
-        print("=" * 102)
+        print("=" * 108)
 
         bal = _probe_balance(http, api_key)
         if bal.get("ok"):
@@ -236,32 +293,32 @@ def run_probe(models: tuple[str, ...] = ALL_KNOWN_MODELS, allow_interactive: boo
         results: dict[str, Any] = {"balance": bal, "models": {}}
         for m in models:
             print(f"--- Probing {m} ---")
-            r_schema = _probe_json_format(client, m, RESPONSE_FORMAT_JSON_SCHEMA, "json_schema")
             r_obj = _probe_json_format(client, m, RESPONSE_FORMAT_JSON_OBJECT, "json_object")
+            r_schema = _probe_json_format(client, m, RESPONSE_FORMAT_JSON_SCHEMA, "json_schema")
             r_vis = _probe_vision(client, m, b64_img)
             r_think = _probe_thinking_stream(client, m)
-            r_search = _probe_search_tools(client, m)
+            r_fn = _probe_function_tool_loop(client, m)
             results["models"][m] = {
-                "json_schema": r_schema,
                 "json_object": r_obj,
+                "json_schema": r_schema,
                 "vision": r_vis,
                 "thinking_stream": r_think,
-                "search_tools": r_search,
+                "function_search": r_fn,
             }
 
-        print("\n" + "=" * 102)
-        print(f"{'Model':<34} {'json_schema':<14} {'json_object':<14} {'Vision':<12} {'Think/TTFT':<16} {'WebSearch'}")
-        print("-" * 102)
+        print("\n" + "=" * 108)
+        print(f"{'Model':<34} {'json_object':<14} {'json_schema':<14} {'Vision(640)':<13} {'Think/TTFT':<15} {'FnSearch'}")
+        print("-" * 108)
         for m, res in results["models"].items():
-            c_schema = f"OK {res['json_schema']['ms']}ms" if res["json_schema"]["ok"] else "FAIL"
             c_obj = f"OK {res['json_object']['ms']}ms" if res["json_object"]["ok"] else "FAIL"
+            c_schema = f"OK {res['json_schema']['ms']}ms" if res["json_schema"]["ok"] else "FAIL"
             c_vis = f"OK {res['vision']['ms']}ms" if res["vision"]["ok"] else "FAIL"
             th = res["thinking_stream"]
             c_think = f"{'R+' if th['has_reasoning'] else 'C+'}{th['ttft_ms']}ms" if th["ok"] else "FAIL"
-            sr = res["search_tools"]
-            c_sr = f"{sr['mode']} {sr['ms']}ms" if sr["ok"] else "FAIL"
-            print(f"{m:<34} {c_schema:<14} {c_obj:<14} {c_vis:<12} {c_think:<16} {c_sr}")
-        print("=" * 102)
+            fn = res["function_search"]
+            c_fn = f"{fn['mode']} {fn['ms']}ms" if fn["ok"] else "FAIL"
+            print(f"{m:<34} {c_obj:<14} {c_schema:<14} {c_vis:<13} {c_think:<15} {c_fn}")
+        print("=" * 108)
 
         for m, res in results["models"].items():
             print(f"\nDetails [{m}]:")

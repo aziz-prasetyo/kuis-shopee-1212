@@ -1,4 +1,4 @@
-"""SumoPod AI OpenAI-SDK + httpx client with isolated per-model capabilities and balance tracking."""
+"""SumoPod AI OpenAI-SDK + httpx client with isolated capabilities and bounded tool-call loop."""
 
 from __future__ import annotations
 
@@ -18,15 +18,15 @@ from openai import OpenAI
 
 from .config import (
     ALL_KNOWN_MODELS,
-    BACKUP_MODEL,
     CIRCUIT_BREAKER_COOLDOWN_SEC,
     CONNECT_TIMEOUT_SEC,
     HARD_DEADLINE_SEC,
     KEEPALIVE_EXPIRY_SEC,
-    PRIMARY_MODEL,
     RATE_LIMIT_COOLDOWN_SEC,
     SUMOPOD_BASE_URL,
     SUMOPOD_USER_INFO_URL,
+    TOOL_LOOP_MIN_REMAINING_SEC,
+    WEB_SEARCH_TIMEOUT_SEC,
 )
 from .ocr_guard import extract_high_contrast_text
 from .prompts import (
@@ -34,9 +34,11 @@ from .prompts import (
     RESPONSE_FORMAT_JSON_SCHEMA,
     TIER_SCORE_MAP,
     USER_VISION_PROMPT,
+    WEB_SEARCH_TOOL,
     build_ocr_fallback_user_prompt,
     build_system_prompt,
 )
+from .web_search import web_search as run_web_search
 
 STATE_LOCK = threading.Lock()
 
@@ -51,7 +53,7 @@ class ModelCapabilities:
     thinking: bool = True
     reasoning_effort: bool = True
     search: bool = True
-    read_url: bool = True
+    tool_choice_forced: bool = True
     disabled: bool = False
 
     def to_dict(self) -> dict[str, bool]:
@@ -187,8 +189,8 @@ def degrade_model_caps_on_400(
     low = (error_text or "").lower()
 
     keyword_order: list[tuple[str, tuple[str, ...]]] = [
-        ("read_url", ("read_url", "deepseek_read_url", "fetch")),
-        ("search", ("web_search", "deepseek_web_search", "search", "tool")),
+        ("tool_choice_forced", ("tool_choice", "forced")),
+        ("search", ("tools", "tool", "function", "web_search")),
         ("json_schema", ("json_schema", "response_format", "schema", "strict")),
         ("json_object", ("json_object", "response_format")),
         ("reasoning_effort", ("reasoning_effort", "effort")),
@@ -205,7 +207,7 @@ def degrade_model_caps_on_400(
                 return True, feat
 
         fallback_ladder = (
-            "read_url",
+            "tool_choice_forced",
             "search",
             "json_schema",
             "json_object",
@@ -282,8 +284,31 @@ def _get_field(obj: Any, key: str, default: Any = None) -> Any:
     return dumped.get(key, default)
 
 
+def _normalize_tool_calls(raw_calls: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_calls, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for idx, tc in enumerate(raw_calls):
+        tc_id = str(_get_field(tc, "id", f"call_{idx}") or f"call_{idx}")
+        tc_type = str(_get_field(tc, "type", "function") or "function")
+        fn = _get_field(tc, "function")
+        fn_name = str(_get_field(fn, "name", "") or "")
+        fn_args = _get_field(fn, "arguments", "")
+        if not isinstance(fn_args, str):
+            fn_args = json.dumps(fn_args)
+        if fn_name:
+            out.append(
+                {
+                    "id": tc_id,
+                    "type": tc_type,
+                    "function": {"name": fn_name, "arguments": fn_args},
+                }
+            )
+    return out
+
+
 def extract_completion_parts(response: Any) -> dict[str, Any]:
-    """Defensively extract content, reasoning_content, search metadata, and tokens."""
+    """Defensively extract content, reasoning_content, tool_calls, search metadata, and tokens."""
     choices = _get_field(response, "choices") or []
     choice0 = choices[0] if choices else None
     msg = _get_field(choice0, "message")
@@ -301,22 +326,16 @@ def extract_completion_parts(response: Any) -> dict[str, Any]:
         content = str(raw_content or "").strip()
 
     reasoning_content = str(_get_field(msg, "reasoning_content", "") or "").strip()
+    tool_calls = _normalize_tool_calls(_get_field(msg, "tool_calls"))
 
     search_sources: list[dict[str, Any]] = []
     search_used = False
-
     for container in (msg, choice0, response):
-        for key in ("annotations", "citations", "search_results", "web_search", "tool_calls"):
+        for key in ("annotations", "citations", "search_results", "web_search"):
             val = _get_field(container, key)
             if not val:
                 continue
-            if key == "tool_calls" and isinstance(val, list):
-                for tc in val:
-                    tc_type = str(_get_field(tc, "type", "") or "").lower()
-                    fn_name = str(_get_field(_get_field(tc, "function"), "name", "") or "").lower()
-                    if "search" in tc_type or "url" in tc_type or "search" in fn_name:
-                        search_used = True
-            elif isinstance(val, list) and len(val) > 0:
+            if isinstance(val, list) and len(val) > 0:
                 search_used = True
                 for item in val:
                     if isinstance(item, dict):
@@ -340,12 +359,29 @@ def extract_completion_parts(response: Any) -> dict[str, Any]:
     return {
         "content": content,
         "reasoning_content": reasoning_content,
+        "tool_calls": tool_calls,
         "search_used": search_used,
         "search_sources": search_sources,
         "in_tok": in_tok,
         "out_tok": out_tok,
         "thoughts": thoughts_tok,
     }
+
+
+def _parse_web_search_query(raw_args: str) -> str:
+    txt = (raw_args or "").strip()
+    if not txt:
+        return ""
+    try:
+        obj = json.loads(txt)
+        if isinstance(obj, dict):
+            return str(obj.get("query", "") or "").strip()
+    except Exception:
+        pass
+    m = re.search(r'"query"\s*:\s*"([^"]+)"', txt)
+    if m:
+        return m.group(1).strip()
+    return txt[:120]
 
 
 def parse_answer_text(raw_text: str) -> tuple[str, str, str]:
@@ -578,56 +614,66 @@ class SumoPodClient:
         profile: dict[str, Any],
         search_mode: str,
         read_timeout: float,
+        remaining: float,
+        allow_tools: bool = True,
+        messages_override: list[dict[str, Any]] | None = None,
+        ocr_fallback_override: bool | None = None,
     ) -> tuple[dict[str, Any], dict[str, bool], bool]:
         use_vision = bool(b64_img) and caps.vision
-        ocr_fallback = False
+        ocr_fallback = ocr_fallback_override if ocr_fallback_override is not None else False
 
-        if use_vision:
-            user_content: Any = [
-                {
-                    "type": "image_url",
-                    "image_url": {
-                        "url": f"data:{mime_type};base64,{b64_img}",
-                        "detail": profile.get("image_detail", "high"),
-                    },
-                },
-                {"type": "text", "text": USER_VISION_PROMPT},
-            ]
-        elif img_bytes is not None:
-            ocr_fallback = True
-            ocr_text = extract_high_contrast_text(img_bytes)
-            user_content = build_ocr_fallback_user_prompt(ocr_text)
+        want_json_schema = bool(profile.get("use_json_schema", False)) and caps.json_schema
+        json_mode = want_json_schema or caps.json_object
+
+        if messages_override is not None:
+            messages = messages_override
         else:
-            user_content = USER_VISION_PROMPT
+            if use_vision:
+                user_content: Any = [
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": f"data:{mime_type};base64,{b64_img}",
+                            "detail": profile.get("image_detail", "high"),
+                        },
+                    },
+                    {"type": "text", "text": USER_VISION_PROMPT},
+                ]
+            elif img_bytes is not None:
+                ocr_fallback = True
+                ocr_text = extract_high_contrast_text(img_bytes)
+                user_content = build_ocr_fallback_user_prompt(ocr_text)
+            else:
+                user_content = USER_VISION_PROMPT
 
-        json_mode = caps.json_schema or caps.json_object
-        sys_prompt = build_system_prompt(
-            search_mode=search_mode,
-            json_mode=json_mode,
-            ocr_text_mode=ocr_fallback,
-        )
+            sys_prompt = build_system_prompt(
+                search_mode=search_mode,
+                json_mode=json_mode,
+                ocr_text_mode=ocr_fallback,
+            )
+            messages = [
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": user_content},
+            ]
 
         kwargs: dict[str, Any] = {
             "model": model_id,
-            "messages": [
-                {"role": "system", "content": sys_prompt},
-                {"role": "user", "content": user_content},
-            ],
+            "messages": messages,
             "max_tokens": int(profile.get("max_tokens", 1536)),
             "timeout": max(0.8, float(read_timeout)),
         }
 
         used_features: dict[str, bool] = {
-            "vision": use_vision,
+            "vision": use_vision and messages_override is None,
             "json_schema": False,
             "json_object": False,
             "thinking": False,
             "reasoning_effort": False,
             "search": False,
-            "read_url": False,
+            "tool_choice_forced": False,
         }
 
-        if caps.json_schema:
+        if want_json_schema:
             kwargs["response_format"] = RESPONSE_FORMAT_JSON_SCHEMA
             used_features["json_schema"] = True
         elif caps.json_object:
@@ -647,15 +693,43 @@ class SumoPodClient:
         if extra_body:
             kwargs["extra_body"] = extra_body
 
-        if search_mode in ("auto", "always") and caps.search:
-            tools: list[dict[str, str]] = [{"type": "deepseek_web_search"}]
-            used_features["search"] = True
-            if caps.read_url:
-                tools.append({"type": "deepseek_read_url"})
-                used_features["read_url"] = True
-            kwargs["tools"] = tools
+        if allow_tools and caps.search and search_mode in ("auto", "always"):
+            if search_mode == "always":
+                if remaining >= TOOL_LOOP_MIN_REMAINING_SEC:
+                    kwargs["tools"] = [WEB_SEARCH_TOOL]
+                    used_features["search"] = True
+                    if caps.tool_choice_forced:
+                        kwargs["tool_choice"] = {"type": "function", "function": {"name": "web_search"}}
+                        used_features["tool_choice_forced"] = True
+                    else:
+                        kwargs["tool_choice"] = "auto"
+            else:
+                kwargs["tools"] = [WEB_SEARCH_TOOL]
+                kwargs["tool_choice"] = "auto"
+                used_features["search"] = True
 
         return kwargs, used_features, ocr_fallback
+
+    def _invoke_once(
+        self,
+        kwargs: dict[str, Any],
+        model_id: str,
+        fresh_connection: bool,
+        read_timeout: float,
+    ) -> Any:
+        fresh_http: httpx.Client | None = None
+        client_to_use = self._client
+        if fresh_connection:
+            client_to_use, fresh_http = self._build_fresh_openai(read_timeout)
+        record_call_start(model_id)
+        try:
+            return client_to_use.chat.completions.create(**kwargs)
+        finally:
+            if fresh_http is not None:
+                try:
+                    fresh_http.close()
+                except Exception:
+                    pass
 
     def complete_quiz(
         self,
@@ -668,7 +742,7 @@ class SumoPodClient:
         mime_type: str = "image/jpeg",
         b64_img: str | None = None,
     ) -> dict[str, Any]:
-        """Invoke SumoPod chat completion with isolated HTTP 400 degradation."""
+        """Invoke SumoPod chat completion with HTTP 400 isolation and max-1-round web_search loop."""
         if b64_img is None and img_bytes is not None:
             b64_img = base64.b64encode(img_bytes).decode("ascii")
 
@@ -694,17 +768,13 @@ class SumoPodClient:
                 profile=profile,
                 search_mode=search_mode,
                 read_timeout=read_to,
+                remaining=remaining,
+                allow_tools=True,
             )
 
-            fresh_http: httpx.Client | None = None
-            client_to_use = self._client
-            if fresh_connection:
-                client_to_use, fresh_http = self._build_fresh_openai(read_to)
-
-            record_call_start(model_id)
             t0 = time.time()
             try:
-                response = client_to_use.chat.completions.create(**kwargs)
+                response = self._invoke_once(kwargs, model_id, fresh_connection, read_to)
             except Exception as exc:
                 status = extract_status_code(exc)
                 if status == 400:
@@ -716,31 +786,147 @@ class SumoPodClient:
                     if can_retry and (deadline - time.time()) > 0.9:
                         continue
                 raise
-            finally:
-                if fresh_http is not None:
-                    try:
-                        fresh_http.close()
-                    except Exception:
-                        pass
 
-            dt = time.time() - t0
-            record_success(model_id, dt * 1000.0)
-
+            dt_turn1 = time.time() - t0
             parts = extract_completion_parts(response)
-            if not parts["content"]:
+            total_in = parts["in_tok"]
+            total_out = parts["out_tok"]
+            total_thoughts = parts["thoughts"]
+            reasoning_acc = parts["reasoning_content"]
+            search_used = parts["search_used"]
+            search_sources = parts["search_sources"]
+            search_query = ""
+            search_ms = 0
+            final_content = parts["content"]
+            total_dt = dt_turn1
+
+            # Bounded max-1-round client-side web_search tool-call loop
+            tool_calls = parts.get("tool_calls") or []
+            if tool_calls:
+                rem_after_t1 = deadline - time.time()
+                if rem_after_t1 < TOOL_LOOP_MIN_REMAINING_SEC:
+                    # Insufficient budget: do NOT run web_search; use Turn 1 content if already valid
+                    if final_content:
+                        candidate = parse_quiz_response(final_content)
+                        if candidate.get("letter") in ("A", "B", "C", "D"):
+                            record_success(model_id, total_dt * 1000.0)
+                            candidate.update(
+                                {
+                                    "model": model_id,
+                                    "dt": total_dt,
+                                    "thoughts": total_thoughts,
+                                    "reasoning_content": reasoning_acc,
+                                    "in_tok": total_in,
+                                    "out_tok": total_out,
+                                    "search_used": False,
+                                    "search_sources": [],
+                                    "search_query": "",
+                                    "search_ms": 0,
+                                    "ocr_fallback": ocr_fallback,
+                                    "json_fallback": not (used_features["json_schema"] or used_features["json_object"]),
+                                    "fresh_connection": fresh_connection,
+                                    "used_vision": used_features["vision"],
+                                }
+                            )
+                            return candidate
+                    raise TimeoutError(
+                        f"Insufficient remaining budget ({rem_after_t1:.2f}s < {TOOL_LOOP_MIN_REMAINING_SEC:.1f}s) "
+                        f"for web_search tool loop on {model_id}"
+                    )
+
+                first_tc = next(
+                    (tc for tc in tool_calls if tc["function"]["name"] == "web_search"),
+                    tool_calls[0],
+                )
+                search_query = _parse_web_search_query(first_tc["function"]["arguments"])
+                search_budget = min(WEB_SEARCH_TIMEOUT_SEC, max(0.5, rem_after_t1 - 1.5))
+                search_res = run_web_search(
+                    query=search_query,
+                    max_results=3,
+                    timeout=search_budget,
+                    max_chars=600,
+                )
+                search_used = True
+                search_sources = search_res.get("results") or []
+                search_ms = int(search_res.get("elapsed_ms", 0))
+
+                assistant_msg: dict[str, Any] = {
+                    "role": "assistant",
+                    "content": parts["content"] or "",
+                    "tool_calls": tool_calls,
+                }
+                if reasoning_acc:
+                    assistant_msg["reasoning_content"] = reasoning_acc
+
+                turn2_messages: list[dict[str, Any]] = list(kwargs["messages"]) + [assistant_msg]
+                tool_summary = search_res.get("summary") or "No relevant search results found."
+                for idx, tc in enumerate(tool_calls):
+                    payload_txt = (
+                        tool_summary
+                        if (tc["id"] == first_tc["id"] or idx == 0)
+                        else "Skipped extra tool call to preserve latency budget."
+                    )
+                    turn2_messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc["id"],
+                            "content": payload_txt,
+                        }
+                    )
+
+                rem_for_t2 = deadline - time.time()
+                if rem_for_t2 <= 0.4:
+                    raise TimeoutError(f"Hard deadline reached after web_search before Turn 2 on {model_id}")
+                t2_timeout = max(0.8, rem_for_t2 - 0.15)
+                t2_kwargs, t2_features, _ = self._build_request_kwargs(
+                    model_id=model_id,
+                    caps=caps,
+                    img_bytes=None,
+                    b64_img=None,
+                    mime_type=mime_type,
+                    profile=profile,
+                    search_mode="off",
+                    read_timeout=t2_timeout,
+                    remaining=rem_for_t2,
+                    allow_tools=False,
+                    messages_override=turn2_messages,
+                    ocr_fallback_override=ocr_fallback,
+                )
+                t2_start = time.time()
+                resp2 = self._invoke_once(t2_kwargs, model_id, fresh_connection, t2_timeout)
+                dt_turn2 = time.time() - t2_start
+                total_dt = time.time() - t0
+                parts2 = extract_completion_parts(resp2)
+                total_in += parts2["in_tok"]
+                total_out += parts2["out_tok"]
+                total_thoughts += parts2["thoughts"]
+                if parts2["reasoning_content"]:
+                    reasoning_acc = (
+                        f"{reasoning_acc}\n{parts2['reasoning_content']}".strip()
+                        if reasoning_acc
+                        else parts2["reasoning_content"]
+                    )
+                final_content = parts2["content"]
+                used_features["json_schema"] = t2_features["json_schema"]
+                used_features["json_object"] = t2_features["json_object"]
+
+            record_success(model_id, total_dt * 1000.0)
+            if not final_content:
                 raise RuntimeError(f"Empty completion content from {model_id}")
 
-            parsed = parse_quiz_response(parts["content"])
+            parsed = parse_quiz_response(final_content)
             parsed.update(
                 {
                     "model": model_id,
-                    "dt": dt,
-                    "thoughts": parts["thoughts"],
-                    "reasoning_content": parts["reasoning_content"],
-                    "in_tok": parts["in_tok"],
-                    "out_tok": parts["out_tok"],
-                    "search_used": parts["search_used"],
-                    "search_sources": parts["search_sources"],
+                    "dt": total_dt,
+                    "thoughts": total_thoughts,
+                    "reasoning_content": reasoning_acc,
+                    "in_tok": total_in,
+                    "out_tok": total_out,
+                    "search_used": search_used,
+                    "search_sources": search_sources,
+                    "search_query": search_query,
+                    "search_ms": search_ms,
                     "ocr_fallback": ocr_fallback,
                     "json_fallback": not (used_features["json_schema"] or used_features["json_object"]),
                     "fresh_connection": fresh_connection,

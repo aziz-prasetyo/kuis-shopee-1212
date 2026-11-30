@@ -19,10 +19,13 @@ ALL_KNOWN_MODELS = (PRIMARY_MODEL, BACKUP_MODEL)
 CONNECT_TIMEOUT_SEC = 1.2
 HARD_DEADLINE_SEC = float(os.getenv("QUIZ_HARD_DEADLINE_SEC", "7.6"))
 FAILOVER_MIN_REMAINING_SEC = 2.2
+TOOL_LOOP_MIN_REMAINING_SEC = 2.2
+WEB_SEARCH_TIMEOUT_SEC = 1.6
 CIRCUIT_BREAKER_COOLDOWN_SEC = 90.0
 RATE_LIMIT_COOLDOWN_SEC = 18.0
 KEEPALIVE_EXPIRY_SEC = 18.0
 CACHE_TTL_SEC = 600.0
+USE_JSON_SCHEMA = os.getenv("QUIZ_USE_JSON_SCHEMA", "false").strip().lower() in ("1", "true", "yes")
 
 SEARCH_MODES = ("auto", "always", "off")
 DEFAULT_SEARCH_MODE = os.getenv("QUIZ_SEARCH_MODE", "auto")
@@ -40,6 +43,7 @@ MODEL_PROFILES: dict[str, dict[str, Any]] = {
         "reasoning_effort": "low",
         "max_tokens": 1536,
         "image_detail": "high",
+        "use_json_schema": USE_JSON_SCHEMA,
         "hard_deadline_sec": HARD_DEADLINE_SEC,
         "read_timeout_sec": 6.8,
     },
@@ -49,8 +53,9 @@ MODEL_PROFILES: dict[str, dict[str, Any]] = {
         "backup_model": BACKUP_MODEL,
         "thinking_enabled": False,
         "reasoning_effort": None,
-        "max_tokens": 1024,
+        "max_tokens": 1536,
         "image_detail": "auto",
+        "use_json_schema": USE_JSON_SCHEMA,
         "hard_deadline_sec": min(HARD_DEADLINE_SEC, 7.4),
         "read_timeout_sec": 6.4,
     },
@@ -62,6 +67,7 @@ MODEL_PROFILES: dict[str, dict[str, Any]] = {
         "reasoning_effort": "high",
         "max_tokens": 2048,
         "image_detail": "high",
+        "use_json_schema": USE_JSON_SCHEMA,
         "hard_deadline_sec": HARD_DEADLINE_SEC,
         "read_timeout_sec": 6.8,
     },
@@ -73,6 +79,7 @@ MODEL_PROFILES: dict[str, dict[str, Any]] = {
         "reasoning_effort": "low",
         "max_tokens": 1536,
         "image_detail": "high",
+        "use_json_schema": USE_JSON_SCHEMA,
         "hard_deadline_sec": HARD_DEADLINE_SEC,
         "read_timeout_sec": 6.8,
     },

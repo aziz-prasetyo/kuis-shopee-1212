@@ -154,11 +154,11 @@ def test_isolated_capability_degradation_on_400() -> None:
         seen_payloads.append(kwargs)
         model = kwargs["model"]
         if model == BACKUP_MODEL:
-            # Reject tools -> then json_schema -> then vision
+            # Reject tools -> then json_object -> then vision
             if "tools" in kwargs:
-                raise _make_status_error(400, "tools deepseek_web_search not supported")
-            if kwargs.get("response_format", {}).get("type") == "json_schema":
-                raise _make_status_error(400, "response_format json_schema unsupported")
+                raise _make_status_error(400, "tools function not supported")
+            if kwargs.get("response_format", {}).get("type") == "json_object":
+                raise _make_status_error(400, "response_format json_object unsupported")
             content = kwargs["messages"][1]["content"]
             if isinstance(content, list):
                 raise _make_status_error(400, "image_url vision unsupported")
@@ -191,14 +191,15 @@ def test_isolated_capability_degradation_on_400() -> None:
 
         backup_caps = get_model_caps(BACKUP_MODEL)
         assert backup_caps.search is False
-        assert backup_caps.json_schema is False
+        assert backup_caps.json_object is False
         assert backup_caps.vision is False
-        assert backup_caps.json_object is True
+        assert backup_caps.json_schema is True
 
         # Primary model capabilities must remain 100% untouched
         primary_caps = get_model_caps(PRIMARY_MODEL)
         assert primary_caps.search is True
         assert primary_caps.json_schema is True
+        assert primary_caps.json_object is True
         assert primary_caps.vision is True
         assert primary_caps.thinking is True
     finally:
@@ -447,3 +448,264 @@ def test_balance_calculation_and_flask_routes() -> None:
     )
     assert r_solve.status_code == 200
     assert r_solve.get_json()["letter"] == "A"
+
+
+def test_web_search_ddgs_and_wikipedia_fallback(monkeypatch) -> None:
+    from quiz_assistant import web_search as ws
+
+    # 1. DDGS returns results -> capped to top 3 and <= 600 chars
+    monkeypatch.setattr(
+        ws,
+        "_search_ddgs",
+        lambda q, max_results=3, timeout=1.15: [
+            {"title": f"Result {i}", "snippet": "A" * 240, "url": f"https://ex.com/{i}", "source": "ddgs"}
+            for i in range(4)
+        ][:max_results],
+    )
+    res1 = ws.web_search("Hati-Hati di Jalan", max_results=3, timeout=1.6, max_chars=600)
+    assert res1["ok"] is True
+    assert res1["provider"] == "ddgs"
+    assert len(res1["results"]) == 3
+    assert len(res1["summary"]) <= 600
+
+    # 2. DDGS empty -> falls back to Wikipedia and strips HTML tags
+    monkeypatch.setattr(ws, "_search_ddgs", lambda q, max_results=3, timeout=1.15: [])
+
+    class _FakeWikiHttp:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url, params=None, timeout=None):
+            resp = MagicMock()
+            resp.status_code = 200
+            if "id.wikipedia.org" in url:
+                resp.json.return_value = {
+                    "query": {
+                        "search": [
+                            {
+                                "title": "Tulus (penyanyi)",
+                                "snippet": '<span class="searchmatch">Hati-Hati</span> di Jalan &amp; album Manusia.',
+                            }
+                        ]
+                    }
+                }
+            else:
+                resp.json.return_value = {"query": {"search": []}}
+            return resp
+
+    monkeypatch.setattr(ws.httpx, "Client", _FakeWikiHttp)
+    res2 = ws.web_search("Hati-Hati di Jalan", max_results=3, timeout=1.6, max_chars=600)
+    assert res2["ok"] is True
+    assert res2["provider"] == "wikipedia"
+    assert "<span" not in res2["summary"]
+    assert "Hati-Hati di Jalan & album Manusia." in res2["summary"]
+
+
+def test_tool_call_loop_executes_once_and_returns_json(monkeypatch) -> None:
+    reset_model_caps()
+    from quiz_assistant import sumopod_client as sc
+
+    tool_calls_turn1 = [
+        SimpleNamespace(
+            id="call_ws_1",
+            type="function",
+            function=SimpleNamespace(name="web_search", arguments='{"query": "Oppenheimer director 2023"}'),
+        )
+    ]
+    msg1 = SimpleNamespace(content="", reasoning_content="Need to verify director.", tool_calls=tool_calls_turn1)
+    resp1 = SimpleNamespace(
+        choices=[SimpleNamespace(message=msg1)],
+        usage=SimpleNamespace(prompt_tokens=100, completion_tokens=20, completion_tokens_details=None),
+    )
+
+    resp2 = _make_fake_response(
+        json.dumps(
+            {
+                "question": "Sutradara Oppenheimer?",
+                "options": {"A": "Villeneuve", "B": "Spielberg", "C": "Cameron", "D": "Christopher Nolan"},
+                "domain": "ARTS_POP_CULTURE",
+                "reasoning": "Christopher Nolan menyutradarai film Oppenheimer (2023).",
+                "confidence_tier": "VERIFIED_FACT",
+                "letter": "D",
+                "text": "Christopher Nolan",
+            }
+        ),
+        reasoning_content="Verified via search.",
+    )
+
+    recorded_calls: list[dict] = []
+
+    def _create(**kwargs):
+        recorded_calls.append(kwargs)
+        return resp1 if len(recorded_calls) == 1 else resp2
+
+    fake_openai = MagicMock()
+    fake_openai.chat.completions.create.side_effect = _create
+
+    search_calls: list[str] = []
+
+    def _fake_search(query: str, max_results: int = 3, timeout: float = 1.6, max_chars: int = 600):
+        search_calls.append(query)
+        return {
+            "ok": True,
+            "provider": "ddgs",
+            "query": query,
+            "results": [{"title": "Oppenheimer", "snippet": "Directed by Christopher Nolan.", "url": "https://ex.com"}],
+            "summary": "1. [Oppenheimer] Directed by Christopher Nolan.",
+            "elapsed_ms": 120,
+        }
+
+    monkeypatch.setattr(sc, "run_web_search", _fake_search)
+
+    client = SumoPodClient(api_key="sk-test", openai_client=fake_openai)
+    try:
+        res = client.complete_quiz(
+            model_id=PRIMARY_MODEL,
+            img_bytes=_make_dummy_jpeg_bytes(),
+            profile=get_profile("deepseek_primary"),
+            search_mode="auto",
+        )
+        assert len(recorded_calls) == 2
+        assert len(search_calls) == 1
+        assert search_calls[0] == "Oppenheimer director 2023"
+
+        # Turn 1 uses OpenAI function tool & json_object default
+        assert recorded_calls[0]["tools"][0]["type"] == "function"
+        assert recorded_calls[0]["tools"][0]["function"]["name"] == "web_search"
+        assert recorded_calls[0]["response_format"] == {"type": "json_object"}
+
+        # Turn 2 omits tools (bounded 1-round loop) and includes assistant reasoning_content + tool message
+        assert "tools" not in recorded_calls[1]
+        assert recorded_calls[1]["response_format"] == {"type": "json_object"}
+        t2_msgs = recorded_calls[1]["messages"]
+        assert t2_msgs[-2]["role"] == "assistant"
+        assert t2_msgs[-2]["reasoning_content"] == "Need to verify director."
+        assert t2_msgs[-1]["role"] == "tool"
+        assert t2_msgs[-1]["tool_call_id"] == "call_ws_1"
+
+        assert res["letter"] == "D"
+        assert res["search_used"] is True
+        assert res["in_tok"] == 220
+        assert res["out_tok"] == 65
+    finally:
+        client.close()
+        reset_model_caps()
+
+
+def test_tool_call_loop_budget_cutoff(monkeypatch) -> None:
+    reset_model_caps()
+    from quiz_assistant import sumopod_client as sc
+
+    tool_calls_turn1 = [
+        SimpleNamespace(
+            id="call_ws_cutoff",
+            type="function",
+            function=SimpleNamespace(name="web_search", arguments='{"query": "test cutoff"}'),
+        )
+    ]
+    msg1 = SimpleNamespace(content="", reasoning_content="Thinking...", tool_calls=tool_calls_turn1)
+    resp1 = SimpleNamespace(
+        choices=[SimpleNamespace(message=msg1)],
+        usage=SimpleNamespace(prompt_tokens=80, completion_tokens=10, completion_tokens_details=None),
+    )
+
+    fake_openai = MagicMock()
+    fake_openai.chat.completions.create.return_value = resp1
+
+    search_spy = MagicMock()
+    monkeypatch.setattr(sc, "run_web_search", search_spy)
+
+    client = SumoPodClient(api_key="sk-test", openai_client=fake_openai)
+    try:
+        # Remaining budget < 2.2s after Turn 1 -> must NOT call web_search
+        short_deadline = time.time() + 1.5
+        try:
+            client.complete_quiz(
+                model_id=PRIMARY_MODEL,
+                img_bytes=_make_dummy_jpeg_bytes(),
+                profile=get_profile("deepseek_primary"),
+                search_mode="auto",
+                hard_deadline=short_deadline,
+            )
+            assert False, "Expected TimeoutError when remaining budget < 2.2s"
+        except TimeoutError:
+            pass
+        assert search_spy.call_count == 0
+    finally:
+        client.close()
+        reset_model_caps()
+
+
+def test_search_mode_always_and_off() -> None:
+    reset_model_caps()
+    fake_openai = MagicMock()
+    fake_openai.chat.completions.create.return_value = _make_fake_response(
+        '{"letter": "A", "text": "Opt A", "confidence_tier": "VERIFIED_FACT"}'
+    )
+    client = SumoPodClient(api_key="sk-test", openai_client=fake_openai)
+    try:
+        client.complete_quiz(
+            model_id=PRIMARY_MODEL,
+            img_bytes=_make_dummy_jpeg_bytes(),
+            profile=get_profile("deepseek_primary"),
+            search_mode="always",
+        )
+        kw_always = fake_openai.chat.completions.create.call_args.kwargs
+        assert kw_always["tool_choice"] == {"type": "function", "function": {"name": "web_search"}}
+
+        fake_openai.chat.completions.create.reset_mock()
+        client.complete_quiz(
+            model_id=PRIMARY_MODEL,
+            img_bytes=_make_dummy_jpeg_bytes(),
+            profile=get_profile("deepseek_primary"),
+            search_mode="off",
+        )
+        kw_off = fake_openai.chat.completions.create.call_args.kwargs
+        assert "tools" not in kw_off
+        assert "tool_choice" not in kw_off
+    finally:
+        client.close()
+        reset_model_caps()
+
+
+def test_default_json_object_and_prompt_cache_stability() -> None:
+    reset_model_caps()
+    p1 = build_system_prompt("auto", True, False)
+    p2 = build_system_prompt("auto", True, False)
+    assert p1 == p2
+    assert p1 is p2
+
+    fake_openai = MagicMock()
+    fake_openai.chat.completions.create.return_value = _make_fake_response(
+        '{"letter": "B", "text": "Opt B", "confidence_tier": "HIGH_LOGIC"}'
+    )
+    client = SumoPodClient(api_key="sk-test", openai_client=fake_openai)
+    try:
+        prof_default = get_profile("deepseek_primary")
+        assert prof_default["use_json_schema"] is False
+        client.complete_quiz(
+            model_id=PRIMARY_MODEL,
+            img_bytes=_make_dummy_jpeg_bytes(),
+            profile=prof_default,
+            search_mode="off",
+        )
+        assert fake_openai.chat.completions.create.call_args.kwargs["response_format"] == {"type": "json_object"}
+
+        prof_schema = dict(prof_default)
+        prof_schema["use_json_schema"] = True
+        client.complete_quiz(
+            model_id=PRIMARY_MODEL,
+            img_bytes=_make_dummy_jpeg_bytes(),
+            profile=prof_schema,
+            search_mode="off",
+        )
+        assert fake_openai.chat.completions.create.call_args.kwargs["response_format"]["type"] == "json_schema"
+    finally:
+        client.close()
+        reset_model_caps()

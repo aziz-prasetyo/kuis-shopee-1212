@@ -1,7 +1,8 @@
-"""Zero-leakage prompts, response JSON schemas, and confidence tier definitions."""
+"""Zero-leakage cache-stable prompts, OpenAI function tool schema, and JSON schemas."""
 
 from __future__ import annotations
 
+from functools import lru_cache
 from typing import Any
 
 CONFIDENCE_TIERS = [
@@ -70,6 +71,29 @@ RESPONSE_FORMAT_JSON_SCHEMA: dict[str, Any] = {
 
 RESPONSE_FORMAT_JSON_OBJECT: dict[str, Any] = {"type": "json_object"}
 
+WEB_SEARCH_TOOL: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "web_search",
+        "description": (
+            "Search the web for quick factual verification of uncertain song lyrics, "
+            "pop culture, recent events, or obscure trivia. Do NOT call for math, "
+            "logic riddles, wordplay, or standard textbook facts."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Concise search query (keywords, title, or quoted lyric).",
+                }
+            },
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+    },
+}
+
 USER_VISION_PROMPT = (
     "Ekstrak pertanyaan serta opsi A-D secara persis dari gambar, bandingkan opsi yang mirip secara teliti, "
     "tulis alasan singkat (maks 15 kata, bahasa sama dengan soal), pilih confidence_tier secara jujur, "
@@ -78,17 +102,17 @@ USER_VISION_PROMPT = (
 
 _SEARCH_POLICY_RULES: dict[str, str] = {
     "auto": (
-        "6. CONDITIONAL WEB SEARCH (LATENCY-FIRST): Use deepseek_web_search / deepseek_read_url ONLY when facing "
-        "uncertain pop-culture, song lyrics, recent events, obscure trivia, or specific factual lookup that has doubt. "
-        "SKIP web search completely for math, numerical discounts, logic riddles, wordplay/ciphers, and standard textbook facts "
-        "so latency stays low."
+        "6. CONDITIONAL WEB SEARCH (LATENCY-FIRST): Call the `web_search` function tool ONLY when facing "
+        "uncertain pop-culture, song lyrics, recent events, or obscure trivia where you have doubt. "
+        "SKIP `web_search` completely for math, numerical discounts, logic riddles, wordplay/ciphers, and "
+        "standard textbook facts so latency stays low."
     ),
     "always": (
-        "6. WEB VERIFICATION: When web search tools are available, verify factual trivia, lyrics, dates, or names via "
-        "deepseek_web_search before finalizing your answer."
+        "6. WEB VERIFICATION: Call the `web_search` function tool with a concise query to verify factual trivia, "
+        "lyrics, names, or dates before returning the final JSON answer."
     ),
     "off": (
-        "6. NO EXTERNAL SEARCH: Solve directly from visual/text grounding and internal knowledge without web lookups."
+        "6. NO EXTERNAL SEARCH: Solve directly from visual/text grounding and internal knowledge without external search."
     ),
 }
 
@@ -105,12 +129,13 @@ def build_ocr_fallback_user_prompt(ocr_text: str) -> str:
     )
 
 
+@lru_cache(maxsize=16)
 def build_system_prompt(
     search_mode: str = "auto",
     json_mode: bool = True,
     ocr_text_mode: bool = False,
 ) -> str:
-    """Build the zero-leakage system instruction tailored to mode and search policy."""
+    """Build a static, byte-identical zero-leakage system instruction for prompt caching."""
     mode = (search_mode or "auto").strip().lower()
     search_rule = _SEARCH_POLICY_RULES.get(mode, _SEARCH_POLICY_RULES["auto"])
 
@@ -123,8 +148,8 @@ def build_system_prompt(
     output_rule = (
         "5. COMPACT REASONING & EXACT OPTION MATCH: Write 'reasoning' in ONE crisp sentence (MAX 15 words) in the SAME "
         "language as the question. Copy the winning option's exact original wording into 'text' without translating. "
-        "Return ONLY valid JSON with keys: question, options (A, B, C, D), domain "
-        f"({' | '.join(DOMAIN_ENUM)}), reasoning, confidence_tier ({' | '.join(CONFIDENCE_TIERS)}), "
+        "Return ONLY a valid JSON object (no markdown fences) with exact keys: question, options (object with keys A, B, C, D), "
+        f"domain ({' | '.join(DOMAIN_ENUM)}), reasoning, confidence_tier ({' | '.join(CONFIDENCE_TIERS)}), "
         "letter (A|B|C|D), text."
         if json_mode
         else "5. COMPACT OUTPUT: Output STRICTLY one line: LETTER. EXACT OPTION TEXT."

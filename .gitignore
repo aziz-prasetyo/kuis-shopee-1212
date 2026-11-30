@@ -19,6 +19,7 @@ env/
 # Environment variables & secrets
 .env
 .env.*
+!.env.example
 *.pem
 *.key
 
@@ -28,9 +29,22 @@ Thumbs.db
 .vscode/
 .idea/
 
-# Quiz Assistant runtime & tests
+# Quiz Assistant runtime, screenshots & tests
 cloudflared
 cloudflared.log
 *.log
 benchmark_soal/
+benchmark_soal/*.png
+benchmark_soal/*.jpg
+benchmark_soal/*.jpeg
+benchmark_soal/*.webp
+data/benchmark_soal/
+data/benchmark_soal/*.png
+data/benchmark_soal/*.jpg
+data/benchmark_soal/*.jpeg
+data/benchmark_soal/*.webp
+captures/*.png
+captures/*.jpg
+captures/*.jpeg
+captures/*.webp
 .pytest_cache/
