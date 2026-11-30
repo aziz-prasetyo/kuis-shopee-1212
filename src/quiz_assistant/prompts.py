@@ -102,17 +102,18 @@ USER_VISION_PROMPT = (
 
 _SEARCH_POLICY_RULES: dict[str, str] = {
     "auto": (
-        "6. CONDITIONAL WEB SEARCH (LATENCY-FIRST): Call the `web_search` function tool ONLY when facing "
-        "uncertain pop-culture, song lyrics, recent events, or obscure trivia where you have doubt. "
-        "SKIP `web_search` completely for math, numerical discounts, logic riddles, wordplay/ciphers, and "
-        "standard textbook facts so latency stays low."
+        "6. CONDITIONAL WEB SEARCH (LATENCY-FIRST): Keep internal thinking concise—avoid long self-debates. "
+        "Whenever song lyrics, pop-culture, recent events, or obscure trivia recall is uncertain, IMMEDIATELY call "
+        "`web_search` on Turn 1 instead of looping in reasoning. SKIP `web_search` completely for math, numerical "
+        "discounts, logic riddles, wordplay/ciphers, and standard textbook facts."
     ),
     "always": (
-        "6. WEB VERIFICATION: Call the `web_search` function tool with a concise query to verify factual trivia, "
-        "lyrics, names, or dates before returning the final JSON answer."
+        "6. WEB VERIFICATION: Keep internal thinking brief and immediately call the `web_search` function tool with "
+        "a concise query on Turn 1 to verify factual trivia, lyrics, names, or dates before returning the final JSON answer."
     ),
     "off": (
-        "6. NO EXTERNAL SEARCH: Solve directly from visual/text grounding and internal knowledge without external search."
+        "6. NO EXTERNAL SEARCH: Keep internal thinking concise and solve directly from visual/text grounding "
+        "and internal knowledge without external search."
     ),
 }
 
@@ -166,10 +167,10 @@ def build_system_prompt(
         "3. NEAR-MISS & UNIFORMITY CHECK: When two or more options differ by only one word, syllable, digit, or spelling, "
         "compare their exact differences. NEVER pick an option just because a surface word from the prompt appears verbatim in it; "
         "verify that any linguistic transformation, cipher rule, translation, or formula applies UNIFORMLY to EVERY word from start to end.\n"
-        "4. NO FABRICATED FACTS & HONEST CONFIDENCE TIER: Never invent song titles, artist names, or rules. "
-        "Assign confidence_tier strictly: 'VERIFIED_FACT' ONLY for certain textbook/math/search-verified facts; "
-        "'HIGH_LOGIC' for solid multi-step deductions; 'MODERATE_UNCERTAIN' if pop-culture/lyrics/cipher recall has ANY doubt; "
-        "'LOW_GUESS' if guessing.\n"
+        "4. NO FABRICATED FACTS & CONCISE REASONING: Never invent song titles, artist names, or rules, and keep "
+        "internal reasoning brief and direct without repeating checks. Assign confidence_tier strictly: "
+        "'VERIFIED_FACT' ONLY for certain textbook/math/search-verified facts; 'HIGH_LOGIC' for solid multi-step deductions; "
+        "'MODERATE_UNCERTAIN' if pop-culture/lyrics/cipher recall has ANY doubt; 'LOW_GUESS' if guessing.\n"
         f"{output_rule}\n"
         f"{search_rule}"
     )

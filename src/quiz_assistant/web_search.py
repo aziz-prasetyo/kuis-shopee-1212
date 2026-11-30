@@ -1,4 +1,4 @@
-"""Parallel zero-API-key multi-source web search (DuckDuckGo + Indonesian & English Wikipedia)."""
+"""Parallel zero-API-key multi-source search with Early-Return Quorum and per-source diagnostics."""
 
 from __future__ import annotations
 
@@ -6,14 +6,16 @@ import html
 import json
 import re
 import time
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from typing import Any
 
 import httpx
 
-DEFAULT_SEARCH_TIMEOUT_SEC = 1.35
-DDG_TIMEOUT_SEC = 1.2
-WIKI_TIMEOUT_SEC = 1.0
+DEFAULT_SEARCH_TIMEOUT_SEC = 1.25
+QUORUM_DDG_GRACE_SEC = 0.35
+DDG_TIMEOUT_SEC = 1.1
+WIKI_TIMEOUT_SEC = 0.9
+DDG_IA_TIMEOUT_SEC = 0.8
 DEFAULT_MAX_RESULTS = 3
 DEFAULT_MAX_CHARS = 750
 WIKIMEDIA_USER_AGENT = "ShopeeQuizAssistant/1.0 (https://github.com/local-dev)"
@@ -46,7 +48,7 @@ def _search_ddgs(
     max_results: int = DEFAULT_MAX_RESULTS,
     timeout: float = DDG_TIMEOUT_SEC,
 ) -> list[dict[str, str]]:
-    """Query DuckDuckGo via ddgs (region id-id, fallback wt-wt) within timeout."""
+    """Query DuckDuckGo via ddgs (fast 'duckduckgo' backend, id-id -> wt-wt fallback)."""
     if not query.strip() or timeout <= 0.1:
         return []
 
@@ -56,12 +58,32 @@ def _search_ddgs(
 
     def _run_region(region: str, budget: float) -> list[dict[str, str]]:
         with DDGS(timeout=max(1, int(round(budget)))) as ddgs:
-            raw = ddgs.text(
-                query,
-                region=region,
-                safesearch="moderate",
-                max_results=max_results,
-            )
+            try:
+                raw = ddgs.text(
+                    query,
+                    region=region,
+                    safesearch="moderate",
+                    max_results=max_results,
+                    backend="duckduckgo",
+                )
+            except TypeError:
+                raw = ddgs.text(
+                    query,
+                    region=region,
+                    safesearch="moderate",
+                    max_results=max_results,
+                )
+            except Exception as exc:
+                if "backend" in str(exc).lower():
+                    raw = ddgs.text(
+                        query,
+                        region=region,
+                        safesearch="moderate",
+                        max_results=max_results,
+                    )
+                else:
+                    raise
+
         items: list[dict[str, str]] = []
         for entry in list(raw or [])[:max_results]:
             title = _clean_text(str(entry.get("title", "")))
@@ -79,15 +101,74 @@ def _search_ddgs(
                 )
         return items
 
-    try:
-        items = _run_region("id-id", timeout)
-        if not items:
-            rem = deadline - time.time()
-            if rem >= 0.35:
-                items = _run_region("wt-wt", rem)
-        return items[:max_results]
-    except Exception:
+    items = _run_region("id-id", timeout)
+    if not items:
+        rem = deadline - time.time()
+        if rem >= 0.30:
+            items = _run_region("wt-wt", rem)
+    return items[:max_results]
+
+
+def _search_ddg_instant(
+    query: str,
+    max_results: int = 2,
+    timeout: float = DDG_IA_TIMEOUT_SEC,
+) -> list[dict[str, str]]:
+    """Query DuckDuckGo Instant Answer JSON API."""
+    if not query.strip() or timeout <= 0.1:
         return []
+
+    with httpx.Client(
+        headers={"User-Agent": WIKIMEDIA_USER_AGENT},
+        timeout=httpx.Timeout(connect=min(0.45, timeout), read=timeout, write=0.4, pool=0.4),
+    ) as client:
+        resp = client.get(
+            "https://api.duckduckgo.com/",
+            params={
+                "q": query,
+                "format": "json",
+                "no_html": "1",
+                "skip_disambig": "1",
+            },
+            timeout=timeout,
+        )
+        if resp.status_code != 200:
+            raise RuntimeError(f"HTTP {resp.status_code}")
+        data = resp.json() or {}
+
+    items: list[dict[str, str]] = []
+    abstract = _clean_text(str(data.get("AbstractText", "") or ""))
+    heading = _clean_text(str(data.get("Heading", "") or ""))
+    abstract_url = str(data.get("AbstractURL", "") or "").strip()
+    if abstract:
+        items.append(
+            {
+                "title": heading or query,
+                "snippet": abstract,
+                "url": abstract_url,
+                "source": "ddg-ia",
+                "tag": "[DDG-IA]",
+            }
+        )
+
+    for topic in list(data.get("RelatedTopics") or []):
+        if len(items) >= max_results:
+            break
+        if not isinstance(topic, dict):
+            continue
+        text = _clean_text(str(topic.get("Text", "") or ""))
+        first_url = str(topic.get("FirstURL", "") or "").strip()
+        if text:
+            items.append(
+                {
+                    "title": heading or text[:48],
+                    "snippet": text,
+                    "url": first_url,
+                    "source": "ddg-ia",
+                    "tag": "[DDG-IA]",
+                }
+            )
+    return items[:max_results]
 
 
 def _search_wiki_single(
@@ -105,28 +186,25 @@ def _search_wiki_single(
     tag = "[Wiki-ID]" if lang == "id" else "[Wiki-EN]"
     source = f"wiki-{lang}"
 
-    try:
-        with httpx.Client(
-            headers={"User-Agent": WIKIMEDIA_USER_AGENT},
-            timeout=httpx.Timeout(connect=min(0.5, timeout), read=timeout, write=0.5, pool=0.5),
-        ) as client:
-            resp = client.get(
-                api_url,
-                params={
-                    "action": "query",
-                    "list": "search",
-                    "srsearch": query,
-                    "srlimit": str(max_results),
-                    "utf8": "1",
-                    "format": "json",
-                },
-                timeout=timeout,
-            )
-            if resp.status_code != 200:
-                return []
-            hits = ((resp.json() or {}).get("query") or {}).get("search") or []
-    except Exception:
-        return []
+    with httpx.Client(
+        headers={"User-Agent": WIKIMEDIA_USER_AGENT},
+        timeout=httpx.Timeout(connect=min(0.45, timeout), read=timeout, write=0.4, pool=0.4),
+    ) as client:
+        resp = client.get(
+            api_url,
+            params={
+                "action": "query",
+                "list": "search",
+                "srsearch": query,
+                "srlimit": str(max_results),
+                "utf8": "1",
+                "format": "json",
+            },
+            timeout=timeout,
+        )
+        if resp.status_code != 200:
+            raise RuntimeError(f"HTTP {resp.status_code}")
+        hits = ((resp.json() or {}).get("query") or {}).get("search") or []
 
     items: list[dict[str, str]] = []
     for hit in hits[:max_results]:
@@ -179,7 +257,7 @@ def _rank_and_dedup(query: str, raw_items: list[dict[str, str]]) -> list[dict[st
 
     q_norm = _WS_RE.sub(" ", (query or "").lower()).strip()
     q_tokens = set(_TOKEN_RE.findall(q_norm))
-    tiebreak = {"ddgs": 0.3, "wiki-id": 0.2, "wiki-en": 0.1}
+    tiebreak = {"ddgs": 0.3, "ddg-ia": 0.25, "wiki-id": 0.2, "wiki-en": 0.1}
 
     def _score(item: dict[str, str]) -> float:
         title_l = (item.get("title") or "").lower()
@@ -235,8 +313,9 @@ def web_search(
     max_results: int = DEFAULT_MAX_RESULTS,
     timeout: float = DEFAULT_SEARCH_TIMEOUT_SEC,
     max_chars: int = DEFAULT_MAX_CHARS,
+    quorum_grace: float = QUORUM_DDG_GRACE_SEC,
 ) -> dict[str, Any]:
-    """Run DDG, Wiki-ID, and Wiki-EN concurrently under a strict overall wall-clock budget."""
+    """Run DDG, DDG-IA, Wiki-ID, and Wiki-EN concurrently with Early-Return Quorum."""
     t0 = time.time()
     overall_timeout = max(0.25, float(timeout))
     clean_q = _WS_RE.sub(" ", (query or "").strip())
@@ -246,6 +325,8 @@ def web_search(
             "ok": False,
             "provider": "none",
             "sources_ok": [],
+            "source_diag": {},
+            "quorum_triggered": False,
             "query": clean_q,
             "results": [],
             "summary": NO_RESULTS_JSON,
@@ -254,33 +335,77 @@ def web_search(
 
     ddg_to = min(DDG_TIMEOUT_SEC, overall_timeout)
     wiki_to = min(WIKI_TIMEOUT_SEC, overall_timeout)
+    ia_to = min(DDG_IA_TIMEOUT_SEC, overall_timeout)
 
-    pool = ThreadPoolExecutor(max_workers=3)
-    futs = {
+    pool = ThreadPoolExecutor(max_workers=4)
+    fut_to_src: dict[Future[list[dict[str, str]]], str] = {
         pool.submit(_search_ddgs, clean_q, max_results, ddg_to): "ddgs",
+        pool.submit(_search_ddg_instant, clean_q, 2, ia_to): "ddg-ia",
         pool.submit(_search_wiki_id, clean_q, 2, wiki_to): "wiki-id",
         pool.submit(_search_wiki_en, clean_q, 2, wiki_to): "wiki-en",
     }
 
+    pending: set[Future[list[dict[str, str]]]] = set(fut_to_src.keys())
     collected: list[dict[str, str]] = []
     sources_found: set[str] = set()
+    completed_sources: set[str] = set()
+    source_diag: dict[str, dict[str, Any]] = {}
+
+    hard_deadline = t0 + overall_timeout
+    active_deadline = hard_deadline
+    quorum_triggered = False
+
     try:
-        done, not_done = wait(futs.keys(), timeout=overall_timeout)
-        for fut in not_done:
+        while pending:
+            rem = active_deadline - time.time()
+            if rem <= 0:
+                break
+            done, pending = wait(pending, timeout=rem, return_when=FIRST_COMPLETED)
+            if not done:
+                break
+            now_ms = int((time.time() - t0) * 1000)
+            for fut in done:
+                src_name = fut_to_src[fut]
+                completed_sources.add(src_name)
+                try:
+                    res_list = fut.result() or []
+                    err_str = ""
+                except Exception as exc:
+                    res_list = []
+                    err_str = f"{type(exc).__name__}: {str(exc)[:100]}"
+                source_diag[src_name] = {
+                    "ok": bool(res_list),
+                    "count": len(res_list),
+                    "ms": now_ms,
+                    "error": err_str,
+                }
+                if res_list:
+                    sources_found.add(src_name)
+                    collected.extend(res_list)
+
+            if (
+                not quorum_triggered
+                and "wiki-id" in completed_sources
+                and "wiki-en" in completed_sources
+                and len(collected) > 0
+            ):
+                quorum_triggered = True
+                active_deadline = min(hard_deadline, time.time() + max(0.05, float(quorum_grace)))
+
+        cutoff_ms = int((time.time() - t0) * 1000)
+        for fut in pending:
             fut.cancel()
-        for fut in done:
-            src_name = futs[fut]
-            try:
-                res_list = fut.result() or []
-            except Exception:
-                res_list = []
-            if res_list:
-                sources_found.add(src_name)
-                collected.extend(res_list)
+            src_name = fut_to_src[fut]
+            source_diag[src_name] = {
+                "ok": False,
+                "count": 0,
+                "ms": cutoff_ms,
+                "error": "timeout_quorum_cutoff" if quorum_triggered else "timeout",
+            }
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
 
-    canonical_order = ["ddgs", "wiki-id", "wiki-en"]
+    canonical_order = ["ddgs", "ddg-ia", "wiki-id", "wiki-en"]
     sources_ok = [s for s in canonical_order if s in sources_found]
 
     if not collected:
@@ -289,6 +414,8 @@ def web_search(
             "ok": False,
             "provider": "none",
             "sources_ok": [],
+            "source_diag": source_diag,
+            "quorum_triggered": quorum_triggered,
             "query": clean_q,
             "results": [],
             "summary": NO_RESULTS_JSON,
@@ -302,6 +429,8 @@ def web_search(
         "ok": True,
         "provider": "+".join(sources_ok),
         "sources_ok": sources_ok,
+        "source_diag": source_diag,
+        "quorum_triggered": quorum_triggered,
         "query": clean_q,
         "results": ranked,
         "summary": summary or NO_RESULTS_JSON,

@@ -85,12 +85,18 @@ def _probe_json_format(client: OpenAI, model_id: str, fmt: dict[str, Any], label
         return {"ok": False, "ms": int((time.time() - t0) * 1000), "detail": f"{label} FAIL: {str(exc)[:110]}"}
 
 
-def _probe_vision(client: OpenAI, model_id: str, b64_img: str) -> dict[str, Any]:
+def _probe_vision(
+    client: OpenAI,
+    model_id: str,
+    b64_img: str,
+    reasoning_effort: str | None = "low",
+    thinking_type: str | None = "enabled",
+) -> dict[str, Any]:
     t0 = time.time()
     try:
-        resp = client.chat.completions.create(
-            model=model_id,
-            messages=[
+        req_kwargs: dict[str, Any] = {
+            "model": model_id,
+            "messages": [
                 {
                     "role": "user",
                     "content": [
@@ -105,23 +111,57 @@ def _probe_vision(client: OpenAI, model_id: str, b64_img: str) -> dict[str, Any]
                     ],
                 }
             ],
-            extra_body={"thinking": {"type": "enabled"}, "reasoning_effort": "low"},
-            max_tokens=1536,
-            timeout=15.0,
-        )
+            "max_tokens": 1536,
+            "timeout": 18.0,
+        }
+        if reasoning_effort is not None:
+            req_kwargs["reasoning_effort"] = reasoning_effort
+        if thinking_type is not None:
+            req_kwargs["extra_body"] = {"thinking": {"type": thinking_type}}
+
+        resp = client.chat.completions.create(**req_kwargs)
         ms = int((time.time() - t0) * 1000)
         parts = extract_completion_parts(resp)
-        preview = parts["content"][:60] or "(empty content)"
+        preview = parts["content"][:55] or "(empty content)"
         return {
             "ok": bool(parts["content"]),
+            "http": 200,
             "ms": ms,
+            "in_tok": parts["in_tok"],
+            "out_tok": parts["out_tok"],
+            "thoughts": parts["thoughts"],
+            "finish": parts["finish_reason"],
+            "preview": preview,
             "detail": (
                 f"in={parts['in_tok']}, out={parts['out_tok']}, think={parts['thoughts']}, "
                 f"finish={parts['finish_reason']}: {preview}"
             ),
         }
     except Exception as exc:
-        return {"ok": False, "ms": int((time.time() - t0) * 1000), "detail": str(exc)[:110]}
+        return {
+            "ok": False,
+            "http": getattr(exc, "status_code", "ERR"),
+            "ms": int((time.time() - t0) * 1000),
+            "in_tok": 0,
+            "out_tok": 0,
+            "thoughts": 0,
+            "finish": "err",
+            "preview": str(exc)[:60],
+            "detail": str(exc)[:110],
+        }
+
+
+def _probe_vision_efforts(client: OpenAI, model_id: str, b64_img: str) -> dict[str, dict[str, Any]]:
+    """Compare Vision thinking/effort settings: default vs effort=low vs effort=none."""
+    configs = (
+        ("default", None, None),
+        ("effort=low", "low", "enabled"),
+        ("effort=none", "none", "disabled"),
+    )
+    out: dict[str, dict[str, Any]] = {}
+    for label, effort, t_type in configs:
+        out[label] = _probe_vision(client, model_id, b64_img, reasoning_effort=effort, thinking_type=t_type)
+    return out
 
 
 def _probe_thinking_stream(client: OpenAI, model_id: str) -> dict[str, Any]:
@@ -181,6 +221,19 @@ def _probe_thinking_stream(client: OpenAI, model_id: str) -> dict[str, Any]:
         }
 
 
+def _format_source_diag(diag: dict[str, dict[str, Any]]) -> str:
+    parts: list[str] = []
+    for name in ("wiki-id", "wiki-en", "ddg-ia", "ddgs"):
+        info = diag.get(name)
+        if not info:
+            continue
+        if info.get("error"):
+            parts.append(f"{name}:err={info['error'][:45]}")
+        else:
+            parts.append(f"{name}:{info.get('ms', 0)}ms({info.get('count', 0)})")
+    return ", ".join(parts) or "none"
+
+
 def _probe_function_tool_loop(client: OpenAI, model_id: str) -> dict[str, Any]:
     """Probe standard OpenAI Client-Side Function Calling (web_search) + Turn 2 completion."""
     t0 = time.time()
@@ -200,7 +253,8 @@ def _probe_function_tool_loop(client: OpenAI, model_id: str) -> dict[str, Any]:
             messages=messages,
             tools=[WEB_SEARCH_TOOL],
             tool_choice="auto",
-            extra_body={"thinking": {"type": "enabled"}, "reasoning_effort": "low"},
+            reasoning_effort="low",
+            extra_body={"thinking": {"type": "enabled"}},
             max_tokens=512,
             timeout=15.0,
         )
@@ -217,7 +271,8 @@ def _probe_function_tool_loop(client: OpenAI, model_id: str) -> dict[str, Any]:
 
         tc0 = tool_calls[0]
         query = _parse_web_search_query(tc0["function"]["arguments"]) or "Oppenheimer 2023 film director"
-        sr = web_search(query=query, max_results=3, timeout=1.35, max_chars=750)
+        sr = web_search(query=query, max_results=3, timeout=1.25, max_chars=750)
+        diag_str = _format_source_diag(sr.get("source_diag") or {})
 
         assistant_msg: dict[str, Any] = {
             "role": "assistant",
@@ -247,7 +302,8 @@ def _probe_function_tool_loop(client: OpenAI, model_id: str) -> dict[str, Any]:
             model=model_id,
             messages=turn2_messages,
             response_format=RESPONSE_FORMAT_JSON_OBJECT,
-            extra_body={"thinking": {"type": "enabled"}, "reasoning_effort": "low"},
+            reasoning_effort="low",
+            extra_body={"thinking": {"type": "enabled"}},
             max_tokens=1024,
             timeout=15.0,
         )
@@ -260,7 +316,8 @@ def _probe_function_tool_loop(client: OpenAI, model_id: str) -> dict[str, Any]:
             "mode": f"{sr['provider']} {sr['elapsed_ms']}ms",
             "detail": (
                 f"2-turn JSON OK (sources={sr['provider']} {sr['elapsed_ms']}ms, "
-                f"total={ms}ms, q='{query}'): {parts2['content'][:60]}"
+                f"quorum={sr.get('quorum_triggered')}, diag=[{diag_str}], "
+                f"total={ms}ms, q='{query}'): {parts2['content'][:55]}"
             ),
         }
     except Exception as exc:
@@ -306,13 +363,15 @@ def run_probe(models: tuple[str, ...] = ALL_KNOWN_MODELS, allow_interactive: boo
             print(f"--- Probing {m} ---")
             r_obj = _probe_json_format(client, m, RESPONSE_FORMAT_JSON_OBJECT, "json_object")
             r_schema = _probe_json_format(client, m, RESPONSE_FORMAT_JSON_SCHEMA, "json_schema")
-            r_vis = _probe_vision(client, m, b64_img)
+            r_vis_efforts = _probe_vision_efforts(client, m, b64_img)
+            r_vis = r_vis_efforts["effort=low"]
             r_think = _probe_thinking_stream(client, m)
             r_fn = _probe_function_tool_loop(client, m)
             results["models"][m] = {
                 "json_object": r_obj,
                 "json_schema": r_schema,
                 "vision": r_vis,
+                "vision_efforts": r_vis_efforts,
                 "thinking_stream": r_think,
                 "function_search": r_fn,
             }
@@ -331,9 +390,22 @@ def run_probe(models: tuple[str, ...] = ALL_KNOWN_MODELS, allow_interactive: boo
             print(f"{m:<34} {c_obj:<14} {c_schema:<14} {c_vis:<14} {c_think:<15} {c_fn}")
         print("=" * 116)
 
+        print("\nVISION EFFORT COMPARISON (max_tokens=1536):")
+        print(f"{'Model':<34} {'Effort':<12} {'HTTP':<6} {'Time':<9} {'Think':<7} {'Out':<6} {'Finish':<8} {'Preview'}")
+        print("-" * 116)
+        for m, res in results["models"].items():
+            for eff_lbl, ev in res["vision_efforts"].items():
+                print(
+                    f"{m:<34} {eff_lbl:<12} {str(ev['http']):<6} {str(ev['ms'])+'ms':<9} "
+                    f"{ev['thoughts']:<7} {ev['out_tok']:<6} {ev['finish']:<8} {ev['preview'][:32]}"
+                )
+        print("-" * 116)
+
         for m, res in results["models"].items():
             print(f"\nDetails [{m}]:")
             for k, v in res.items():
+                if k == "vision_efforts":
+                    continue
                 print(f"  - {k}: {v.get('detail')}")
         return results
     finally:

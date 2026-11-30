@@ -42,6 +42,7 @@ def compute_calibrated_confidence(
     search_used: bool = False,
     ocr_fallback: bool = False,
     json_fallback: bool = False,
+    truncated_recovery: bool = False,
 ) -> tuple[int, str]:
     """Calibrate confidence percentage from tier, grounding, and failover/fallback flags."""
     base = TIER_SCORE_MAP.get(tier_name, TIER_SCORE_MAP["HIGH_LOGIC"])
@@ -57,10 +58,14 @@ def compute_calibrated_confidence(
     if json_fallback:
         adj -= 8
         tags.append("Text-Fallback")
+    if truncated_recovery:
+        adj -= 12
+        tags.append("Truncated-Recovery")
     if "FAILOVER" in decision:
         tags.append("Failover :tencent")
 
-    conf_pct = max(40, min(98, int(round(adj))))
+    upper = 76 if truncated_recovery else 98
+    conf_pct = max(40, min(upper, int(round(adj))))
     return conf_pct, " | ".join(tags)
 
 
@@ -266,6 +271,7 @@ class QuizSolver:
             search_used=bool(result.get("search_used")),
             ocr_fallback=bool(result.get("ocr_fallback")),
             json_fallback=bool(result.get("json_fallback")),
+            truncated_recovery=bool(result.get("truncated_recovery")),
         )
         lang = detect_lang_profile(f"{question} {format_options_line(options)}")
         tts_lang = detect_tts_lang(body, lang)
@@ -290,6 +296,7 @@ class QuizSolver:
             "thoughts": int(result.get("thoughts", 0)),
             "search_used": bool(result.get("search_used")),
             "ocr_fallback": bool(result.get("ocr_fallback")),
+            "truncated_recovery": bool(result.get("truncated_recovery")),
             "failover_used": failover_used,
             "spectator": is_spectator,
             "ocr_ms": ocr_ms,

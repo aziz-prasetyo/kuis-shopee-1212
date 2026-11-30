@@ -388,30 +388,34 @@ def _recover_from_reasoning(reasoning_content: str) -> dict[str, Any] | None:
 
     # 2. Scan conclusion phrases near the end of reasoning_content
     tail = text[-1200:]
-    matches = re.findall(
+    patterns = (
         r"(?:jawaban|answer|pilihan|opsi|option|conclusion|therefore|jadi)\s*"
         r"(?:yang\s+benar\s*)?(?:adalah|is|:|=|->)?\s*\*?\*?([A-D])\b"
         r"(?:\s*[\.\)\:\-]\s*([^\n\.\*]{1,80}))?",
-        tail,
-        flags=re.I,
+        r"(?:select|choose|pick|final\s+answer)\s*(?:is|adalah|:)?\s*\*?\*?([A-D])\b"
+        r"(?:\s*[\.\)\:\-]\s*([^\n\.\*]{1,80}))?",
+        r"\*\*([A-D])(?:\.\s*([^\n\*]{1,60}))?\*\*",
     )
-    if matches:
-        ltr_raw, body_raw = matches[-1]
-        letter = ltr_raw.upper()
-        body = (body_raw or "").strip()
-        full = f"{letter}. {body}" if body else letter
-        return {
-            "question": "",
-            "options": {},
-            "domain": "",
-            "reasoning": "Diekstrak dari penalaran (respons terpotong).",
-            "confidence_tier": "MODERATE_UNCERTAIN",
-            "self_confidence": TIER_SCORE_MAP["MODERATE_UNCERTAIN"],
-            "letter": letter,
-            "text": body,
-            "answer": full,
-            "truncated_recovery": True,
-        }
+    for idx, pat in enumerate(patterns):
+        region = tail[-800:] if idx == 2 else tail
+        matches = re.findall(pat, region, flags=re.I)
+        if matches:
+            ltr_raw, body_raw = matches[-1]
+            letter = ltr_raw.upper()
+            body = (body_raw or "").strip()
+            full = f"{letter}. {body}" if body else letter
+            return {
+                "question": "",
+                "options": {},
+                "domain": "",
+                "reasoning": "Diekstrak dari penalaran (respons terpotong).",
+                "confidence_tier": "MODERATE_UNCERTAIN",
+                "self_confidence": TIER_SCORE_MAP["MODERATE_UNCERTAIN"],
+                "letter": letter,
+                "text": body,
+                "answer": full,
+                "truncated_recovery": True,
+            }
     return None
 
 
@@ -732,9 +736,14 @@ class SumoPodClient:
         if caps.thinking:
             extra_body["thinking"] = {"type": "enabled" if thinking_enabled else "disabled"}
             used_features["thinking"] = True
-            effort = profile.get("reasoning_effort")
-            if thinking_enabled and effort and caps.reasoning_effort:
-                extra_body["reasoning_effort"] = effort
+
+        effort = profile.get("reasoning_effort")
+        if caps.reasoning_effort:
+            if thinking_enabled and effort:
+                kwargs["reasoning_effort"] = effort
+                used_features["reasoning_effort"] = True
+            elif not thinking_enabled:
+                kwargs["reasoning_effort"] = "none"
                 used_features["reasoning_effort"] = True
 
         if extra_body:
