@@ -19,8 +19,10 @@ from quiz_assistant.config import (
     DEFAULT_PROFILE,
     DEFAULT_SEARCH_MODE,
     MODEL_PROFILES,
+    PROFILE_ALIASES,
     SEARCH_MODES,
     load_api_key,
+    resolve_profile_key,
 )
 from quiz_assistant.server import create_app
 from quiz_assistant.solver import QuizSolver
@@ -43,7 +45,7 @@ def main() -> None:
     parser.add_argument(
         "--profile",
         default=DEFAULT_PROFILE,
-        choices=list(MODEL_PROFILES.keys()),
+        choices=list(MODEL_PROFILES.keys()) + list(PROFILE_ALIASES.keys()),
         help="Default DeepSeek profile",
     )
     parser.add_argument(
@@ -71,17 +73,18 @@ def main() -> None:
     )
     print(f"[WARMUP] TLS Pool: {'OK' if ok_w else codes_w} ({ms_w}ms) | Saldo SumoPod: {bal_str}", flush=True)
 
+    prof_key = resolve_profile_key(args.profile)
     port = _pick_free_port(args.port)
     app, token, _ = create_app(
         solver=solver,
-        default_profile=args.profile,
+        default_profile=prof_key,
         default_search_mode=args.search_mode,
     )
 
     local_url = f"http://{args.host}:{port}/?t={token}"
     print("\n============================================================", flush=True)
     print("ASISTEN KUIS 12.12 — DEEPSEEK V4.1 FLASH (LOCAL SERVER)", flush=True)
-    print(f"Profil Default : {args.profile} ({MODEL_PROFILES[args.profile]['label']})", flush=True)
+    print(f"Profil Default : {prof_key} ({MODEL_PROFILES[prof_key]['label']})", flush=True)
     print(f"Search Mode    : {args.search_mode}", flush=True)
     print(f"Buka di browser:\n{local_url}", flush=True)
     print("============================================================\n", flush=True)
@@ -94,7 +97,7 @@ def main() -> None:
         run_cloudflare_tunnel(
             port=port,
             session_token=token,
-            profile_label=MODEL_PROFILES[args.profile]["label"],
+            profile_label=MODEL_PROFILES[prof_key]["label"],
         )
     else:
         try:

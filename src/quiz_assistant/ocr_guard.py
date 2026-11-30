@@ -387,3 +387,43 @@ def detect_tts_lang(answer_body: str, question_lang: str) -> str:
     if id_s > en_s:
         return "id"
     return "en" if question_lang == "en" else "id"
+
+
+def ensure_vit_resolution(
+    pil_img: Image.Image,
+    min_long_edge: int = 544,
+    max_long_edge: int = 1280,
+) -> Image.Image:
+    """Align image long edge to DeepSeek-ViT sweet spot ([min_long_edge, max_long_edge])."""
+    w, h = pil_img.size
+    long_edge = max(w, h)
+    if long_edge <= 0:
+        return pil_img
+    if long_edge < min_long_edge:
+        scale = min_long_edge / long_edge
+        new_size = (max(1, int(round(w * scale))), max(1, int(round(h * scale))))
+        return pil_img.resize(new_size, Image.BICUBIC)
+    if long_edge > max_long_edge:
+        scale = max_long_edge / long_edge
+        new_size = (max(1, int(round(w * scale))), max(1, int(round(h * scale))))
+        return pil_img.resize(new_size, Image.LANCZOS)
+    return pil_img
+
+
+def normalize_vision_jpeg(
+    img_bytes: bytes,
+    min_long_edge: int = 544,
+    max_long_edge: int = 1280,
+) -> bytes:
+    """Return JPEG bytes aligned to [min_long_edge, max_long_edge] without re-encoding if already in range."""
+    try:
+        with Image.open(io.BytesIO(img_bytes)) as im:
+            long_edge = max(im.size)
+            if min_long_edge <= long_edge <= max_long_edge:
+                return img_bytes
+            aligned = ensure_vit_resolution(im.convert("RGB"), min_long_edge=min_long_edge, max_long_edge=max_long_edge)
+            buf = io.BytesIO()
+            aligned.save(buf, format="JPEG", quality=94)
+            return buf.getvalue()
+    except Exception:
+        return img_bytes

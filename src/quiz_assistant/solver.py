@@ -11,16 +11,21 @@ from .config import (
     BACKUP_MODEL,
     CACHE_TTL_SEC,
     DEFAULT_PROFILE,
+    EMERGENCY_FAILOVER_FAST_LANE_SEC,
     FAILOVER_MIN_REMAINING_SEC,
     PRIMARY_MODEL,
+    VISION_MAX_LONG_EDGE,
+    VISION_MIN_LONG_EDGE,
     get_profile,
     normalize_search_mode,
+    resolve_profile_key,
 )
 from .ocr_guard import (
     compute_visual_cache_key,
     detect_lang_profile,
     detect_tts_lang,
     has_tesseract,
+    normalize_vision_jpeg,
     run_local_ocr_guard,
 )
 from .prompts import TIER_SCORE_MAP
@@ -108,9 +113,9 @@ class QuizSolver:
         mime_type: str = "image/jpeg",
     ) -> tuple[dict[str, Any], int]:
         """Solve a Shopee 12.12 quiz screenshot within the 7.6s hard deadline."""
-        prof_key = profile_key if profile_key else DEFAULT_PROFILE
+        prof_key = resolve_profile_key(profile_key)
         prof = get_profile(prof_key)
-        s_mode = normalize_search_mode(search_mode)
+        s_mode = prof.get("force_search_mode") or normalize_search_mode(search_mode)
 
         primary_m = prof["primary_model"]
         backup_m = prof.get("backup_model") or (BACKUP_MODEL if primary_m == PRIMARY_MODEL else PRIMARY_MODEL)
@@ -157,6 +162,11 @@ class QuizSolver:
                         "stats": self.get_stats_snapshot(prof_key),
                     }, 200
 
+        img_bytes = normalize_vision_jpeg(
+            img_bytes,
+            min_long_edge=VISION_MIN_LONG_EDGE,
+            max_long_edge=VISION_MAX_LONG_EDGE,
+        )
         b64_img = base64.b64encode(img_bytes).decode("ascii")
         t_llm_start = time.time()
         hard_deadline = t_start + float(prof["hard_deadline_sec"])
@@ -225,9 +235,20 @@ class QuizSolver:
                     ):
                         record_failover(primary_m, backup_m)
                         failover_used = True
-                        decision = "FAILOVER-TENCENT" if ":tencent" in backup_m else "FAILOVER-BACKUP"
+                        failover_prof = dict(prof)
+                        failover_search_mode = s_mode
+                        fast_lane = remaining < EMERGENCY_FAILOVER_FAST_LANE_SEC
+                        if fast_lane:
+                            failover_prof["thinking_enabled"] = False
+                            failover_prof["reasoning_effort"] = "none"
+                            failover_prof["max_tokens"] = 512
+                            failover_search_mode = "off"
+                            decision = "FAILOVER-TENCENT-FAST" if ":tencent" in backup_m else "FAILOVER-BACKUP-FAST"
+                        else:
+                            decision = "FAILOVER-TENCENT" if ":tencent" in backup_m else "FAILOVER-BACKUP"
                         print(
-                            f"[FAILOVER] {primary_m} -> {backup_m} (fresh socket, sisa {remaining:.2f}s)",
+                            f"[FAILOVER] {primary_m} -> {backup_m} (fresh socket, "
+                            f"{'fast-lane effort=none, ' if fast_lane else ''}sisa {remaining:.2f}s)",
                             flush=True,
                         )
                         try:
@@ -235,8 +256,8 @@ class QuizSolver:
                                 model_id=backup_m,
                                 img_bytes=img_bytes,
                                 b64_img=b64_img,
-                                profile=prof,
-                                search_mode=s_mode,
+                                profile=failover_prof,
+                                search_mode=failover_search_mode,
                                 hard_deadline=hard_deadline,
                                 fresh_connection=True,
                                 mime_type=mime_type,

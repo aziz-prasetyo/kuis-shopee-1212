@@ -19,13 +19,16 @@ ALL_KNOWN_MODELS = (PRIMARY_MODEL, BACKUP_MODEL)
 CONNECT_TIMEOUT_SEC = 1.2
 HARD_DEADLINE_SEC = float(os.getenv("QUIZ_HARD_DEADLINE_SEC", "7.6"))
 FAILOVER_MIN_REMAINING_SEC = 2.2
+EMERGENCY_FAILOVER_FAST_LANE_SEC = 2.5
 TOOL_LOOP_MIN_REMAINING_SEC = 2.2
 TRUNCATION_RETRY_MIN_REMAINING_SEC = 2.0
-WEB_SEARCH_TIMEOUT_SEC = 1.25
+WEB_SEARCH_TIMEOUT_SEC = 1.15
 CIRCUIT_BREAKER_COOLDOWN_SEC = 90.0
 RATE_LIMIT_COOLDOWN_SEC = 18.0
 KEEPALIVE_EXPIRY_SEC = 18.0
 CACHE_TTL_SEC = 600.0
+VISION_MIN_LONG_EDGE = 544
+VISION_MAX_LONG_EDGE = 1280
 USE_JSON_SCHEMA = os.getenv("QUIZ_USE_JSON_SCHEMA", "false").strip().lower() in ("1", "true", "yes")
 
 SEARCH_MODES = ("auto", "always", "off")
@@ -33,52 +36,72 @@ DEFAULT_SEARCH_MODE = os.getenv("QUIZ_SEARCH_MODE", "auto")
 if DEFAULT_SEARCH_MODE not in SEARCH_MODES:
     DEFAULT_SEARCH_MODE = "auto"
 
-DEFAULT_PROFILE = os.getenv("QUIZ_DEFAULT_PROFILE", "deepseek_primary")
+PROFILE_ALIASES: dict[str, str] = {
+    "deepseek_primary": "auto_low_search",
+    "deepseek_deep": "deep_no_search",
+}
+
+DEFAULT_PROFILE = os.getenv("QUIZ_DEFAULT_PROFILE", "auto_low_search")
+if DEFAULT_PROFILE in PROFILE_ALIASES:
+    DEFAULT_PROFILE = PROFILE_ALIASES[DEFAULT_PROFILE]
 
 MODEL_PROFILES: dict[str, dict[str, Any]] = {
-    "deepseek_primary": {
-        "label": "Primary: deepseek-v4.1-flash-1017 (Auto Failover :tencent)",
+    "auto_low_search": {
+        "label": "Auto Two-Gear: v4.1-flash (T1: low+search -> T2: none)",
         "primary_model": PRIMARY_MODEL,
         "backup_model": BACKUP_MODEL,
         "thinking_enabled": True,
         "reasoning_effort": "low",
+        "max_tokens": 1536,
+        "turn2_thinking_enabled": False,
+        "turn2_reasoning_effort": "none",
+        "turn2_max_tokens": 512,
+        "image_detail": "high",
+        "use_json_schema": USE_JSON_SCHEMA,
+        "hard_deadline_sec": HARD_DEADLINE_SEC,
+        "read_timeout_sec": 6.8,
+    },
+    "deep_no_search": {
+        "label": "Deep Logic: v4.1-flash (Reasoning High, No Search)",
+        "primary_model": PRIMARY_MODEL,
+        "backup_model": BACKUP_MODEL,
+        "thinking_enabled": True,
+        "reasoning_effort": "high",
         "max_tokens": 2048,
+        "turn2_thinking_enabled": False,
+        "turn2_reasoning_effort": "none",
+        "turn2_max_tokens": 512,
+        "force_search_mode": "off",
         "image_detail": "high",
         "use_json_schema": USE_JSON_SCHEMA,
         "hard_deadline_sec": HARD_DEADLINE_SEC,
         "read_timeout_sec": 6.8,
     },
     "deepseek_fast": {
-        "label": "Speed: deepseek-v4.1-flash-1017 (Thinking Off)",
+        "label": "Speed: v4.1-flash (Thinking Off / effort=none)",
         "primary_model": PRIMARY_MODEL,
         "backup_model": BACKUP_MODEL,
         "thinking_enabled": False,
-        "reasoning_effort": None,
-        "max_tokens": 2048,
+        "reasoning_effort": "none",
+        "max_tokens": 1024,
+        "turn2_thinking_enabled": False,
+        "turn2_reasoning_effort": "none",
+        "turn2_max_tokens": 512,
         "image_detail": "auto",
         "use_json_schema": USE_JSON_SCHEMA,
         "hard_deadline_sec": min(HARD_DEADLINE_SEC, 7.4),
         "read_timeout_sec": 6.4,
     },
-    "deepseek_deep": {
-        "label": "Deep: deepseek-v4.1-flash-1017 (Reasoning High)",
-        "primary_model": PRIMARY_MODEL,
-        "backup_model": BACKUP_MODEL,
-        "thinking_enabled": True,
-        "reasoning_effort": "high",
-        "max_tokens": 2048,
-        "image_detail": "high",
-        "use_json_schema": USE_JSON_SCHEMA,
-        "hard_deadline_sec": HARD_DEADLINE_SEC,
-        "read_timeout_sec": 6.8,
-    },
     "deepseek_tencent": {
-        "label": "Backup Direct: deepseek-v4.1-flash-1017:tencent",
+        "label": "Backup Direct: v4.1-flash:tencent (Two-Gear low->none)",
         "primary_model": BACKUP_MODEL,
         "backup_model": PRIMARY_MODEL,
         "thinking_enabled": True,
         "reasoning_effort": "low",
-        "max_tokens": 2048,
+        "max_tokens": 1536,
+        "turn2_thinking_enabled": False,
+        "turn2_reasoning_effort": "none",
+        "turn2_max_tokens": 512,
         "image_detail": "high",
         "use_json_schema": USE_JSON_SCHEMA,
         "hard_deadline_sec": HARD_DEADLINE_SEC,
@@ -87,7 +110,7 @@ MODEL_PROFILES: dict[str, dict[str, Any]] = {
 }
 
 if DEFAULT_PROFILE not in MODEL_PROFILES:
-    DEFAULT_PROFILE = "deepseek_primary"
+    DEFAULT_PROFILE = "auto_low_search"
 
 
 def is_colab() -> bool:
@@ -95,11 +118,17 @@ def is_colab() -> bool:
     return "google.colab" in sys.modules or bool(os.environ.get("COLAB_RELEASE_TAG"))
 
 
+def resolve_profile_key(profile_key: str | None = None) -> str:
+    """Resolve profile keys and legacy aliases into a valid MODEL_PROFILES key."""
+    if not profile_key:
+        return DEFAULT_PROFILE
+    mapped = PROFILE_ALIASES.get(profile_key, profile_key)
+    return mapped if mapped in MODEL_PROFILES else DEFAULT_PROFILE
+
+
 def get_profile(profile_key: str | None = None) -> dict[str, Any]:
-    """Return a profile dictionary, falling back to DEFAULT_PROFILE."""
-    if profile_key and profile_key in MODEL_PROFILES:
-        return MODEL_PROFILES[profile_key]
-    return MODEL_PROFILES[DEFAULT_PROFILE]
+    """Return a profile dictionary, resolving aliases and falling back to DEFAULT_PROFILE."""
+    return MODEL_PROFILES[resolve_profile_key(profile_key)]
 
 
 def normalize_search_mode(search_mode: str | None) -> str:

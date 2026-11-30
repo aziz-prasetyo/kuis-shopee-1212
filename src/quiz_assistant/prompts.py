@@ -102,10 +102,10 @@ USER_VISION_PROMPT = (
 
 _SEARCH_POLICY_RULES: dict[str, str] = {
     "auto": (
-        "6. CONDITIONAL WEB SEARCH (LATENCY-FIRST): Keep internal thinking concise—avoid long self-debates. "
-        "Whenever song lyrics, pop-culture, recent events, or obscure trivia recall is uncertain, IMMEDIATELY call "
-        "`web_search` on Turn 1 instead of looping in reasoning. SKIP `web_search` completely for math, numerical "
-        "discounts, logic riddles, wordplay/ciphers, and standard textbook facts."
+        "6. CONDITIONAL WEB SEARCH (TURN-1 IMMEDIATE TRIGGER): Keep internal thinking concise—avoid long self-debates "
+        "or guessing from uncertain memory. Whenever pop-culture, song lyrics, artist/quote attribution, recent events, "
+        "or obscure trivia has ANY uncertainty, IMMEDIATELY call `web_search` on Turn 1. SKIP `web_search` completely for "
+        "math, numerical discounts, logic riddles, wordplay/ciphers, and standard textbook facts."
     ),
     "always": (
         "6. WEB VERIFICATION: Keep internal thinking brief and immediately call the `web_search` function tool with "

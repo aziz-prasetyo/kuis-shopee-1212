@@ -12,7 +12,8 @@ from typing import Any
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from .config import DEFAULT_PROFILE, HARD_DEADLINE_SEC, is_colab
+from .config import DEFAULT_PROFILE, HARD_DEADLINE_SEC, VISION_MAX_LONG_EDGE, VISION_MIN_LONG_EDGE, is_colab
+from .ocr_guard import ensure_vit_resolution
 from .solver import QuizSolver
 
 GROUND_TRUTH_SET_A: dict[int, dict[str, str]] = {
@@ -387,6 +388,7 @@ def crop_and_encode(pil_img: Image.Image, auto_crop: bool = True) -> tuple[bytes
         ex = int(w * 0.96)
         im = im.crop((sx, sy, ex, ey))
         crop_info = f"{'LOCK' if found else 'FALLBACK'}({top_pct}-{bot_pct}%)"
+    im = ensure_vit_resolution(im, min_long_edge=VISION_MIN_LONG_EDGE, max_long_edge=VISION_MAX_LONG_EDGE)
     buf = io.BytesIO()
     im.save(buf, format="JPEG", quality=94)
     return buf.getvalue(), crop_info

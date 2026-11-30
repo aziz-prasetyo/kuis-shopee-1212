@@ -223,7 +223,7 @@ def _probe_thinking_stream(client: OpenAI, model_id: str) -> dict[str, Any]:
 
 def _format_source_diag(diag: dict[str, dict[str, Any]]) -> str:
     parts: list[str] = []
-    for name in ("wiki-id", "wiki-en", "ddg-ia", "ddgs"):
+    for name in ("wiki-id", "wiki-en", "web-ddgs", "ddg-ia", "lrclib", "wiktionary"):
         info = diag.get(name)
         if not info:
             continue
@@ -235,7 +235,7 @@ def _format_source_diag(diag: dict[str, dict[str, Any]]) -> str:
 
 
 def _probe_function_tool_loop(client: OpenAI, model_id: str) -> dict[str, Any]:
-    """Probe standard OpenAI Client-Side Function Calling (web_search) + Turn 2 completion."""
+    """Probe Two-Gear OpenAI Function Calling (Turn 1: effort=low -> Search -> Turn 2: effort=none)."""
     t0 = time.time()
     messages: list[dict[str, Any]] = [
         {
@@ -255,23 +255,23 @@ def _probe_function_tool_loop(client: OpenAI, model_id: str) -> dict[str, Any]:
             tool_choice="auto",
             reasoning_effort="low",
             extra_body={"thinking": {"type": "enabled"}},
-            max_tokens=512,
+            max_tokens=1536,
             timeout=15.0,
         )
+        t1_ms = int((time.time() - t0) * 1000)
         parts1 = extract_completion_parts(resp1)
         tool_calls = parts1.get("tool_calls") or []
         if not tool_calls:
-            ms = int((time.time() - t0) * 1000)
             return {
                 "ok": bool(parts1["content"]),
-                "ms": ms,
+                "ms": t1_ms,
                 "mode": "direct_no_call",
-                "detail": f"No tool call emitted ({ms}ms): {parts1['content'][:60]}",
+                "detail": f"No tool call emitted ({t1_ms}ms): {parts1['content'][:60]}",
             }
 
         tc0 = tool_calls[0]
         query = _parse_web_search_query(tc0["function"]["arguments"]) or "Oppenheimer 2023 film director"
-        sr = web_search(query=query, max_results=3, timeout=1.25, max_chars=750)
+        sr = web_search(query=query, max_results=3, timeout=1.15, max_chars=750)
         diag_str = _format_source_diag(sr.get("source_diag") or {})
 
         assistant_msg: dict[str, Any] = {
@@ -284,7 +284,7 @@ def _probe_function_tool_loop(client: OpenAI, model_id: str) -> dict[str, Any]:
 
         tool_payload = (
             f"{sr['summary']}\n\n"
-            "Instruction: Keep reasoning brief and immediately emit ONLY the final JSON object."
+            "Instruction: Output ONLY the final JSON object immediately without calling tools."
             if sr["ok"]
             else sr["summary"]
         )
@@ -298,15 +298,17 @@ def _probe_function_tool_loop(client: OpenAI, model_id: str) -> dict[str, Any]:
                 }
             )
 
+        t2_start = time.time()
         resp2 = client.chat.completions.create(
             model=model_id,
             messages=turn2_messages,
             response_format=RESPONSE_FORMAT_JSON_OBJECT,
-            reasoning_effort="low",
-            extra_body={"thinking": {"type": "enabled"}},
-            max_tokens=1024,
+            reasoning_effort="none",
+            extra_body={"thinking": {"type": "disabled"}},
+            max_tokens=512,
             timeout=15.0,
         )
+        t2_ms = int((time.time() - t2_start) * 1000)
         parts2 = extract_completion_parts(resp2)
         json.loads(parts2["content"])
         ms = int((time.time() - t0) * 1000)
@@ -315,9 +317,8 @@ def _probe_function_tool_loop(client: OpenAI, model_id: str) -> dict[str, Any]:
             "ms": ms,
             "mode": f"{sr['provider']} {sr['elapsed_ms']}ms",
             "detail": (
-                f"2-turn JSON OK (sources={sr['provider']} {sr['elapsed_ms']}ms, "
-                f"quorum={sr.get('quorum_triggered')}, diag=[{diag_str}], "
-                f"total={ms}ms, q='{query}'): {parts2['content'][:55]}"
+                f"Two-Gear OK (T1={t1_ms}ms, Search={sr['provider']} {sr['elapsed_ms']}ms, T2(none)={t2_ms}ms, "
+                f"quorum={sr.get('quorum_triggered')}, diag=[{diag_str}], total={ms}ms): {parts2['content'][:50]}"
             ),
         }
     except Exception as exc:

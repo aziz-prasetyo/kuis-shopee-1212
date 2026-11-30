@@ -1,21 +1,25 @@
-"""Parallel zero-API-key multi-source search with Early-Return Quorum and per-source diagnostics."""
+"""Indonesia/WSL-resilient parallel multi-source search with SSL circuit breaker & Early-Return Quorum."""
 
 from __future__ import annotations
 
 import html
 import json
 import re
+import ssl
+import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from typing import Any
 
 import httpx
 
-DEFAULT_SEARCH_TIMEOUT_SEC = 1.25
-QUORUM_DDG_GRACE_SEC = 0.35
-DDG_TIMEOUT_SEC = 1.1
-WIKI_TIMEOUT_SEC = 0.9
-DDG_IA_TIMEOUT_SEC = 0.8
+DEFAULT_SEARCH_TIMEOUT_SEC = 1.15
+QUORUM_GRACE_SEC = 0.30
+WEB_DDGS_TIMEOUT_SEC = 1.0
+WIKI_TIMEOUT_SEC = 0.85
+LRCLIB_TIMEOUT_SEC = 0.9
+WIKTIONARY_TIMEOUT_SEC = 0.85
+DDG_IA_TIMEOUT_SEC = 0.75
 DEFAULT_MAX_RESULTS = 3
 DEFAULT_MAX_CHARS = 750
 WIKIMEDIA_USER_AGENT = "ShopeeQuizAssistant/1.0 (https://github.com/local-dev)"
@@ -36,6 +40,56 @@ _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _WS_RE = re.compile(r"\s+")
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 
+_SEARCH_STATE_LOCK = threading.Lock()
+_SSL_DISABLED_SOURCES: set[str] = set()
+
+_LYRICS_CUES = (
+    "lirik", "lyrics", "lagu", "song", "penyanyi", "singer", "band",
+    "album", "musik", "music", "ost", "soundtrack", "single", "singel",
+    "dipopulerkan",
+)
+_WORD_CUES = (
+    "arti", "makna", "idiom", "kbbi", "baku", "sinonim", "antonim",
+    "meaning", "definition", "peribahasa", "istilah", "kata",
+)
+
+
+def is_source_ssl_disabled(name: str) -> bool:
+    """Return True if source tripped the session SSL circuit breaker."""
+    with _SEARCH_STATE_LOCK:
+        return name in _SSL_DISABLED_SOURCES
+
+
+def reset_search_circuit_breakers() -> None:
+    """Reset per-source SSL circuit breakers (primarily for tests)."""
+    with _SEARCH_STATE_LOCK:
+        _SSL_DISABLED_SOURCES.clear()
+
+
+def _trip_ssl_breaker(name: str) -> None:
+    with _SEARCH_STATE_LOCK:
+        _SSL_DISABLED_SOURCES.add(name)
+
+
+def _is_ssl_error(exc: BaseException) -> bool:
+    """Detect SSL/TLS certificate verification failures across exception chains."""
+    cur: BaseException | None = exc
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, ssl.SSLError):
+            return True
+        msg = str(cur).lower()
+        if (
+            "certificate_verify_failed" in msg
+            or "certificate verify failed" in msg
+            or "sslerror" in msg
+            or "ssl:" in msg
+        ):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
 
 def _clean_text(text: str) -> str:
     stripped = _HTML_TAG_RE.sub("", text or "")
@@ -43,12 +97,24 @@ def _clean_text(text: str) -> str:
     return _WS_RE.sub(" ", unescaped).strip()
 
 
-def _search_ddgs(
+def _is_lyrics_or_music_query(query: str) -> bool:
+    low = (query or "").lower()
+    if '"' in low:
+        return True
+    return any(re.search(rf"\b{cue}\b", low) for cue in _LYRICS_CUES)
+
+
+def _is_word_or_idiom_query(query: str) -> bool:
+    low = (query or "").lower()
+    return any(re.search(rf"\b{cue}\b", low) for cue in _WORD_CUES)
+
+
+def _search_ddgs_web(
     query: str,
     max_results: int = DEFAULT_MAX_RESULTS,
-    timeout: float = DDG_TIMEOUT_SEC,
+    timeout: float = WEB_DDGS_TIMEOUT_SEC,
 ) -> list[dict[str, str]]:
-    """Query DuckDuckGo via ddgs (fast 'duckduckgo' backend, id-id -> wt-wt fallback)."""
+    """Query non-DuckDuckGo web backends via ddgs ('yahoo', fallback 'brave')."""
     if not query.strip() or timeout <= 0.1:
         return []
 
@@ -56,34 +122,15 @@ def _search_ddgs(
     deadline = t_start + timeout
     from ddgs import DDGS
 
-    def _run_region(region: str, budget: float) -> list[dict[str, str]]:
+    def _run_backend(backend_name: str, budget: float) -> list[dict[str, str]]:
         with DDGS(timeout=max(1, int(round(budget)))) as ddgs:
-            try:
-                raw = ddgs.text(
-                    query,
-                    region=region,
-                    safesearch="moderate",
-                    max_results=max_results,
-                    backend="duckduckgo",
-                )
-            except TypeError:
-                raw = ddgs.text(
-                    query,
-                    region=region,
-                    safesearch="moderate",
-                    max_results=max_results,
-                )
-            except Exception as exc:
-                if "backend" in str(exc).lower():
-                    raw = ddgs.text(
-                        query,
-                        region=region,
-                        safesearch="moderate",
-                        max_results=max_results,
-                    )
-                else:
-                    raise
-
+            raw = ddgs.text(
+                query,
+                region="id-id",
+                safesearch="moderate",
+                max_results=max_results,
+                backend=backend_name,
+            )
         items: list[dict[str, str]] = []
         for entry in list(raw or [])[:max_results]:
             title = _clean_text(str(entry.get("title", "")))
@@ -95,18 +142,32 @@ def _search_ddgs(
                         "title": title,
                         "snippet": snippet,
                         "url": url,
-                        "source": "ddgs",
-                        "tag": "[DDG]",
+                        "source": "web-ddgs",
+                        "tag": "[Web]",
                     }
                 )
         return items
 
-    items = _run_region("id-id", timeout)
-    if not items:
+    last_exc: Exception | None = None
+    for idx, bname in enumerate(("yahoo", "brave")):
         rem = deadline - time.time()
-        if rem >= 0.30:
-            items = _run_region("wt-wt", rem)
-    return items[:max_results]
+        if idx > 0 and rem < 0.25:
+            break
+        try:
+            items = _run_backend(bname, max(0.3, rem))
+            if items:
+                return items[:max_results]
+        except Exception as exc:
+            last_exc = exc
+            if _is_ssl_error(exc):
+                raise
+    if last_exc is not None:
+        raise last_exc
+    return []
+
+
+# Backwards-compatible alias
+_search_ddgs = _search_ddgs_web
 
 
 def _search_ddg_instant(
@@ -176,15 +237,20 @@ def _search_wiki_single(
     lang: str,
     max_results: int = 2,
     timeout: float = WIKI_TIMEOUT_SEC,
+    project: str = "wikipedia",
 ) -> list[dict[str, str]]:
-    """Query official Wikimedia API for a single language ('id' or 'en')."""
+    """Query official Wikimedia API for Wikipedia or Wiktionary."""
     if not query.strip() or timeout <= 0.1:
         return []
 
-    api_url = f"https://{lang}.wikipedia.org/w/api.php"
-    wiki_base = f"https://{lang}.wikipedia.org/wiki/"
-    tag = "[Wiki-ID]" if lang == "id" else "[Wiki-EN]"
-    source = f"wiki-{lang}"
+    api_url = f"https://{lang}.{project}.org/w/api.php"
+    wiki_base = f"https://{lang}.{project}.org/wiki/"
+    if project == "wiktionary":
+        tag = "[Wikt]"
+        source = "wiktionary"
+    else:
+        tag = "[Wiki-ID]" if lang == "id" else "[Wiki-EN]"
+        source = f"wiki-{lang}"
 
     with httpx.Client(
         headers={"User-Agent": WIKIMEDIA_USER_AGENT},
@@ -243,6 +309,82 @@ def _search_wiki_en(
     return _search_wiki_single(query, lang="en", max_results=max_results, timeout=timeout)
 
 
+def _search_wiktionary(
+    query: str,
+    max_results: int = 2,
+    timeout: float = WIKTIONARY_TIMEOUT_SEC,
+) -> list[dict[str, str]]:
+    """Query Indonesian Wiktionary with English Wiktionary fallback."""
+    t_end = time.time() + timeout
+    items = _search_wiki_single(
+        query,
+        lang="id",
+        max_results=max_results,
+        timeout=timeout,
+        project="wiktionary",
+    )
+    if len(items) < max_results and (t_end - time.time()) >= 0.25:
+        extra = _search_wiki_single(
+            query,
+            lang="en",
+            max_results=max_results - len(items),
+            timeout=max(0.2, t_end - time.time()),
+            project="wiktionary",
+        )
+        items.extend(extra)
+    return items[:max_results]
+
+
+def _search_lrclib(
+    query: str,
+    max_results: int = 2,
+    timeout: float = LRCLIB_TIMEOUT_SEC,
+) -> list[dict[str, str]]:
+    """Query LRCLIB free JSON API for song lyrics / artist matching."""
+    if not query.strip() or timeout <= 0.1:
+        return []
+
+    with httpx.Client(
+        headers={"User-Agent": WIKIMEDIA_USER_AGENT},
+        timeout=httpx.Timeout(connect=min(0.45, timeout), read=timeout, write=0.4, pool=0.4),
+    ) as client:
+        resp = client.get(
+            "https://lrclib.net/api/search",
+            params={"q": query},
+            timeout=timeout,
+        )
+        if resp.status_code != 200:
+            raise RuntimeError(f"HTTP {resp.status_code}")
+        rows = resp.json() or []
+
+    items: list[dict[str, str]] = []
+    for row in list(rows)[:max_results]:
+        if not isinstance(row, dict):
+            continue
+        track = _clean_text(str(row.get("trackName") or row.get("name") or ""))
+        artist = _clean_text(str(row.get("artistName") or ""))
+        album = _clean_text(str(row.get("albumName") or ""))
+        plain_lyrics = _clean_text(str(row.get("plainLyrics") or ""))
+        title = f"{track} - {artist}" if (track and artist) else (track or artist)
+        if not title:
+            continue
+        excerpt = plain_lyrics[:180]
+        parts = [f"Album: {album}"] if album else []
+        if excerpt:
+            parts.append(excerpt)
+        snippet = " | ".join(parts) or title
+        items.append(
+            {
+                "title": title,
+                "snippet": snippet,
+                "url": "https://lrclib.net",
+                "source": "lrclib",
+                "tag": "[LRCLIB]",
+            }
+        )
+    return items
+
+
 def _rank_and_dedup(query: str, raw_items: list[dict[str, str]]) -> list[dict[str, str]]:
     """Deduplicate by normalized title/URL and rank by exact phrase + keyword relevance."""
     dedup: dict[str, dict[str, str]] = {}
@@ -257,7 +399,15 @@ def _rank_and_dedup(query: str, raw_items: list[dict[str, str]]) -> list[dict[st
 
     q_norm = _WS_RE.sub(" ", (query or "").lower()).strip()
     q_tokens = set(_TOKEN_RE.findall(q_norm))
-    tiebreak = {"ddgs": 0.3, "ddg-ia": 0.25, "wiki-id": 0.2, "wiki-en": 0.1}
+    tiebreak = {
+        "lrclib": 0.35,
+        "web-ddgs": 0.30,
+        "ddgs": 0.30,
+        "ddg-ia": 0.25,
+        "wiki-id": 0.20,
+        "wiki-en": 0.15,
+        "wiktionary": 0.15,
+    }
 
     def _score(item: dict[str, str]) -> float:
         title_l = (item.get("title") or "").lower()
@@ -313,9 +463,9 @@ def web_search(
     max_results: int = DEFAULT_MAX_RESULTS,
     timeout: float = DEFAULT_SEARCH_TIMEOUT_SEC,
     max_chars: int = DEFAULT_MAX_CHARS,
-    quorum_grace: float = QUORUM_DDG_GRACE_SEC,
+    quorum_grace: float = QUORUM_GRACE_SEC,
 ) -> dict[str, Any]:
-    """Run DDG, DDG-IA, Wiki-ID, and Wiki-EN concurrently with Early-Return Quorum."""
+    """Run resilient multi-source search concurrently with SSL breaker & Early-Return Quorum."""
     t0 = time.time()
     overall_timeout = max(0.25, float(timeout))
     clean_q = _WS_RE.sub(" ", (query or "").strip())
@@ -333,23 +483,43 @@ def web_search(
             "elapsed_ms": 0,
         }
 
-    ddg_to = min(DDG_TIMEOUT_SEC, overall_timeout)
-    wiki_to = min(WIKI_TIMEOUT_SEC, overall_timeout)
-    ia_to = min(DDG_IA_TIMEOUT_SEC, overall_timeout)
+    is_lyrics = _is_lyrics_or_music_query(clean_q)
+    is_word = _is_word_or_idiom_query(clean_q)
 
-    pool = ThreadPoolExecutor(max_workers=4)
+    tasks: list[tuple[str, Any, tuple[Any, ...]]] = [
+        ("wiki-id", _search_wiki_id, (clean_q, 2, min(WIKI_TIMEOUT_SEC, overall_timeout))),
+        ("wiki-en", _search_wiki_en, (clean_q, 2, min(WIKI_TIMEOUT_SEC, overall_timeout))),
+    ]
+    source_diag: dict[str, dict[str, Any]] = {}
+
+    if not is_source_ssl_disabled("web-ddgs"):
+        tasks.append(("web-ddgs", _search_ddgs_web, (clean_q, max_results, min(WEB_DDGS_TIMEOUT_SEC, overall_timeout))))
+    else:
+        source_diag["web-ddgs"] = {"ok": False, "count": 0, "ms": 0, "error": "circuit_breaker_ssl_disabled"}
+
+    if not is_source_ssl_disabled("ddg-ia"):
+        tasks.append(("ddg-ia", _search_ddg_instant, (clean_q, 2, min(DDG_IA_TIMEOUT_SEC, overall_timeout))))
+    else:
+        source_diag["ddg-ia"] = {"ok": False, "count": 0, "ms": 0, "error": "circuit_breaker_ssl_disabled"}
+
+    if is_lyrics:
+        if not is_source_ssl_disabled("lrclib"):
+            tasks.append(("lrclib", _search_lrclib, (clean_q, 2, min(LRCLIB_TIMEOUT_SEC, overall_timeout))))
+        else:
+            source_diag["lrclib"] = {"ok": False, "count": 0, "ms": 0, "error": "circuit_breaker_ssl_disabled"}
+
+    if is_word:
+        tasks.append(("wiktionary", _search_wiktionary, (clean_q, 2, min(WIKTIONARY_TIMEOUT_SEC, overall_timeout))))
+
+    pool = ThreadPoolExecutor(max_workers=len(tasks))
     fut_to_src: dict[Future[list[dict[str, str]]], str] = {
-        pool.submit(_search_ddgs, clean_q, max_results, ddg_to): "ddgs",
-        pool.submit(_search_ddg_instant, clean_q, 2, ia_to): "ddg-ia",
-        pool.submit(_search_wiki_id, clean_q, 2, wiki_to): "wiki-id",
-        pool.submit(_search_wiki_en, clean_q, 2, wiki_to): "wiki-en",
+        pool.submit(fn, *args): name for name, fn, args in tasks
     }
 
     pending: set[Future[list[dict[str, str]]]] = set(fut_to_src.keys())
     collected: list[dict[str, str]] = []
     sources_found: set[str] = set()
     completed_sources: set[str] = set()
-    source_diag: dict[str, dict[str, Any]] = {}
 
     hard_deadline = t0 + overall_timeout
     active_deadline = hard_deadline
@@ -372,7 +542,11 @@ def web_search(
                     err_str = ""
                 except Exception as exc:
                     res_list = []
-                    err_str = f"{type(exc).__name__}: {str(exc)[:100]}"
+                    if _is_ssl_error(exc):
+                        _trip_ssl_breaker(src_name)
+                        err_str = f"ssl_breaker:{str(exc)[:80]}"
+                    else:
+                        err_str = f"{type(exc).__name__}: {str(exc)[:100]}"
                 source_diag[src_name] = {
                     "ok": bool(res_list),
                     "count": len(res_list),
@@ -383,12 +557,13 @@ def web_search(
                     sources_found.add(src_name)
                     collected.extend(res_list)
 
-            if (
-                not quorum_triggered
-                and "wiki-id" in completed_sources
+            wiki_quorum = (
+                "wiki-id" in completed_sources
                 and "wiki-en" in completed_sources
                 and len(collected) > 0
-            ):
+            )
+            lyrics_quorum = is_lyrics and ("lrclib" in sources_found)
+            if not quorum_triggered and (wiki_quorum or lyrics_quorum):
                 quorum_triggered = True
                 active_deadline = min(hard_deadline, time.time() + max(0.05, float(quorum_grace)))
 
@@ -405,7 +580,7 @@ def web_search(
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
 
-    canonical_order = ["ddgs", "ddg-ia", "wiki-id", "wiki-en"]
+    canonical_order = ["lrclib", "web-ddgs", "ddg-ia", "wiki-id", "wiki-en", "wiktionary"]
     sources_ok = [s for s in canonical_order if s in sources_found]
 
     if not collected:

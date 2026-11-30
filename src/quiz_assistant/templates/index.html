@@ -1023,7 +1023,8 @@
 
       try {
         const { sx, sw, sy, sh } = getActiveCropCoords();
-        const scale = sh > 1280 ? (1280 / sh) : 1.0;
+        const longEdge = Math.max(sw, sh);
+        const scale = longEdge > 1280 ? (1280 / longEdge) : (longEdge < 544 ? (544 / longEdge) : 1.0);
         sendCanvas.width = Math.max(1, Math.floor(sw * scale));
         sendCanvas.height = Math.max(1, Math.floor(sh * scale));
         sCtx.drawImage(video, sx, sy, sw, sh, 0, 0, sendCanvas.width, sendCanvas.height);

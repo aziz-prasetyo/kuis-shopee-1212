@@ -17,8 +17,10 @@ from quiz_assistant.config import (
     DEFAULT_PROFILE,
     DEFAULT_SEARCH_MODE,
     MODEL_PROFILES,
+    PROFILE_ALIASES,
     SEARCH_MODES,
     load_api_key,
+    resolve_profile_key,
 )
 from quiz_assistant.solver import QuizSolver
 from quiz_assistant.sumopod_client import SumoPodClient
@@ -30,7 +32,7 @@ def main() -> None:
     parser.add_argument(
         "--profile",
         default=DEFAULT_PROFILE,
-        choices=list(MODEL_PROFILES.keys()),
+        choices=list(MODEL_PROFILES.keys()) + list(PROFILE_ALIASES.keys()),
     )
     parser.add_argument(
         "--search-mode",
@@ -50,7 +52,7 @@ def main() -> None:
         run_dual_benchmark(
             solver=solver,
             which=args.which,
-            profile_key=args.profile,
+            profile_key=resolve_profile_key(args.profile),
             search_mode=args.search_mode,
             benchmark_dir=args.set_a_dir,
             auto_crop=not args.no_crop,

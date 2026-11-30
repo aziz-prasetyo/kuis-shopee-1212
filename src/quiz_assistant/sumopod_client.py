@@ -922,8 +922,8 @@ class SumoPodClient:
                 if search_res.get("ok"):
                     tool_payload = (
                         f"{tool_summary}\n\n"
-                        "Instruction: Keep reasoning very brief and immediately output ONLY the final valid quiz "
-                        "JSON object (keys: question, options, domain, reasoning, confidence_tier, letter, text). "
+                        "Instruction: Output ONLY the final valid quiz JSON object immediately "
+                        "(keys: question, options, domain, reasoning, confidence_tier, letter, text). "
                         "Do not call any tools."
                     )
                 else:
@@ -949,8 +949,9 @@ class SumoPodClient:
                     raise TimeoutError(f"Hard deadline reached after web_search before Turn 2 on {model_id}")
                 t2_timeout = max(0.8, rem_for_t2 - 0.15)
                 t2_profile = dict(profile)
-                if t2_profile.get("reasoning_effort"):
-                    t2_profile["reasoning_effort"] = "low"
+                t2_profile["thinking_enabled"] = bool(profile.get("turn2_thinking_enabled", False))
+                t2_profile["reasoning_effort"] = profile.get("turn2_reasoning_effort", "none")
+                t2_profile["max_tokens"] = int(profile.get("turn2_max_tokens", 512))
                 t2_kwargs, t2_features, _ = self._build_request_kwargs(
                     model_id=model_id,
                     caps=caps,
