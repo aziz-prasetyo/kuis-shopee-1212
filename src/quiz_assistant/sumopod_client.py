@@ -26,6 +26,7 @@ from .config import (
     SUMOPOD_BASE_URL,
     SUMOPOD_USER_INFO_URL,
     TOOL_LOOP_MIN_REMAINING_SEC,
+    TRUNCATION_RETRY_MIN_REMAINING_SEC,
     WEB_SEARCH_TIMEOUT_SEC,
 )
 from .ocr_guard import extract_high_contrast_text
@@ -38,6 +39,7 @@ from .prompts import (
     build_ocr_fallback_user_prompt,
     build_system_prompt,
 )
+from .web_search import NO_RESULTS_JSON
 from .web_search import web_search as run_web_search
 
 STATE_LOCK = threading.Lock()
@@ -327,6 +329,7 @@ def extract_completion_parts(response: Any) -> dict[str, Any]:
 
     reasoning_content = str(_get_field(msg, "reasoning_content", "") or "").strip()
     tool_calls = _normalize_tool_calls(_get_field(msg, "tool_calls"))
+    finish_reason = str(_get_field(choice0, "finish_reason", "") or "").strip().lower()
 
     search_sources: list[dict[str, Any]] = []
     search_used = False
@@ -360,12 +363,56 @@ def extract_completion_parts(response: Any) -> dict[str, Any]:
         "content": content,
         "reasoning_content": reasoning_content,
         "tool_calls": tool_calls,
+        "finish_reason": finish_reason,
         "search_used": search_used,
         "search_sources": search_sources,
         "in_tok": in_tok,
         "out_tok": out_tok,
         "thoughts": thoughts_tok,
     }
+
+
+def _recover_from_reasoning(reasoning_content: str) -> dict[str, Any] | None:
+    """Attempt best-effort answer recovery from reasoning_content when output is truncated."""
+    text = (reasoning_content or "").strip()
+    if not text:
+        return None
+
+    # 1. Check for embedded JSON object with a valid letter
+    json_matches = list(re.finditer(r"\{[^{}]*\"letter\"\s*:\s*\"[A-Da-d]\"[^{}]*\}", text, flags=re.S))
+    if json_matches:
+        candidate = parse_quiz_response(json_matches[-1].group(0))
+        if candidate.get("letter") in ("A", "B", "C", "D"):
+            candidate["truncated_recovery"] = True
+            return candidate
+
+    # 2. Scan conclusion phrases near the end of reasoning_content
+    tail = text[-1200:]
+    matches = re.findall(
+        r"(?:jawaban|answer|pilihan|opsi|option|conclusion|therefore|jadi)\s*"
+        r"(?:yang\s+benar\s*)?(?:adalah|is|:|=|->)?\s*\*?\*?([A-D])\b"
+        r"(?:\s*[\.\)\:\-]\s*([^\n\.\*]{1,80}))?",
+        tail,
+        flags=re.I,
+    )
+    if matches:
+        ltr_raw, body_raw = matches[-1]
+        letter = ltr_raw.upper()
+        body = (body_raw or "").strip()
+        full = f"{letter}. {body}" if body else letter
+        return {
+            "question": "",
+            "options": {},
+            "domain": "",
+            "reasoning": "Diekstrak dari penalaran (respons terpotong).",
+            "confidence_tier": "MODERATE_UNCERTAIN",
+            "self_confidence": TIER_SCORE_MAP["MODERATE_UNCERTAIN"],
+            "letter": letter,
+            "text": body,
+            "answer": full,
+            "truncated_recovery": True,
+        }
+    return None
 
 
 def _parse_web_search_query(raw_args: str) -> str:
@@ -793,12 +840,14 @@ class SumoPodClient:
             total_out = parts["out_tok"]
             total_thoughts = parts["thoughts"]
             reasoning_acc = parts["reasoning_content"]
+            finish_reason = parts["finish_reason"]
             search_used = parts["search_used"]
             search_sources = parts["search_sources"]
             search_query = ""
             search_ms = 0
             final_content = parts["content"]
             total_dt = dt_turn1
+            turn2_messages_base: list[dict[str, Any]] | None = None
 
             # Bounded max-1-round client-side web_search tool-call loop
             tool_calls = parts.get("tool_calls") or []
@@ -826,6 +875,7 @@ class SumoPodClient:
                                     "json_fallback": not (used_features["json_schema"] or used_features["json_object"]),
                                     "fresh_connection": fresh_connection,
                                     "used_vision": used_features["vision"],
+                                    "truncated_recovery": False,
                                 }
                             )
                             return candidate
@@ -844,7 +894,7 @@ class SumoPodClient:
                     query=search_query,
                     max_results=3,
                     timeout=search_budget,
-                    max_chars=600,
+                    max_chars=750,
                 )
                 search_used = True
                 search_sources = search_res.get("results") or []
@@ -859,10 +909,20 @@ class SumoPodClient:
                     assistant_msg["reasoning_content"] = reasoning_acc
 
                 turn2_messages: list[dict[str, Any]] = list(kwargs["messages"]) + [assistant_msg]
-                tool_summary = search_res.get("summary") or "No relevant search results found."
+                tool_summary = search_res.get("summary") or NO_RESULTS_JSON
+                if search_res.get("ok"):
+                    tool_payload = (
+                        f"{tool_summary}\n\n"
+                        "Instruction: Keep reasoning very brief and immediately output ONLY the final valid quiz "
+                        "JSON object (keys: question, options, domain, reasoning, confidence_tier, letter, text). "
+                        "Do not call any tools."
+                    )
+                else:
+                    tool_payload = tool_summary
+
                 for idx, tc in enumerate(tool_calls):
                     payload_txt = (
-                        tool_summary
+                        tool_payload
                         if (tc["id"] == first_tc["id"] or idx == 0)
                         else "Skipped extra tool call to preserve latency budget."
                     )
@@ -873,18 +933,22 @@ class SumoPodClient:
                             "content": payload_txt,
                         }
                     )
+                turn2_messages_base = turn2_messages
 
                 rem_for_t2 = deadline - time.time()
                 if rem_for_t2 <= 0.4:
                     raise TimeoutError(f"Hard deadline reached after web_search before Turn 2 on {model_id}")
                 t2_timeout = max(0.8, rem_for_t2 - 0.15)
+                t2_profile = dict(profile)
+                if t2_profile.get("reasoning_effort"):
+                    t2_profile["reasoning_effort"] = "low"
                 t2_kwargs, t2_features, _ = self._build_request_kwargs(
                     model_id=model_id,
                     caps=caps,
                     img_bytes=None,
                     b64_img=None,
                     mime_type=mime_type,
-                    profile=profile,
+                    profile=t2_profile,
                     search_mode="off",
                     read_timeout=t2_timeout,
                     remaining=rem_for_t2,
@@ -892,14 +956,13 @@ class SumoPodClient:
                     messages_override=turn2_messages,
                     ocr_fallback_override=ocr_fallback,
                 )
-                t2_start = time.time()
                 resp2 = self._invoke_once(t2_kwargs, model_id, fresh_connection, t2_timeout)
-                dt_turn2 = time.time() - t2_start
                 total_dt = time.time() - t0
                 parts2 = extract_completion_parts(resp2)
                 total_in += parts2["in_tok"]
                 total_out += parts2["out_tok"]
                 total_thoughts += parts2["thoughts"]
+                finish_reason = parts2["finish_reason"]
                 if parts2["reasoning_content"]:
                     reasoning_acc = (
                         f"{reasoning_acc}\n{parts2['reasoning_content']}".strip()
@@ -910,11 +973,76 @@ class SumoPodClient:
                 used_features["json_schema"] = t2_features["json_schema"]
                 used_features["json_object"] = t2_features["json_object"]
 
-            record_success(model_id, total_dt * 1000.0)
-            if not final_content:
-                raise RuntimeError(f"Empty completion content from {model_id}")
+            parsed = parse_quiz_response(final_content) if final_content else {"letter": ""}
+            truncated_recovery = False
+            needs_guard = (
+                finish_reason == "length"
+                or (not final_content and bool(reasoning_acc))
+                or parsed.get("letter") not in ("A", "B", "C", "D")
+            )
 
-            parsed = parse_quiz_response(final_content)
+            if needs_guard and parsed.get("letter") not in ("A", "B", "C", "D"):
+                rem_retry = deadline - time.time()
+                if rem_retry >= TRUNCATION_RETRY_MIN_REMAINING_SEC:
+                    retry_timeout = max(0.8, rem_retry - 0.15)
+                    base_msgs = turn2_messages_base if turn2_messages_base is not None else list(kwargs["messages"])
+                    nudge_msgs = list(base_msgs) + [
+                        {
+                            "role": "user",
+                            "content": (
+                                "Previous response was truncated or malformed. Output ONLY the valid quiz JSON object "
+                                "immediately with keys: question, options, domain, reasoning, confidence_tier, letter, text."
+                            ),
+                        }
+                    ]
+                    retry_profile = dict(profile)
+                    retry_profile["thinking_enabled"] = False
+                    retry_profile["reasoning_effort"] = None
+                    retry_profile["max_tokens"] = max(2048, int(profile.get("max_tokens", 2048)))
+                    retry_kwargs, retry_features, _ = self._build_request_kwargs(
+                        model_id=model_id,
+                        caps=caps,
+                        img_bytes=None,
+                        b64_img=None,
+                        mime_type=mime_type,
+                        profile=retry_profile,
+                        search_mode="off",
+                        read_timeout=retry_timeout,
+                        remaining=rem_retry,
+                        allow_tools=False,
+                        messages_override=nudge_msgs,
+                        ocr_fallback_override=ocr_fallback,
+                    )
+                    resp_retry = self._invoke_once(retry_kwargs, model_id, fresh_connection, retry_timeout)
+                    total_dt = time.time() - t0
+                    parts_r = extract_completion_parts(resp_retry)
+                    total_in += parts_r["in_tok"]
+                    total_out += parts_r["out_tok"]
+                    total_thoughts += parts_r["thoughts"]
+                    if parts_r["reasoning_content"]:
+                        reasoning_acc = (
+                            f"{reasoning_acc}\n{parts_r['reasoning_content']}".strip()
+                            if reasoning_acc
+                            else parts_r["reasoning_content"]
+                        )
+                    if parts_r["content"]:
+                        final_content = parts_r["content"]
+                        parsed = parse_quiz_response(final_content)
+                    used_features["json_schema"] = retry_features["json_schema"]
+                    used_features["json_object"] = retry_features["json_object"]
+
+                if parsed.get("letter") not in ("A", "B", "C", "D") and reasoning_acc:
+                    recovered = _recover_from_reasoning(reasoning_acc)
+                    if recovered is not None:
+                        parsed = recovered
+                        truncated_recovery = True
+
+            if parsed.get("letter") not in ("A", "B", "C", "D"):
+                if not final_content:
+                    raise RuntimeError(f"Empty completion content from {model_id} (finish_reason={finish_reason or 'unknown'})")
+                raise RuntimeError(f"Invalid/unparseable completion from {model_id}: {final_content[:90]}")
+
+            record_success(model_id, total_dt * 1000.0)
             parsed.update(
                 {
                     "model": model_id,
@@ -931,6 +1059,7 @@ class SumoPodClient:
                     "json_fallback": not (used_features["json_schema"] or used_features["json_object"]),
                     "fresh_connection": fresh_connection,
                     "used_vision": used_features["vision"],
+                    "truncated_recovery": truncated_recovery,
                 }
             )
             return parsed

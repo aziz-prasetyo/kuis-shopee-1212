@@ -106,7 +106,7 @@ def _probe_vision(client: OpenAI, model_id: str, b64_img: str) -> dict[str, Any]
                 }
             ],
             extra_body={"thinking": {"type": "enabled"}, "reasoning_effort": "low"},
-            max_tokens=640,
+            max_tokens=1536,
             timeout=15.0,
         )
         ms = int((time.time() - t0) * 1000)
@@ -116,7 +116,8 @@ def _probe_vision(client: OpenAI, model_id: str, b64_img: str) -> dict[str, Any]
             "ok": bool(parts["content"]),
             "ms": ms,
             "detail": (
-                f"in={parts['in_tok']}, out={parts['out_tok']}, think={parts['thoughts']}: {preview}"
+                f"in={parts['in_tok']}, out={parts['out_tok']}, think={parts['thoughts']}, "
+                f"finish={parts['finish_reason']}: {preview}"
             ),
         }
     except Exception as exc:
@@ -216,7 +217,7 @@ def _probe_function_tool_loop(client: OpenAI, model_id: str) -> dict[str, Any]:
 
         tc0 = tool_calls[0]
         query = _parse_web_search_query(tc0["function"]["arguments"]) or "Oppenheimer 2023 film director"
-        sr = web_search(query=query, max_results=3, timeout=1.6, max_chars=600)
+        sr = web_search(query=query, max_results=3, timeout=1.35, max_chars=750)
 
         assistant_msg: dict[str, Any] = {
             "role": "assistant",
@@ -226,13 +227,19 @@ def _probe_function_tool_loop(client: OpenAI, model_id: str) -> dict[str, Any]:
         if parts1["reasoning_content"]:
             assistant_msg["reasoning_content"] = parts1["reasoning_content"]
 
+        tool_payload = (
+            f"{sr['summary']}\n\n"
+            "Instruction: Keep reasoning brief and immediately emit ONLY the final JSON object."
+            if sr["ok"]
+            else sr["summary"]
+        )
         turn2_messages = messages + [assistant_msg]
         for idx, tc in enumerate(tool_calls):
             turn2_messages.append(
                 {
                     "role": "tool",
                     "tool_call_id": tc["id"],
-                    "content": sr["summary"] if idx == 0 else "Skipped extra call.",
+                    "content": tool_payload if idx == 0 else "Skipped extra call.",
                 }
             )
 
@@ -241,16 +248,20 @@ def _probe_function_tool_loop(client: OpenAI, model_id: str) -> dict[str, Any]:
             messages=turn2_messages,
             response_format=RESPONSE_FORMAT_JSON_OBJECT,
             extra_body={"thinking": {"type": "enabled"}, "reasoning_effort": "low"},
-            max_tokens=400,
+            max_tokens=1024,
             timeout=15.0,
         )
         parts2 = extract_completion_parts(resp2)
+        json.loads(parts2["content"])
         ms = int((time.time() - t0) * 1000)
         return {
             "ok": bool(parts2["content"]),
             "ms": ms,
-            "mode": f"fn+{sr['provider']}",
-            "detail": f"2-turn OK ({sr['provider']} {sr['elapsed_ms']}ms, q='{query}'): {parts2['content'][:60]}",
+            "mode": f"{sr['provider']} {sr['elapsed_ms']}ms",
+            "detail": (
+                f"2-turn JSON OK (sources={sr['provider']} {sr['elapsed_ms']}ms, "
+                f"total={ms}ms, q='{query}'): {parts2['content'][:60]}"
+            ),
         }
     except Exception as exc:
         return {
@@ -306,9 +317,9 @@ def run_probe(models: tuple[str, ...] = ALL_KNOWN_MODELS, allow_interactive: boo
                 "function_search": r_fn,
             }
 
-        print("\n" + "=" * 108)
-        print(f"{'Model':<34} {'json_object':<14} {'json_schema':<14} {'Vision(640)':<13} {'Think/TTFT':<15} {'FnSearch'}")
-        print("-" * 108)
+        print("\n" + "=" * 116)
+        print(f"{'Model':<34} {'json_object':<14} {'json_schema':<14} {'Vision(1536)':<14} {'Think/TTFT':<15} {'FnSearch'}")
+        print("-" * 116)
         for m, res in results["models"].items():
             c_obj = f"OK {res['json_object']['ms']}ms" if res["json_object"]["ok"] else "FAIL"
             c_schema = f"OK {res['json_schema']['ms']}ms" if res["json_schema"]["ok"] else "FAIL"
@@ -316,9 +327,9 @@ def run_probe(models: tuple[str, ...] = ALL_KNOWN_MODELS, allow_interactive: boo
             th = res["thinking_stream"]
             c_think = f"{'R+' if th['has_reasoning'] else 'C+'}{th['ttft_ms']}ms" if th["ok"] else "FAIL"
             fn = res["function_search"]
-            c_fn = f"{fn['mode']} {fn['ms']}ms" if fn["ok"] else "FAIL"
-            print(f"{m:<34} {c_obj:<14} {c_schema:<14} {c_vis:<13} {c_think:<15} {c_fn}")
-        print("=" * 108)
+            c_fn = f"{fn['mode']} / {fn['ms']}ms" if fn["ok"] else "FAIL"
+            print(f"{m:<34} {c_obj:<14} {c_schema:<14} {c_vis:<14} {c_think:<15} {c_fn}")
+        print("=" * 116)
 
         for m, res in results["models"].items():
             print(f"\nDetails [{m}]:")

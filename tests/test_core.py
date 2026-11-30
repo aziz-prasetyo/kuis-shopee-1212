@@ -55,6 +55,7 @@ def _make_fake_response(
     reasoning_content: str = "",
     annotations: list | None = None,
     use_model_extra: bool = False,
+    finish_reason: str = "stop",
 ):
     if use_model_extra:
         class _Msg:
@@ -84,7 +85,7 @@ def _make_fake_response(
         completion_tokens_details=SimpleNamespace(reasoning_tokens=18 if reasoning_content else 0),
     )
     return SimpleNamespace(
-        choices=[SimpleNamespace(message=msg)],
+        choices=[SimpleNamespace(message=msg, finish_reason=finish_reason)],
         usage=usage,
     )
 
@@ -450,30 +451,85 @@ def test_balance_calculation_and_flask_routes() -> None:
     assert r_solve.get_json()["letter"] == "A"
 
 
-def test_web_search_ddgs_and_wikipedia_fallback(monkeypatch) -> None:
+def test_parallel_web_search_merges_and_ranks_sources(monkeypatch) -> None:
     from quiz_assistant import web_search as ws
 
-    # 1. DDGS returns results -> capped to top 3 and <= 600 chars
     monkeypatch.setattr(
         ws,
         "_search_ddgs",
-        lambda q, max_results=3, timeout=1.15: [
-            {"title": f"Result {i}", "snippet": "A" * 240, "url": f"https://ex.com/{i}", "source": "ddgs"}
-            for i in range(4)
-        ][:max_results],
+        lambda q, max_results=3, timeout=1.2: [
+            {
+                "title": "General Page",
+                "snippet": "Some unrelated text " + ("X" * 240),
+                "url": "https://ddg.com/1",
+                "source": "ddgs",
+                "tag": "[DDG]",
+            },
+            {
+                "title": "Hati-Hati di Jalan",
+                "snippet": "Lagu oleh Tulus dari album Manusia.",
+                "url": "https://ddg.com/2",
+                "source": "ddgs",
+                "tag": "[DDG]",
+            },
+        ],
     )
-    res1 = ws.web_search("Hati-Hati di Jalan", max_results=3, timeout=1.6, max_chars=600)
-    assert res1["ok"] is True
-    assert res1["provider"] == "ddgs"
-    assert len(res1["results"]) == 3
-    assert len(res1["summary"]) <= 600
+    monkeypatch.setattr(
+        ws,
+        "_search_wiki_id",
+        lambda q, max_results=2, timeout=1.0: [
+            {
+                "title": "Hati-Hati di Jalan",
+                "snippet": "Singel tahun 2022 karya penyanyi Indonesia Tulus yang sangat populer.",
+                "url": "https://id.wikipedia.org/wiki/Hati-Hati_di_Jalan",
+                "source": "wiki-id",
+                "tag": "[Wiki-ID]",
+            },
+            {
+                "title": "Tulus (penyanyi)",
+                "snippet": "Penyanyi dan penulis lagu Indonesia.",
+                "url": "https://id.wikipedia.org/wiki/Tulus",
+                "source": "wiki-id",
+                "tag": "[Wiki-ID]",
+            },
+        ],
+    )
+    monkeypatch.setattr(
+        ws,
+        "_search_wiki_en",
+        lambda q, max_results=2, timeout=1.0: [
+            {
+                "title": "Tulus (singer)",
+                "snippet": "Indonesian singer known for Hati-Hati di Jalan.",
+                "url": "https://en.wikipedia.org/wiki/Tulus",
+                "source": "wiki-en",
+                "tag": "[Wiki-EN]",
+            }
+        ],
+    )
 
-    # 2. DDGS empty -> falls back to Wikipedia and strips HTML tags
-    monkeypatch.setattr(ws, "_search_ddgs", lambda q, max_results=3, timeout=1.15: [])
+    res = ws.web_search("Hati-Hati di Jalan", max_results=3, timeout=1.35, max_chars=750)
+    assert res["ok"] is True
+    assert res["provider"] == "ddgs+wiki-id+wiki-en"
+    assert res["sources_ok"] == ["ddgs", "wiki-id", "wiki-en"]
+    assert len(res["summary"]) <= 750
+    # Exact phrase match ranked first, duplicate title merged
+    titles = [r["title"] for r in res["results"]]
+    assert titles[0] == "Hati-Hati di Jalan"
+    assert titles.count("Hati-Hati di Jalan") == 1
+    assert "[Wiki-ID]" in res["summary"]
+    assert "[DDG]" in res["summary"]
+
+
+def test_wikimedia_html_stripping_and_user_agent(monkeypatch) -> None:
+    from quiz_assistant import web_search as ws
+
+    monkeypatch.setattr(ws, "_search_ddgs", lambda q, max_results=3, timeout=1.2: [])
+    seen_headers: list[dict] = []
 
     class _FakeWikiHttp:
         def __init__(self, *args, **kwargs):
-            pass
+            seen_headers.append(kwargs.get("headers") or {})
 
         def __enter__(self):
             return self
@@ -500,11 +556,29 @@ def test_web_search_ddgs_and_wikipedia_fallback(monkeypatch) -> None:
             return resp
 
     monkeypatch.setattr(ws.httpx, "Client", _FakeWikiHttp)
-    res2 = ws.web_search("Hati-Hati di Jalan", max_results=3, timeout=1.6, max_chars=600)
-    assert res2["ok"] is True
-    assert res2["provider"] == "wikipedia"
-    assert "<span" not in res2["summary"]
-    assert "Hati-Hati di Jalan & album Manusia." in res2["summary"]
+    res = ws.web_search("Hati-Hati di Jalan", max_results=3, timeout=1.35, max_chars=750)
+    assert res["ok"] is True
+    assert res["provider"] == "wiki-id"
+    assert "<span" not in res["summary"]
+    assert "Hati-Hati di Jalan & album Manusia." in res["summary"]
+    assert all(h.get("User-Agent") == ws.WIKIMEDIA_USER_AGENT for h in seen_headers)
+
+
+def test_web_search_empty_fallback_json(monkeypatch) -> None:
+    from quiz_assistant import web_search as ws
+
+    monkeypatch.setattr(ws, "_search_ddgs", lambda q, max_results=3, timeout=1.2: [])
+    monkeypatch.setattr(ws, "_search_wiki_id", lambda q, max_results=2, timeout=1.0: [])
+    monkeypatch.setattr(ws, "_search_wiki_en", lambda q, max_results=2, timeout=1.0: [])
+
+    res = ws.web_search("unknown obscure query", timeout=1.35)
+    assert res["ok"] is False
+    assert res["provider"] == "none"
+    assert res["sources_ok"] == []
+    payload = json.loads(res["summary"])
+    assert payload["status"] == "no_results"
+    assert payload["results"] == []
+    assert "Answer immediately" in payload["instruction"]
 
 
 def test_tool_call_loop_executes_once_and_returns_json(monkeypatch) -> None:
@@ -550,14 +624,15 @@ def test_tool_call_loop_executes_once_and_returns_json(monkeypatch) -> None:
 
     search_calls: list[str] = []
 
-    def _fake_search(query: str, max_results: int = 3, timeout: float = 1.6, max_chars: int = 600):
+    def _fake_search(query: str, max_results: int = 3, timeout: float = 1.35, max_chars: int = 750):
         search_calls.append(query)
         return {
             "ok": True,
-            "provider": "ddgs",
+            "provider": "ddgs+wiki-en",
+            "sources_ok": ["ddgs", "wiki-en"],
             "query": query,
             "results": [{"title": "Oppenheimer", "snippet": "Directed by Christopher Nolan.", "url": "https://ex.com"}],
-            "summary": "1. [Oppenheimer] Directed by Christopher Nolan.",
+            "summary": "1. [DDG] Oppenheimer: Directed by Christopher Nolan.",
             "elapsed_ms": 120,
         }
 
@@ -706,6 +781,77 @@ def test_default_json_object_and_prompt_cache_stability() -> None:
             search_mode="off",
         )
         assert fake_openai.chat.completions.create.call_args.kwargs["response_format"]["type"] == "json_schema"
+    finally:
+        client.close()
+        reset_model_caps()
+
+
+def test_thinking_truncation_guard_retry_and_recovery() -> None:
+    reset_model_caps()
+    fake_openai = MagicMock()
+
+    # Case 1: finish_reason="length" + empty content + >= 2.0s remaining -> clean retry with thinking disabled
+    truncated_resp = _make_fake_response(
+        content="",
+        reasoning_content="Let me think carefully about the lyrics...",
+        finish_reason="length",
+    )
+    recovered_json_resp = _make_fake_response(
+        json.dumps(
+            {
+                "question": "Ibu kota Australia?",
+                "options": {"A": "Sydney", "B": "Melbourne", "C": "Canberra", "D": "Brisbane"},
+                "domain": "GEOGRAPHY_HISTORY_CULTURE",
+                "reasoning": "Canberra adalah ibu kota resmi Australia.",
+                "confidence_tier": "VERIFIED_FACT",
+                "letter": "C",
+                "text": "Canberra",
+            }
+        ),
+        finish_reason="stop",
+    )
+
+    calls: list[dict] = []
+
+    def _side_effect_retry(**kwargs):
+        calls.append(kwargs)
+        return truncated_resp if len(calls) == 1 else recovered_json_resp
+
+    fake_openai.chat.completions.create.side_effect = _side_effect_retry
+    client = SumoPodClient(api_key="sk-test", openai_client=fake_openai)
+    try:
+        res1 = client.complete_quiz(
+            model_id=PRIMARY_MODEL,
+            img_bytes=_make_dummy_jpeg_bytes(),
+            profile=get_profile("deepseek_primary"),
+            search_mode="off",
+            hard_deadline=time.time() + 6.0,
+        )
+        assert len(calls) == 2
+        assert calls[1]["extra_body"]["thinking"] == {"type": "disabled"}
+        assert res1["letter"] == "C"
+        assert res1["truncated_recovery"] is False
+
+        # Case 2: finish_reason="length" + < 2.0s remaining -> recover from reasoning_content without retry
+        calls.clear()
+        reasoning_with_conclusion = _make_fake_response(
+            content="",
+            reasoning_content="Sydney dan Melbourne bukan ibu kota. Jadi jawaban yang benar adalah C. Canberra",
+            finish_reason="length",
+        )
+        fake_openai.chat.completions.create.side_effect = None
+        fake_openai.chat.completions.create.return_value = reasoning_with_conclusion
+
+        res2 = client.complete_quiz(
+            model_id=PRIMARY_MODEL,
+            img_bytes=_make_dummy_jpeg_bytes(),
+            profile=get_profile("deepseek_primary"),
+            search_mode="off",
+            hard_deadline=time.time() + 1.4,
+        )
+        assert fake_openai.chat.completions.create.call_count == 3  # 2 from case1 + 1 from case2 (no retry)
+        assert res2["letter"] == "C"
+        assert res2["truncated_recovery"] is True
     finally:
         client.close()
         reset_model_caps()
