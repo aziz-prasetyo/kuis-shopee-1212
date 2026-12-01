@@ -26,6 +26,7 @@ from quiz_assistant.benchmark import (
     UNSEEN_SET_B,
     crop_and_encode,
     render_synthetic_shopee_screen,
+    resolve_live_card_path,
 )
 from quiz_assistant.config import (
     CONNECT_TIMEOUT_SEC,
@@ -99,13 +100,6 @@ def resolve_live_model_id(
     return None
 
 
-def _find_first_existing(paths: list[Path]) -> Path | None:
-    for path in paths:
-        if path.exists() and path.is_file():
-            return path
-    return None
-
-
 def load_shootout_cards(set_a_dir: str | None = None) -> tuple[list[dict[str, Any]], list[str]]:
     """Load the 5 hardest diagnostic cards: A04, A05, A08 (if present) + synthetic B01, B05."""
     cards: list[dict[str, Any]] = []
@@ -117,16 +111,7 @@ def load_shootout_cards(set_a_dir: str | None = None) -> tuple[list[dict[str, An
         ("A08", "08.png", GROUND_TRUTH_SET_A[8]["answer"], "Bahasa G cipher"),
     )
     for card_id, fname, expected, desc in set_a_specs:
-        search_paths: list[Path] = []
-        if set_a_dir:
-            search_paths.append(Path(set_a_dir) / fname)
-        search_paths.extend(
-            [
-                ROOT_DIR / "benchmark_soal" / fname,
-                Path("/content/benchmark_soal") / fname,
-            ]
-        )
-        found = _find_first_existing(search_paths)
+        found = resolve_live_card_path(fname, benchmark_dir=set_a_dir)
         if found is None:
             skipped_notes.append(f"{card_id}: local PNG {fname} not found (skipped)")
             continue
@@ -137,7 +122,7 @@ def load_shootout_cards(set_a_dir: str | None = None) -> tuple[list[dict[str, An
                 "id": card_id,
                 "expected": expected,
                 "desc": desc,
-                "source": f"{found.name} [{crop_info}]",
+                "source": f"{found.parent.name}/{found.name} [{crop_info}]",
                 "img_bytes": img_bytes,
                 "b64_img": base64.b64encode(img_bytes).decode("ascii"),
             }

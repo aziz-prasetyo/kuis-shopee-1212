@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the Dual Benchmark Suite (Set A recorded cards + Set B 15 unseen synthetic cards)."""
+"""Run Multi-Session Shopee 12.12 Regression Suite or scaffold session manifests."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ SRC_DIR = ROOT_DIR / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from quiz_assistant.benchmark import run_dual_benchmark
+from quiz_assistant.benchmark import init_session_manifest, run_dual_benchmark
 from quiz_assistant.config import (
     DEFAULT_PROFILE,
     DEFAULT_SEARCH_MODE,
@@ -27,8 +27,25 @@ from quiz_assistant.sumopod_client import SumoPodClient
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run Shopee 12.12 Dual Benchmark Suite")
-    parser.add_argument("--set", dest="which", choices=["a", "b", "both"], default="both")
+    parser = argparse.ArgumentParser(description="Run Shopee 12.12 Multi-Session Regression Suite")
+    parser.add_argument(
+        "--set",
+        dest="which",
+        choices=["all", "a", "b", "both", "live"],
+        default="all",
+        help="Suite to run (default: all = Set A live sessions + Set B; a/live = Set A live sessions; b = Set B synthetic; both/all = Set A + Set B)",
+    )
+    parser.add_argument(
+        "--session",
+        default=None,
+        help="Run only one daily live session folder (e.g. 2026-12-01_2012 or full path)",
+    )
+    parser.add_argument(
+        "--init-manifest",
+        dest="init_manifest",
+        default=None,
+        help="Scaffold/top up manifest.json with OCR previews for a session folder and exit",
+    )
     parser.add_argument(
         "--profile",
         default=DEFAULT_PROFILE,
@@ -39,11 +56,42 @@ def main() -> None:
         default=DEFAULT_SEARCH_MODE,
         choices=list(SEARCH_MODES),
     )
-    parser.add_argument("--set-a-dir", default=None, help="Directory with Set A screenshots")
+    parser.add_argument("--set-a-dir", default=None, help="Root benchmark_soal directory")
     parser.add_argument("--delay", type=float, default=1.5, help="Delay between benchmark cards (seconds)")
     parser.add_argument("--no-crop", action="store_true", help="Disable white-card auto-crop")
     parser.add_argument("--no-smoke-test", action="store_true", help="Skip 1-card smoke test")
+    parser.add_argument(
+        "--dump-crops",
+        dest="dump_crops",
+        default=None,
+        help="Optional directory to save cropped/enhanced Vision JPEGs for inspection",
+    )
+    parser.add_argument(
+        "--dry-run-crops",
+        action="store_true",
+        help="Run ONLY crop + contrast enhancement + local OCR guard without calling SumoPod API",
+    )
     args = parser.parse_args()
+
+    if args.init_manifest:
+        init_session_manifest(args.init_manifest)
+        return
+
+    if args.dry_run_crops:
+        run_dual_benchmark(
+            solver=None,
+            which=args.which,
+            profile_key=resolve_profile_key(args.profile),
+            search_mode=args.search_mode,
+            benchmark_dir=args.set_a_dir,
+            auto_crop=not args.no_crop,
+            delay_sec=0.0,
+            smoke_test=False,
+            session_name=args.session,
+            dump_crops_dir=args.dump_crops,
+            dry_run_crops=True,
+        )
+        return
 
     api_key = load_api_key(allow_interactive=True)
     client = SumoPodClient(api_key=api_key)
@@ -58,6 +106,9 @@ def main() -> None:
             auto_crop=not args.no_crop,
             delay_sec=args.delay,
             smoke_test=not args.no_smoke_test,
+            session_name=args.session,
+            dump_crops_dir=args.dump_crops,
+            dry_run_crops=False,
         )
     finally:
         client.close()

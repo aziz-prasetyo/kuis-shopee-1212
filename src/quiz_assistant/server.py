@@ -90,7 +90,7 @@ def create_app(
             return jsonify({"error": "unauthorized"}), 403
         try:
             bal = solver.client.fetch_balance()
-            caps_map: dict[str, dict[str, bool]] = {}
+            caps_map: dict[str, dict[str, Any]] = {}
             for prof in MODEL_PROFILES.values():
                 candidate_ids: list[str] = [
                     m_id

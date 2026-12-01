@@ -210,6 +210,48 @@ MODEL_SPECS: dict[str, dict[str, Any]] = {
         "est_in_per_1m": 0.15,
         "est_out_per_1m": 0.60,
     },
+    "qwen4-max": {
+        "short": "qwen4-max",
+        "provider": "alibaba",
+        "provider_code": "Q",
+        "supports_json_object": True,
+        "supports_json_schema": True,
+        "supports_reasoning_effort": True,
+        "supports_thinking_extra_body": False,
+        "default_reasoning_effort": None,
+        "default_max_tokens": 768,
+        "min_max_tokens": 0,
+        "est_in_per_1m": 0.40,
+        "est_out_per_1m": 1.60,
+    },
+    "seed-2-0-pro": {
+        "short": "seed-2-0-pro",
+        "provider": "bytedance",
+        "provider_code": "S",
+        "supports_json_object": True,
+        "supports_json_schema": True,
+        "supports_reasoning_effort": True,
+        "supports_thinking_extra_body": False,
+        "default_reasoning_effort": None,
+        "default_max_tokens": 768,
+        "min_max_tokens": 0,
+        "est_in_per_1m": 0.40,
+        "est_out_per_1m": 1.60,
+    },
+    "kimi-k3": {
+        "short": "kimi-k3",
+        "provider": "moonshot",
+        "provider_code": "K",
+        "supports_json_object": True,
+        "supports_json_schema": True,
+        "supports_reasoning_effort": True,
+        "supports_thinking_extra_body": False,
+        "default_reasoning_effort": None,
+        "default_max_tokens": 1024,
+        "min_max_tokens": 0,
+        "est_in_per_1m": 0.50,
+        "est_out_per_1m": 2.00,
+    },
 }
 
 
@@ -221,21 +263,46 @@ def get_model_spec(model_id: str) -> dict[str, Any]:
     is_anthropic = ("claude" in low) or ("anthropic" in low)
     is_deepseek = "deepseek" in low
     is_gemini = "gemini" in low
+    is_qwen = "qwen" in low
+    is_bytedance = ("seed" in low) or ("doubao" in low) or ("bytedance" in low)
+    is_moonshot = ("kimi" in low) or ("moonshot" in low)
     is_gpt5 = "gpt-5" in low
     is_openai_non_reasoning = any(x in low for x in ("gpt-4.1", "gpt-4o"))
-    provider = (
-        "anthropic"
-        if is_anthropic
-        else ("deepseek" if is_deepseek else ("google" if is_gemini else "openai"))
-    )
-    provider_code = {"google": "G", "anthropic": "C", "deepseek": "D", "openai": "O"}[provider]
+    if is_anthropic:
+        provider = "anthropic"
+    elif is_deepseek:
+        provider = "deepseek"
+    elif is_gemini:
+        provider = "google"
+    elif is_qwen:
+        provider = "alibaba"
+    elif is_bytedance:
+        provider = "bytedance"
+    elif is_moonshot:
+        provider = "moonshot"
+    else:
+        provider = "openai"
+    provider_code = {
+        "google": "G",
+        "anthropic": "C",
+        "deepseek": "D",
+        "openai": "O",
+        "alibaba": "Q",
+        "bytedance": "S",
+        "moonshot": "K",
+    }[provider]
     supports_effort = not (is_anthropic or is_openai_non_reasoning)
-    default_effort: str | None = (
-        None if not supports_effort else ("none" if is_gpt5 else "low")
-    )
+    if not supports_effort:
+        default_effort: str | None = None
+    elif is_gpt5:
+        default_effort = "none"
+    elif is_qwen or is_bytedance or is_moonshot:
+        default_effort = None
+    else:
+        default_effort = "low"
     short = model_id.split("/")[-1] if model_id else "model"
     is_claude_sonnet = is_anthropic and ("sonnet" in low)
-    default_max_tok = 1024 if is_claude_sonnet else (768 if supports_effort else 320)
+    default_max_tok = 1024 if (is_claude_sonnet or is_moonshot) else (768 if supports_effort else 320)
     min_max_tok = 1024 if is_claude_sonnet else 0
     return {
         "short": short[:24],
@@ -272,8 +339,9 @@ CIRCUIT_BREAKER_COOLDOWN_SEC = 90.0
 RATE_LIMIT_COOLDOWN_SEC = 18.0
 KEEPALIVE_EXPIRY_SEC = 18.0
 CACHE_TTL_SEC = 600.0
-VISION_MIN_LONG_EDGE = 544
+VISION_MIN_LONG_EDGE = 720
 VISION_MAX_LONG_EDGE = 1280
+VISION_MIN_WIDTH = 680
 USE_JSON_SCHEMA = os.getenv("QUIZ_USE_JSON_SCHEMA", "false").strip().lower() in ("1", "true", "yes")
 
 SEARCH_MODES = ("auto", "always", "off")

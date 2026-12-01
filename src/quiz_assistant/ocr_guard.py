@@ -3,23 +3,28 @@
 from __future__ import annotations
 
 import atexit
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import ctypes.util
+from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 import hashlib
 import io
 import os
+import queue
 import re
 import shutil
 import subprocess
 import threading
 import time
+from typing import Any
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 SPECTATOR_HINTS = (
     "hanya pemain aktif",
+    "pemain aktif",
     "mode penonton",
     "tonton sampai akhir",
     "spectator mode",
@@ -89,7 +94,9 @@ class PersistentTesseract:
         self.lock = threading.Lock()
         self.ready = False
         self._closed = False
+        self._current_psm = 6
 
+        os.environ.setdefault("OMP_THREAD_LIMIT", "1")
         candidates = [
             ctypes.util.find_library("tesseract"),
             "/usr/lib/x86_64-linux-gnu/libtesseract.so.5",
@@ -148,6 +155,7 @@ class PersistentTesseract:
             lib.TessBaseAPISetPageSegMode(handle, 6)
             lib.TessBaseAPISetVariable(handle, b"tessedit_do_invert", b"0")
             lib.TessBaseAPISetVariable(handle, b"user_defined_dpi", b"150")
+            lib.TessBaseAPISetVariable(handle, b"preserve_interword_spaces", b"1")
 
             self.lib = lib
             self.handle = handle
@@ -180,12 +188,16 @@ class PersistentTesseract:
         out = self.recognize(arr).lower()
         return ("shopee" in out) or ("quiz" in out) or ("123" in out)
 
-    def recognize(self, gray_u8: np.ndarray) -> str:
+    def recognize(self, gray_u8: np.ndarray, psm: int = 6) -> str:
         arr = np.ascontiguousarray(gray_u8, dtype=np.uint8)
         h, w = arr.shape
         with self.lock:
             if self._closed or not self.handle or not self.lib:
                 return ""
+            target_psm = int(psm)
+            if target_psm != self._current_psm:
+                self.lib.TessBaseAPISetPageSegMode(self.handle, target_psm)
+                self._current_psm = target_psm
             self.lib.TessBaseAPISetImage(self.handle, arr.ctypes.data, w, h, 1, w)
             if hasattr(self.lib, "TessBaseAPISetSourceResolution"):
                 self.lib.TessBaseAPISetSourceResolution(self.handle, 150)
@@ -221,7 +233,7 @@ class PersistentTesseract:
 
 
 class OCRGuardEngine:
-    """Lazy-initialized bilingual OCR engine (in-memory libtesseract + subprocess fallback)."""
+    """Lazy-initialized bilingual OCR engine (pooled in-memory libtesseract + subprocess fallback)."""
 
     def __init__(self) -> None:
         self._init_lock = threading.Lock()
@@ -229,6 +241,10 @@ class OCRGuardEngine:
         self.available = False
         self.lang = "eng"
         self.fast_ocr: PersistentTesseract | None = None
+        self._pool_lock = threading.Lock()
+        self._worker_pool: queue.Queue[PersistentTesseract] = queue.Queue()
+        self._pool_workers: list[PersistentTesseract] = []
+        self._pool_size = 5
 
     def ensure_initialized(self) -> None:
         if self._initialized:
@@ -255,8 +271,8 @@ class OCRGuardEngine:
         except Exception:
             langs = set()
 
-        if "ind" in langs and "eng" in langs:
-            self.lang = "ind+eng"
+        if "eng" in langs and "ind" in langs:
+            self.lang = "eng+ind"
         elif "ind" in langs:
             self.lang = "ind"
         else:
@@ -266,37 +282,83 @@ class OCRGuardEngine:
         fast = PersistentTesseract(self.lang)
         if fast.ready:
             self.fast_ocr = fast
+            self._pool_workers.append(fast)
+            self._worker_pool.put(fast)
 
-    def recognize_image(self, im_gray: Image.Image, timeout: float = 1.4) -> str:
-        self.ensure_initialized()
-        if not self.available:
-            return ""
-        if self.fast_ocr is not None:
-            gray_u8 = np.asarray(im_gray, dtype=np.uint8)
-            return self.fast_ocr.recognize(gray_u8)
+    def _ensure_pool(self, desired: int) -> bool:
+        """Lazily populate up to desired (max 5) in-memory libtesseract workers for parallel OCR."""
+        target = min(self._pool_size, max(1, int(desired)))
+        if len(self._pool_workers) >= target:
+            return bool(self._pool_workers)
+        with self._pool_lock:
+            while len(self._pool_workers) < target:
+                w = PersistentTesseract(self.lang)
+                if not w.ready:
+                    w.close()
+                    break
+                self._pool_workers.append(w)
+                self._worker_pool.put(w)
+        return bool(self._pool_workers)
 
+    def _recognize_cli(self, im_gray: Image.Image, timeout: float = 2.0, psm: int = 6) -> str:
         buf = io.BytesIO()
         im_gray.save(buf, format="PNG", compress_level=0)
+        env = dict(os.environ)
+        env["OMP_THREAD_LIMIT"] = "1"
         proc = subprocess.run(
             [
                 "tesseract",
                 "stdin",
                 "stdout",
                 "--psm",
-                "6",
+                str(int(psm)),
                 "--oem",
-                "1",
+                "3",
                 "-l",
                 self.lang,
+                "-c",
+                "preserve_interword_spaces=1",
                 "-c",
                 "tessedit_do_invert=0",
             ],
             input=buf.getvalue(),
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
+            env=env,
             timeout=timeout,
         )
         return proc.stdout.decode("utf-8", errors="ignore")
+
+    def recognize_image(self, im_gray: Image.Image, timeout: float = 1.4, psm: int = 6) -> str:
+        self.ensure_initialized()
+        if not self.available:
+            return ""
+        if self.fast_ocr is not None:
+            gray_u8 = np.asarray(im_gray, dtype=np.uint8)
+            return self.fast_ocr.recognize(gray_u8, psm=psm)
+        return self._recognize_cli(im_gray, timeout=timeout, psm=psm)
+
+    def recognize_batch(self, tasks: list[tuple[Image.Image, int]], timeout: float = 2.5) -> list[str]:
+        """Run OCR concurrently across up to 5 pooled workers for structured question + A-D strips."""
+        self.ensure_initialized()
+        if not self.available or not tasks:
+            return [""] * len(tasks)
+        n_workers = min(self._pool_size, len(tasks))
+        use_pool = (self.fast_ocr is not None) and self._ensure_pool(n_workers)
+
+        def _run_one(item: tuple[Image.Image, int]) -> str:
+            im_gray, psm = item
+            if use_pool:
+                worker = self._worker_pool.get(timeout=timeout)
+                try:
+                    return worker.recognize(np.asarray(im_gray, dtype=np.uint8), psm=psm)
+                finally:
+                    self._worker_pool.put(worker)
+            return self._recognize_cli(im_gray, timeout=timeout, psm=psm)
+
+        with ThreadPoolExecutor(max_workers=n_workers) as pool:
+            futs = [pool.submit(_run_one, t) for t in tasks]
+            return [f.result(timeout=timeout + 0.5) for f in futs]
 
 
 _OCR_ENGINE = OCRGuardEngine()
@@ -355,15 +417,46 @@ _SGL_QUOTE_SPAN_RE = re.compile(
     r"(?<![A-Za-z0-9])['\u2018]([^'\u2018\u2019\n]{10,180})['\u2019](?![A-Za-z0-9])"
 )
 _UI_NOISE_LINE_RE = re.compile(
-    r"(?:detik tersisa|hanya pemain aktif|mode penonton|pemain saat ini|potensi|kuis shopee|sm-a\d+|koin\s*:)",
+    r"(?:(?:de?t)?ik\s+tersisa|han[yv]a\s+pemain\s+aktif|pemain\s+aktif.*men[ji]awab|"
+    r"mode penonton|tonton sampai akhir|soal\s+\d+\s*/\s*\d+|pemain saat ini|potensi|kuis shopee|sm-a\d+|koin\s*:)",
     re.I,
 )
-_OPTION_LINE_RE = re.compile(r"^(?:[A-Da-d][\.\)\:]\s*|[A-D]{1,2}\s+.+|\d{1,2}\s*$)")
+_PROGRESS_BAR_NOISE_RE = re.compile(r"(?:^[\W_1lI\s]{3,}$|[-—–_=~]{4,})")
+_OPTION_LINE_RE = re.compile(r"^(?:[A-Da-d][\.\)\:\-]|(?:[A-D]{2}|[B-D]|Cc|c|A))\s+\S+")
 
 
 def _clean_ocr_lines(raw_text: str) -> str:
     lines = [re.sub(r"\s+", " ", ln).strip() for ln in (raw_text or "").splitlines()]
     return "\n".join(ln for ln in lines if ln)
+
+
+def normalize_ocr_whitespace(text: str) -> str:
+    """Collapse multi-line OCR whitespace and join hyphenated line wraps without altering spaced dashes."""
+    collapsed = re.sub(r"\s+", " ", text or "").strip()
+    return re.sub(r"(\w)-\s+(\w)", r"\1-\2", collapsed)
+
+
+def strip_ocr_ui_chrome(raw_text: str) -> str:
+    """Remove timer, progress-bar noise, spectator lock banner, player/coin counts, and standalone timer digits."""
+    kept: list[str] = []
+    for raw_ln in (raw_text or "").splitlines():
+        ln = re.sub(r"\s+", " ", raw_ln).strip()
+        if not ln:
+            continue
+        if _UI_NOISE_LINE_RE.search(ln):
+            continue
+        if _OPTION_LINE_RE.match(ln):
+            kept.append(ln)
+            continue
+        if _PROGRESS_BAR_NOISE_RE.search(ln):
+            continue
+        if re.fullmatch(r"\d{1,2}", ln):
+            continue
+        alpha = re.sub(r"[\W_]+", "", ln)
+        if len(alpha) <= 2:
+            continue
+        kept.append(ln)
+    return "\n".join(kept)
 
 
 def extract_quoted_spans(text: str) -> list[str]:
@@ -398,10 +491,10 @@ def extract_ocr_options(ocr_text: str) -> list[str]:
         ln = re.sub(r"\s+", " ", raw_ln).strip()
         if not ln or _UI_NOISE_LINE_RE.search(ln):
             continue
-        m = re.match(r"^(?:[A-Da-d][\.\)\:\-]|(?:[A-D]{2}|[B-D]|[A](?=\s+[A-Z0-9])))\s+(.+)$", ln)
+        m = re.match(r"^(?:([A-Da-d])[\.\)\:\-]|([A-D]{2}|[B-D]|Cc|c|A))\s+(.+)$", ln)
         if not m:
             continue
-        body = m.group(1).strip(" \t\r\n.,;:")
+        body = (m.group(3) or "").strip(" \t\r\n.,;:")
         if 1 <= len(body) <= 80 and body.lower() not in seen:
             seen.add(body.lower())
             options.append(body)
@@ -449,7 +542,29 @@ _RISK_KW_RE = re.compile(
 )
 
 
-def classify_card_risk(ocr_text: str) -> tuple[bool, str]:
+@dataclass
+class StructuredCardOCR:
+    """Structured 2-block OCR output inside CARD-BOX (QUESTION_BOX + OPTION_BOXES[A..D])."""
+
+    question: str = ""
+    options: dict[str, str] = field(default_factory=dict)
+    question_box: tuple[int, int, int, int] | None = None
+    option_boxes: dict[str, tuple[int, int, int, int]] = field(default_factory=dict)
+    option_text_boxes: dict[str, tuple[int, int, int, int]] = field(default_factory=dict)
+    excluded_boxes: list[tuple[int, int, int, int]] = field(default_factory=list)
+    clean_text: str = ""
+    is_spectator: bool = False
+    is_non_quiz: bool = False
+    structured: bool = False
+    ocr_ms: int = 0
+    mode: str = "ACTIVE"
+    card_bbox: tuple[int, int, int, int] | None = None
+
+
+def classify_card_risk(
+    ocr_text: str,
+    structured: StructuredCardOCR | None = None,
+) -> tuple[bool, str]:
     """Zero-leakage heuristic classifying a quiz card as high-risk (Deep concurrency) vs standard.
 
     Triggers True ONLY on general structural cues:
@@ -457,6 +572,32 @@ def classify_card_risk(ocr_text: str) -> tuple[bool, str]:
     2) General pop-culture / quote / cipher / Indonesian language-precision / local-trivia keywords, or
     3) Near-miss option/line pairs (>= 12 chars, SequenceMatcher >= 0.78).
     """
+    if structured is not None and structured.structured:
+        q_clean = re.sub(r"\s+", " ", structured.question or "").strip()
+        opt_bodies = [
+            re.sub(r"\s+", " ", str(structured.options.get(k) or "")).strip().lower()
+            for k in ("A", "B", "C", "D")
+            if structured.options.get(k)
+        ]
+        combined_clean = "\n".join([q_clean] + [structured.options[k] for k in ("A", "B", "C", "D") if structured.options.get(k)]).strip()
+        if not combined_clean:
+            return False, "standard"
+        if extract_quoted_spans(combined_clean):
+            return True, "quoted-text"
+        m_kw = _RISK_KW_RE.search(re.sub(r"\s+", " ", combined_clean).strip())
+        if m_kw:
+            kw_label = re.sub(r"\s+", " ", m_kw.group(0).lower()).strip()
+            return True, f"keyword:{kw_label}"
+        cands = [c for c in opt_bodies if len(c) >= 12]
+        for i in range(len(cands)):
+            for j in range(i + 1, len(cands)):
+                if cands[i] == cands[j]:
+                    continue
+                ratio = SequenceMatcher(None, cands[i], cands[j]).ratio()
+                if ratio >= 0.78:
+                    return True, f"near-miss:{ratio:.2f}"
+        return False, "standard"
+
     cleaned = _clean_ocr_lines(ocr_text)
     if not cleaned:
         return False, "standard"
@@ -501,7 +642,7 @@ def extract_ocr_question_and_options(ocr_text: str) -> tuple[str, dict[str, str]
     for ln in cleaned.splitlines():
         if _UI_NOISE_LINE_RE.search(ln):
             continue
-        m = re.match(r"^(?:([A-Da-d])[\.\)\:\-]|([A-D]{2}|[B-D]|[A](?=\s+[A-Z0-9])))\s+(.+)$", ln)
+        m = re.match(r"^(?:([A-Da-d])[\.\)\:\-]|([A-D]{2}|[B-D]|Cc|c|A))\s+(.+)$", ln)
         if m:
             ltr_raw = m.group(1) or m.group(2) or ""
             ltr = ltr_raw.upper()[:1]
@@ -509,11 +650,12 @@ def extract_ocr_question_and_options(ocr_text: str) -> tuple[str, dict[str, str]
             if ltr in ("A", "B", "C", "D") and body and ltr not in options:
                 options[ltr] = body
                 continue
-        if len(ln) <= 2 or re.fullmatch(r"\d{1,2}", ln):
+        ln_q = re.sub(r"^Q:\s*", "", ln).strip()
+        if len(ln_q) <= 2 or re.fullmatch(r"\d{1,2}", ln_q):
             continue
-        q_lines.append(ln)
+        q_lines.append(ln_q)
 
-    question = re.sub(r"\s+", " ", " ".join(q_lines)).strip()
+    question = normalize_ocr_whitespace(" ".join(q_lines))
     return question, options
 
 
@@ -532,13 +674,14 @@ def extract_presearch_queries(ocr_text: str) -> tuple[str, str]:
             continue
         if _OPTION_LINE_RE.match(ln):
             continue
-        if len(ln) <= 2:
+        ln_q = re.sub(r"^Q:\s*", "", ln).strip()
+        if len(ln_q) <= 2:
             continue
-        q_lines.append(ln)
+        q_lines.append(ln_q)
 
     question_core = re.sub(r"\s+", " ", " ".join(q_lines)).strip()
     if not question_core:
-        question_core = re.sub(r"\s+", " ", cleaned).strip()
+        question_core = re.sub(r"\s+", " ", re.sub(r"^Q:\s*", "", cleaned, flags=re.M)).strip()
 
     if lrclib_query and _PRESEARCH_LYRIC_ONLY_RE.search(cleaned):
         general_query = lrclib_query[:140]
@@ -550,6 +693,658 @@ def extract_presearch_queries(ocr_text: str) -> tuple[str, str]:
     return general_query.strip(), lrclib_query.strip()
 
 
+def detect_white_card_bbox(pil_img: Image.Image) -> dict[str, Any]:
+    """Deterministic white-card bounding-box detector (<15ms, Pillow + NumPy)."""
+    rgb = pil_img if pil_img.mode == "RGB" else pil_img.convert("RGB")
+    w, h = rgb.size
+    if w < 80 or h < 120:
+        return {
+            "found": False,
+            "bbox": (0, 0, w, h),
+            "top_pct": 0,
+            "bot_pct": 100,
+            "mode": "ACTIVE",
+            "p5_luma": 0.0,
+            "tag": "FULL",
+        }
+
+    arr = np.asarray(rgb, dtype=np.uint8)
+    step = 2 if (w >= 240 and h >= 480) else 1
+    sub_all = arr[::step, ::step]
+    sh, sw = sub_all.shape[:2]
+
+    y1_s = max(0, int(sh * 0.16))
+    y2_s = min(sh, int(sh * 0.78))
+    band = sub_all[y1_s:y2_s, :]
+    if band.size == 0:
+        bx1, by1, bx2, by2 = int(w * 0.04), int(h * 0.26), int(w * 0.96), int(h * 0.69)
+        return {
+            "found": False,
+            "bbox": (bx1, by1, bx2, by2),
+            "top_pct": 26,
+            "bot_pct": 69,
+            "mode": "ACTIVE",
+            "p5_luma": 0.0,
+            "tag": "FALLBACK(26-69%)",
+        }
+
+    mn = band.min(axis=2)
+    mx = band.max(axis=2)
+    is_w = (mn >= 218) & ((mx - mn) <= 28)
+
+    cx1_s = max(0, int(sw * 0.10))
+    cx2_s = min(sw, int(sw * 0.90))
+    cov = is_w[:, cx1_s:cx2_s].mean(axis=1)
+    core = cov >= 0.72
+
+    # Side margins keep internal card rows (question text, progress bar, lock banner, option outlines) contiguous,
+    # while orange outer background rejection blocks false bridges between banners.
+    lm = is_w[:, int(sw * 0.06) : max(int(sw * 0.06) + 1, int(sw * 0.10))].mean(axis=1) >= 0.50
+    rm = is_w[:, int(sw * 0.90) : max(int(sw * 0.90) + 1, int(sw * 0.94))].mean(axis=1) >= 0.50
+    r_c = band[:, cx1_s:cx2_s, 0].astype(np.int16)
+    b_c = band[:, cx1_s:cx2_s, 2].astype(np.int16)
+    is_orange = (r_c > 180) & ((r_c - b_c) > 55)
+    not_orange = is_orange.mean(axis=1) < 0.25
+    in_card = core | (lm & rm & not_orange)
+
+    closed = in_card.copy()
+    for i in range(1, len(closed) - 1):
+        if (not closed[i]) and closed[i - 1] and closed[i + 1]:
+            closed[i] = True
+
+    spans: list[tuple[int, int]] = []
+    cur: int | None = None
+    for idx, flag in enumerate(closed):
+        if flag and cur is None:
+            cur = idx
+        elif (not flag) and cur is not None:
+            if float(core[cur:idx].mean()) >= 0.35:
+                spans.append((cur, idx))
+            cur = None
+    if cur is not None and float(core[cur:].mean()) >= 0.35:
+        spans.append((cur, len(closed)))
+
+    valid = [(a + y1_s, b + y1_s, (b - a) / float(sh)) for a, b in spans if ((b - a) / float(sh)) >= 0.26]
+    if valid:
+        sy1_s, sy2_s, _ = max(valid, key=lambda x: x[2])
+        span_w = is_w[sy1_s - y1_s : sy2_s - y1_s, :]
+        col_cov = span_w.mean(axis=0)
+        xs = np.where(col_cov >= 0.50)[0]
+        x1 = max(0, int(xs[0]) * step - 4) if xs.size else int(w * 0.04)
+        x2 = min(w, (int(xs[-1]) + 1) * step + 4) if xs.size else int(w * 0.96)
+        y1 = max(0, sy1_s * step - 4)
+        y2 = min(h, sy2_s * step + 4)
+        ch = max(1, y2 - y1)
+        cw = max(1, x2 - x1)
+        opt_patch = arr[
+            y1 + int(ch * 0.42) : max(y1 + int(ch * 0.42) + 1, y2 - int(ch * 0.03)),
+            x1 + int(cw * 0.06) : max(x1 + int(cw * 0.06) + 1, x2 - int(cw * 0.06)),
+        ]
+        p5, dark_cnt = _measure_patch_dark_p5(opt_patch)
+        mode = "SPECTATOR" if (dark_cnt >= 30 and p5 > 65.0) else "ACTIVE"
+        top_pct = max(0, int(round((y1 / float(h)) * 100.0)))
+        bot_pct = min(100, int(round((y2 / float(h)) * 100.0)))
+        return {
+            "found": True,
+            "bbox": (x1, y1, x2, y2),
+            "top_pct": top_pct,
+            "bot_pct": bot_pct,
+            "mode": mode,
+            "p5_luma": round(p5, 1),
+            "tag": f"CARD-BOX({top_pct}-{bot_pct}%) mode={mode}",
+        }
+
+    bx1, by1, bx2, by2 = int(w * 0.04), int(h * 0.26), int(w * 0.96), int(h * 0.69)
+    opt_patch = arr[
+        by1 + int((by2 - by1) * 0.42) : max(by1 + 1, by2 - int((by2 - by1) * 0.03)),
+        bx1 + int((bx2 - bx1) * 0.06) : max(bx1 + 1, bx2 - int((bx2 - bx1) * 0.06)),
+    ]
+    p5, dark_cnt = _measure_patch_dark_p5(opt_patch)
+    mode = "SPECTATOR" if (dark_cnt >= 30 and p5 > 65.0) else "ACTIVE"
+    return {
+        "found": False,
+        "bbox": (bx1, by1, bx2, by2),
+        "top_pct": 26,
+        "bot_pct": 69,
+        "mode": mode,
+        "p5_luma": round(p5, 1),
+        "tag": f"FALLBACK(26-69%) mode={mode}",
+    }
+
+
+def _measure_patch_dark_p5(rgb_or_gray_arr: np.ndarray) -> tuple[float, int]:
+    """Compute 5th-percentile dark-pixel luminance (<200) to distinguish gray Spectator ink."""
+    if rgb_or_gray_arr.size == 0:
+        return 255.0, 0
+    if rgb_or_gray_arr.ndim == 3:
+        arr = rgb_or_gray_arr.astype(np.float32, copy=False)
+        luma = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
+    else:
+        luma = rgb_or_gray_arr.astype(np.float32, copy=False)
+    dark = luma[luma < 200.0]
+    if dark.size == 0:
+        return 255.0, 0
+    return float(np.percentile(dark, 5)), int(dark.size)
+
+
+def measure_card_dark_p5(pil_img: Image.Image) -> tuple[float, int]:
+    """Measure dark-ink 5th-percentile luminance inside the options region (lower 58%) of a cropped card."""
+    rgb = pil_img if pil_img.mode in ("RGB", "L") else pil_img.convert("RGB")
+    arr = np.asarray(rgb)
+    h, w = arr.shape[:2]
+    patch = arr[int(h * 0.42) : max(int(h * 0.42) + 1, int(h * 0.97)), int(w * 0.06) : max(int(w * 0.06) + 1, int(w * 0.94))]
+    return _measure_patch_dark_p5(patch)
+
+
+def _stretch_card_levels_arr(arr: np.ndarray, p5: float) -> np.ndarray:
+    """Auto-levels black/white stretch mapping dim Spectator gray ink to crisp charcoal on pure 255 white."""
+    bp = max(0.0, min(155.0, float(p5) - 4.0))
+    wp = 232.0
+    stretched = np.clip((arr.astype(np.float32) - bp) / max(1.0, wp - bp), 0.0, 1.0) * 235.0 + 20.0
+    return np.clip(stretched, 0.0, 255.0).astype(np.uint8)
+
+
+def enhance_card_for_vision(
+    pil_img: Image.Image,
+    force_spectator: bool | None = None,
+) -> tuple[Image.Image, bool, float]:
+    """Apply contrast stretch + subtle UnsharpMask only when card text is dim (Spectator Mode)."""
+    rgb = pil_img if pil_img.mode == "RGB" else pil_img.convert("RGB")
+    p5, dark_cnt = measure_card_dark_p5(rgb)
+    is_low_contrast = (
+        bool(force_spectator)
+        if force_spectator is not None
+        else (dark_cnt >= 30 and 65.0 < p5 < 210.0)
+    )
+    if not is_low_contrast:
+        return rgb, False, p5
+
+    stretched = Image.fromarray(_stretch_card_levels_arr(np.asarray(rgb, dtype=np.uint8), p5), mode="RGB")
+    sharpened = stretched.filter(ImageFilter.UnsharpMask(radius=0.8, percent=80, threshold=3))
+    return sharpened, True, p5
+
+
+def _prepare_spectator_ocr_gray(gray_arr: np.ndarray, p5: float) -> np.ndarray:
+    """Apply a gentler Spectator tone curve and suppress option-box borders for local Tesseract OCR."""
+    gh, _ = gray_arr.shape
+    bp = max(0.0, min(145.0, float(p5) - 12.0))
+    wp = 228.0
+    stretched = np.clip((gray_arr.astype(np.float32) - bp) / max(1.0, wp - bp), 0.0, 1.0) * 235.0 + 20.0
+    out = np.clip(stretched, 0.0, 255.0).astype(np.uint8)
+
+    y0 = int(gh * 0.36)
+    sub = out[y0:, :]
+    sh, sw = sub.shape
+    if sh > 8 and sw > 20:
+        pad = max(3, int(round(gh * 0.008)))
+        h_border = (sub[:, int(sw * 0.08) : int(sw * 0.92)] < 225).mean(axis=1) > 0.55
+        for r in np.where(h_border)[0]:
+            sub[max(0, r - pad) : min(sh, r + pad + 1), :] = 255
+
+        edge_cols = list(range(0, int(sw * 0.10))) + list(range(int(sw * 0.90), sw))
+        v_cols = [cx for cx in edge_cols if (sub[:, cx] < 225).mean() > 0.25]
+        for cx in v_cols:
+            sub[:, max(0, cx - pad) : min(sw, cx + pad + 1)] = 255
+    return out
+
+
+def _prepare_ocr_grayscale(pil_img: Image.Image) -> tuple[Image.Image, float, int]:
+    """Crop portrait UI chrome if present, prepare Spectator or Active gray image, mask timer, upscale 2x."""
+    rgb = pil_img if pil_img.mode == "RGB" else pil_img.convert("RGB")
+    w, h = rgb.size
+    if h > int(w * 1.45):
+        info = detect_white_card_bbox(rgb)
+        rgb = rgb.crop(info["bbox"])
+        p5 = float(info["p5_luma"])
+        cw_r, ch_r = rgb.size
+        opt_patch = np.asarray(rgb)[
+            int(ch_r * 0.42) : max(int(ch_r * 0.42) + 1, int(ch_r * 0.97)),
+            int(cw_r * 0.06) : max(int(cw_r * 0.06) + 1, int(cw_r * 0.94)),
+        ]
+        p5, dark_cnt = _measure_patch_dark_p5(opt_patch)
+    else:
+        p5, dark_cnt = measure_card_dark_p5(rgb)
+
+    gray = rgb.convert("L")
+    gray_arr = np.asarray(gray, dtype=np.uint8).copy()
+    is_low_contrast = dark_cnt >= 30 and 65.0 < p5 < 210.0
+    if is_low_contrast:
+        gray_arr = _prepare_spectator_ocr_gray(gray_arr, p5)
+    else:
+        gray_arr = np.asarray(ImageOps.autocontrast(Image.fromarray(gray_arr, mode="L"), cutoff=1), dtype=np.uint8).copy()
+
+    gh, gw = gray_arr.shape
+    # Mask top-left circular countdown timer so Tesseract never reads it into question text
+    gray_arr[: max(1, int(gh * 0.16)), : max(1, int(gw * 0.24))] = 255
+    pre_im = Image.fromarray(gray_arr, mode="L")
+    scale = min(2.0, 900.0 / max(1, gh))
+    if abs(scale - 1.0) > 0.05:
+        pre_im = pre_im.resize(
+            (max(1, int(round(gw * scale))), max(1, int(round(gh * scale)))),
+            Image.LANCZOS,
+        )
+    return pre_im, p5, dark_cnt
+
+
+def _recognize_with_optional_psm(engine: Any, pre_im: Image.Image, psm: int = 6) -> str:
+    """Call engine.recognize_image cleanly while preserving compatibility with test stubs lacking psm."""
+    if psm == 6:
+        return engine.recognize_image(pre_im)
+    try:
+        return engine.recognize_image(pre_im, psm=psm)
+    except TypeError:
+        return ""
+
+
+def _select_four_consistent_boxes(
+    opt_cands: list[tuple[int, int, int, int]],
+    card_h: int,
+) -> list[tuple[int, int, int, int]] | None:
+    """Select 4 vertically consistent option boxes or interpolate from 3 uniform boxes."""
+    if len(opt_cands) >= 4:
+        cand4 = opt_cands[-4:]
+        hs = [b[3] - b[1] for b in cand4]
+        if min(hs) > 0 and max(hs) <= min(hs) * 1.45:
+            return cand4
+    if len(opt_cands) == 3:
+        cand3 = opt_cands
+        med_h = int(round(np.median([b[3] - b[1] for b in cand3])))
+        pitches = [cand3[i + 1][1] - cand3[i][1] for i in range(2)]
+        p_min = max(med_h + 2, min(pitches))
+        bx1 = int(np.median([b[0] for b in cand3]))
+        bx2 = int(np.median([b[2] for b in cand3]))
+        if pitches[0] > p_min * 1.55:
+            ny1 = cand3[0][1] + p_min
+            return [cand3[0], (bx1, ny1, bx2, ny1 + med_h), cand3[1], cand3[2]]
+        if pitches[1] > p_min * 1.55:
+            ny1 = cand3[1][1] + p_min
+            return [cand3[0], cand3[1], (bx1, ny1, bx2, ny1 + med_h), cand3[2]]
+        if cand3[2][3] + p_min <= int(card_h * 0.98):
+            ny1 = cand3[2][1] + p_min
+            return cand3 + [(bx1, ny1, bx2, min(card_h - 2, ny1 + med_h))]
+        ny1 = max(int(card_h * 0.28), cand3[0][1] - p_min)
+        return [(bx1, ny1, bx2, ny1 + med_h)] + cand3
+    return None
+
+
+def detect_option_boxes(
+    card_rgb: Image.Image,
+) -> tuple[dict[str, tuple[int, int, int, int]], dict[str, tuple[int, int, int, int]]] | tuple[None, None]:
+    """Deterministically locate 4 stacked option boxes A-D and isolate borderless text crops."""
+    rgb = card_rgb if card_rgb.mode == "RGB" else card_rgb.convert("RGB")
+    arr = np.asarray(rgb, dtype=np.uint8)
+    h, w = arr.shape[:2]
+    if w < 80 or h < 120:
+        return None, None
+    gray = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
+
+    y0 = int(h * 0.28)
+    y1 = min(h, int(h * 0.99))
+    left_strip = gray[y0:y1, int(w * 0.03) : max(int(w * 0.03) + 1, int(w * 0.10))]
+    right_strip = gray[y0:y1, int(w * 0.90) : max(int(w * 0.90) + 1, int(w * 0.97))]
+    both_edge = (left_strip.min(axis=1) < 242.0) & (right_strip.min(axis=1) < 242.0)
+
+    closed = both_edge.copy()
+    for i in range(1, len(closed) - 1):
+        if (not closed[i]) and closed[i - 1] and closed[i + 1]:
+            closed[i] = True
+
+    raw_bands: list[tuple[int, int]] = []
+    cur: int | None = None
+    min_run = max(8, int(h * 0.035))
+    for idx, flag in enumerate(closed):
+        if flag and cur is None:
+            cur = idx
+        elif (not flag) and cur is not None:
+            if (idx - cur) >= min_run:
+                raw_bands.append((y0 + cur, y0 + idx))
+            cur = None
+    if cur is not None and (len(closed) - cur) >= min_run:
+        raw_bands.append((y0 + cur, y0 + len(closed)))
+
+    opt_cands: list[tuple[int, int, int, int]] = []
+    for by1, by2 in raw_bands:
+        bh_pct = (by2 - by1) / float(h)
+        if 0.075 <= bh_pct <= 0.165:
+            sub = gray[by1:by2, :]
+            col_dark = (sub < 242.0).mean(axis=0)
+            lxs = np.where(col_dark[int(w * 0.02) : int(w * 0.14)] >= 0.35)[0]
+            rxs = np.where(col_dark[int(w * 0.86) : int(w * 0.98)] >= 0.35)[0]
+            bx1 = int(w * 0.02) + int(lxs[0]) if lxs.size else int(w * 0.05)
+            bx2 = int(w * 0.86) + int(rxs[-1]) + 1 if rxs.size else int(w * 0.95)
+            if (bx2 - bx1) >= int(w * 0.72):
+                opt_cands.append((bx1, by1, bx2, by2))
+
+    # Secondary fallback via horizontal box-border density across x in [10%, 90%]
+    if len(opt_cands) < 3:
+        h_mask = (gray[y0:y1, int(w * 0.10) : int(w * 0.90)] < 242.0).mean(axis=1) >= 0.55
+        h_rows = np.where(h_mask)[0]
+        edges: list[int] = []
+        for r in h_rows:
+            ry = y0 + int(r)
+            if not edges or (ry - edges[-1]) > 4:
+                edges.append(ry)
+        paired: list[tuple[int, int, int, int]] = []
+        i = 0
+        while i + 1 < len(edges):
+            span = (edges[i + 1] - edges[i]) / float(h)
+            if 0.075 <= span <= 0.165:
+                paired.append((int(w * 0.05), edges[i], int(w * 0.95), edges[i + 1]))
+                i += 2
+            else:
+                i += 1
+        if len(paired) >= len(opt_cands):
+            opt_cands = paired
+
+    selected = _select_four_consistent_boxes(opt_cands, h)
+    if selected is None:
+        return None, None
+
+    opt_boxes = dict(zip(("A", "B", "C", "D"), selected))
+    text_boxes: dict[str, tuple[int, int, int, int]] = {}
+    for ltr, (bx1, by1, bx2, by2) in opt_boxes.items():
+        bw = max(1, bx2 - bx1)
+        bh = max(1, by2 - by1)
+        iy1 = min(by2 - 2, by1 + max(3, int(round(bh * 0.13))))
+        iy2 = max(iy1 + 4, by2 - max(3, int(round(bh * 0.13))))
+        ix1 = min(bx2 - 8, bx1 + max(3, int(round(bw * 0.02))))
+        ix2 = max(ix1 + 10, bx2 - max(3, int(round(bw * 0.02))))
+        inset_rgb = arr[iy1:iy2, ix1:ix2]
+        ih, iw = inset_rgb.shape[:2]
+        if iw < 20 or ih < 6:
+            text_boxes[ltr] = (ix1, iy1, ix2, iy2)
+            continue
+
+        inset_g = 0.299 * inset_rgb[:, :, 0] + 0.587 * inset_rgb[:, :, 1] + 0.114 * inset_rgb[:, :, 2]
+        bg_luma = float(np.percentile(inset_g, 85))
+        is_blue_badge = (inset_rgb[:, :, 2].astype(np.int16) - inset_rgb[:, :, 0].astype(np.int16)) > 8
+        is_ink = (inset_g < (bg_luma - 18.0)) | is_blue_badge
+
+        s_x0 = max(0, int(iw * 0.01))
+        s_x1 = min(iw, int(iw * 0.24))
+        col_has_ink = is_ink[:, s_x0:s_x1].any(axis=0)
+        c_start: int | None = None
+        c_end: int | None = None
+        gap_lookahead = max(4, int(iw * 0.015))
+        for ci in range(len(col_has_ink)):
+            if col_has_ink[ci]:
+                if c_start is None:
+                    c_start = ci
+                c_end = ci
+            elif c_start is not None:
+                if not col_has_ink[ci : min(len(col_has_ink), ci + gap_lookahead)].any():
+                    break
+
+        if c_end is not None:
+            rel_cut = s_x0 + c_end + 1
+            while rel_cut < min(iw - 10, int(iw * 0.26)) and (not is_ink[:, rel_cut].any()):
+                rel_cut += 1
+            text_x1_rel = max(s_x0 + c_end + 2, rel_cut - 3)
+            if text_x1_rel < int(iw * 0.07) or text_x1_rel > int(iw * 0.26):
+                text_x1_rel = int(iw * 0.15)
+        else:
+            text_x1_rel = int(iw * 0.15)
+
+        text_boxes[ltr] = (ix1 + text_x1_rel, iy1, ix2, iy2)
+
+    return opt_boxes, text_boxes
+
+
+def detect_question_box(
+    card_rgb: Image.Image,
+    option_boxes: dict[str, tuple[int, int, int, int]],
+) -> tuple[tuple[int, int, int, int], list[tuple[int, int, int, int]], bool]:
+    """Detect chrome-free QUESTION_BOX strictly below top timer/bar chrome and above lock banner / Option A."""
+    rgb = card_rgb if card_rgb.mode == "RGB" else card_rgb.convert("RGB")
+    arr = np.asarray(rgb, dtype=np.uint8)
+    h, w = arr.shape[:2]
+    gray = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
+    opt_a_y1 = option_boxes["A"][1]
+    excluded: list[tuple[int, int, int, int]] = []
+    has_lock_banner = False
+
+    # Bottom boundary q_y2: detect Spectator filled gray lock banner immediately above Option A
+    q_y2 = max(12, opt_a_y1 - 2)
+    scan_top = max(int(h * 0.18), opt_a_y1 - int(h * 0.18))
+    if opt_a_y1 > scan_top + 6:
+        band_g = gray[scan_top:opt_a_y1, int(w * 0.10) : max(int(w * 0.10) + 1, int(w * 0.90))]
+        is_banner_row = (band_g <= 246.0).mean(axis=1) >= 0.70
+        b_runs: list[tuple[int, int]] = []
+        cur: int | None = None
+        for i, flg in enumerate(is_banner_row):
+            if flg and cur is None:
+                cur = i
+            elif (not flg) and cur is not None:
+                b_runs.append((scan_top + cur, scan_top + i))
+                cur = None
+        if cur is not None:
+            b_runs.append((scan_top + cur, opt_a_y1))
+        for by1, by2 in reversed(b_runs):
+            bh_pct = (by2 - by1) / float(h)
+            med_luma = float(np.median(gray[by1:by2, int(w * 0.10) : int(w * 0.90)]))
+            if 0.035 <= bh_pct <= 0.11 and 215.0 <= med_luma <= 246.0:
+                excluded.append((int(w * 0.05), by1, int(w * 0.95), by2))
+                has_lock_banner = True
+                q_y2 = max(12, by1 - 2)
+                break
+
+    # Top boundary q_y1: find pure-white gutter below top chrome (timer circle + Active progress bar)
+    top_limit = min(int(h * 0.32), q_y2 - 10)
+    start_y = max(3, int(h * 0.03))
+    q_y1 = start_y
+    if top_limit > start_y + 4:
+        row_has_ink = (gray[:top_limit, int(w * 0.04) : int(w * 0.96)] < 242.0).mean(axis=1) > 0.008
+        in_chrome = False
+        chrome_end = start_y
+        blank_run = 0
+        found_gutter = False
+        min_gutter = max(4, int(h * 0.012))
+        for r in range(start_y, top_limit):
+            if row_has_ink[r]:
+                in_chrome = True
+                blank_run = 0
+                chrome_end = r
+            elif in_chrome:
+                blank_run += 1
+                if blank_run >= min_gutter:
+                    found_gutter = True
+                    break
+        if found_gutter and chrome_end + 2 < q_y2 - 6:
+            has_question_below = bool(
+                (gray[chrome_end + 2 : q_y2, int(w * 0.04) : int(w * 0.96)] < 238.0).any()
+            )
+            if has_question_below:
+                excluded.append((int(w * 0.04), start_y, int(w * 0.96), chrome_end + 1))
+                q_y1 = min(q_y2 - 8, chrome_end + 2)
+
+    qx1, qx2 = int(w * 0.04), int(w * 0.96)
+    q_sub = gray[q_y1:q_y2, qx1:qx2]
+    if q_sub.size > 0:
+        ink_mask = q_sub < 238.0
+        ry = np.where(ink_mask.any(axis=1))[0]
+        rx = np.where(ink_mask.any(axis=0))[0]
+        if ry.size and rx.size:
+            pad = 4
+            ny1 = max(q_y1, q_y1 + int(ry[0]) - pad)
+            ny2 = min(q_y2, q_y1 + int(ry[-1]) + pad + 1)
+            nx1 = max(qx1, qx1 + int(rx[0]) - pad)
+            nx2 = min(qx2, qx1 + int(rx[-1]) + pad + 1)
+            if ny2 > ny1 + 4 and nx2 > nx1 + 8:
+                q_y1, q_y2, qx1, qx2 = ny1, ny2, nx1, nx2
+
+    return (qx1, q_y1, qx2, q_y2), excluded, has_lock_banner
+
+
+def _preprocess_ocr_strip(crop_rgb: Image.Image) -> Image.Image:
+    """Upscale 3x Lanczos, gentle linear ink-to-paper stretch (no binary threshold), + 14px white pad."""
+    gray = crop_rgb.convert("L")
+    w, h = gray.size
+    up = gray.resize((max(1, w * 3), max(1, h * 3)), Image.LANCZOS)
+    arr = np.asarray(up, dtype=np.float32)
+    p90 = float(np.percentile(arr, 90))
+    ink = arr[arr < (p90 - 15.0)]
+    bp = float(np.percentile(ink, 4)) if ink.size >= 15 else float(np.percentile(arr, 2))
+    wp = max(bp + 20.0, min(252.0, p90 - 2.0))
+    u8 = np.clip((arr - bp) / max(1.0, wp - bp) * 239.0 + 16.0, 0.0, 255.0).astype(np.uint8)
+    padded = np.full((u8.shape[0] + 28, u8.shape[1] + 28), 255, dtype=np.uint8)
+    padded[14:-14, 14:-14] = u8
+    return Image.fromarray(padded, mode="L")
+
+
+def _needs_multiline_psm(crop_rgb: Image.Image, card_h: int) -> bool:
+    """Detect tall multi-line option strips that benefit from PSM 6 instead of PSM 7."""
+    _, ch = crop_rgb.size
+    if ch <= int(card_h * 0.105):
+        return False
+    g = np.asarray(crop_rgb.convert("L"), dtype=np.float32)
+    bg = float(np.percentile(g, 85))
+    row_ink = (g < (bg - 18.0)).mean(axis=1) > 0.015
+    bands = 0
+    in_b = False
+    for flg in row_ink:
+        if flg and not in_b:
+            bands += 1
+            in_b = True
+        elif not flg:
+            in_b = False
+    return bands >= 2
+
+
+def render_card_zones_overlay(
+    card_rgb: Image.Image,
+    structured: StructuredCardOCR,
+) -> Image.Image:
+    """Draw structural OCR zone boxes onto card_rgb copy (green=Q, blue/cyan=A..D, red=excluded chrome)."""
+    vis = (card_rgb if card_rgb.mode == "RGB" else card_rgb.convert("RGB")).copy()
+    draw = ImageDraw.Draw(vis)
+    for ex1, ey1, ex2, ey2 in structured.excluded_boxes:
+        draw.rectangle([ex1, ey1, ex2, ey2], outline=(230, 40, 40), width=2)
+    if structured.question_box is not None:
+        draw.rectangle(structured.question_box, outline=(24, 185, 64), width=2)
+    for ltr in ("A", "B", "C", "D"):
+        if ltr in structured.option_boxes:
+            draw.rectangle(structured.option_boxes[ltr], outline=(32, 108, 240), width=2)
+        if ltr in structured.option_text_boxes:
+            draw.rectangle(structured.option_text_boxes[ltr], outline=(0, 195, 220), width=2)
+    return vis
+
+
+def extract_structured_card_ocr(
+    img_or_bytes: Image.Image | bytes,
+    mode_hint: str | None = None,
+) -> StructuredCardOCR:
+    """Run deterministic 2-Block Structural Card OCR inside CARD-BOX on raw pre-contrast-stretched RGB."""
+    t0 = time.time()
+    engine = get_ocr_engine()
+    try:
+        if isinstance(img_or_bytes, Image.Image):
+            src_rgb = img_or_bytes if img_or_bytes.mode == "RGB" else img_or_bytes.convert("RGB")
+        else:
+            with Image.open(io.BytesIO(img_or_bytes)) as im:
+                src_rgb = im.convert("RGB")
+
+        w, h = src_rgb.size
+        card_bbox: tuple[int, int, int, int] = (0, 0, w, h)
+        card_mode = str(mode_hint or "").strip().upper()
+        if h > int(w * 1.45):
+            det = detect_white_card_bbox(src_rgb)
+            card_bbox = det["bbox"]
+            card_rgb = src_rgb.crop(card_bbox)
+            if not card_mode:
+                card_mode = str(det["mode"])
+            p5 = float(det["p5_luma"])
+            _, dark_cnt = measure_card_dark_p5(card_rgb)
+        else:
+            card_rgb = src_rgb
+            p5, dark_cnt = measure_card_dark_p5(card_rgb)
+            if not card_mode:
+                card_mode = "SPECTATOR" if (dark_cnt >= 30 and 65.0 < p5 < 210.0) else "ACTIVE"
+
+        if not engine.available:
+            return StructuredCardOCR(
+                is_spectator=(card_mode == "SPECTATOR"),
+                ocr_ms=int((time.time() - t0) * 1000),
+                mode=card_mode,
+                card_bbox=card_bbox,
+            )
+
+        cw, ch = card_rgb.size
+        opt_boxes, text_boxes = detect_option_boxes(card_rgb)
+        if opt_boxes is not None and text_boxes is not None:
+            q_box, excluded, has_lock = detect_question_box(card_rgb, opt_boxes)
+            q_crop = card_rgb.crop(q_box)
+            opt_crops = {k: card_rgb.crop(text_boxes[k]) for k in ("A", "B", "C", "D")}
+            q_pre = _preprocess_ocr_strip(q_crop)
+            opt_pre = {k: _preprocess_ocr_strip(opt_crops[k]) for k in ("A", "B", "C", "D")}
+            opt_psms = {
+                k: (6 if _needs_multiline_psm(opt_crops[k], ch) else 7)
+                for k in ("A", "B", "C", "D")
+            }
+            tasks = [(q_pre, 6)] + [(opt_pre[k], opt_psms[k]) for k in ("A", "B", "C", "D")]
+            raw_outs = engine.recognize_batch(tasks)
+            q_txt = normalize_ocr_whitespace(raw_outs[0])
+            opts: dict[str, str] = {}
+            for idx, k in enumerate(("A", "B", "C", "D"), start=1):
+                val = normalize_ocr_whitespace(raw_outs[idx])
+                if (not val) and opt_psms[k] != 6:
+                    val = normalize_ocr_whitespace(engine.recognize_image(opt_pre[k], psm=6))
+                opts[k] = val
+
+            is_spec = bool(
+                has_lock
+                or card_mode == "SPECTATOR"
+                or (dark_cnt >= 30 and 65.0 < p5 < 210.0)
+            )
+            lines = [f"Q: {q_txt}"] + [f"{k}. {opts[k]}" for k in ("A", "B", "C", "D") if opts.get(k)]
+            clean_text = "\n".join(lines).strip()
+            _, _, is_non_quiz = classify_ocr_text(clean_text)
+            if has_lock or re.search(r"detik tersisa|hanya pemain aktif", q_txt, re.I):
+                q_txt = strip_ocr_ui_chrome(q_txt)
+                lines = [f"Q: {q_txt}"] + [f"{k}. {opts[k]}" for k in ("A", "B", "C", "D") if opts.get(k)]
+                clean_text = "\n".join(lines).strip()
+
+            return StructuredCardOCR(
+                question=q_txt,
+                options=opts,
+                question_box=q_box,
+                option_boxes=opt_boxes,
+                option_text_boxes=text_boxes,
+                excluded_boxes=excluded,
+                clean_text=clean_text,
+                is_spectator=is_spec,
+                is_non_quiz=is_non_quiz,
+                structured=True,
+                ocr_ms=int((time.time() - t0) * 1000),
+                mode=card_mode,
+                card_bbox=card_bbox,
+            )
+
+        # Graceful fallback for lobby/countdown/non-Shopee images without 4 option boxes
+        pre_im, p5_f, dark_f = _prepare_ocr_grayscale(card_rgb)
+        raw_text = engine.recognize_image(pre_im)
+        _, text_spec, is_non_quiz = classify_ocr_text(raw_text)
+        is_spec = bool(text_spec or card_mode == "SPECTATOR" or (dark_f >= 30 and 65.0 < p5_f < 210.0))
+        cleaned = strip_ocr_ui_chrome(raw_text)
+        if not cleaned and is_non_quiz:
+            cleaned = _clean_ocr_lines(raw_text)
+        q_fb, opts_fb = extract_ocr_question_and_options(cleaned)
+        return StructuredCardOCR(
+            question=q_fb,
+            options=opts_fb,
+            clean_text=cleaned,
+            is_spectator=is_spec,
+            is_non_quiz=is_non_quiz,
+            structured=False,
+            ocr_ms=int((time.time() - t0) * 1000),
+            mode=card_mode,
+            card_bbox=card_bbox,
+        )
+    except Exception:
+        return StructuredCardOCR(
+            ocr_ms=int((time.time() - t0) * 1000),
+        )
+
+
 def run_local_ocr_guard(img_bytes: bytes) -> tuple[int, bool, bool, int, str]:
     """Run zero-quota OCR guard and return (compact_len, is_spectator, is_non_quiz, ocr_ms, cleaned_text)."""
     t0 = time.time()
@@ -557,16 +1352,32 @@ def run_local_ocr_guard(img_bytes: bytes) -> tuple[int, bool, bool, int, str]:
     if not engine.available:
         return 0, False, False, 0, ""
 
+    # Preserve compatibility when unit tests monkeypatch get_ocr_engine() with a stub engine lacking recognize_batch
+    if hasattr(engine, "recognize_batch"):
+        res = extract_structured_card_ocr(img_bytes)
+        compact_len = len(re.sub(r"\s+", " ", res.clean_text).strip())
+        return compact_len, res.is_spectator, res.is_non_quiz, res.ocr_ms, res.clean_text
+
     try:
-        im = Image.open(io.BytesIO(img_bytes)).convert("L")
-        im = ImageOps.autocontrast(im, cutoff=1)
-        w, h = im.size
-        if h > 440 or h < 340:
-            scale = 400 / max(1, h)
-            im = im.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.BILINEAR)
-        raw_text = engine.recognize_image(im)
-        compact_len, is_spectator, is_non_quiz = classify_ocr_text(raw_text)
-        cleaned_text = _clean_ocr_lines(raw_text)
+        with Image.open(io.BytesIO(img_bytes)) as src_im:
+            raw_rgb = src_im.convert("RGB")
+        pre_im, p5, dark_cnt = _prepare_ocr_grayscale(raw_rgb)
+        raw_text = _recognize_with_optional_psm(engine, pre_im, psm=6)
+        _, text_spectator, is_non_quiz = classify_ocr_text(raw_text)
+        is_spectator = text_spectator or (dark_cnt >= 30 and 65.0 < p5 < 210.0)
+        cleaned_text = strip_ocr_ui_chrome(raw_text)
+        if not cleaned_text and is_non_quiz:
+            cleaned_text = _clean_ocr_lines(raw_text)
+        if is_spectator and (not is_non_quiz) and len(extract_ocr_options(cleaned_text)) < 2:
+            alt_raw = _recognize_with_optional_psm(engine, pre_im, psm=4)
+            if alt_raw:
+                alt_clean = strip_ocr_ui_chrome(alt_raw)
+                cur_opts = len(extract_ocr_options(cleaned_text))
+                alt_opts = len(extract_ocr_options(alt_clean))
+                if (alt_opts > cur_opts) or (alt_opts == cur_opts and len(alt_clean) > len(cleaned_text)):
+                    raw_text = alt_raw
+                    cleaned_text = alt_clean
+        compact_len = len(re.sub(r"\s+", " ", cleaned_text).strip())
         ocr_ms = int((time.time() - t0) * 1000)
         return compact_len, is_spectator, is_non_quiz, ocr_ms, cleaned_text
     except Exception:
@@ -574,20 +1385,21 @@ def run_local_ocr_guard(img_bytes: bytes) -> tuple[int, bool, bool, int, str]:
 
 
 def extract_high_contrast_text(img_bytes: bytes) -> str:
-    """Extract higher-resolution autocontrasted OCR text for Vision->OCR fallback."""
+    """Extract clean structured or contrast-stretched OCR text for Vision->OCR fallback."""
     engine = get_ocr_engine()
     if not engine.available:
         return ""
+    if hasattr(engine, "recognize_batch"):
+        res = extract_structured_card_ocr(img_bytes)
+        if res.clean_text:
+            return res.clean_text
     try:
-        im = Image.open(io.BytesIO(img_bytes)).convert("L")
-        im = ImageOps.autocontrast(im, cutoff=2)
-        w, h = im.size
-        if h < 640:
-            scale = 640 / max(1, h)
-            im = im.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.BICUBIC)
-        raw_text = engine.recognize_image(im, timeout=2.0)
-        lines = [re.sub(r"\s+", " ", ln).strip() for ln in raw_text.splitlines()]
-        return "\n".join(ln for ln in lines if ln)
+        with Image.open(io.BytesIO(img_bytes)) as src_im:
+            raw_rgb = src_im.convert("RGB")
+        pre_im, _, _ = _prepare_ocr_grayscale(raw_rgb)
+        raw_text = engine.recognize_image(pre_im, timeout=2.0)
+        cleaned = strip_ocr_ui_chrome(raw_text)
+        return cleaned or _clean_ocr_lines(raw_text)
     except Exception:
         return ""
 
@@ -654,39 +1466,86 @@ def detect_tts_lang(answer_body: str, question_lang: str) -> str:
 
 def ensure_vit_resolution(
     pil_img: Image.Image,
-    min_long_edge: int = 544,
+    min_long_edge: int = 720,
     max_long_edge: int = 1280,
+    min_width: int = 0,
 ) -> Image.Image:
-    """Align image long edge to DeepSeek-ViT sweet spot ([min_long_edge, max_long_edge])."""
+    """Align image dimensions for crisp Vision recognition using Lanczos resampling."""
     w, h = pil_img.size
     long_edge = max(w, h)
-    if long_edge <= 0:
+    if long_edge <= 0 or w <= 0 or h <= 0:
         return pil_img
+
+    scale = 1.0
     if long_edge < min_long_edge:
-        scale = min_long_edge / long_edge
-        new_size = (max(1, int(round(w * scale))), max(1, int(round(h * scale))))
-        return pil_img.resize(new_size, Image.BICUBIC)
-    if long_edge > max_long_edge:
-        scale = max_long_edge / long_edge
+        scale = max(scale, min_long_edge / float(long_edge))
+    if min_width > 0 and w < min_width:
+        scale = max(scale, min_width / float(w))
+    if (long_edge * scale) > max_long_edge:
+        scale = max_long_edge / float(long_edge)
+
+    if abs(scale - 1.0) > 0.01:
         new_size = (max(1, int(round(w * scale))), max(1, int(round(h * scale))))
         return pil_img.resize(new_size, Image.LANCZOS)
     return pil_img
 
 
+def encode_vision_card(
+    pil_img: Image.Image,
+    min_long_edge: int = 720,
+    max_long_edge: int = 1280,
+    min_width: int = 680,
+    enhance_low_contrast: bool = True,
+) -> tuple[bytes, dict[str, Any]]:
+    """Optionally contrast-stretch Spectator cards, Lanczos-align, and encode 4:4:4 quality-95 JPEG."""
+    rgb = pil_img if pil_img.mode == "RGB" else pil_img.convert("RGB")
+    enhanced = False
+    p5 = 255.0
+    if enhance_low_contrast:
+        rgb, enhanced, p5 = enhance_card_for_vision(rgb)
+    aligned = ensure_vit_resolution(
+        rgb,
+        min_long_edge=min_long_edge,
+        max_long_edge=max_long_edge,
+        min_width=min_width,
+    )
+    buf = io.BytesIO()
+    aligned.save(buf, format="JPEG", quality=95, subsampling=0)
+    return buf.getvalue(), {
+        "enhanced": enhanced,
+        "p5_luma": round(p5, 1),
+        "size": aligned.size,
+    }
+
+
 def normalize_vision_jpeg(
     img_bytes: bytes,
-    min_long_edge: int = 544,
+    min_long_edge: int = 720,
     max_long_edge: int = 1280,
+    min_width: int = 680,
+    enhance_low_contrast: bool = True,
 ) -> bytes:
-    """Return JPEG bytes aligned to [min_long_edge, max_long_edge] without re-encoding if already in range."""
+    """Return high-sharpness JPEG bytes aligned to Vision targets without redundant re-encoding."""
     try:
         with Image.open(io.BytesIO(img_bytes)) as im:
-            long_edge = max(im.size)
-            if min_long_edge <= long_edge <= max_long_edge:
+            w, h = im.size
+            long_edge = max(w, h)
+            rgb = im.convert("RGB")
+            need_resize = (long_edge < min_long_edge) or (long_edge > max_long_edge) or (min_width > 0 and w < min_width)
+            enhanced_im = rgb
+            enhanced = False
+            if enhance_low_contrast:
+                enhanced_im, enhanced, _ = enhance_card_for_vision(rgb)
+            if (not need_resize) and (not enhanced):
                 return img_bytes
-            aligned = ensure_vit_resolution(im.convert("RGB"), min_long_edge=min_long_edge, max_long_edge=max_long_edge)
+            aligned = ensure_vit_resolution(
+                enhanced_im,
+                min_long_edge=min_long_edge,
+                max_long_edge=max_long_edge,
+                min_width=min_width,
+            )
             buf = io.BytesIO()
-            aligned.save(buf, format="JPEG", quality=94)
+            aligned.save(buf, format="JPEG", quality=95, subsampling=0)
             return buf.getvalue()
     except Exception:
         return img_bytes

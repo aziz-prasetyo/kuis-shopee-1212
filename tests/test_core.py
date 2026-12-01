@@ -376,7 +376,8 @@ def test_zero_leakage_prompt_audit() -> None:
 
 
 def test_white_card_cropper_active_and_spectator() -> None:
-    for item in (UNSEEN_SET_B[0], UNSEEN_SET_B[1]):
+    expected_modes = ("ACTIVE", "SPECTATOR")
+    for item, exp_mode in zip((UNSEEN_SET_B[0], UNSEEN_SET_B[1]), expected_modes):
         screen = render_synthetic_shopee_screen(item)
         found, top_pct, bot_pct = detect_white_card_bounds_py(screen)
         assert found is True
@@ -384,7 +385,8 @@ def test_white_card_cropper_active_and_spectator() -> None:
         assert 55 <= bot_pct <= 77
         jpg, tag = crop_and_encode(screen, auto_crop=True)
         assert len(jpg) > 1000
-        assert tag.startswith("LOCK(")
+        assert tag.startswith("CARD-BOX(")
+        assert f"mode={exp_mode}" in tag
 
 
 def test_visual_dhash_timer_invariance_and_ocr_classifier() -> None:
@@ -1268,15 +1270,20 @@ def test_web_search_and_relevance_filtering(monkeypatch) -> None:
 def test_deepseek_vit_resolution_alignment() -> None:
     from quiz_assistant.ocr_guard import ensure_vit_resolution, normalize_vision_jpeg
 
-    # Small (< 544px) -> upscaled gently to 544px long edge
+    # Small (< 720px long edge) -> upscaled cleanly via Lanczos to 720px long edge
     small = Image.new("RGB", (200, 300), color=(255, 255, 255))
-    up = ensure_vit_resolution(small, min_long_edge=544, max_long_edge=1280)
-    assert max(up.size) == 544
+    up = ensure_vit_resolution(small, min_long_edge=720, max_long_edge=1280)
+    assert max(up.size) == 720
 
-    # In-range [544, 1280] -> bytes preserved untouched
-    mid = Image.new("RGB", (414, 600), color=(255, 255, 255))
+    # Narrow card (w < 680) -> upscaled gently to meet min_width=680 while <= 1280
+    narrow = Image.new("RGB", (440, 440), color=(255, 255, 255))
+    up_w = ensure_vit_resolution(narrow, min_long_edge=720, max_long_edge=1280, min_width=680)
+    assert up_w.size[0] >= 720
+
+    # In-range (w >= 680, long_edge in [720, 1280], sharp contrast) -> bytes preserved untouched
+    mid = Image.new("RGB", (700, 740), color=(255, 255, 255))
     buf_mid = io.BytesIO()
-    mid.save(buf_mid, format="JPEG", quality=92)
+    mid.save(buf_mid, format="JPEG", quality=95)
     raw_mid = buf_mid.getvalue()
     assert normalize_vision_jpeg(raw_mid) is raw_mid
 
@@ -2700,3 +2707,715 @@ def test_tri_ensemble_multi_buffer_stream_partial_and_benchmark_summary(monkeypa
     assert "Tri-Consensus = 1 | Tri-Majority = 1 | Tri-Weighted = 1 | Tri-Single = 1" in out
     assert "G4:B G3.5:B 4o:-" in out
     assert "votes=G4:C G3.5:C 4o:A" in out
+
+
+def test_multi_session_manifest_loading_and_grand_total_scoreboard(tmp_path, monkeypatch, capsys) -> None:
+    from quiz_assistant import benchmark as bm
+
+    root_dir = tmp_path / "benchmark_soal"
+    root_dir.mkdir()
+    # Preserve root Set A screenshots cleanly
+    img = Image.new("RGB", (300, 400), color=(255, 255, 255))
+    img.save(root_dir / "01.png")  # GT C
+    img.save(root_dir / "02.png")  # GT B
+
+    # Chronological daily session subfolders
+    s1 = root_dir / "2026-12-01_2012"
+    s2 = root_dir / "2026-12-02_1212"
+    s1.mkdir()
+    s2.mkdir()
+    img.save(s1 / "01.png")
+    img.save(s1 / "02.png")
+    img.save(s2 / "01.png")
+
+    (s1 / "manifest.json").write_text(
+        json.dumps(
+            [
+                {"file": "01.png", "answer": "B", "topic": "Lagu Pop", "reason": "Tulus"},
+                {"file": "02.png", "answer": "", "topic": "Belum Diisi", "reason": ""},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    (s2 / "manifest.json").write_text(
+        json.dumps(
+            [
+                {"file": "01.png", "answer": "C", "topic": "KBBI", "reason": "Apotek"},
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    sessions = bm.discover_live_sessions(root_dir)
+    assert [p.name for p in sessions] == ["2026-12-01_2012", "2026-12-02_1212"]
+
+    capsys.readouterr()
+    loaded_s1 = bm.load_live_session_items(s1)
+    warn_out = capsys.readouterr().out
+    assert len(loaded_s1) == 1
+    assert loaded_s1[0][3] == "B"
+    assert "skip 02.png" in warn_out.lower()
+
+    # Fake solver returning Set A (C, B), Session 1 (B), Session 2 (C), Set B (15 cards matching UNSEEN_SET_B)
+    expected_sequence = ["C", "B", "B", "C"] + [item["answer"] for item in UNSEEN_SET_B]
+    call_idx = {"i": 0}
+
+    class _FakeSolver:
+        class _Client:
+            @staticmethod
+            def warmup_pool():
+                return True, [200], 15, {"balance": 5.0}
+
+        client = _Client()
+
+        @staticmethod
+        def solve_card_image(**kwargs):
+            idx = call_idx["i"]
+            call_idx["i"] += 1
+            ans = expected_sequence[idx]
+            return {
+                "letter": ans,
+                "answer": f"{ans}. Ok",
+                "decision": "TRI-CONSENSUS",
+                "confidence_pct": 99,
+                "thoughts": 10,
+                "search_used": False,
+                "hedge_launched": False,
+                "total_sec": 2.0 + (0.1 * (idx % 3)),
+                "votes_str": f"G4:{ans} G3.5:{ans} 4o:-",
+                "reasoning": "OK",
+            }, 200
+
+    capsys.readouterr()
+    res = bm.run_dual_benchmark(
+        solver=_FakeSolver(),  # type: ignore[arg-type]
+        which="all",
+        profile_key="pay_to_win",
+        search_mode="off",
+        benchmark_dir=str(root_dir),
+        auto_crop=False,
+        delay_sec=0.0,
+        smoke_test=False,
+    )
+    out = capsys.readouterr().out
+    assert "SET A — 2026-11-30 (10 SOAL LIVE)" in out
+    assert "LIVE SESSION — 2026-12-01_2012 (1 SOAL)" in out
+    assert "LIVE SESSION — 2026-12-02_1212 (1 SOAL)" in out
+    assert "GRAND TOTAL REGRESSION SCOREBOARD" in out
+    assert list(res["sessions"].keys()) == ["2026-12-01_2012", "2026-12-02_1212"]
+    gt = res["grand_total"]
+    assert gt["graded"] == 19  # 2 (Set A) + 1 (S1) + 1 (S2) + 15 (Set B)
+    assert gt["passed"] == 19
+    assert gt["accuracy_pct"] == 100.0
+    assert gt["tri_consensus"] == 19
+    assert gt["errs"] == 0
+
+
+def test_init_session_manifest_non_destructive(tmp_path, monkeypatch) -> None:
+    from quiz_assistant import benchmark as bm
+
+    sess_dir = tmp_path / "2026-12-01_2012"
+    sess_dir.mkdir()
+    img = Image.new("RGB", (300, 400), color=(255, 255, 255))
+    img.save(sess_dir / "01.png")
+    img.save(sess_dir / "02.png")
+
+    # Pre-existing filled entry must stay untouched when running --init-manifest
+    (sess_dir / "manifest.json").write_text(
+        json.dumps(
+            [
+                {
+                    "file": "01.png",
+                    "answer": "B",
+                    "topic": "Penyanyi Hati-Hati di Jalan",
+                    "reason": "Tulus album Manusia",
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(
+        bm,
+        "run_local_ocr_guard",
+        lambda b: (42, False, False, 8, "Manakah kota hujan Indonesia?\nA. Solo\nB. Bogor"),
+    )
+    summary = bm.init_session_manifest(sess_dir)
+    assert summary["preserved"] == 1
+    assert summary["added"] == 1
+    assert summary["total"] == 2
+
+    entries = json.loads((sess_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert len(entries) == 2
+    assert entries[0] == {
+        "file": "01.png",
+        "answer": "B",
+        "topic": "Penyanyi Hati-Hati di Jalan",
+        "reason": "Tulus album Manusia",
+    }
+    assert entries[1]["file"] == "02.png"
+    assert entries[1]["answer"] == ""
+    assert "Manakah kota hujan Indonesia?" in entries[1]["topic"]
+
+
+def test_tri_single_immediate_return_and_vision_400_degradation(monkeypatch) -> None:
+    from quiz_assistant import config as cfg
+    from quiz_assistant import solver as solver_mod
+
+    reset_model_caps()
+
+    # 1. Verify Claude Sonnet caps include response_format/effort disabled + 1024 token floor
+    cld_caps = get_model_caps("claude-sonnet-5-5")
+    assert cld_caps.json_object is False
+    assert cld_caps.json_schema is False
+    assert cld_caps.reasoning_effort is False
+    assert cld_caps.default_max_tokens == 1024
+    assert cld_caps.min_max_tokens == 1024
+
+    # 2. Verify Vision-unsupported HTTP 400 degrades vision=False FIRST (not reasoning_effort) & falls back to OCR
+    fake_openai_v = MagicMock()
+    v_calls: list[dict] = []
+
+    def _qwen_vision_400(**kwargs):
+        v_calls.append(kwargs)
+        content = kwargs["messages"][1]["content"]
+        if isinstance(content, list):
+            raise _make_status_error(400, "image_url is unsupported for text-only endpoint")
+        return _make_fake_response(
+            '{"reasoning": "Jakarta.", "letter": "B", "text": "Jakarta", "confidence_tier": "VERIFIED_FACT"}'
+        )
+
+    fake_openai_v.chat.completions.create.side_effect = _qwen_vision_400
+    client_v = SumoPodClient(api_key="sk-test", openai_client=fake_openai_v)
+    try:
+        res_v = client_v.complete_quiz(
+            model_id="qwen4-max",
+            img_bytes=_make_dummy_jpeg_bytes(),
+            profile={"max_tokens": 768, "thinking_enabled": True, "reasoning_effort": None},
+            search_mode="off",
+        )
+        assert res_v["letter"] == "B"
+        assert res_v["ocr_fallback"] is True
+        q_caps = get_model_caps("qwen4-max")
+        assert q_caps.vision is False
+        assert q_caps.reasoning_effort is True  # MUST NOT be falsely degraded!
+    finally:
+        client_v.close()
+        reset_model_caps()
+
+    # 3. Verify TRI-SINGLE returns immediately (<< 6.8s ensemble_cutoff) when 2 other models fail early
+    ocr_txt = "Pertanyaan\nA. Satu\nB. Dua\nC. Tiga\nD. Empat"
+    monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(ocr_txt), False, False, 8, ocr_txt))
+
+    fake_openai_s = MagicMock()
+
+    def _two_fail_one_ok(**kwargs):
+        mid = kwargs["model"]
+        if mid == "gemini/gemini-3.5-flash":
+            time.sleep(0.18)
+            return _make_fake_response('{"reasoning": "Dua.", "letter": "B", "text": "Dua", "confidence_tier": "VERIFIED_FACT"}')
+        time.sleep(0.03)
+        raise _make_status_error(400, "invalid request body")
+
+    fake_openai_s.chat.completions.create.side_effect = _two_fail_one_ok
+    client_s = SumoPodClient(api_key="sk-test", openai_client=fake_openai_s)
+    solver = QuizSolver(client=client_s)
+    try:
+        assert cfg.MODEL_PROFILES["pay_to_win"]["ensemble_cutoff_sec"] == 6.8
+        t0 = time.time()
+        body, status = solver.solve_card_image(
+            img_bytes=_make_dummy_jpeg_bytes(),
+            source="manual",
+            profile_key="pay_to_win",
+            bypass_cache=True,
+        )
+        elapsed = time.time() - t0
+        assert status == 200
+        assert body["decision"] == "TRI-SINGLE"
+        assert body["letter"] == "B"
+        assert body["votes_str"] == "G4:X G3.5:B 4o:X"
+        assert elapsed < 1.0  # Did NOT stall until 6.80s ensemble_cutoff!
+    finally:
+        client_s.close()
+        reset_model_caps()
+
+
+def test_white_card_bbox_active_spectator_navbarless_and_chat_exclusion() -> None:
+    import numpy as np
+    from quiz_assistant.ocr_guard import detect_white_card_bbox
+
+    # 1. Active Mode card vs Spectator Mode shifted card on 540x1200 9:20 screens
+    active_screen = render_synthetic_shopee_screen(UNSEEN_SET_B[0])  # style="active"
+    spec_screen = render_synthetic_shopee_screen(UNSEEN_SET_B[1])    # style="spectator"
+    assert active_screen.size == (540, 1200)
+    assert spec_screen.size == (540, 1200)
+
+    det_act = detect_white_card_bbox(active_screen)
+    det_spec = detect_white_card_bbox(spec_screen)
+
+    assert det_act["found"] is True and det_act["mode"] == "ACTIVE"
+    assert det_spec["found"] is True and det_spec["mode"] == "SPECTATOR"
+    assert det_spec["p5_luma"] > 65.0
+    assert det_act["bbox"][1] < det_spec["bbox"][1]  # Spectator card shifts down below banners
+    assert det_act["bbox"][3] < det_spec["bbox"][3]
+
+    # 2. Nav-bar-less shorter portrait screenshot (~91% height with no bottom nav bar)
+    w, h = active_screen.size
+    navless = active_screen.crop((0, 0, w, int(h * 0.91)))
+    det_nav = detect_white_card_bbox(navless)
+    assert det_nav["found"] is True and det_nav["mode"] == "ACTIVE"
+    assert 22 <= det_nav["top_pct"] <= 32
+    assert 65 <= det_nav["bot_pct"] <= 77
+
+    # 3. Verify orange live-chat region below the card (y > 70%) is 100% excluded from cropped bytes
+    for scr, det, max_bot in (
+        (active_screen, det_act, int(h * 0.68)),
+        (spec_screen, det_spec, int(h * 0.72)),
+    ):
+        assert det["bbox"][3] <= max_bot, f"Crop bottom {det['bbox'][3]} intruded toward chat zone"
+        cropped = scr.crop(det["bbox"])
+        cw, ch = cropped.size
+        arr = np.asarray(cropped, dtype=np.int16)
+        r, b = arr[:, :, 0], arr[:, :, 2]
+        orange_ratio = float(((r > 190) & ((r - b) > 70)).mean())
+        assert orange_ratio < 0.06, f"Orange border/background too high in crop: {orange_ratio:.3f}"
+        # Inside the bottom card strip (away from +4px outer padding / rounded corners), 0% orange bleed
+        inner_bot = arr[max(0, ch - 12) : max(1, ch - 6), 30 : max(31, cw - 30)]
+        ir, ib = inner_bot[:, :, 0], inner_bot[:, :, 2]
+        assert float(((ir > 190) & ((ir - ib) > 70)).mean()) == 0.0
+
+    # 4. Verify Spectator card renders top "Mode Penonton" white banner (y in 8%..14%) & #EEEEEE lock banner pill inside card
+    spec_arr = np.asarray(spec_screen, dtype=np.uint8)
+    top_banner = spec_arr[int(h * 0.09) : int(h * 0.12), int(w * 0.15) : int(w * 0.85)]
+    assert float((top_banner.min(axis=2) >= 245).mean()) > 0.75
+    spec_crop = np.asarray(spec_screen.crop(det_spec["bbox"]), dtype=np.uint8)
+    lock_pill_mask = (
+        (np.abs(spec_crop[:, :, 0].astype(int) - 238) <= 4)
+        & (np.abs(spec_crop[:, :, 1].astype(int) - 238) <= 4)
+        & (np.abs(spec_crop[:, :, 2].astype(int) - 238) <= 4)
+    )
+    assert float(lock_pill_mask.sum()) >= 5000
+
+
+def test_spectator_contrast_stretch_and_ocr_chrome_stripping(monkeypatch) -> None:
+    import numpy as np
+    from quiz_assistant import ocr_guard as og
+
+    # 1. Spectator Mode card -> low-contrast gray ink (p5 > 65) stretched into dark charcoal (p5 < 55) on 255 white
+    spec_screen = render_synthetic_shopee_screen(UNSEEN_SET_B[1])
+    det_spec = og.detect_white_card_bbox(spec_screen)
+    spec_card = spec_screen.crop(det_spec["bbox"])
+    p5_before, _ = og.measure_card_dark_p5(spec_card)
+    assert p5_before > 65.0
+
+    enhanced_im, did_enhance, _ = og.enhance_card_for_vision(spec_card)
+    assert did_enhance is True
+    p5_after, _ = og.measure_card_dark_p5(enhanced_im)
+    assert p5_after < 55.0
+
+    # Verify white margin pixels remain bright white (~255)
+    arr_enh = np.asarray(enhanced_im, dtype=np.uint8)
+    assert float(arr_enh[50, 12].mean()) >= 245.0
+
+    # 2. Active Mode card -> already crisp dark text, stays untouched (did_enhance=False)
+    act_screen = render_synthetic_shopee_screen(UNSEEN_SET_B[0])
+    det_act = og.detect_white_card_bbox(act_screen)
+    act_card = act_screen.crop(det_act["bbox"])
+    _act_im, act_did, p5_act = og.enhance_card_for_vision(act_card)
+    assert p5_act <= 65.0
+    assert act_did is False
+
+    # 3. strip_ocr_ui_chrome removes Shopee chrome, partial timer, progress-bar noise & timer digits while preserving options
+    noisy_ocr = (
+        "Mode Penonton - Tonton sampai akhir\n"
+        "8\n"
+        "Detik Tersisa\n"
+        "ik Tersisa\n"
+        "1—-—— www,\n"
+        "-— ————————————EEE=s\n"
+        "Soal 3/10\n"
+        "Pohon ditanam setiap 5 meter di jalan sepanjang 20 meter?\n"
+        "& Hanya pemain aktif yang bisa menjawab\n"
+        "& Hanva pemain aktif vana bisa meniawab\n"
+        "A 4\n"
+        "B 5\n"
+        "C 6\n"
+        "D 8\n"
+        "Pemain Saat Ini: 24.813\n"
+    )
+    cleaned = og.strip_ocr_ui_chrome(noisy_ocr)
+    for banned in (
+        "Detik Tersisa",
+        "ik Tersisa",
+        "www,",
+        "EEE=s",
+        "Hanya pemain aktif",
+        "Hanva pemain aktif",
+        "Mode Penonton",
+        "Soal 3/10",
+        "Pemain Saat Ini",
+    ):
+        assert banned.lower() not in cleaned.lower()
+    assert "\n8\n" not in f"\n{cleaned}\n"
+    for expected_line in ("A 4", "B 5", "C 6", "D 8"):
+        assert expected_line in cleaned
+
+    # 4. If local Tesseract is available, verify real Spectator OCR guard recovers >= 3 options and strips chrome
+    buf_spec = io.BytesIO()
+    spec_screen.save(buf_spec, format="PNG")
+    if og.has_tesseract():
+        r_len, r_spec, r_non, _r_ms, r_txt = og.run_local_ocr_guard(buf_spec.getvalue())
+        assert r_len > 30
+        assert r_spec is True
+        assert r_non is False
+        assert "hanya pemain aktif" not in r_txt.lower()
+        assert len(og.extract_ocr_options(r_txt)) >= 3
+
+    # 5. run_local_ocr_guard keeps is_spectator=True BEFORE stripping UI chrome even with stub engine
+    class _StubEngine:
+        available = True
+
+        @staticmethod
+        def recognize_image(im, timeout=1.4):
+            return noisy_ocr
+
+    monkeypatch.setattr(og, "get_ocr_engine", lambda: _StubEngine())
+    clen, is_spec, is_non, _ms, guard_txt = og.run_local_ocr_guard(buf_spec.getvalue())
+    assert clen > 30
+    assert is_spec is True
+    assert is_non is False
+    assert "hanya pemain aktif" not in guard_txt.lower()
+    assert "A 4" in guard_txt
+
+
+def test_mixed_jpg_png_loading_and_dry_run_crops_dump(tmp_path, monkeypatch) -> None:
+    from quiz_assistant import benchmark as bm
+
+    root_dir = tmp_path / "benchmark_soal"
+    root_dir.mkdir()
+    act_screen = render_synthetic_shopee_screen(UNSEEN_SET_B[0])  # Active
+    spec_screen = render_synthetic_shopee_screen(UNSEEN_SET_B[1])  # Spectator
+
+    # Mixed .jpg and .png in both root Set A and daily session subfolder
+    act_screen.save(root_dir / "01.jpg", format="JPEG", quality=92)
+    spec_screen.save(root_dir / "02.png", format="PNG")
+
+    sess_dir = root_dir / "2026-12-01_2012"
+    sess_dir.mkdir()
+    act_screen.save(sess_dir / "01.jpg", format="JPEG", quality=92)
+    spec_screen.save(sess_dir / "02.png", format="PNG")
+
+    monkeypatch.setattr(
+        bm,
+        "run_local_ocr_guard",
+        lambda b: (48, False, False, 7, "Siapakah penyanyi lagu ini?\nA. Pamungkas\nB. Tulus"),
+    )
+    init_res = bm.init_session_manifest(sess_dir)
+    assert init_res["total"] == 2
+    entries = json.loads((sess_dir / "manifest.json").read_text(encoding="utf-8"))
+    entries[0]["answer"] = "B"
+    entries[1]["answer"] = "C"
+    (sess_dir / "manifest.json").write_text(json.dumps(entries), encoding="utf-8")
+
+    dump_dir = tmp_path / "crop_preview"
+    res = bm.run_dual_benchmark(
+        solver=None,
+        which="live",
+        benchmark_dir=str(root_dir),
+        dump_crops_dir=str(dump_dir),
+        dry_run_crops=True,
+        smoke_test=False,
+    )
+    assert res["dry_run_crops"] is True
+    assert "2026-12-01_2012" in res["sessions"]
+    dumped_files = sorted(p.name for p in dump_dir.iterdir() if p.is_file())
+    assert dumped_files == [
+        "2026-12-01_2012_L01.jpg",
+        "2026-12-01_2012_L02.jpg",
+        "set_a_A01.jpg",
+        "set_a_A02.jpg",
+    ]
+    assert (dump_dir / "zones" / "2026-12-01_2012_L01_zones.jpg").is_file()
+    assert (dump_dir / "zones" / "2026-12-01_2012_L02_zones.jpg").is_file()
+    assert (dump_dir / "zones" / "set_a_A01_zones.jpg").is_file()
+    assert (dump_dir / "zones" / "set_a_A02_zones.jpg").is_file()
+
+    # Also verify Set A loads mixed .jpg and .png
+    res_a = bm.run_set_a(
+        solver=None,
+        benchmark_dir=str(root_dir),
+        dump_crops_dir=str(dump_dir),
+        dry_run_crops=True,
+    )
+    assert res_a is not None and res_a["total"] == 2
+    assert (dump_dir / "set_a_A01.jpg").is_file()
+    assert (dump_dir / "set_a_A02.jpg").is_file()
+    assert (dump_dir / "zones" / "set_a_A01_zones.jpg").is_file()
+    assert (dump_dir / "zones" / "set_a_A02_zones.jpg").is_file()
+
+
+def test_two_block_structural_ocr_active_and_spectator() -> None:
+    from quiz_assistant import ocr_guard as og
+
+    # Build representative Active and Spectator test items covering every requested symbol/precision case
+    act_temp_item = {
+        "id": "T01",
+        "style": "active",
+        "question": "Di gunung tinggi, air mendidih pada suhu?",
+        "options": {"A": "Di bawah 100°C", "B": "Tepat 100°C", "C": "Di atas 100°C", "D": "90°C"},
+    }
+    spec_digit_item = {
+        "id": "T02",
+        "style": "spectator",
+        "question": "Uang Rp50.000 terdiri dari 16 lembar. Berapa lembar?",
+        "options": {"A": "4", "B": "5", "C": "6", "D": "8"},
+    }
+
+    cases = [
+        ("active_temp", render_synthetic_shopee_screen(act_temp_item), False),
+        ("spec_digits", render_synthetic_shopee_screen(spec_digit_item), True),
+        ("b04_quickly", render_synthetic_shopee_screen(UNSEEN_SET_B[3]), False),
+        ("b10_melbourne", render_synthetic_shopee_screen(UNSEEN_SET_B[9]), False),
+        ("b14_discount", render_synthetic_shopee_screen(UNSEEN_SET_B[13]), True),
+        ("b15_ke1", render_synthetic_shopee_screen(UNSEEN_SET_B[14]), False),
+    ]
+
+    for tag, scr, exp_spec in cases:
+        det = og.detect_white_card_bbox(scr)
+        card_rgb = scr.crop(det["bbox"])
+        opt_boxes, text_boxes = og.detect_option_boxes(card_rgb)
+        assert opt_boxes is not None and text_boxes is not None, f"Failed detect_option_boxes on {tag}"
+        assert list(opt_boxes.keys()) == ["A", "B", "C", "D"]
+        for k in ("A", "B", "C", "D"):
+            bx1, by1, bx2, by2 = opt_boxes[k]
+            tx1, ty1, tx2, ty2 = text_boxes[k]
+            assert bx1 < tx1 < tx2 <= bx2
+            assert by1 <= ty1 < ty2 <= by2
+
+        q_box, excluded_boxes, has_lock = og.detect_question_box(card_rgb, opt_boxes)
+        assert q_box[3] < opt_boxes["A"][1]
+        assert len(excluded_boxes) >= (2 if exp_spec else 1)
+        assert has_lock is exp_spec
+
+        res = og.extract_structured_card_ocr(scr, mode_hint=det["mode"])
+        overlay = og.render_card_zones_overlay(card_rgb, res)
+        assert overlay.size == card_rgb.size and overlay.mode == "RGB"
+
+    if og.has_tesseract():
+        r_temp = og.extract_structured_card_ocr(cases[0][1])
+        r_digits = og.extract_structured_card_ocr(cases[1][1])
+        r_b04 = og.extract_structured_card_ocr(cases[2][1])
+        r_b10 = og.extract_structured_card_ocr(cases[3][1])
+        r_b14 = og.extract_structured_card_ocr(cases[4][1])
+        r_b15 = og.extract_structured_card_ocr(cases[5][1])
+
+        for r in (r_temp, r_digits, r_b04, r_b10, r_b14, r_b15):
+            assert r.structured is True
+            assert bool(r.question)
+            assert all(bool(r.options.get(k)) for k in ("A", "B", "C", "D"))
+            comb = f"{r.question} {' '.join(r.options.values())}".lower()
+            assert "detik tersisa" not in comb
+            assert "ik tersisa" not in comb
+            assert "hanya pemain aktif" not in comb
+
+        assert "100°C" in r_temp.options["B"]
+        assert "Rp50.000" in r_digits.question
+        assert [r_digits.options[k] for k in ("A", "B", "C", "D")] == ["4", "5", "6", "8"]
+        assert r_digits.is_spectator is True
+        assert "quickly" in r_b04.options["A"].lower()
+        assert r_b10.options["B"] == "Melbourne"
+        assert "50%" in r_b14.question and "20%" in r_b14.question
+        assert r_b14.is_spectator is True
+        assert r_b15.options["A"] == "Ke-1"
+
+        # Verify clean structured formatting & risk classification
+        assert r_b14.clean_text.startswith("Q: ")
+        assert "\nA. Rp60.000" in r_b14.clean_text
+        q_parsed, o_parsed = og.extract_ocr_question_and_options(r_b14.clean_text)
+        assert q_parsed == r_b14.question and o_parsed["C"] == "Rp80.000"
+        is_risky_b15, _ = og.classify_card_risk(r_b15.clean_text, structured=r_b15)
+        assert isinstance(is_risky_b15, bool)
+
+
+def test_subfolder_only_set_a_resolver_and_hyphen_wrap(tmp_path, capsys) -> None:
+    from pathlib import Path
+    from quiz_assistant import benchmark as bm
+    from quiz_assistant.ocr_guard import normalize_ocr_whitespace
+
+    # 1. Subfolder-only benchmark_soal/ (no loose images in root) under --set a & --set all
+    sub_root = tmp_path / "benchmark_sub_only"
+    s1 = sub_root / "2026-11-30_1212"
+    s2 = sub_root / "2026-12-01_2012"
+    s1.mkdir(parents=True)
+    s2.mkdir(parents=True)
+
+    act_screen = render_synthetic_shopee_screen(UNSEEN_SET_B[0])
+    spec_screen = render_synthetic_shopee_screen(UNSEEN_SET_B[1])
+    act_screen.save(s1 / "04.png", format="PNG")
+    spec_screen.save(s1 / "08.png", format="PNG")
+    act_screen.save(s2 / "01.jpg", format="JPEG", quality=92)
+    (s1 / "manifest.json").write_text(
+        json.dumps([{"file": "04.png", "answer": "A"}, {"file": "08.png", "answer": "D"}]),
+        encoding="utf-8",
+    )
+    (s2 / "manifest.json").write_text(
+        json.dumps([{"file": "01.jpg", "answer": "D"}]),
+        encoding="utf-8",
+    )
+
+    capsys.readouterr()
+    res_a = bm.run_dual_benchmark(
+        solver=None,
+        which="a",
+        benchmark_dir=str(sub_root),
+        dry_run_crops=True,
+        smoke_test=False,
+    )
+    out_a = capsys.readouterr().out
+    assert "tidak ada gambar" not in out_a.lower()
+    assert list(res_a["sessions"].keys()) == ["2026-11-30_1212", "2026-12-01_2012"]
+    assert res_a["sessions"]["2026-11-30_1212"]["total"] == 2
+    assert res_a["sessions"]["2026-12-01_2012"]["total"] == 1
+
+    capsys.readouterr()
+    res_all = bm.run_dual_benchmark(
+        solver=None,
+        which="all",
+        benchmark_dir=str(sub_root),
+        dry_run_crops=True,
+        smoke_test=False,
+    )
+    out_all = capsys.readouterr().out
+    assert "tidak ada gambar" not in out_all.lower()
+    assert len(res_all["sessions"]) == 2
+    assert res_all["set_b"]["total"] == 15
+
+    # Empty dir (no loose images AND no subfolders) still warns cleanly
+    empty_root = tmp_path / "empty_bench"
+    empty_root.mkdir()
+    capsys.readouterr()
+    bm.run_dual_benchmark(
+        solver=None,
+        which="a",
+        benchmark_dir=str(empty_root),
+        dry_run_crops=True,
+        smoke_test=False,
+    )
+    assert "tidak ada gambar" in capsys.readouterr().out.lower()
+
+    # 2. Subfolder-aware resolve_live_card_path checks preferred_session -> root -> sorted subfolder
+    resolved_pref = bm.resolve_live_card_path("08.png", benchmark_dir=sub_root)
+    assert resolved_pref == s1 / "08.png"
+    resolved_other = bm.resolve_live_card_path("01.jpg", benchmark_dir=sub_root)
+    assert resolved_other == s2 / "01.jpg"
+    act_screen.save(sub_root / "99.png", format="PNG")
+    assert bm.resolve_live_card_path("99.png", benchmark_dir=sub_root) == sub_root / "99.png"
+
+    repo_root = Path(__file__).resolve().parents[1]
+    real_08 = bm.resolve_live_card_path("08.png")
+    if (repo_root / "benchmark_soal" / "2026-11-30_1212" / "08.png").is_file():
+        assert real_08 is not None and real_08.name == "08.png"
+        assert real_08.parent.name == "2026-11-30_1212"
+
+    # 3. Hyphenated wrap join preserves spaced dashes
+    assert normalize_ocr_whitespace("Berapa jumlah kaki dari seekor laba-\nlaba?") == (
+        "Berapa jumlah kaki dari seekor laba-laba?"
+    )
+    assert normalize_ocr_whitespace("TERANG - TENANG") == "TERANG - TENANG"
+
+    # 4. Colab Cell 2 subfolder auto-detection recognizes subfolder-only benchmark_soal/
+    assert bm.has_live_benchmark_data(sub_root) is True
+    assert bm.has_live_benchmark_data(empty_root) is False
+    nb_path = repo_root / "notebooks" / "colab_runner.ipynb"
+    cell2_src = "".join(json.loads(nb_path.read_text(encoding="utf-8"))["cells"][1]["source"])
+    assert "has_live_benchmark_data" in cell2_src and "manifest.json" in cell2_src
+
+
+def test_warmup_pool_handles_read_timeout_and_partial_failures(monkeypatch, tmp_path, capsys) -> None:
+    import threading
+    import httpx
+    from quiz_assistant import benchmark as bm
+    from quiz_assistant.sumopod_client import SumoPodClient
+
+    # 1. All warmup sockets hitting httpx.ReadTimeout must NOT crash -> ok=False, codes=["TO","TO","TO"], bal=None
+    client_to = SumoPodClient(api_key="test-key")
+    try:
+        def _raise_timeout(*args, **kwargs):
+            raise httpx.ReadTimeout("timed out reading user info")
+
+        monkeypatch.setattr(client_to._http, "get", _raise_timeout)
+        ok, codes, ms, bal = client_to.warmup_pool(concurrency=3)
+        assert ok is False
+        assert codes == ["TO", "TO", "TO"]
+        assert ms >= 0
+        assert bal is None
+    finally:
+        client_to.close()
+
+    # 2. Mixed timeouts + 1 HTTP 200 -> ok=True and balance is populated
+    client_mix = SumoPodClient(api_key="test-key")
+    try:
+        lock = threading.Lock()
+        counter = {"n": 0}
+
+        class _FakeResp:
+            status_code = 200
+
+            @staticmethod
+            def json():
+                return {"max_budget": 10.0, "spend": 2.5}
+
+        def _mixed_get(*args, **kwargs):
+            with lock:
+                counter["n"] += 1
+                n = counter["n"]
+            if n <= 2:
+                raise httpx.ReadTimeout("transient stall")
+            return _FakeResp()
+
+        monkeypatch.setattr(client_mix._http, "get", _mixed_get)
+        ok_m, codes_m, _, bal_m = client_mix.warmup_pool(concurrency=3)
+        assert ok_m is True
+        assert 200 in codes_m and "TO" in codes_m
+        assert bal_m is not None and abs(float(bal_m["balance"]) - 7.5) < 1e-6
+    finally:
+        client_mix.close()
+
+    # 3. run_dual_benchmark logs WARN and N/A seamlessly when warmup_pool returns ok=False, bal=None
+    class _WarnSolver:
+        class _Client:
+            @staticmethod
+            def warmup_pool():
+                return False, ["TO", "TO", "TO"], 5001, None
+
+        client = _Client()
+
+        @staticmethod
+        def solve_card_image(**kwargs):
+            return {
+                "letter": "B",
+                "answer": "B. Ok",
+                "decision": "TRI-CONSENSUS",
+                "confidence_pct": 95,
+                "thoughts": 5,
+                "search_used": False,
+                "hedge_launched": False,
+                "total_sec": 1.5,
+                "votes_str": "G4:B G3.5:B 4o:-",
+                "reasoning": "OK",
+            }, 200
+
+    capsys.readouterr()
+    res = bm.run_dual_benchmark(
+        solver=_WarnSolver(),  # type: ignore[arg-type]
+        which="b",
+        profile_key="pay_to_win",
+        search_mode="off",
+        benchmark_dir=str(tmp_path),
+        auto_crop=False,
+        delay_sec=0.0,
+        smoke_test=False,
+    )
+    out = capsys.readouterr().out
+    assert "[BENCHMARK] Warmup TLS: WARN (['TO', 'TO', 'TO']) (5001ms) | Saldo SumoPod: N/A" in out
+    assert res["set_b"]["total"] == 15

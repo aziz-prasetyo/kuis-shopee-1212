@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import base64
+import io
 import re
 import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from typing import Any
+
+from PIL import Image
 
 from .config import (
     BACKUP_MODEL,
@@ -24,6 +27,7 @@ from .config import (
     PRIMARY_MODEL,
     VISION_MAX_LONG_EDGE,
     VISION_MIN_LONG_EDGE,
+    VISION_MIN_WIDTH,
     WEB_SEARCH_TIMEOUT_SEC,
     get_model_spec,
     get_profile,
@@ -962,6 +966,7 @@ class QuizSolver:
             return out, decision_name, False
 
         # Phase 1: Collect completions up to ensemble_cutoff, locking immediately on 2-of-3 agreement
+        # or immediately on TRI-SINGLE when all other models have already errored/failed.
         while pending and time.time() < ensemble_cutoff:
             wait_slice = max(0.01, min(0.03, ensemble_cutoff - time.time()))
             done, _ = wait(list(pending), timeout=wait_slice, return_when=FIRST_COMPLETED)
@@ -975,6 +980,13 @@ class QuizSolver:
                 is_consensus = len(maj_idxs) == len(completed)
                 dec = "TRI-CONSENSUS" if is_consensus else "TRI-MAJORITY"
                 return _finalize_result(completed[win_idx], dec, cancelled)
+            if len(completed) == 1 and (not pending or len(failed) >= max(1, len(usable_slots) - 1)):
+                cancelled = _cancel_pending() if pending else []
+                win_idx = next(iter(completed.keys()))
+                return _finalize_result(completed[win_idx], "TRI-SINGLE", cancelled)
+            if len(completed) >= 2 and not pending:
+                win_idx = min(completed.keys(), key=lambda si: _priority_key(si, completed[si]))
+                return _finalize_result(completed[win_idx], "TRI-WEIGHTED", [])
 
         # Phase 2: If 0 models completed by ensemble_cutoff and requests remain, wait until hard_deadline
         hard_stop = hard_deadline - 0.15
@@ -1033,6 +1045,7 @@ class QuizSolver:
         stop_on_spectator: bool = True,
         bypass_cache: bool = False,
         mime_type: str = "image/jpeg",
+        raw_card_img: Image.Image | None = None,
     ) -> tuple[dict[str, Any], int]:
         """Solve a Shopee 12.12 quiz screenshot with proactive pre-search and Zero-ERR fallback."""
         prof_key = resolve_profile_key(profile_key)
@@ -1043,7 +1056,14 @@ class QuizSolver:
         backup_m = prof.get("backup_model") or (BACKUP_MODEL if primary_m != BACKUP_MODEL else PRIMARY_MODEL)
 
         t_start = time.time()
-        guard_len, is_spectator, is_non_quiz, ocr_ms, ocr_text = run_local_ocr_guard(img_bytes)
+        ocr_input_bytes = img_bytes
+        if raw_card_img is not None:
+            raw_buf = io.BytesIO()
+            (raw_card_img if raw_card_img.mode == "RGB" else raw_card_img.convert("RGB")).save(
+                raw_buf, format="PNG", compress_level=0
+            )
+            ocr_input_bytes = raw_buf.getvalue()
+        guard_len, is_spectator, is_non_quiz, ocr_ms, ocr_text = run_local_ocr_guard(ocr_input_bytes)
         is_risky, risk_reason = classify_card_risk(ocr_text)
         ocr_question, ocr_options = extract_ocr_question_and_options(ocr_text)
 
@@ -1125,6 +1145,8 @@ class QuizSolver:
             img_bytes,
             min_long_edge=VISION_MIN_LONG_EDGE,
             max_long_edge=VISION_MAX_LONG_EDGE,
+            min_width=VISION_MIN_WIDTH,
+            enhance_low_contrast=True,
         )
         b64_img = base64.b64encode(img_bytes).decode("ascii")
         t_llm_start = time.time()

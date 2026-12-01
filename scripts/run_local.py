@@ -65,13 +65,17 @@ def main() -> None:
     client = SumoPodClient(api_key=api_key)
     solver = QuizSolver(client=client)
 
-    ok_w, codes_w, ms_w, bal = client.warmup_pool()
+    try:
+        ok_w, codes_w, ms_w, bal = client.warmup_pool()
+    except Exception as exc:
+        ok_w, codes_w, ms_w, bal = False, [type(exc).__name__], 0, None
     bal_str = (
-        f"${bal['balance']:.4f} (budget=${bal.get('max_budget')}, spend=${bal.get('spend')})"
-        if (bal and bal.get("balance") is not None)
+        f"${float(bal['balance']):.4f} (budget=${bal.get('max_budget')}, spend=${bal.get('spend')})"
+        if (isinstance(bal, dict) and bal.get("balance") is not None)
         else "N/A"
     )
-    print(f"[WARMUP] TLS Pool: {'OK' if ok_w else codes_w} ({ms_w}ms) | Saldo SumoPod: {bal_str}", flush=True)
+    warm_status = "OK" if ok_w else f"WARN ({codes_w})"
+    print(f"[WARMUP] TLS Pool: {warm_status} ({ms_w}ms) | Saldo SumoPod: {bal_str}", flush=True)
 
     prof_key = resolve_profile_key(args.profile)
     port = _pick_free_port(args.port)

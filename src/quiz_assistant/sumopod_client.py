@@ -59,9 +59,11 @@ class ModelCapabilities:
     search: bool = True
     tool_choice_forced: bool = True
     stream_options: bool = True
+    default_max_tokens: int = 1536
+    min_max_tokens: int = 0
     disabled: bool = False
 
-    def to_dict(self) -> dict[str, bool]:
+    def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
 
@@ -72,6 +74,8 @@ def _default_caps_for_model(model_id: str) -> ModelCapabilities:
         json_object=bool(spec.get("supports_json_object", True)),
         thinking=bool(spec.get("supports_thinking_extra_body", False)),
         reasoning_effort=bool(spec.get("supports_reasoning_effort", True)),
+        default_max_tokens=int(spec.get("default_max_tokens", 1536)),
+        min_max_tokens=int(spec.get("min_max_tokens", 0) or 0),
     )
 
 
@@ -310,14 +314,29 @@ def degrade_model_caps_on_400(
     low = (error_text or "").lower()
 
     keyword_order: list[tuple[str, tuple[str, ...]]] = [
+        (
+            "vision",
+            (
+                "image",
+                "vision",
+                "image_url",
+                "multimodal",
+                "input_image",
+                "only supports text",
+                "text only",
+                "expected string",
+                "content must be a string",
+                "does not support image",
+                "media",
+            ),
+        ),
         ("stream_options", ("stream_options", "include_usage")),
         ("tool_choice_forced", ("tool_choice", "forced")),
         ("search", ("tools", "tool", "function", "web_search")),
         ("json_schema", ("json_schema", "schema", "strict")),
         ("json_object", ("json_object", "response_format", "response_mime_type")),
-        ("reasoning_effort", ("reasoning_effort", "effort", "reasoning", "thinking_budget", "unsupported")),
+        ("reasoning_effort", ("reasoning_effort", "effort", "reasoning", "thinking_budget")),
         ("thinking", ("thinking", "extra_body")),
-        ("vision", ("image", "vision", "image_url", "multimodal")),
     ]
 
     with STATE_LOCK:
@@ -959,10 +978,9 @@ class SumoPodClient:
                 {"role": "user", "content": user_content},
             ]
 
-        req_max_tokens = int(profile.get("max_tokens", spec.get("default_max_tokens", 1536)))
-        min_max_tokens = int(spec.get("min_max_tokens", 0) or 0)
-        if min_max_tokens > 0 and req_max_tokens < min_max_tokens:
-            req_max_tokens = min_max_tokens
+        req_max_tokens = int(profile.get("max_tokens", caps.default_max_tokens))
+        if caps.min_max_tokens > 0 and req_max_tokens < caps.min_max_tokens:
+            req_max_tokens = caps.min_max_tokens
 
         kwargs: dict[str, Any] = {
             "model": model_id,
@@ -1589,16 +1607,21 @@ class SumoPodClient:
         with self._balance_lock:
             return dict(self._last_balance) if self._last_balance else None
 
-    def warmup_pool(self, concurrency: int = 3) -> tuple[bool, list[int], int, dict[str, Any] | None]:
-        """Warm TLS keep-alive sockets with 0 LLM token usage and refresh balance."""
+    def warmup_pool(self, concurrency: int = 3) -> tuple[bool, list[int | str], int, dict[str, Any] | None]:
+        """Warm TLS keep-alive sockets with 0 LLM token usage and refresh balance without raising."""
         t0 = time.time()
 
-        def _ping() -> int:
-            r = self._http.get(
-                self.user_info_url,
-                headers={"Authorization": f"Bearer {self.api_key}"},
-                timeout=httpx.Timeout(connect=CONNECT_TIMEOUT_SEC, read=2.5, write=1.5, pool=1.2),
-            )
+        def _ping() -> int | str:
+            try:
+                r = self._http.get(
+                    self.user_info_url,
+                    headers={"Authorization": f"Bearer {self.api_key}"},
+                    timeout=httpx.Timeout(connect=CONNECT_TIMEOUT_SEC, read=5.0, write=2.0, pool=2.0),
+                )
+            except httpx.TimeoutException:
+                return "TO"
+            except Exception:
+                return 0
             if r.status_code == 200:
                 try:
                     data = r.json()
@@ -1612,10 +1635,21 @@ class SumoPodClient:
                     pass
             return r.status_code
 
-        with ThreadPoolExecutor(max_workers=concurrency) as pool:
-            futs = [pool.submit(_ping) for _ in range(concurrency)]
-            codes = [f.result(timeout=4.5) for f in futs]
+        n_workers = max(1, int(concurrency))
+        pool = ThreadPoolExecutor(max_workers=n_workers)
+        codes: list[int | str] = []
+        try:
+            futs = [pool.submit(_ping) for _ in range(n_workers)]
+            for f in futs:
+                try:
+                    codes.append(f.result(timeout=6.0))
+                except TimeoutError:
+                    codes.append("TO")
+                except Exception:
+                    codes.append(0)
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
 
         ms = int((time.time() - t0) * 1000)
-        ok = all(c == 200 for c in codes)
+        ok = any(isinstance(c, int) and 200 <= c < 500 for c in codes)
         return ok, codes, ms, self.get_cached_balance()

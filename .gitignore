@@ -47,4 +47,5 @@ captures/*.png
 captures/*.jpg
 captures/*.jpeg
 captures/*.webp
+reports/
 .pytest_cache/

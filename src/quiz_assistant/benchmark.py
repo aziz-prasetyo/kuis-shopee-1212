@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import base64
 import glob
 import io
+import json
 import os
+import re
 import textwrap
 import time
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -18,11 +22,24 @@ from .config import (
     HARD_DEADLINE_SEC,
     VISION_MAX_LONG_EDGE,
     VISION_MIN_LONG_EDGE,
+    VISION_MIN_WIDTH,
     get_profile,
     is_colab,
 )
-from .ocr_guard import ensure_vit_resolution
+from .ocr_guard import (
+    StructuredCardOCR,
+    classify_card_risk,
+    detect_white_card_bbox,
+    encode_vision_card,
+    extract_ocr_question_and_options,
+    extract_structured_card_ocr,
+    measure_card_dark_p5,
+    render_card_zones_overlay,
+    run_local_ocr_guard,
+)
 from .solver import QuizSolver
+
+_SESSION_IMG_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
 
 GROUND_TRUTH_SET_A: dict[int, dict[str, str]] = {
     1: {
@@ -218,188 +235,383 @@ UNSEEN_SET_B: list[dict[str, Any]] = [
 
 def detect_white_card_bounds_py(pil_img: Image.Image) -> tuple[bool, int, int]:
     """Detect vertical bounds (top_pct, bot_pct) of the white Shopee quiz card."""
-    w_grid, h_grid = 100, 160
-    arr = np.asarray(pil_img.convert("RGB").resize((w_grid, h_grid), Image.BILINEAR), dtype=np.int16)
-    r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
-    max_c = np.maximum(np.maximum(r, g), b)
-    min_c = np.minimum(np.minimum(r, g), b)
-    chroma = max_c - min_c
-    luma = 0.299 * r + 0.587 * g + 0.114 * b
-
-    y_min, y_max = 24, 124
-    row_flags = np.zeros(h_grid, dtype=np.uint8)
-    margin_flags = np.zeros(h_grid, dtype=np.uint8)
-
-    for y in range(y_min, y_max + 1):
-        sub_r, sub_b = r[y, 5:95], b[y, 5:95]
-        sub_l, sub_c = luma[y, 5:95], chroma[y, 5:95]
-        is_orange = (sub_r > 185) & ((sub_r - sub_b) > 60)
-        is_blue = (sub_b > 170) & ((sub_b - sub_r) > 55)
-        is_bg = is_orange | is_blue
-        is_white = (~is_bg) & (sub_l > 195) & (sub_c < 45)
-
-        left_w = int(is_white[:11].sum())
-        right_w = int(is_white[-11:].sum())
-        has_margins = left_w >= 2 and right_w >= 2
-        if has_margins:
-            margin_flags[y] = 1
-        if has_margins and (float(is_bg.sum()) / 90.0) < 0.48:
-            row_flags[y] = 1
-
-    closed = row_flags.copy()
-    for y in range(y_min + 1, y_max):
-        if closed[y] == 0 and margin_flags[y] == 1 and closed[y - 1] == 1:
-            next_valid = -1
-            for k in range(1, 4):
-                if y + k > y_max:
-                    break
-                if row_flags[y + k] == 1:
-                    next_valid = y + k
-                    break
-                if margin_flags[y + k] == 0:
-                    break
-            if next_valid != -1:
-                closed[y:next_valid] = 1
-
-    best_s, best_l = -1, 0
-    cur_s, cur_l = -1, 0
-    for y in range(y_min, y_max + 1):
-        if closed[y] == 1:
-            if cur_s == -1:
-                cur_s = y
-            cur_l += 1
-            if cur_l > best_l:
-                best_l, best_s = cur_l, cur_s
-        else:
-            cur_s, cur_l = -1, 0
-
-    if best_l >= 42:
-        top_pct = max(16, int((best_s / h_grid) * 100))
-        bot_pct = min(77, int(np.ceil(((best_s + best_l) / h_grid) * 100)))
-        return True, top_pct, bot_pct
-    return False, 26, 69
+    info = detect_white_card_bbox(pil_img)
+    return bool(info["found"]), int(info["top_pct"]), int(info["bot_pct"])
 
 
-def _load_font(size: int, bold: bool = False) -> ImageFont.ImageFont | ImageFont.FreeTypeFont:
-    paths = (
+_FONT_PATH_CACHE: dict[bool, str | None] = {}
+
+
+def _resolve_sans_font_path(bold: bool = False) -> str | None:
+    """Resolve highest-priority Latin geometric/humanist sans-serif TTF font path."""
+    if bold in _FONT_PATH_CACHE:
+        return _FONT_PATH_CACHE[bold]
+    candidates = (
         [
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+            "/usr/share/fonts/opentype/noto/NotoSans-Bold.ttf",
+            "/usr/share/fonts/truetype/roboto/unhinted/RobotoTTF/Roboto-Bold.ttf",
+            "/usr/share/fonts/truetype/roboto/Roboto-Bold.ttf",
+            "/usr/share/fonts/truetype/ubuntu/Ubuntu-B.ttf",
+            "/usr/share/fonts/truetype/ubuntu/Ubuntu-Bold.ttf",
             "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+            "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
         ]
         if bold
         else [
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/opentype/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/truetype/roboto/unhinted/RobotoTTF/Roboto-Regular.ttf",
+            "/usr/share/fonts/truetype/roboto/Roboto-Regular.ttf",
+            "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
+            "/usr/share/fonts/truetype/ubuntu/Ubuntu-Regular.ttf",
             "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         ]
     )
-    for fp in paths:
+    resolved: str | None = None
+    for fp in candidates:
         if os.path.exists(fp):
-            try:
-                return ImageFont.truetype(fp, size)
-            except Exception:
-                pass
+            resolved = fp
+            break
+    _FONT_PATH_CACHE[bold] = resolved
+    return resolved
+
+
+def _load_font(size: int, bold: bool = False) -> ImageFont.ImageFont | ImageFont.FreeTypeFont:
+    fp = _resolve_sans_font_path(bold=bold)
+    if fp:
+        try:
+            return ImageFont.truetype(fp, size)
+        except Exception:
+            pass
     return ImageFont.load_default()
 
 
+def _render_sunburst_bg(w: int, h: int) -> Image.Image:
+    """Render warm Shopee orange-to-yellow diagonal sunburst background via vectorized NumPy."""
+    yy = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
+    xx = np.linspace(0.0, 1.0, w, dtype=np.float32)[None, :]
+    dx = xx - 0.50
+    dy = yy - 0.20
+    theta = np.arctan2(dy, dx)
+    rays = 0.5 + 0.5 * np.cos(18.0 * theta + 0.35 * dy)
+    warmth = np.clip(0.35 * rays + 0.65 * (1.0 - 0.55 * yy), 0.0, 1.0)
+    r = np.clip(246.0 + 9.0 * warmth, 236.0, 255.0).astype(np.uint8)
+    g = np.clip(114.0 + 62.0 * warmth, 110.0, 184.0).astype(np.uint8)
+    b = np.clip(20.0 + 28.0 * warmth, 18.0, 52.0).astype(np.uint8)
+    return Image.fromarray(np.stack((r, g, b), axis=2), mode="RGB")
+
+
+def _wrap_text_px(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    font: ImageFont.ImageFont | ImageFont.FreeTypeFont,
+    max_width: float,
+    max_lines: int = 4,
+) -> list[str]:
+    """Wrap prose cleanly by measured pixel width so lines stay within card margins."""
+    words = (text or "").split()
+    if not words:
+        return [""]
+    lines: list[str] = []
+    cur = words[0]
+    for word in words[1:]:
+        cand = f"{cur} {word}"
+        if draw.textlength(cand, font=font) <= max_width:
+            cur = cand
+        else:
+            lines.append(cur)
+            cur = word
+    lines.append(cur)
+    if len(lines) > max_lines:
+        kept = lines[: max_lines - 1]
+        tail = " ".join(lines[max_lines - 1 :])
+        while tail and draw.textlength(tail, font=font) > max_width and " " in tail:
+            tail = tail.rsplit(" ", 1)[0]
+        kept.append(tail)
+        return kept
+    return lines
+
+
+def _draw_padlock_icon(
+    draw: ImageDraw.ImageDraw,
+    x: int,
+    y: int,
+    size: int,
+    color: tuple[int, int, int],
+) -> None:
+    """Draw a clean vector padlock icon (top shackle arc + rounded lock body)."""
+    stroke = max(2, size // 6)
+    shackle_w = max(8, int(round(size * 0.62)))
+    shackle_h = max(8, int(round(size * 0.56)))
+    sx1 = x + (size - shackle_w) // 2
+    sx2 = sx1 + shackle_w
+    sy1 = y
+    sy2 = y + shackle_h
+    draw.arc([sx1, sy1, sx2, sy2], start=180, end=0, fill=color, width=stroke)
+
+    body_y1 = y + int(round(size * 0.38))
+    body_x1 = x + max(1, int(round(size * 0.12)))
+    body_x2 = x + size - max(1, int(round(size * 0.12)))
+    body_y2 = y + size
+    draw.rounded_rectangle(
+        [body_x1, body_y1, body_x2, body_y2],
+        radius=max(2, size // 7),
+        fill=color,
+    )
+
+
 def render_synthetic_shopee_screen(item: dict[str, Any]) -> Image.Image:
-    """Render a realistic 450x960 Shopee 12.12 phone screen for Set B stress testing."""
-    w, h = 450, 960
-    img = Image.new("RGB", (w, h), (249, 134, 34))
+    """Render a high-fidelity 9:20 (540x1200, 2x supersampled) Shopee 12.12 phone screen."""
+    out_w, out_h = 540, 1200
+    s = 2
+    w, h = out_w * s, out_h * s
+    img = _render_sunburst_bg(w, h)
     draw = ImageDraw.Draw(img)
 
-    f_title = _load_font(22, bold=True)
-    f_small = _load_font(13, bold=False)
-    f_q = _load_font(16, bold=True)
-    f_opt = _load_font(15, bold=False)
-    f_badge = _load_font(15, bold=True)
+    f_header = _load_font(20 * s, bold=True)
+    f_badge_12 = _load_font(12 * s, bold=True)
+    f_banner = _load_font(12 * s, bold=False)
+    f_stat_lbl = _load_font(11 * s, bold=False)
+    f_stat_val = _load_font(15 * s, bold=True)
+    f_small = _load_font(13 * s, bold=False)
+    f_small_bold = _load_font(13 * s, bold=True)
+    f_timer = _load_font(22 * s, bold=True)
+    f_q = _load_font(18 * s, bold=True)
+    f_lock = _load_font(12 * s, bold=True)
+    f_opt = _load_font(16 * s, bold=False)
+    f_opt_badge = _load_font(16 * s, bold=True)
+    f_chat = _load_font(13 * s, bold=False)
 
-    is_spec = item.get("style") == "spectator"
-    q_lines = textwrap.wrap(item["question"], width=39)[:4]
-    extra_q_h = max(0, (len(q_lines) - 2) * 21)
+    mode_str = str(item.get("mode") or item.get("style") or "active").strip().lower()
+    is_spec = mode_str == "spectator"
 
-    draw.rectangle([0, 0, w, 38], fill=(15, 15, 15))
-    draw.text((18, 10), "12:12   SM-A725F", fill=(230, 230, 230), font=f_small)
-    draw.text((28, 60), "Kuis Shopee 12.12", fill=(255, 245, 200), font=f_title)
+    id_digits = "".join(ch for ch in str(item.get("id", "1")) if ch.isdigit())
+    seed_num = int(id_digits) if id_digits else 1
+    soal_idx = ((seed_num - 1) % 10) + 1
+    timer_sec = (5 + (seed_num % 5)) if is_spec else (6 + (seed_num % 9))
 
+    # 1. Shared Android status bar + Kuis Shopee header badge
+    draw.rectangle([0, 0, w, 36 * s], fill=(16, 16, 16))
+    draw.text((18 * s, 10 * s), "12:12   SM-A725F", fill=(235, 235, 235), font=f_small)
+    # Signal & battery pills on top-right
+    for b_idx in range(4):
+        bx = w - (66 - b_idx * 6) * s
+        bh = (5 + b_idx * 3) * s
+        draw.rectangle([bx, (24 * s) - bh, bx + 4 * s, 24 * s], fill=(230, 230, 230))
+    draw.rounded_rectangle([w - 38 * s, 11 * s, w - 16 * s, 24 * s], radius=3 * s, outline=(230, 230, 230), width=2)
+    draw.rectangle([w - 36 * s, 13 * s, w - 21 * s, 22 * s], fill=(230, 230, 230))
+
+    draw.text((26 * s, 52 * s), "Kuis Shopee", fill=(255, 252, 240), font=f_header)
+    pill_12_x = 152 * s
+    draw.rounded_rectangle([pill_12_x, 54 * s, pill_12_x + 48 * s, 78 * s], radius=8 * s, fill=(255, 240, 175))
+    draw.text((pill_12_x + 7 * s, 58 * s), "12.12", fill=(214, 72, 16), font=f_badge_12)
+
+    card_x1 = 24 * s
+    card_x2 = w - 24 * s
+    inner_pad_x = 22 * s
+    content_x1 = card_x1 + inner_pad_x
+    content_x2 = card_x2 - inner_pad_x
+    text_max_w = float(content_x2 - content_x1)
+
+    q_lines = _wrap_text_px(draw, item["question"], f_q, text_max_w, max_lines=4)
+    opt_wrap_w = float(content_x2 - (card_x1 + 92 * s) - 10 * s)
+    opt_lines_map: dict[str, list[str]] = {
+        ltr: _wrap_text_px(draw, str(item["options"][ltr]), f_opt, opt_wrap_w, max_lines=2)
+        for ltr in ("A", "B", "C", "D")
+    }
+
+    # 2. Mode-specific header banners + Quiz card geometry
     if is_spec:
-        draw.rounded_rectangle([20, 118, w - 20, 162], radius=12, fill=(255, 255, 255))
-        draw.text((34, 132), "Mode Penonton - Tonton sampai akhir", fill=(90, 90, 90), font=f_small)
-        draw.rounded_rectangle([20, 172, w - 20, 232], radius=12, fill=(255, 255, 255))
-        draw.text((34, 184), "Pemain Saat Ini: 24.813  |  Potensi: 12.500", fill=(55, 55, 55), font=f_small)
-        card_top = 270
-        card_bot = min(725, 662 + extra_q_h)
+        # Spectator banner + white stats card + Soal X/10 dashes above card_y=26.5%
+        draw.rounded_rectangle([card_x1, 102 * s, card_x2, 148 * s], radius=14 * s, fill=(255, 255, 255))
+        spec_msg = "Mode Penonton — Tonton sampai akhir kuis untuk dapat Koin/Voucher"
+        msg_w = draw.textlength(spec_msg, font=f_banner)
+        draw.text((card_x1 + max(12 * s, int((card_x2 - card_x1 - msg_w) / 2)), 117 * s), spec_msg, fill=(90, 90, 90), font=f_banner)
+
+        draw.rounded_rectangle([card_x1, 160 * s, card_x2, 236 * s], radius=14 * s, fill=(255, 255, 255))
+        draw.line([(w // 2, 174 * s), (w // 2, 222 * s)], fill=(230, 230, 230), width=2)
+        draw.text((card_x1 + 20 * s, 172 * s), "Pemain Saat Ini", fill=(115, 115, 115), font=f_stat_lbl)
+        draw.text((card_x1 + 20 * s, 193 * s), "24.813", fill=(55, 55, 55), font=f_stat_val)
+        draw.text((w // 2 + 20 * s, 172 * s), "Potensi Koinmu", fill=(115, 115, 115), font=f_stat_lbl)
+        draw.text((w // 2 + 20 * s, 193 * s), "12.500", fill=(55, 55, 55), font=f_stat_val)
+
+        # Clean sunburst gap before main card: Soal X/10 + progress dashes
+        soal_y = 256 * s
+        card_top = 318 * s  # 26.5% of 1200*2
     else:
-        draw.rounded_rectangle([20, 128, w - 20, 206], radius=14, fill=(36, 114, 214))
-        draw.text((36, 148), "Pemain Saat Ini: 142.310  |  Koin: 2.150", fill=(255, 255, 255), font=f_small)
-        card_top = 254
-        card_bot = min(705, 620 + extra_q_h)
+        # Active blue stats bar + Soal X/10 dashes above card_y=23.8%
+        draw.rounded_rectangle([card_x1, 108 * s, card_x2, 200 * s], radius=16 * s, fill=(37, 111, 214))
+        draw.line([(w // 2, 124 * s), (w // 2, 184 * s)], fill=(86, 148, 232), width=2)
+        draw.text((card_x1 + 22 * s, 122 * s), "Pemain Saat Ini", fill=(215, 232, 255), font=f_stat_lbl)
+        draw.text((card_x1 + 22 * s, 145 * s), "142.310", fill=(255, 255, 255), font=f_stat_val)
+        draw.text((w // 2 + 22 * s, 122 * s), "Potensi Koinmu", fill=(215, 232, 255), font=f_stat_lbl)
+        draw.text((w // 2 + 22 * s, 145 * s), "2.150", fill=(255, 255, 255), font=f_stat_val)
 
-    draw.rounded_rectangle([20, card_top, w - 20, card_bot], radius=18, fill=(255, 255, 255))
+        soal_y = 218 * s
+        card_top = 286 * s  # 23.8% of 1200*2
 
-    y = card_top + 14
+    # Shared "Soal X/10" label + 10 horizontal progress dashes
+    draw.text((card_x1 + 4 * s, soal_y), f"Soal {soal_idx}/10", fill=(255, 255, 255), font=f_small_bold)
+    dash_y1 = soal_y + 24 * s
+    dash_y2 = dash_y1 + 5 * s
+    dash_gap = 6 * s
+    dash_w = ((card_x2 - card_x1) - 9 * dash_gap) / 10.0
+    for d_i in range(10):
+        dx1 = int(round(card_x1 + d_i * (dash_w + dash_gap)))
+        dx2 = int(round(dx1 + dash_w))
+        d_col = (255, 255, 255) if d_i < soal_idx else (255, 206, 138)
+        draw.rounded_rectangle([dx1, dash_y1, dx2, dash_y2], radius=3 * s, fill=d_col)
+
+    # Pre-compute exact card height from wrapped lines so card_bot sits accurately at ~62-69%
+    timer_block_h = 72 * s
+    q_block_h = len(q_lines) * (25 * s) + 12 * s
+    lock_block_h = (36 * s + 14 * s) if is_spec else 0
+    opt_gap = (11 * s) if is_spec else (12 * s)
+    opt_heights = [max(52 * s if is_spec else 54 * s, 26 * s + len(opt_lines_map[l]) * 21 * s) for l in ("A", "B", "C", "D")]
+    total_opts_h = sum(opt_heights) + 3 * opt_gap
+    min_card_bot = int(h * (0.67 if is_spec else 0.62))
+    natural_card_bot = card_top + 20 * s + timer_block_h + q_block_h + lock_block_h + total_opts_h + 22 * s
+    card_bot = min(int(h * (0.70 if is_spec else 0.66)), max(min_card_bot, natural_card_bot))
+
+    draw.rounded_rectangle([card_x1, card_top, card_x2, card_bot], radius=28 * s, fill=(255, 255, 255))
+
+    # 3. Inside Card: Countdown Timer Circle (+ Active Progress Bar)
+    y = card_top + 20 * s
     if is_spec:
-        draw.ellipse([38, y, 80, y + 42], outline=(195, 195, 195), width=3)
-        draw.text((53, y + 11), "8", fill=(110, 110, 110), font=f_badge)
-        y += 52
+        tc_d = 56 * s
+        draw.ellipse([content_x1, y, content_x1 + tc_d, y + tc_d], outline=(204, 204, 204), width=3 * s)
+        t_str = str(timer_sec)
+        tb = draw.textbbox((0, 0), t_str, font=f_timer)
+        tw, th = tb[2] - tb[0], tb[3] - tb[1]
+        draw.text((content_x1 + (tc_d - tw) // 2 - tb[0], y + (tc_d - th) // 2 - tb[1]), t_str, fill=(85, 85, 85), font=f_timer)
+        y += timer_block_h
     else:
-        draw.ellipse([38, y, 82, y + 44], outline=(41, 121, 219), width=3)
-        draw.text((54, y + 12), "9", fill=(41, 121, 219), font=f_badge)
-        draw.text((96, y + 4), "Detik Tersisa", fill=(40, 40, 40), font=f_small)
-        draw.rounded_rectangle([96, y + 26, w - 40, y + 34], radius=4, fill=(225, 232, 240))
-        draw.rounded_rectangle([96, y + 26, w - 95, y + 34], radius=4, fill=(41, 121, 219))
-        y += 54
+        tc_d = 58 * s
+        draw.ellipse([content_x1, y, content_x1 + tc_d, y + tc_d], outline=(45, 116, 218), width=4 * s)
+        t_str = str(timer_sec)
+        tb = draw.textbbox((0, 0), t_str, font=f_timer)
+        tw, th = tb[2] - tb[0], tb[3] - tb[1]
+        draw.text((content_x1 + (tc_d - tw) // 2 - tb[0], y + (tc_d - th) // 2 - tb[1]), t_str, fill=(45, 116, 218), font=f_timer)
 
+        bar_x1 = content_x1 + tc_d + 16 * s
+        bar_x2 = content_x2
+        draw.text((bar_x1, y + 6 * s), "Detik Tersisa", fill=(74, 74, 74), font=f_small)
+        draw.rounded_rectangle([bar_x1, y + 32 * s, bar_x2, y + 42 * s], radius=5 * s, fill=(234, 234, 234))
+        fill_frac = min(0.92, max(0.35, timer_sec / 15.0))
+        fill_x2 = bar_x1 + int(round((bar_x2 - bar_x1) * fill_frac))
+        draw.rounded_rectangle([bar_x1, y + 32 * s, fill_x2, y + 42 * s], radius=5 * s, fill=(45, 116, 218))
+        y += timer_block_h
+
+    # 4. Inside Card: Question Text
+    q_color = (72, 72, 72) if is_spec else (26, 26, 26)
     for ln in q_lines:
-        draw.text((38, y), ln, fill=(25, 25, 25), font=f_q)
-        y += 21
-    y += 8
+        draw.text((content_x1, y), ln, fill=q_color, font=f_q)
+        y += 25 * s
+    y += 12 * s
 
+    # 5. Inside Card (Spectator): Lock Banner Pill with Vector Padlock + Bold Text
     if is_spec:
-        draw.rounded_rectangle([38, y, w - 38, y + 28], radius=6, fill=(238, 238, 238))
-        draw.text((52, y + 6), "Hanya pemain aktif yang bisa menjawab", fill=(105, 105, 105), font=f_small)
-        y += 36
+        lock_h = 36 * s
+        draw.rounded_rectangle([content_x1, y, content_x2, y + lock_h], radius=8 * s, fill=(238, 238, 238))
+        lock_msg = "Hanya pemain aktif yang bisa menjawab"
+        icon_sz = 14 * s
+        icon_gap = 8 * s
+        txt_w = draw.textlength(lock_msg, font=f_lock)
+        group_w = icon_sz + icon_gap + txt_w
+        gx = content_x1 + int(round(((content_x2 - content_x1) - group_w) / 2.0))
+        _draw_padlock_icon(draw, gx, y + (lock_h - icon_sz) // 2, icon_sz, (72, 72, 72))
+        tb = draw.textbbox((0, 0), lock_msg, font=f_lock)
+        draw.text((gx + icon_sz + icon_gap, y + (lock_h - (tb[3] - tb[1])) // 2 - tb[1]), lock_msg, fill=(72, 72, 72), font=f_lock)
+        y += lock_h + 14 * s
 
-    opt_h = 44
-    for ltr in ("A", "B", "C", "D"):
-        box_bg = (248, 248, 248) if is_spec else (252, 252, 252)
-        border_col = (180, 180, 180) if is_spec else (218, 222, 228)
-        draw.rounded_rectangle([38, y, w - 38, y + opt_h], radius=10, fill=box_bg, outline=border_col, width=1)
+    # 6. Inside Card: 4 Option Rows
+    for ltr, opt_h in zip(("A", "B", "C", "D"), opt_heights):
         if is_spec:
-            draw.text((54, y + 12), ltr, fill=(135, 135, 135), font=f_badge)
-            draw.text((88, y + 12), item["options"][ltr], fill=(135, 135, 135), font=f_opt)
+            box_bg = (246, 246, 246)
+            border_col = (184, 184, 184)
         else:
-            draw.rounded_rectangle([48, y + 8, 76, y + 36], radius=6, fill=(235, 244, 255))
-            draw.text((56, y + 12), ltr, fill=(38, 114, 212), font=f_badge)
-            draw.text((88, y + 12), item["options"][ltr], fill=(30, 30, 30), font=f_opt)
-        y += opt_h + 9
+            box_bg = (255, 255, 255)
+            border_col = (220, 220, 220)
+        draw.rounded_rectangle(
+            [content_x1, y, content_x2, y + opt_h],
+            radius=12 * s,
+            fill=box_bg,
+            outline=border_col,
+            width=max(2, int(round(1.5 * s))),
+        )
+        o_lines = opt_lines_map[ltr]
+        text_block_h = len(o_lines) * (21 * s)
+        text_y0 = y + max(10 * s, (opt_h - text_block_h) // 2)
 
-    chat_y = card_bot + 26
-    for sample_chat in ("u***1: A", "k***9: B", "m***2: C", "z***4: D"):
-        if chat_y + 24 < h - 70:
-            draw.rounded_rectangle([24, chat_y, 135, chat_y + 24], radius=12, fill=(204, 112, 34))
-            draw.text((34, chat_y + 4), sample_chat, fill=(255, 255, 255), font=f_small)
-        chat_y += 28
+        if is_spec:
+            # Plain unboxed regular-weight gray letter with generous horizontal gap
+            draw.text((content_x1 + 18 * s, text_y0), ltr, fill=(110, 110, 110), font=f_opt)
+            for idx_l, oln in enumerate(o_lines):
+                draw.text((content_x1 + 66 * s, text_y0 + idx_l * (21 * s)), oln, fill=(110, 110, 110), font=f_opt)
+        else:
+            badge_sz = 34 * s
+            bx1 = content_x1 + 12 * s
+            by1 = y + (opt_h - badge_sz) // 2
+            draw.rounded_rectangle([bx1, by1, bx1 + badge_sz, by1 + badge_sz], radius=8 * s, fill=(235, 243, 255))
+            lb = draw.textbbox((0, 0), ltr, font=f_opt_badge)
+            lw, lh = lb[2] - lb[0], lb[3] - lb[1]
+            draw.text((bx1 + (badge_sz - lw) // 2 - lb[0], by1 + (badge_sz - lh) // 2 - lb[1]), ltr, fill=(45, 116, 218), font=f_opt_badge)
+            for idx_l, oln in enumerate(o_lines):
+                draw.text((bx1 + badge_sz + 14 * s, text_y0 + idx_l * (21 * s)), oln, fill=(31, 31, 31), font=f_opt)
+        y += opt_h + opt_gap
 
-    return img
+    # 7. Dummy Viewer Live-Chat Pills below card (y > 70%) + bottom input bar
+    chat_y = max(card_bot + 26 * s, int(h * 0.72))
+    for sample_chat in ("e***7: C", "d***i: A", "k***9: B", "z***4: D"):
+        if chat_y + 30 * s < h - 80 * s:
+            pw = int(round(draw.textlength(sample_chat, font=f_chat))) + 28 * s
+            draw.rounded_rectangle([24 * s, chat_y, 24 * s + pw, chat_y + 30 * s], radius=14 * s, fill=(198, 96, 22))
+            draw.text((38 * s, chat_y + 7 * s), sample_chat, fill=(255, 255, 255), font=f_chat)
+        chat_y += 38 * s
+
+    # Bottom fake chat input bar & Android nav bar
+    draw.rounded_rectangle([24 * s, h - 98 * s, w - 90 * s, h - 62 * s], radius=18 * s, fill=(192, 92, 20))
+    draw.text((40 * s, h - 88 * s), "Kirim komentar...", fill=(255, 228, 196), font=f_chat)
+    draw.rectangle([0, h - 46 * s, w, h], fill=(18, 18, 18))
+
+    return img.resize((out_w, out_h), Image.LANCZOS)
 
 
-def crop_and_encode(pil_img: Image.Image, auto_crop: bool = True) -> tuple[bytes, str]:
-    """Auto-crop white card from portrait phone screenshot and encode JPEG."""
+def _extract_raw_card_and_vision_jpeg(
+    pil_img: Image.Image,
+    auto_crop: bool = True,
+) -> tuple[Image.Image, bytes, str, str]:
+    """Return (raw_pre_stretch_card_rgb, vision_jpeg_bytes, crop_tag, card_mode)."""
     im = pil_img.convert("RGB")
     w, h = im.size
     crop_info = "FULL"
+    card_mode = ""
     if auto_crop and h > int(w * 1.45):
-        found, top_pct, bot_pct = detect_white_card_bounds_py(im)
-        sy = int(h * (top_pct / 100.0))
-        ey = int(h * (bot_pct / 100.0))
-        sx = int(w * 0.04)
-        ex = int(w * 0.96)
-        im = im.crop((sx, sy, ex, ey))
-        crop_info = f"{'LOCK' if found else 'FALLBACK'}({top_pct}-{bot_pct}%)"
-    im = ensure_vit_resolution(im, min_long_edge=VISION_MIN_LONG_EDGE, max_long_edge=VISION_MAX_LONG_EDGE)
-    buf = io.BytesIO()
-    im.save(buf, format="JPEG", quality=94)
-    return buf.getvalue(), crop_info
+        det = detect_white_card_bbox(im)
+        im = im.crop(det["bbox"])
+        crop_info = str(det["tag"])
+        card_mode = str(det.get("mode") or "")
+    else:
+        p5, dark_cnt = measure_card_dark_p5(im)
+        card_mode = "SPECTATOR" if (dark_cnt >= 30 and 65.0 < p5 < 210.0) else "ACTIVE"
+    encoded, _meta = encode_vision_card(
+        im,
+        min_long_edge=VISION_MIN_LONG_EDGE,
+        max_long_edge=VISION_MAX_LONG_EDGE,
+        min_width=VISION_MIN_WIDTH,
+        enhance_low_contrast=True,
+    )
+    return im, encoded, crop_info, card_mode
+
+
+def crop_and_encode(pil_img: Image.Image, auto_crop: bool = True) -> tuple[bytes, str]:
+    """Auto-crop white card from portrait screenshot, enhance Spectator contrast, and encode 4:4:4 JPEG."""
+    _, encoded, crop_info, _ = _extract_raw_card_and_vision_jpeg(pil_img, auto_crop=auto_crop)
+    return encoded, crop_info
 
 
 def print_benchmark_table(
@@ -485,6 +697,12 @@ def print_benchmark_table(
         "accuracy_pct": round(100 * n_pass / max(1, len(graded)), 1),
         "avg_sec": round(avg_s, 2),
         "max_sec": round(max_s, 2),
+        "sum_sec": round(sum(secs), 4),
+        "timed_count": len(secs),
+        "avg_conf": round(avg_c, 1),
+        "sum_conf": sum(confs),
+        "conf_count": len(confs),
+        "deadline_sec": deadline_sec,
         "under_deadline": under_b,
         "tri_consensus": tri_cons_cnt,
         "tri_majority": tri_maj_cnt,
@@ -504,17 +722,97 @@ def print_benchmark_table(
     }
 
 
+_DRY_CHROME_LEAK_RE = re.compile(
+    r"(?:(?:de?t)?ik\s+tersisa|hanya\s+pemain\s+aktif|pemain\s+aktif|mode\s+penonton|[-—–_=~]{4,})",
+    re.I,
+)
+
+
+def _summarize_dry_run_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "total": len(rows),
+        "complete_count": sum(1 for r in rows if r.get("ocr_complete")),
+        "chrome_leaks": sum(1 for r in rows if r.get("chrome_leak")),
+        "sum_ocr_ms": sum(int(r.get("ocr_ms") or 0) for r in rows),
+        "dry_run_crops": True,
+    }
+
+
 def _evaluate_items(
-    solver: QuizSolver,
+    solver: QuizSolver | None,
     items: list[tuple[str, str, Image.Image, str, str]],
     profile_key: str,
     search_mode: str,
     auto_crop: bool,
     delay_sec: float,
+    dump_crops_dir: str | Path | None = None,
+    dry_run_crops: bool = False,
+    section_tag: str = "set",
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
+    dump_path = Path(dump_crops_dir) if dump_crops_dir else None
+    zones_path = (dump_path / "zones") if dump_path is not None else None
+    if dump_path is not None:
+        dump_path.mkdir(parents=True, exist_ok=True)
+    if zones_path is not None and (dry_run_crops or solver is None):
+        zones_path.mkdir(parents=True, exist_ok=True)
+    safe_sec = re.sub(r"[^A-Za-z0-9._-]+", "_", section_tag).strip("_") or "card"
+
     for idx, (no, label, pil_img, exp, gt_reason) in enumerate(items, start=1):
-        img_bytes, crop_tag = crop_and_encode(pil_img, auto_crop=auto_crop)
+        raw_card_rgb, img_bytes, crop_tag, card_mode = _extract_raw_card_and_vision_jpeg(pil_img, auto_crop=auto_crop)
+        if dump_path is not None:
+            (dump_path / f"{safe_sec}_{no}.jpg").write_bytes(img_bytes)
+
+        if dry_run_crops or solver is None:
+            with Image.open(io.BytesIO(img_bytes)) as enc_im:
+                cw, ch = enc_im.size
+            struct: StructuredCardOCR = extract_structured_card_ocr(raw_card_rgb, mode_hint=card_mode)
+            if zones_path is not None:
+                vis_im = render_card_zones_overlay(raw_card_rgb, struct)
+                vis_im.save(zones_path / f"{safe_sec}_{no}_zones.jpg", format="JPEG", quality=92)
+            is_risky, risk_reason = classify_card_risk(struct.clean_text, structured=struct)
+            q_txt = struct.question or ""
+            opts = struct.options or {}
+            opts_line = " | ".join(f"{k}. {opts.get(k, '')}" for k in ("A", "B", "C", "D"))
+            ocr_complete = bool(q_txt.strip()) and all(bool(str(opts.get(k, "")).strip()) for k in ("A", "B", "C", "D"))
+            combined_fields = " ".join([q_txt] + [str(opts.get(k, "")) for k in ("A", "B", "C", "D")])
+            chrome_leak = bool(_DRY_CHROME_LEAK_RE.search(combined_fields))
+            print(
+                f"[DRY-CROP {section_tag} {no}] {crop_tag} | {cw}x{ch} ({len(img_bytes) / 1024:.1f}KB) "
+                f"| ocr={struct.ocr_ms}ms spec={struct.is_spectator} risk={risk_reason} | exp={exp}\n"
+                f"  Q: {q_txt or '(empty)'}\n"
+                f"  Opsi: {opts_line}",
+                flush=True,
+            )
+            rows.append(
+                {
+                    "no": no,
+                    "label": label,
+                    "crop": crop_tag,
+                    "exp": exp,
+                    "got": "-",
+                    "ok": False,
+                    "dec": "DRY-RUN-CROP",
+                    "conf": 0,
+                    "needs_check": False,
+                    "is_risky": is_risky,
+                    "risk_reason": risk_reason,
+                    "votes_str": "",
+                    "votes": {},
+                    "think": 0,
+                    "search_used": False,
+                    "hedged": False,
+                    "sec": 0.0,
+                    "ocr_ms": struct.ocr_ms,
+                    "ocr_complete": ocr_complete,
+                    "chrome_leak": chrome_leak,
+                    "ans": f"{cw}x{ch} ({len(img_bytes) / 1024:.1f}KB)",
+                    "ai_reason": struct.clean_text,
+                    "gt_reason": gt_reason,
+                }
+            )
+            continue
+
         res, status = solver.solve_card_image(
             img_bytes=img_bytes,
             source="manual",
@@ -522,6 +820,7 @@ def _evaluate_items(
             search_mode=search_mode,
             stop_on_spectator=False,
             bypass_cache=True,
+            raw_card_img=raw_card_rgb,
         )
         got = res.get("letter", "ERR") if status == 200 else "ERR"
         rows.append(
@@ -579,21 +878,75 @@ def run_smoke_test(
     return res
 
 
+def has_live_benchmark_data(benchmark_dir: str | Path) -> bool:
+    """Return True if benchmark_dir contains loose legacy images or session subfolders with images."""
+    base = Path(benchmark_dir)
+    if not base.is_dir():
+        return False
+    if _list_session_images(base):
+        return True
+    for s_dir in discover_live_sessions(base):
+        if _list_session_images(s_dir):
+            return True
+    return False
+
+
+def resolve_live_card_path(
+    filename: str,
+    preferred_session: str = "2026-11-30_1212",
+    benchmark_dir: str | Path | None = None,
+) -> Path | None:
+    """Resolve a live screenshot path across preferred_session, legacy root, or sorted subfolders."""
+    roots: list[Path] = []
+    if benchmark_dir:
+        roots.append(Path(benchmark_dir))
+    else:
+        for cand in (
+            Path("benchmark_soal"),
+            Path(__file__).resolve().parents[2] / "benchmark_soal",
+            Path("/content/benchmark_soal"),
+        ):
+            if cand not in roots:
+                roots.append(cand)
+
+    for base in roots:
+        if not base.is_dir():
+            continue
+        if preferred_session:
+            pref_path = base / preferred_session / filename
+            if pref_path.is_file():
+                return pref_path
+        root_path = base / filename
+        if root_path.is_file():
+            return root_path
+        for child in sorted(base.iterdir(), key=lambda p: p.name):
+            if not child.is_dir() or child.name.startswith((".", "__")):
+                continue
+            cand_path = child / filename
+            if cand_path.is_file():
+                return cand_path
+    return None
+
+
 def run_set_a(
-    solver: QuizSolver,
+    solver: QuizSolver | None,
     benchmark_dir: str | None = None,
     profile_key: str = DEFAULT_PROFILE,
     search_mode: str = DEFAULT_SEARCH_MODE,
     auto_crop: bool = True,
     delay_sec: float = 1.5,
+    dump_crops_dir: str | Path | None = None,
+    dry_run_crops: bool = False,
 ) -> dict[str, Any] | None:
-    """Run Set A benchmark over recorded live quiz screenshots."""
+    """Run Set A benchmark over loose root live quiz screenshots (silent when daily sessions exist)."""
     target_dir = benchmark_dir or ("/content/benchmark_soal" if is_colab() else "benchmark_soal")
     os.makedirs(target_dir, exist_ok=True)
-    img_paths = sorted(
-        p for ext in ("*.jpg", "*.jpeg", "*.png", "*.webp") for p in glob.glob(os.path.join(target_dir, ext))
-    )
-    if not img_paths and is_colab():
+    img_paths = [str(p) for p in _list_session_images(Path(target_dir))]
+    sessions = discover_live_sessions(target_dir)
+    if not img_paths and sessions:
+        return None
+
+    if not img_paths and not sessions and is_colab() and not dry_run_crops:
         print(f"[SET A] Folder {target_dir} kosong. Unggah screenshot rekaman (atau Cancel untuk lewati):", flush=True)
         try:
             from google.colab import files  # type: ignore[import-not-found]
@@ -602,33 +955,413 @@ def run_set_a(
             for fname, data in uploaded.items():
                 with open(os.path.join(target_dir, fname), "wb") as f:
                     f.write(data)
-            img_paths = sorted(
-                p for ext in ("*.jpg", "*.jpeg", "*.png", "*.webp") for p in glob.glob(os.path.join(target_dir, ext))
-            )
+            img_paths = [str(p) for p in _list_session_images(Path(target_dir))]
         except Exception as exc:
             print(f"[SET A] Dilewati ({exc}).", flush=True)
 
     if not img_paths:
-        print(f"[SET A] Tidak ada gambar di {target_dir}; Set A dilewati.", flush=True)
+        print(f"[SET A] Tidak ada gambar maupun sesi live di {target_dir}; Set A dilewati.", flush=True)
         return None
 
     items = []
     for idx, p in enumerate(img_paths, start=1):
         gt_obj = GROUND_TRUTH_SET_A.get(idx, {"answer": "?", "explanation": "-"})
         with Image.open(p) as im:
-            items.append((f"A{idx:02d}", os.path.basename(p), im.copy(), gt_obj["answer"], gt_obj["explanation"]))
+            items.append((f"A{idx:02d}", os.path.basename(p), im.convert("RGB").copy(), gt_obj["answer"], gt_obj["explanation"]))
 
-    rows = _evaluate_items(solver, items, profile_key, search_mode, auto_crop, delay_sec)
+    rows = _evaluate_items(
+        solver,
+        items,
+        profile_key,
+        search_mode,
+        auto_crop,
+        delay_sec,
+        dump_crops_dir=dump_crops_dir,
+        dry_run_crops=dry_run_crops,
+        section_tag="set_a",
+    )
+    if dry_run_crops:
+        return _summarize_dry_run_rows(rows)
     deadline_sec = float(get_profile(profile_key).get("hard_deadline_sec", HARD_DEADLINE_SEC))
-    return print_benchmark_table("SET A — 10 SOAL REKAMAN LIVE (ZERO-LEAKAGE)", rows, deadline_sec=deadline_sec)
+    return print_benchmark_table("SET A — 2026-11-30 (10 SOAL LIVE)", rows, deadline_sec=deadline_sec)
 
 
-def run_set_b(
-    solver: QuizSolver,
+def default_benchmark_dir() -> str:
+    """Return default benchmark_soal directory for local or Colab runtime."""
+    return "/content/benchmark_soal" if is_colab() else "benchmark_soal"
+
+
+def discover_live_sessions(benchmark_dir: str | Path | None = None) -> list[Path]:
+    """Discover daily session subfolders inside benchmark_soal/ sorted chronologically."""
+    base = Path(benchmark_dir or default_benchmark_dir())
+    if not base.is_dir():
+        return []
+    sessions: list[Path] = []
+    for child in sorted(base.iterdir(), key=lambda p: p.name):
+        if not child.is_dir() or child.name.startswith((".", "__")):
+            continue
+        has_manifest = (child / "manifest.json").is_file()
+        has_images = any(f.is_file() and f.suffix.lower() in _SESSION_IMG_EXTS for f in child.iterdir())
+        if has_manifest or has_images:
+            sessions.append(child)
+    return sessions
+
+
+def resolve_session_dir(session_arg: str, benchmark_dir: str | Path | None = None) -> Path:
+    """Resolve a session argument as an explicit directory path or a child of benchmark_soal/."""
+    raw = Path(session_arg)
+    if raw.exists() or os.sep in session_arg:
+        return raw
+    base = Path(benchmark_dir or default_benchmark_dir())
+    return base / session_arg
+
+
+def _list_session_images(session_dir: Path) -> list[Path]:
+    if not session_dir.is_dir():
+        return []
+    return sorted(
+        [p for p in session_dir.iterdir() if p.is_file() and p.suffix.lower() in _SESSION_IMG_EXTS],
+        key=lambda p: p.name.lower(),
+    )
+
+
+def init_session_manifest(session_dir: str | Path) -> dict[str, Any]:
+    """Scaffold or top up session_dir/manifest.json non-destructively using local OCR topic previews."""
+    s_dir = Path(session_dir)
+    s_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = s_dir / "manifest.json"
+
+    existing: list[dict[str, Any]] = []
+    seen_files: set[str] = set()
+    if manifest_path.is_file():
+        try:
+            loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, list):
+                for entry in loaded:
+                    if isinstance(entry, dict) and entry.get("file"):
+                        fname = str(entry["file"])
+                        existing.append(
+                            {
+                                "file": fname,
+                                "answer": str(entry.get("answer") or ""),
+                                "topic": str(entry.get("topic") or ""),
+                                "reason": str(entry.get("reason") or ""),
+                            }
+                        )
+                        seen_files.add(fname)
+        except Exception as exc:
+            print(f"[INIT-MANIFEST] WARNING: gagal membaca manifest lama ({exc}); membuat ulang.", flush=True)
+
+    img_files = _list_session_images(s_dir)
+    added: list[dict[str, Any]] = []
+    for img_path in img_files:
+        if img_path.name in seen_files:
+            continue
+        topic_preview = img_path.stem
+        try:
+            with Image.open(img_path) as im:
+                cropped_bytes, _ = crop_and_encode(im, auto_crop=True)
+            _, _, _, _, ocr_text = run_local_ocr_guard(cropped_bytes)
+            q_txt, _ = extract_ocr_question_and_options(ocr_text)
+            cleaned = " ".join((q_txt or ocr_text or "").split())
+            if cleaned:
+                topic_preview = cleaned[:64]
+        except Exception:
+            pass
+        entry = {
+            "file": img_path.name,
+            "answer": "",
+            "topic": topic_preview,
+            "reason": "",
+        }
+        added.append(entry)
+        seen_files.add(img_path.name)
+
+    merged = existing + added
+    manifest_path.write_text(json.dumps(merged, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    print(
+        f"[INIT-MANIFEST] {manifest_path}: total={len(merged)} "
+        f"(dipertahankan={len(existing)}, baru={len(added)})",
+        flush=True,
+    )
+    return {
+        "manifest_path": str(manifest_path),
+        "session": s_dir.name,
+        "total": len(merged),
+        "preserved": len(existing),
+        "added": len(added),
+        "entries": merged,
+    }
+
+
+def load_live_session_items(
+    session_dir: str | Path,
+) -> list[tuple[str, str, Image.Image, str, str]]:
+    """Load graded screenshots from session_dir/manifest.json, skipping empty answers with a warning."""
+    s_dir = Path(session_dir)
+    sess_name = s_dir.name
+    manifest_path = s_dir / "manifest.json"
+    if not manifest_path.is_file():
+        print(
+            f"[SESSION {sess_name}] WARNING: manifest.json belum ada. "
+            f"Jalankan: python scripts/run_benchmark.py --init-manifest {s_dir}",
+            flush=True,
+        )
+        return []
+
+    try:
+        raw_entries = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        print(f"[SESSION {sess_name}] WARNING: gagal parse manifest.json ({exc}); dilewati.", flush=True)
+        return []
+
+    if not isinstance(raw_entries, list):
+        print(f"[SESSION {sess_name}] WARNING: format manifest.json harus JSON array; dilewati.", flush=True)
+        return []
+
+    items: list[tuple[str, str, Image.Image, str, str]] = []
+    for idx, entry in enumerate(raw_entries, start=1):
+        if not isinstance(entry, dict):
+            continue
+        fname = str(entry.get("file") or "").strip()
+        if not fname:
+            print(f"[SESSION {sess_name}] WARNING: entri #{idx} tidak punya 'file' (dilewati).", flush=True)
+            continue
+        ans = str(entry.get("answer") or "").strip().upper()
+        if not ans:
+            print(f"[SESSION {sess_name}] WARNING: skip {fname} — 'answer' masih kosong.", flush=True)
+            continue
+        if ans not in ("A", "B", "C", "D"):
+            print(
+                f"[SESSION {sess_name}] WARNING: skip {fname} — 'answer'={ans!r} tidak valid (harus A/B/C/D).",
+                flush=True,
+            )
+            continue
+        img_path = s_dir / fname
+        if not img_path.is_file():
+            print(f"[SESSION {sess_name}] WARNING: skip {fname} — file tidak ditemukan di {s_dir}.", flush=True)
+            continue
+        topic = str(entry.get("topic") or fname).strip()
+        reason = str(entry.get("reason") or "-").strip() or "-"
+        with Image.open(img_path) as im:
+            items.append((f"L{idx:02d}", topic, im.convert("RGB").copy(), ans, reason))
+    return items
+
+
+def load_live_session_cards(session_dir: str | Path) -> list[dict[str, Any]]:
+    """Load session manifest cards encoded as probe-ready dicts for Arbiter-Seat shootouts."""
+    s_dir = Path(session_dir)
+    tag = s_dir.name[-4:] if len(s_dir.name) >= 4 else s_dir.name
+    items = load_live_session_items(s_dir)
+    cards: list[dict[str, Any]] = []
+    for no, topic, pil_img, expected, _reason in items:
+        img_bytes, crop_info = crop_and_encode(pil_img, auto_crop=True)
+        cards.append(
+            {
+                "id": f"{tag}-{no}",
+                "expected": expected,
+                "desc": topic,
+                "source": f"{s_dir.name}/{no} [{crop_info}]",
+                "img_bytes": img_bytes,
+                "b64_img": base64.b64encode(img_bytes).decode("ascii"),
+            }
+        )
+    return cards
+
+
+def run_live_session(
+    solver: QuizSolver | None,
+    session_dir: str | Path,
     profile_key: str = DEFAULT_PROFILE,
     search_mode: str = DEFAULT_SEARCH_MODE,
     auto_crop: bool = True,
     delay_sec: float = 1.5,
+    dump_crops_dir: str | Path | None = None,
+    dry_run_crops: bool = False,
+) -> dict[str, Any] | None:
+    """Run benchmark for a single daily live session directory backed by manifest.json."""
+    s_dir = Path(session_dir)
+    items = load_live_session_items(s_dir)
+    if not items and dry_run_crops:
+        # In dry-run-crops mode, still inspect unlabelled screenshots so crops & OCR can be checked before labelling!
+        raw_imgs = _list_session_images(s_dir)
+        items = [
+            (f"L{i:02d}", p.name, Image.open(p).convert("RGB"), "?", "-")
+            for i, p in enumerate(raw_imgs, start=1)
+        ]
+    if not items:
+        print(f"[SESSION {s_dir.name}] Tidak ada soal terlabel yang siap dijalankan; dilewati.", flush=True)
+        return None
+    rows = _evaluate_items(
+        solver,
+        items,
+        profile_key,
+        search_mode,
+        auto_crop,
+        delay_sec,
+        dump_crops_dir=dump_crops_dir,
+        dry_run_crops=dry_run_crops,
+        section_tag=s_dir.name,
+    )
+    if dry_run_crops:
+        return _summarize_dry_run_rows(rows)
+    deadline_sec = float(get_profile(profile_key).get("hard_deadline_sec", HARD_DEADLINE_SEC))
+    return print_benchmark_table(
+        f"LIVE SESSION — {s_dir.name} ({len(items)} SOAL)",
+        rows,
+        deadline_sec=deadline_sec,
+    )
+
+
+def run_live_sessions(
+    solver: QuizSolver | None,
+    benchmark_dir: str | Path | None = None,
+    profile_key: str = DEFAULT_PROFILE,
+    search_mode: str = DEFAULT_SEARCH_MODE,
+    auto_crop: bool = True,
+    delay_sec: float = 1.5,
+    dump_crops_dir: str | Path | None = None,
+    dry_run_crops: bool = False,
+) -> dict[str, dict[str, Any]]:
+    """Auto-discover and run all chronological daily sessions under benchmark_dir."""
+    sessions = discover_live_sessions(benchmark_dir)
+    if not sessions:
+        print(
+            f"[LIVE-SESSIONS] Tidak ada subfolder sesi harian di {benchmark_dir or default_benchmark_dir()}.",
+            flush=True,
+        )
+        return {}
+    results: dict[str, dict[str, Any]] = {}
+    for idx, s_dir in enumerate(sessions):
+        if idx > 0 and delay_sec > 0 and not dry_run_crops:
+            time.sleep(delay_sec)
+        res = run_live_session(
+            solver,
+            session_dir=s_dir,
+            profile_key=profile_key,
+            search_mode=search_mode,
+            auto_crop=auto_crop,
+            delay_sec=delay_sec,
+            dump_crops_dir=dump_crops_dir,
+            dry_run_crops=dry_run_crops,
+        )
+        if res is not None:
+            results[s_dir.name] = res
+    return results
+
+
+def print_grand_total_scoreboard(
+    section_summaries: list[tuple[str, dict[str, Any]]],
+    deadline_sec: float = HARD_DEADLINE_SEC,
+) -> dict[str, Any]:
+    """Print aggregate Grand Total Regression Scoreboard across all tested sessions."""
+    valid_sections = [(name, sec) for name, sec in section_summaries if isinstance(sec, dict) and sec.get("total")]
+    width = 132
+    print("\n" + "#" * width)
+    print("GRAND TOTAL REGRESSION SCOREBOARD")
+    print("-" * width)
+    print(
+        f"{'Session / Suite':<34} {'Pass/Graded':<12} {'Acc%':<7} {'AvgSec':<8} {'MaxSec':<8} "
+        f"{f'<= {deadline_sec:.1f}d':<11} {'TriCons':<8} {'TriMaj':<7} {'TriWgt':<7} {'TriSng':<7} {'Part':<5} {'FB':<4} {'ERR'}"
+    )
+    print("-" * width)
+
+    tot_graded = 0
+    tot_passed = 0
+    tot_timed = 0
+    tot_sum_sec = 0.0
+    tot_max_sec = 0.0
+    tot_sum_conf = 0.0
+    tot_conf_cnt = 0
+    tot_under = 0
+    tot_tc = 0
+    tot_tm = 0
+    tot_tw = 0
+    tot_ts = 0
+    tot_part = 0
+    tot_fb = 0
+    tot_err = 0
+
+    for sec_name, s in valid_sections:
+        graded = int(s.get("graded", 0))
+        passed = int(s.get("passed", 0))
+        timed = int(s.get("timed_count", s.get("total", 0)))
+        sum_sec = float(s.get("sum_sec", s.get("avg_sec", 0.0) * timed))
+        max_sec = float(s.get("max_sec", 0.0))
+        conf_cnt = int(s.get("conf_count", s.get("total", 0)))
+        sum_conf = float(s.get("sum_conf", s.get("avg_conf", 0.0) * conf_cnt))
+        under = int(s.get("under_deadline", 0))
+        tc = int(s.get("tri_consensus", 0))
+        tm = int(s.get("tri_majority", 0))
+        tw = int(s.get("tri_weighted", 0))
+        ts = int(s.get("tri_single", 0))
+        part = int(s.get("partials", 0))
+        fb = int(s.get("fallbacks", 0))
+        err = int(s.get("errs", 0))
+
+        tot_graded += graded
+        tot_passed += passed
+        tot_timed += timed
+        tot_sum_sec += sum_sec
+        tot_max_sec = max(tot_max_sec, max_sec)
+        tot_sum_conf += sum_conf
+        tot_conf_cnt += conf_cnt
+        tot_under += under
+        tot_tc += tc
+        tot_tm += tm
+        tot_tw += tw
+        tot_ts += ts
+        tot_part += part
+        tot_fb += fb
+        tot_err += err
+
+        sec_acc = float(s.get("accuracy_pct", 0.0))
+        sec_avg = float(s.get("avg_sec", 0.0))
+        print(
+            f"{sec_name[:33]:<34} {f'{passed}/{graded}':<12} {f'{sec_acc:.1f}%':<7} "
+            f"{f'{sec_avg:.2f}d':<8} {f'{max_sec:.2f}d':<8} {f'{under}/{timed}':<11} "
+            f"{tc:<8} {tm:<7} {tw:<7} {ts:<7} {part:<5} {fb:<4} {err}"
+        )
+
+    tot_acc = round(100.0 * tot_passed / max(1, tot_graded), 1)
+    tot_avg_sec = round(tot_sum_sec / max(1, tot_timed), 2)
+    tot_avg_conf = round(tot_sum_conf / max(1, tot_conf_cnt), 1)
+    print("-" * width)
+    print(
+        f"{'GRAND TOTAL':<34} {f'{tot_passed}/{tot_graded}':<12} {f'{tot_acc:.1f}%':<7} "
+        f"{f'{tot_avg_sec:.2f}d':<8} {f'{tot_max_sec:.2f}d':<8} {f'{tot_under}/{tot_timed}':<11} "
+        f"{tot_tc:<8} {tot_tm:<7} {tot_tw:<7} {tot_ts:<7} {tot_part:<5} {tot_fb:<4} {tot_err}"
+    )
+    print("#" * width + "\n", flush=True)
+
+    return {
+        "sessions_count": len(valid_sections),
+        "graded": tot_graded,
+        "passed": tot_passed,
+        "accuracy_pct": tot_acc,
+        "avg_sec": tot_avg_sec,
+        "max_sec": round(tot_max_sec, 2),
+        "avg_conf": tot_avg_conf,
+        "under_deadline": tot_under,
+        "timed_count": tot_timed,
+        "tri_consensus": tot_tc,
+        "tri_majority": tot_tm,
+        "tri_weighted": tot_tw,
+        "tri_single": tot_ts,
+        "partials": tot_part,
+        "fallbacks": tot_fb,
+        "errs": tot_err,
+    }
+
+
+def run_set_b(
+    solver: QuizSolver | None,
+    profile_key: str = DEFAULT_PROFILE,
+    search_mode: str = DEFAULT_SEARCH_MODE,
+    auto_crop: bool = True,
+    delay_sec: float = 1.5,
+    dump_crops_dir: str | Path | None = None,
+    dry_run_crops: bool = False,
 ) -> dict[str, Any]:
     """Run Set B benchmark over 15 unseen synthetic Shopee 12.12 cards."""
     items = [
@@ -641,48 +1374,159 @@ def run_set_b(
         )
         for item in UNSEEN_SET_B
     ]
-    rows = _evaluate_items(solver, items, profile_key, search_mode, auto_crop, delay_sec)
+    rows = _evaluate_items(
+        solver,
+        items,
+        profile_key,
+        search_mode,
+        auto_crop,
+        delay_sec,
+        dump_crops_dir=dump_crops_dir,
+        dry_run_crops=dry_run_crops,
+        section_tag="set_b",
+    )
+    if dry_run_crops:
+        return _summarize_dry_run_rows(rows)
     deadline_sec = float(get_profile(profile_key).get("hard_deadline_sec", HARD_DEADLINE_SEC))
     return print_benchmark_table("SET B — 15 SOAL BARU SINTETIS (UNSEEN 5 PILAR)", rows, deadline_sec=deadline_sec)
 
 
 def run_dual_benchmark(
-    solver: QuizSolver,
-    which: str = "both",
+    solver: QuizSolver | None,
+    which: str = "all",
     profile_key: str = DEFAULT_PROFILE,
     search_mode: str = DEFAULT_SEARCH_MODE,
     benchmark_dir: str | None = None,
     auto_crop: bool = True,
     delay_sec: float = 1.5,
     smoke_test: bool = True,
+    session_name: str | None = None,
+    dump_crops_dir: str | Path | None = None,
+    dry_run_crops: bool = False,
 ) -> dict[str, Any]:
-    """Warm up pool, optionally run smoke test, and execute Set A / Set B benchmarks."""
-    ok_w, codes_w, ms_w, bal = solver.client.warmup_pool()
-    bal_str = f"${bal['balance']:.4f}" if (bal and bal.get("balance") is not None) else "N/A"
-    print(f"[BENCHMARK] Warmup TLS: {'OK' if ok_w else codes_w} ({ms_w}ms) | Saldo SumoPod: {bal_str}")
-    print(f"[BENCHMARK] Profil: {profile_key} | Search Mode: {search_mode}\n")
+    """Warm up pool and run Set A, discovered daily live sessions, Set B, and Grand Total Scoreboard."""
+    if not dry_run_crops and solver is not None:
+        try:
+            ok_w, codes_w, ms_w, bal = solver.client.warmup_pool()
+        except Exception as exc:
+            ok_w, codes_w, ms_w, bal = False, [type(exc).__name__], 0, None
+        bal_str = (
+            f"${float(bal['balance']):.4f}"
+            if (isinstance(bal, dict) and bal.get("balance") is not None)
+            else "N/A"
+        )
+        warm_status = "OK" if ok_w else f"WARN ({codes_w})"
+        print(f"[BENCHMARK] Warmup TLS: {warm_status} ({ms_w}ms) | Saldo SumoPod: {bal_str}")
+        print(f"[BENCHMARK] Profil: {profile_key} | Search Mode: {search_mode} | Set: {session_name or which}\n")
+    else:
+        bal = None
+        print(
+            f"[BENCHMARK] DRY-RUN CROP & OCR PREVIEW (0 API calls) | Set: {session_name or which}"
+            + (f" | Dump: {dump_crops_dir}" if dump_crops_dir else "")
+            + "\n",
+            flush=True,
+        )
 
-    summary: dict[str, Any] = {"balance": bal}
-    if smoke_test:
+    summary: dict[str, Any] = {"balance": bal, "sessions": {}, "dry_run_crops": bool(dry_run_crops)}
+    section_summaries: list[tuple[str, dict[str, Any]]] = []
+    deadline_sec = float(get_profile(profile_key).get("hard_deadline_sec", HARD_DEADLINE_SEC))
+    target_dir = benchmark_dir or default_benchmark_dir()
+
+    if smoke_test and not dry_run_crops and solver is not None:
         summary["smoke"] = run_smoke_test(solver, profile_key=profile_key, search_mode=search_mode)
         if delay_sec > 0:
             time.sleep(delay_sec)
 
-    if which in ("a", "both"):
-        summary["set_a"] = run_set_a(
+    if session_name:
+        s_dir = resolve_session_dir(session_name, target_dir)
+        s_res = run_live_session(
             solver,
-            benchmark_dir=benchmark_dir,
+            session_dir=s_dir,
             profile_key=profile_key,
             search_mode=search_mode,
             auto_crop=auto_crop,
             delay_sec=delay_sec,
+            dump_crops_dir=dump_crops_dir,
+            dry_run_crops=dry_run_crops,
         )
-    if which in ("b", "both"):
-        summary["set_b"] = run_set_b(
-            solver,
-            profile_key=profile_key,
-            search_mode=search_mode,
-            auto_crop=auto_crop,
-            delay_sec=delay_sec,
+        if s_res is not None:
+            summary["sessions"][s_dir.name] = s_res
+            section_summaries.append((f"Live: {s_dir.name}", s_res))
+    else:
+        if which in ("a", "live", "both", "all"):
+            root_imgs = _list_session_images(Path(target_dir))
+            sessions = discover_live_sessions(target_dir)
+            if root_imgs:
+                set_a_res = run_set_a(
+                    solver,
+                    benchmark_dir=target_dir,
+                    profile_key=profile_key,
+                    search_mode=search_mode,
+                    auto_crop=auto_crop,
+                    delay_sec=delay_sec,
+                    dump_crops_dir=dump_crops_dir,
+                    dry_run_crops=dry_run_crops,
+                )
+                summary["set_a"] = set_a_res
+                if set_a_res is not None:
+                    section_summaries.append(("Set A (2026-11-30)", set_a_res))
+            if sessions:
+                live_map = run_live_sessions(
+                    solver,
+                    benchmark_dir=target_dir,
+                    profile_key=profile_key,
+                    search_mode=search_mode,
+                    auto_crop=auto_crop,
+                    delay_sec=delay_sec,
+                    dump_crops_dir=dump_crops_dir,
+                    dry_run_crops=dry_run_crops,
+                )
+                summary["sessions"] = live_map
+                for s_name, s_res in live_map.items():
+                    section_summaries.append((f"Live: {s_name}", s_res))
+            if not root_imgs and not sessions:
+                set_a_res = run_set_a(
+                    solver,
+                    benchmark_dir=target_dir,
+                    profile_key=profile_key,
+                    search_mode=search_mode,
+                    auto_crop=auto_crop,
+                    delay_sec=delay_sec,
+                    dump_crops_dir=dump_crops_dir,
+                    dry_run_crops=dry_run_crops,
+                )
+                summary["set_a"] = set_a_res
+
+        if which in ("b", "both", "all"):
+            set_b_res = run_set_b(
+                solver,
+                profile_key=profile_key,
+                search_mode=search_mode,
+                auto_crop=auto_crop,
+                delay_sec=delay_sec,
+                dump_crops_dir=dump_crops_dir,
+                dry_run_crops=dry_run_crops,
+            )
+            summary["set_b"] = set_b_res
+            if set_b_res is not None:
+                section_summaries.append(("Set B (15 Synthetic)", set_b_res))
+
+    if dry_run_crops:
+        tot_cards = sum(int(sec.get("total", 0)) for _, sec in section_summaries)
+        tot_complete = sum(int(sec.get("complete_count", 0)) for _, sec in section_summaries)
+        tot_leaks = sum(int(sec.get("chrome_leaks", 0)) for _, sec in section_summaries)
+        tot_ocr_ms = sum(int(sec.get("sum_ocr_ms", 0)) for _, sec in section_summaries)
+        avg_ocr_ms = (tot_ocr_ms / float(tot_cards)) if tot_cards > 0 else 0.0
+        print(
+            f"\nOCR Completeness: {tot_complete}/{tot_cards} cards with non-empty Q + all 4 options A-D "
+            f"| Chrome leaks: {tot_leaks} | Avg OCR {avg_ocr_ms:.1f}ms",
+            flush=True,
         )
+        print(
+            f"[DRY-CROP DONE] Inspected {tot_cards} cards across {len(section_summaries)} sections (0 API credits spent)."
+            + (f" Saved crops in: {dump_crops_dir}" if dump_crops_dir else ""),
+            flush=True,
+        )
+    elif section_summaries:
+        summary["grand_total"] = print_grand_total_scoreboard(section_summaries, deadline_sec=deadline_sec)
     return summary
