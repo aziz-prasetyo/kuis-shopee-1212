@@ -94,6 +94,54 @@ def _has_concrete_work_title(reasoning: str) -> bool:
     return bool(_QUOTED_TITLE_RE.search(txt) or _WORK_TITLE_RE.search(txt))
 
 
+def _seat_alias(model_id: str) -> str:
+    """Return short seat alias (e.g. 'Luna', 'G3.5', 'G3.1L') for concurrent logs."""
+    spec = get_model_spec(model_id)
+    return str(spec.get("vote_label") or spec.get("short") or model_id)
+
+
+def _riddle_kind(risk_reason: str) -> str:
+    """Classify risk_reason into 'pun', 'state', or ''."""
+    low = str(risk_reason or "").strip().lower()
+    if low.startswith("riddle_pun:") or low.startswith("riddle:"):
+        return "pun"
+    if low.startswith("riddle_state:"):
+        return "state"
+    return ""
+
+
+_NEGATIVE_SCAN_TOKENS = frozenset({"none", "no", "tidak", "tidak ada", "-", "n/a", "null", "false", "tdk"})
+
+
+def _extract_positive_phonetic_hits(res: dict[str, Any]) -> dict[str, str]:
+    raw_scan = res.get("phonetic_hits") or res.get("phonetic_scan") or {}
+    if not isinstance(raw_scan, dict):
+        return {}
+    out: dict[str, str] = {}
+    for k, v in raw_scan.items():
+        val = str(v or "").strip()
+        low = val.lower()
+        if not val or low in _NEGATIVE_SCAN_TOKENS or re.match(r"^(?:none|no|tidak(?:\s+ada)?)\b", low):
+            continue
+        out[str(k or "").strip().upper()[:1]] = val
+    return out
+
+
+def _log_pun_scan(alias: str, res: dict[str, Any]) -> None:
+    """Emit a compact 1-line debug trace of multi-word idioms and non-negative phonetic hits."""
+    idioms = list(res.get("en_idioms") or res.get("idiom_variants") or [])
+    hits = _extract_positive_phonetic_hits(res)
+    print(f"[PUN-SCAN {alias}] idioms={idioms} hits={hits}", flush=True)
+
+
+def _phonetic_scan_matches_letter(res: dict[str, Any]) -> bool:
+    """Return True when phonetic_hits/phonetic_scan explicitly marks a sound-alike/pun match for the chosen letter."""
+    ltr = str(res.get("letter") or "").strip().upper()[:1]
+    if ltr not in ("A", "B", "C", "D"):
+        return False
+    return ltr in _extract_positive_phonetic_hits(res)
+
+
 def compute_calibrated_confidence(
     tier_name: str,
     decision: str,
@@ -195,12 +243,17 @@ def _merge_epistemic_fields(
     """Conservatively combine epistemic metadata across primary and verifier responses."""
     qt_p = str(p_res.get("question_type") or "").strip().upper()
     qt_v = str(v_res.get("question_type") or "").strip().upper()
-    if "RIDDLE_PUN_TRAP" in (qt_p, qt_v):
-        merged_qt = "RIDDLE_PUN_TRAP"
+    if qt_p == "RIDDLE_PUN_TRAP":
+        qt_p = "PUN_JOKE_AMBIGUOUS"
+    if qt_v == "RIDDLE_PUN_TRAP":
+        qt_v = "PUN_JOKE_AMBIGUOUS"
+    if "PUN_JOKE_AMBIGUOUS" in (qt_p, qt_v):
+        merged_qt = "PUN_JOKE_AMBIGUOUS"
     elif "LYRIC_POP_CULTURE" in (qt_p, qt_v):
         merged_qt = "LYRIC_POP_CULTURE"
     else:
-        merged_qt = str(chosen.get("question_type") or qt_p or qt_v or "").strip().upper()
+        raw_chosen_qt = str(chosen.get("question_type") or qt_p or qt_v or "").strip().upper()
+        merged_qt = "PUN_JOKE_AMBIGUOUS" if raw_chosen_qt == "RIDDLE_PUN_TRAP" else raw_chosen_qt
 
     has_alt = bool(p_res.get("has_alt_interpretation")) or bool(v_res.get("has_alt_interpretation"))
     chosen_letter = str(chosen.get("letter") or "").strip().upper()[:1]
@@ -253,6 +306,8 @@ def calibrate_confidence(
     if tier not in TIER_SCORE_MAP:
         tier = "HIGH_LOGIC"
     qtype = str(question_type or "").strip().upper()
+    if qtype == "RIDDLE_PUN_TRAP":
+        qtype = "PUN_JOKE_AMBIGUOUS"
     p_l = str(primary_letter or "").strip().upper()[:1]
     alt = str(alt_letter or "").strip().upper()[:1]
     if alt not in ("A", "B", "C", "D") or alt == p_l:
@@ -264,8 +319,8 @@ def calibrate_confidence(
     if decision == "LOW-CONF-FALLBACK":
         return 35, "LOW_GUESS | OCR-Last-Resort", True, ""
 
-    risk_is_riddle = str(risk_reason or "").lower().startswith("riddle:")
-    is_riddle_card = (qtype == "RIDDLE_PUN_TRAP") or risk_is_riddle
+    risk_is_riddle = bool(_riddle_kind(risk_reason))
+    is_riddle_card = (qtype == "PUN_JOKE_AMBIGUOUS") or risk_is_riddle
     is_lyric_pop = (qtype == "LYRIC_POP_CULTURE") or (not qtype and domain == "ARTS_POP_CULTURE")
 
     tags: list[str] = [tier]
@@ -295,6 +350,7 @@ def calibrate_confidence(
     is_disagree = decision in ("ECO-VERIFY", "TRI-WEIGHTED")
     is_hedge = "HEDGE" in decision
     is_early_fast = decision == "ECO-SOLO-FAST"
+    is_eco_single = decision == "ECO-SINGLE"
     is_tri_single = decision == "TRI-SINGLE"
     suffix = f" {rescue_model_short}" if rescue_model_short else ""
     final_alt = (sec_l or alt) if (is_disagree or is_majority) else alt
@@ -312,12 +368,15 @@ def calibrate_confidence(
         if is_disagree:
             cap = 56
             tags.append(f"Eco-Verify{suffix}" if decision == "ECO-VERIFY" else "Tri-Weighted")
+        elif is_eco_single:
+            cap = 58
+            tags.append("Eco-Single")
         elif has_alt_interpretation:
-            cap = 64
+            cap = 62
             tags.append("Alt-Interp")
         else:
-            cap = 72
-            tags.append("Riddle-Trap")
+            cap = 68
+            tags.append("Pun-Ambig")
         if tier == "MODERATE_UNCERTAIN":
             cap = min(cap, 62)
         elif tier == "LOW_GUESS":
@@ -356,6 +415,11 @@ def calibrate_confidence(
             else:
                 base_d = 72
             cap = 62 if tier == "MODERATE_UNCERTAIN" else (48 if tier == "LOW_GUESS" else base_d)
+            conf_pct = max(35, min(cap, cap - penalty))
+            return conf_pct, " | ".join(tags), True, final_alt
+        if decision == "ECO-SOLO-VERIFIED":
+            tags.append("Eco-Solo-Verified")
+            cap = 78 if tier == "VERIFIED_FACT" else (72 if tier == "HIGH_LOGIC" else (62 if tier == "MODERATE_UNCERTAIN" else 48))
             conf_pct = max(35, min(cap, cap - penalty))
             return conf_pct, " | ".join(tags), True, final_alt
         tags.append(decision)
@@ -424,25 +488,32 @@ def calibrate_confidence(
         needs_check = tier in ("MODERATE_UNCERTAIN", "LOW_GUESS") or truncated_recovery or conf_pct < 70
         return conf_pct, " | ".join(tags), needs_check, final_alt
 
+    if decision == "ECO-SOLO-VERIFIED":
+        tags.append("Eco-Solo-Verified")
+        cap = 78 if tier == "VERIFIED_FACT" else (72 if tier == "HIGH_LOGIC" else (62 if tier == "MODERATE_UNCERTAIN" else 48))
+        conf_pct = max(35, min(cap, cap - penalty))
+        return conf_pct, " | ".join(tags), True, final_alt
+
     if is_hedge:
         tags.append(f"Hedge{suffix}")
+        is_clear_hedge = (not is_risky) and (qtype in ("", "FACTUAL", "MATH_LOGIC", "DEDUCTIVE_LOGIC"))
         if tier == "VERIFIED_FACT":
-            cap = 82
+            cap = 88 if is_clear_hedge else 82
         elif tier == "HIGH_LOGIC":
-            cap = 76
+            cap = 84 if is_clear_hedge else 76
         elif tier == "MODERATE_UNCERTAIN":
             cap = 62
         else:
             cap = 48
         conf_pct = max(35, min(cap, cap - penalty))
-        needs_check = is_risky or tier in ("MODERATE_UNCERTAIN", "LOW_GUESS") or truncated_recovery or conf_pct < 70
+        needs_check = (not is_clear_hedge) or tier in ("MODERATE_UNCERTAIN", "LOW_GUESS") or truncated_recovery or conf_pct < 70
         return conf_pct, " | ".join(tags), needs_check, final_alt
 
-    tags.append("Eco-Solo" if decision == "ECO-SOLO" else decision)
+    tags.append("Eco-Single" if is_eco_single else ("Eco-Solo" if decision == "ECO-SOLO" else decision))
     if tier == "VERIFIED_FACT":
         cap = 92
     elif tier == "HIGH_LOGIC":
-        cap = 86
+        cap = 87
     elif tier == "MODERATE_UNCERTAIN":
         cap = 62
     else:
@@ -552,7 +623,7 @@ class QuizSolver:
         presearch_evidence: str | None,
         presearch_meta: dict[str, Any] | None,
         errors: list[str],
-        riddle_mode: bool = False,
+        riddle_mode: str | bool = "",
     ) -> tuple[dict[str, Any] | None, str, bool]:
         """Run Cross-Provider Tri-Ensemble with Text-First, 2-of-3 early lock, and Vision 400 fallback."""
         raw_members = list(prof.get("ensemble_models") or [])
@@ -702,10 +773,16 @@ class QuizSolver:
                 parts.append(f"{sl['code']}:{val}")
             return v_dict, " ".join(parts)
 
-        def _cancel_pending() -> list[str]:
+        def _cancel_pending(reason_label: str = "cutoff") -> list[str]:
             cancelled: list[str] = []
+            now_c = time.time()
             for f_rem, si in list(pending.items()):
                 sl = slots_by_idx[si]
+                snap_c = sl["prog"].snapshot()
+                print(
+                    f"[CONCURRENT-DROP {sl['code']}] {reason_label} (bytes={snap_c['bytes_received']}, t={now_c - t_start:.2f}s)",
+                    flush=True,
+                )
                 sl["cancel_event"].set()
                 sl["prog"].abort_stream()
                 f_rem.cancel()
@@ -745,7 +822,10 @@ class QuizSolver:
                     status = extract_status_code(exc)
                     msg = f"{mid}({status or type(exc).__name__}): {str(exc)[:100]}"
                     errors.append(msg)
-                    print(f"[ERR-{sl['code']}] {msg}", flush=True)
+                    print(
+                        f"[CONCURRENT-DROP {sl['code']}] {type(exc).__name__}: {str(exc)[:100]} (t={time.time() - t_start:.2f}s)",
+                        flush=True,
+                    )
                     vis_fb_mid = str(sl.get("vision_fallback_model") or "")
                     if (
                         payload_mode == "VISION"
@@ -776,6 +856,8 @@ class QuizSolver:
 
                 if res.get("letter") in ("A", "B", "C", "D"):
                     completed[si] = res
+                    if str(riddle_mode or "").strip().lower() in ("pun", "true", "riddle_pun"):
+                        _log_pun_scan(sl["code"], res)
                     print(
                         f"[TRI-VOTE {sl['code']}] {mid}={res['letter']} ({res.get('confidence_tier')}, "
                         f"t={time.time() - t_start:.2f}s)",
@@ -783,6 +865,10 @@ class QuizSolver:
                     )
                 else:
                     failed[si] = f"{mid}: invalid answer letter"
+                    print(
+                        f"[CONCURRENT-DROP {sl['code']}] InvalidAnswer: missing valid letter A-D (t={time.time() - t_start:.2f}s)",
+                        flush=True,
+                    )
 
         def _finalize_result(
             winner: dict[str, Any],
@@ -796,13 +882,15 @@ class QuizSolver:
             win_letter = str(out.get("letter") or "").strip().upper()[:1]
             all_res = list(completed.values()) if completed else [out]
 
-            qts = {str(r.get("question_type") or "").strip().upper() for r in all_res if r.get("question_type")}
-            if "RIDDLE_PUN_TRAP" in qts:
-                out["question_type"] = "RIDDLE_PUN_TRAP"
+            raw_qts = {str(r.get("question_type") or "").strip().upper() for r in all_res if r.get("question_type")}
+            qts = {"PUN_JOKE_AMBIGUOUS" if qt == "RIDDLE_PUN_TRAP" else qt for qt in raw_qts}
+            if "PUN_JOKE_AMBIGUOUS" in qts:
+                out["question_type"] = "PUN_JOKE_AMBIGUOUS"
             elif "LYRIC_POP_CULTURE" in qts:
                 out["question_type"] = "LYRIC_POP_CULTURE"
             else:
-                out["question_type"] = str(out.get("question_type") or "").strip().upper()
+                raw_o = str(out.get("question_type") or "").strip().upper()
+                out["question_type"] = "PUN_JOKE_AMBIGUOUS" if raw_o == "RIDDLE_PUN_TRAP" else raw_o
 
             has_alt = any(bool(r.get("has_alt_interpretation")) for r in all_res)
             dissenters = [
@@ -940,14 +1028,31 @@ class QuizSolver:
         presearch_evidence: str | None,
         presearch_meta: dict[str, Any] | None,
         errors: list[str],
-        riddle_mode: bool = False,
+        riddle_mode: str | bool = "",
     ) -> tuple[dict[str, Any] | None, str, bool]:
         """Run Eco-Smart Text-First routing (1 call standard, 2 concurrent calls risky)."""
         primary_m = prof["primary_model"]
-        is_riddle_card = bool(riddle_mode) or str(risk_reason or "").lower().startswith("riddle:")
+        r_kind = _riddle_kind(risk_reason)
+        if not r_kind and riddle_mode:
+            rm_low = str(riddle_mode).strip().lower()
+            if riddle_mode is True or rm_low in ("pun", "riddle_pun"):
+                r_kind = "pun"
+            elif rm_low in ("state", "riddle_state"):
+                r_kind = "state"
         riddle_verifier_m = str(prof.get("riddle_verifier_model") or "")
-        use_riddle_verifier = is_riddle_card and bool(riddle_verifier_m)
-        verifier_m = riddle_verifier_m if use_riddle_verifier else (prof.get("verifier_model") or "gemini/gemini-3.1-flash-lite")
+        lyric_verifier_m = str(prof.get("lyric_verifier_model") or "")
+        is_lyric_pop_risk = str(risk_reason or "").lower().startswith("lyric_pop:")
+        use_riddle_verifier = (r_kind == "pun") and bool(riddle_verifier_m)
+        use_lyric_verifier = (not use_riddle_verifier) and is_lyric_pop_risk and bool(lyric_verifier_m)
+        verifier_m = (
+            riddle_verifier_m
+            if use_riddle_verifier
+            else (
+                lyric_verifier_m
+                if use_lyric_verifier
+                else (prof.get("verifier_model") or "gemini/gemini-3.1-flash-lite")
+            )
+        )
         hedge_m = prof.get("fast_hedge_model") or "gemini/gemini-3.1-flash-lite"
         vision_fb_m = prof.get("vision_fallback_model") or "gemini/gemini-3.1-flash-lite"
         vision_sec_fb_m = prof.get("vision_secondary_fallback_model") or "gemini/gemini-3-flash-preview"
@@ -984,9 +1089,13 @@ class QuizSolver:
 
         primary_prof = _role_profile(primary_m, "primary_reasoning_effort", "primary_max_tokens", 768)
         verifier_prof = (
-            _role_profile(verifier_m, "riddle_verifier_reasoning_effort", "riddle_verifier_max_tokens", 1024)
+            _role_profile(verifier_m, "riddle_verifier_reasoning_effort", "riddle_verifier_max_tokens", 768)
             if use_riddle_verifier
-            else _role_profile(verifier_m, "verifier_reasoning_effort", "verifier_max_tokens", 768)
+            else (
+                _role_profile(verifier_m, "lyric_verifier_reasoning_effort", "lyric_verifier_max_tokens", 768)
+                if use_lyric_verifier
+                else _role_profile(verifier_m, "verifier_reasoning_effort", "verifier_max_tokens", 768)
+            )
         )
         hedge_prof = _role_profile(hedge_m, "hedge_reasoning_effort", "hedge_max_tokens", 768)
 
@@ -1042,7 +1151,7 @@ class QuizSolver:
                 "presearch_meta": presearch_meta,
                 "cancel_event": cancel_ev,
                 "text_prompt": text_prompt if payload_mode == "TEXT-ONLY" else None,
-                "riddle_mode": is_riddle_card,
+                "riddle_mode": r_kind,
             }
             if fail_on_vision_400:
                 submit_kw["fail_on_vision_400"] = True
@@ -1080,17 +1189,24 @@ class QuizSolver:
                 chosen["votes_str"] = votes_str
                 return chosen, "ECO-CONSENSUS", used_hedge
             prio = list(prof.get("authority_priority") or ["primary", "verifier"])
-            if is_riddle_card:
-                p_pun = _reasoning_detects_phonetic_pun(str(p_res.get("reasoning") or ""))
-                v_pun = _reasoning_detects_phonetic_pun(str(v_res.get("reasoning") or ""))
-                if p_pun and not v_pun:
+            if r_kind == "pun":
+                p_scan = _phonetic_scan_matches_letter(p_res)
+                v_scan = _phonetic_scan_matches_letter(v_res)
+                if p_scan and not v_scan:
                     winner_role = "primary"
-                elif v_pun and not p_pun:
-                    winner_role = "verifier"
-                elif riddle_verifier_m and v_mid == riddle_verifier_m:
+                elif v_scan and not p_scan:
                     winner_role = "verifier"
                 else:
-                    winner_role = prio[0] if prio else "primary"
+                    p_pun = _reasoning_detects_phonetic_pun(str(p_res.get("reasoning") or ""))
+                    v_pun = _reasoning_detects_phonetic_pun(str(v_res.get("reasoning") or ""))
+                    if p_pun and not v_pun:
+                        winner_role = "primary"
+                    elif v_pun and not p_pun:
+                        winner_role = "verifier"
+                    elif riddle_verifier_m and v_mid == riddle_verifier_m:
+                        winner_role = "verifier"
+                    else:
+                        winner_role = prio[0] if prio else "primary"
             else:
                 winner_role = prio[0] if prio else "primary"
             chosen = dict(v_res if winner_role == "verifier" else p_res)
@@ -1107,10 +1223,12 @@ class QuizSolver:
             t_start + float(prof.get("zero_result_deadline_sec", 7.1)),
             hard_deadline - 0.1,
         )
-        hedge_at = t_start + float(prof.get("hedge_trigger_sec", 2.6))
-        hedge_grace_sec = float(prof.get("hedge_grace_sec", 0.5))
+        hedge_at = t_start + float(prof.get("hedge_trigger_sec", 2.5))
+        hedge_grace_sec = float(prof.get("hedge_grace_sec", 0.35))
         early_fast_sec = float(prof.get("non_riddle_primary_fast_sec", 2.2))
         early_release_sec = float(prof.get("non_riddle_early_release_sec", 3.6))
+        lyric_fast_sec = float(prof.get("lyric_primary_fast_sec", 3.0))
+        lyric_cap_sec = float(prof.get("lyric_verifier_cap_sec", 4.0))
         verify_min_rem = float(prof.get("verify_min_remaining_sec", 3.0))
         hedge_launched = False
 
@@ -1157,18 +1275,46 @@ class QuizSolver:
             p_res: dict[str, Any] | None = None
             v_res: dict[str, Any] | None = None
             early_release_at: float | None = None
+            early_release_decision: str = "ECO-SINGLE"
+            partner_grace = float(prof.get("partner_grace_sec", 2.0))
+            partner_cap = float(
+                prof.get("riddle_pun_partner_cap_sec", 4.8)
+                if r_kind == "pun"
+                else prof.get("risky_partner_cap_sec", 4.2)
+            )
+
+            def _drop_pending_partners(reason_msg: str) -> None:
+                now_d = time.time()
+                for fut_d, role_d in list(pending.items()):
+                    mid_d = active_p_model if role_d == "primary" else active_v_model
+                    prog_d = active_p_prog if role_d == "primary" else v_prog
+                    snap_d = prog_d.snapshot()
+                    print(
+                        f"[CONCURRENT-DROP {_seat_alias(mid_d)}] {reason_msg} "
+                        f"(bytes={snap_d['bytes_received']}, t={now_d - t_start:.2f}s)",
+                        flush=True,
+                    )
+                    (p_cancel if role_d == "primary" else v_cancel).set()
+                    prog_d.abort_stream()
+                    fut_d.cancel()
+                pending.clear()
 
             def _handle_risky_done(done_futs: set[Future[dict[str, Any]]]) -> tuple[dict[str, Any], str, bool] | None:
-                nonlocal p_res, v_res, early_release_at, vision_fb_attempted, active_p_model, active_p_prog
+                nonlocal p_res, v_res, early_release_at, early_release_decision, vision_fb_attempted, active_p_model, active_p_prog
                 for fut in done_futs:
                     role = pending.pop(fut)
                     mid = active_p_model if role == "primary" else active_v_model
+                    alias = _seat_alias(mid)
                     try:
                         res = fut.result()
                     except Exception as exc:
                         status = extract_status_code(exc)
                         errors.append(f"{mid}({status or type(exc).__name__}): {str(exc)[:100]}")
-                        print(f"[ECO-ERR-{role.upper()}] {errors[-1]}", flush=True)
+                        print(
+                            f"[CONCURRENT-DROP {alias}] {type(exc).__name__}: {str(exc)[:100]} "
+                            f"(t={time.time() - t_start:.2f}s)",
+                            flush=True,
+                        )
                         if (
                             role == "primary"
                             and payload_mode == "VISION"
@@ -1192,26 +1338,59 @@ class QuizSolver:
                             record_transient_error(mid, status_code=status, error_msg=str(exc))
                         continue
                     if res.get("letter") not in ("A", "B", "C", "D"):
+                        print(
+                            f"[CONCURRENT-DROP {alias}] InvalidAnswer: missing valid letter A-D "
+                            f"(t={time.time() - t_start:.2f}s)",
+                            flush=True,
+                        )
                         continue
+                    if r_kind == "pun":
+                        _log_pun_scan(alias, res)
+                    now_done = time.time()
+                    base_partner_dl = min(dual_cutoff, now_done + partner_grace, t_start + partner_cap)
                     if role == "primary":
                         p_res = res
-                        p_dt = time.time() - t_start
+                        p_dt = now_done - t_start
                         p_qt = str(res.get("question_type") or "").strip().upper()
                         p_dom = str(res.get("domain") or "").strip().upper()
                         p_alt = bool(res.get("has_alt_interpretation", False))
                         p_tier = str(res.get("confidence_tier") or "HIGH_LOGIC")
+                        is_lyric_q = (p_qt == "LYRIC_POP_CULTURE") or (
+                            (not p_qt)
+                            and (
+                                p_dom == "ARTS_POP_CULTURE"
+                                or is_lyric_pop_risk
+                                or str(risk_reason or "").lower() == "quoted-text"
+                            )
+                        )
                         if (
                             v_res is None
-                            and p_dt <= early_fast_sec
+                            and not r_kind
                             and p_tier == "VERIFIED_FACT"
                             and not p_alt
-                            and not risk_reason.lower().startswith("riddle:")
-                            and p_qt not in ("RIDDLE_PUN_TRAP", "LYRIC_POP_CULTURE")
-                            and not (not p_qt and p_dom == "ARTS_POP_CULTURE")
+                            and p_qt not in ("PUN_JOKE_AMBIGUOUS", "RIDDLE_PUN_TRAP")
                         ):
-                            early_release_at = min(dual_cutoff, t_start + early_release_sec)
+                            if not is_lyric_q and p_dt <= early_fast_sec:
+                                early_release_at = min(base_partner_dl, t_start + early_release_sec)
+                                early_release_decision = "ECO-SOLO-FAST"
+                            elif (
+                                is_lyric_q
+                                and p_dt <= lyric_fast_sec
+                                and _has_concrete_work_title(str(res.get("reasoning") or ""))
+                            ):
+                                early_release_at = min(base_partner_dl, t_start + lyric_cap_sec)
+                                early_release_decision = "ECO-SOLO-VERIFIED"
+                            elif pending:
+                                early_release_at = base_partner_dl
+                                early_release_decision = "ECO-SINGLE"
+                        elif v_res is None and pending:
+                            early_release_at = base_partner_dl
+                            early_release_decision = "ECO-SINGLE"
                     else:
                         v_res = res
+                        if p_res is None and pending and early_release_at is None:
+                            early_release_at = base_partner_dl
+                            early_release_decision = "ECO-SINGLE"
                     if p_res is not None and v_res is not None:
                         return _resolve_authority(
                             p_res,
@@ -1224,16 +1403,19 @@ class QuizSolver:
 
             while pending and time.time() < dual_cutoff:
                 now = time.time()
-                if early_release_at is not None and p_res is not None and v_res is None and now >= early_release_at:
-                    for other in pending:
-                        v_cancel.set()
-                        other.cancel()
-                    pending.clear()
+                if (
+                    early_release_at is not None
+                    and (p_res is not None or v_res is not None)
+                    and not (p_res is not None and v_res is not None)
+                    and now >= early_release_at
+                ):
+                    _drop_pending_partners("Timeout: missed partner-grace")
+                    survivor = p_res if p_res is not None else v_res
                     print(
-                        f"[ECO-SOLO-FAST] Non-riddle risky fast primary ({now - t_start:.2f}s) -> early release",
+                        f"[{early_release_decision}] Concurrent single survivor ({now - t_start:.2f}s) -> early release",
                         flush=True,
                     )
-                    return p_res, "ECO-SOLO-FAST", False
+                    return survivor, early_release_decision, False
                 cap_t = min(dual_cutoff, early_release_at) if early_release_at is not None else dual_cutoff
                 wait_slice = max(0.01, min(0.03, cap_t - now))
                 done, _ = wait(list(pending), timeout=wait_slice, return_when=FIRST_COMPLETED)
@@ -1257,13 +1439,12 @@ class QuizSolver:
                         if resolved is not None:
                             return resolved
 
-            for other in pending:
-                (p_cancel if pending[other] == "primary" else v_cancel).set()
-                other.cancel()
+            if pending:
+                _drop_pending_partners("Timeout: exceeded cutoff")
             if p_res is not None:
-                return p_res, "ECO-SOLO", False
+                return p_res, "ECO-SINGLE", False
             if v_res is not None:
-                return v_res, "HEDGE-RESCUE", False
+                return v_res, "ECO-SINGLE", False
 
             for snap_src, mid in ((active_p_prog.snapshot(), active_p_model), (v_prog.snapshot(), active_v_model)):
                 if snap_src["content_buf"] or snap_src["reasoning_buf"]:
@@ -1588,7 +1769,7 @@ class QuizSolver:
                             flush=True,
                         )
 
-        is_riddle_card = str(risk_reason or "").lower().startswith("riddle:")
+        riddle_kind = _riddle_kind(risk_reason)
         complete_ocr = bool((ocr_question or "").strip()) and all(
             bool(str((ocr_options or {}).get(k, "")).strip()) for k in ("A", "B", "C", "D")
         )
@@ -1599,7 +1780,7 @@ class QuizSolver:
                 ocr_question,
                 ocr_options,
                 evidence_text=presearch_evidence or "",
-                riddle_mode=is_riddle_card,
+                riddle_mode=riddle_kind,
             )
             b64_img = ""
         else:
@@ -1637,7 +1818,7 @@ class QuizSolver:
                 presearch_evidence=presearch_evidence,
                 presearch_meta=presearch_meta,
                 errors=errors,
-                riddle_mode=is_riddle_card,
+                riddle_mode=riddle_kind,
             )
         elif routing == "tri_ensemble":
             result, decision, hedge_launched = self._solve_tri_ensemble(
@@ -1653,7 +1834,7 @@ class QuizSolver:
                 presearch_evidence=presearch_evidence,
                 presearch_meta=presearch_meta,
                 errors=errors,
-                riddle_mode=is_riddle_card,
+                riddle_mode=riddle_kind,
             )
         else:
             raise ValueError(f"Routing profil tidak didukung: {routing!r}")
@@ -1678,6 +1859,8 @@ class QuizSolver:
         failover_used = decision not in (
             "ECO-SOLO",
             "ECO-SOLO-FAST",
+            "ECO-SOLO-VERIFIED",
+            "ECO-SINGLE",
             "ECO-CONSENSUS",
             "ECO-VERIFY",
             "TRI-CONSENSUS",

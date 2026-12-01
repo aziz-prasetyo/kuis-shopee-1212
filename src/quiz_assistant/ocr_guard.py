@@ -534,17 +534,30 @@ RISK_KEYWORDS = (
     "ri",
 )
 
+_LYRIC_POP_CUE_RE = re.compile(
+    r"\b(?:lirik|lagu|penyanyi|band|album|dipopulerkan|dinyanyikan|vokalis)\b",
+    re.I,
+)
 _RISK_KW_RE = re.compile(
     r"\b(?:"
     + "|".join(r"\s+".join(re.escape(part) for part in k.split()) for k in RISK_KEYWORDS)
     + r")\b",
     re.I,
 )
-_RIDDLE_CUE_RE = re.compile(
+_RIDDLE_STATE_CUE_RE = re.compile(
+    r"\b(?:"
+    r"berapa\b[^?\n]{0,40}\btersisa"
+    r"|masih\s+tersisa"
+    r"|menyala\b[^?\n]{0,40}\bmati"
+    r")\b",
+    re.I,
+)
+_RIDDLE_PUN_CUE_RE = re.compile(
     r"\b(?:"
     r"apa\s+yang\s+dikatakan"
-    r"|berapa\b[^?\n]{0,40}\btersisa"
-    r"|paling\s+(?:rendah\s+hati|sombong|sabar|setia|lucu|nakal|malas|jujur|baper|galau|takut|berani)"
+    r"|apa\s+bedanya"
+    r"|kenapa\b[^?\n]{0,40}\bselalu"
+    r"|paling\s+(?:rendah\s+hati|sombong|sabar|setia|lucu|nakal|malas|jujur|baper|galau|takut|berani|pintar|ramah|pemalu|bahagia|sedih)"
     r"|tebak(?:an)?"
     r"|plesetan"
     r"|teka[\s-]+teki"
@@ -614,6 +627,10 @@ def classify_card_risk(
         combined_clean = "\n".join([q_clean] + [structured.options[k] for k in ("A", "B", "C", "D") if structured.options.get(k)]).strip()
         if not combined_clean:
             return False, "standard"
+        m_lyr = _LYRIC_POP_CUE_RE.search(re.sub(r"\s+", " ", q_clean).strip())
+        if m_lyr:
+            cue = re.sub(r"\s+", " ", m_lyr.group(0).lower()).strip()[:24]
+            return True, f"lyric_pop:{cue}"
         if extract_quoted_spans(combined_clean):
             return True, "quoted-text"
         m_kw = _RISK_KW_RE.search(re.sub(r"\s+", " ", combined_clean).strip())
@@ -628,20 +645,29 @@ def classify_card_risk(
                 ratio = SequenceMatcher(None, cands[i], cands[j]).ratio()
                 if ratio >= 0.78:
                     return True, f"near-miss:{ratio:.2f}"
-        m_riddle = _RIDDLE_CUE_RE.search(q_clean)
-        if m_riddle:
-            cue = re.sub(r"\s+", " ", m_riddle.group(0).lower()).strip()[:24]
-            return True, f"riddle:{cue}"
+        m_pun = _RIDDLE_PUN_CUE_RE.search(q_clean)
+        if m_pun:
+            cue = re.sub(r"\s+", " ", m_pun.group(0).lower()).strip()[:24]
+            return True, f"riddle_pun:{cue}"
+        m_state = _RIDDLE_STATE_CUE_RE.search(q_clean)
+        if m_state:
+            cue = re.sub(r"\s+", " ", m_state.group(0).lower()).strip()[:24]
+            return True, f"riddle_state:{cue}"
         return False, "standard"
 
     cleaned = _clean_ocr_lines(ocr_text)
     if not cleaned:
         return False, "standard"
 
+    flat_cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    m_lyr = _LYRIC_POP_CUE_RE.search(flat_cleaned)
+    if m_lyr:
+        cue = re.sub(r"\s+", " ", m_lyr.group(0).lower()).strip()[:24]
+        return True, f"lyric_pop:{cue}"
+
     if extract_quoted_spans(cleaned):
         return True, "quoted-text"
 
-    flat_cleaned = re.sub(r"\s+", " ", cleaned).strip()
     m_kw = _RISK_KW_RE.search(flat_cleaned)
     if m_kw:
         kw_label = re.sub(r"\s+", " ", m_kw.group(0).lower()).strip()
@@ -664,10 +690,14 @@ def classify_card_risk(
                 if ratio >= 0.78:
                     return True, f"near-miss:{ratio:.2f}"
 
-    m_riddle = _RIDDLE_CUE_RE.search(flat_cleaned)
-    if m_riddle:
-        cue = re.sub(r"\s+", " ", m_riddle.group(0).lower()).strip()[:24]
-        return True, f"riddle:{cue}"
+    m_pun = _RIDDLE_PUN_CUE_RE.search(flat_cleaned)
+    if m_pun:
+        cue = re.sub(r"\s+", " ", m_pun.group(0).lower()).strip()[:24]
+        return True, f"riddle_pun:{cue}"
+    m_state = _RIDDLE_STATE_CUE_RE.search(flat_cleaned)
+    if m_state:
+        cue = re.sub(r"\s+", " ", m_state.group(0).lower()).strip()[:24]
+        return True, f"riddle_state:{cue}"
 
     return False, "standard"
 

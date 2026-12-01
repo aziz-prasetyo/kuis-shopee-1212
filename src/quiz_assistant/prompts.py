@@ -30,8 +30,9 @@ DOMAIN_ENUM = [
 QUESTION_TYPE_ENUM = [
     "FACTUAL",
     "MATH_LOGIC",
+    "DEDUCTIVE_LOGIC",
     "LANGUAGE_CIPHER",
-    "RIDDLE_PUN_TRAP",
+    "PUN_JOKE_AMBIGUOUS",
     "LYRIC_POP_CULTURE",
 ]
 
@@ -101,15 +102,38 @@ USER_VISION_PROMPT = (
     "tanpa menyalin ulang soal/opsi."
 )
 
-RIDDLE_3_LENS_USER_ADDENDUM = (
-    "[Mode Teka-Teki/Plesetan — Wajib cek 3 sudut sebelum memilih:]\n"
-    "1) Terjemahkan sifat/idiom kunci pada pertanyaan ke idiom atau frasa bahasa Inggris yang umum.\n"
-    "2) Ucapkan setiap opsi A–D secara fonetik (bunyi Indonesia & Inggris) untuk mendeteksi plesetan bunyi "
-    "(homofon/tebak-tebakan) dengan idiom tersebut.\n"
-    "3) Jika ada plesetan bunyi yang jelas dan cerdas, prioritaskan plesetan tersebut daripada analogi fisik literal, "
-    "lalu tulis opsi analogi literalnya di alt_letter dengan has_alt_interpretation=true.\n"
-    "(Khusus mode ini, 'reasoning' boleh hingga maks 28 kata.)"
+RIDDLE_STATE_USER_ADDENDUM = (
+    "[Catatan Kondisi Fisik Langsung: Evaluasi keadaan fisik saat ini terlebih dahulu bila tidak ada "
+    "durasi waktu lanjutan yang disebutkan; bila opsi lain mengasumsikan kondisi lanjutan/habis, "
+    "set question_type='PUN_JOKE_AMBIGUOUS' dan taruh huruf alternatifnya di alt_letter dengan has_alt_interpretation=true.]"
 )
+
+RIDDLE_PUN_USER_ADDENDUM = (
+    "[Mode Teka-Teki Plesetan — Tambahkan dua key scratchpad JSON ini SEBELUM key 'reasoning' dan 'letter':]\n"
+    '"en_idioms": [<3 frasa idiom atau slang bahasa Inggris MULTI-KATA yang umum (bukan terjemahan satu kata) '
+    "untuk mengungkapkan sifat/emosi/aksi kunci pada soal>], "
+    '"phonetic_hits": {"A": "<kecocokan bunyi atau none>", "B": "...", "C": "...", "D": "..."} '
+    "untuk memeriksa apakah pelafalan Indonesia atau Inggris dari tiap opsi A-D terdengar mirip (homofon/plesetan bunyi) "
+    "dengan SALAH SATU kata di dalam 'en_idioms' (tulis 'none' jika tidak ada kemiripan bunyi). "
+    "Aturan keputusan: jika ada opsi yang cocok bunyinya dengan kata di dalam 'en_idioms' membentuk plesetan dwibahasa/Indonesia yang cerdas, "
+    "pilih opsi plesetan tersebut daripada analogi fisik literal, set question_type='PUN_JOKE_AMBIGUOUS', "
+    "has_alt_interpretation=true, tulis opsi analogi literalnya di 'alt_letter', lalu tulis 'reasoning' sebagai "
+    "SATU kalimat teks biasa dalam bahasa yang sama dengan soal (maks 28 kata, bukan dict atau list)."
+)
+
+
+def _normalize_riddle_mode(riddle_mode: str | bool | None) -> str:
+    """Normalize riddle_mode flag/tag into 'pun', 'state', or ''."""
+    if riddle_mode is True:
+        return "pun"
+    if not riddle_mode:
+        return ""
+    raw = str(riddle_mode).strip().lower()
+    if raw in ("pun", "riddle_pun") or raw.startswith("riddle_pun:") or raw == "riddle" or raw.startswith("riddle:"):
+        return "pun"
+    if raw in ("state", "riddle_state") or raw.startswith("riddle_state:"):
+        return "state"
+    return ""
 
 _SEARCH_POLICY_RULES: dict[str, str] = {
     "auto": (
@@ -131,9 +155,10 @@ _SEARCH_POLICY_RULES: dict[str, str] = {
 }
 
 
-def build_vision_user_prompt(evidence_text: str = "", riddle_mode: bool = False) -> str:
+def build_vision_user_prompt(evidence_text: str = "", riddle_mode: str | bool = "") -> str:
     """Build Turn-1 Vision user prompt, optionally grounded with pre-fetched external evidence."""
-    base = USER_VISION_PROMPT.replace("maks 18 kata", "maks 28 kata", 1) if riddle_mode else USER_VISION_PROMPT
+    r_kind = _normalize_riddle_mode(riddle_mode)
+    base = USER_VISION_PROMPT.replace("maks 18 kata", "maks 28 kata", 1) if r_kind == "pun" else USER_VISION_PROMPT
     ev = (evidence_text or "").strip()
     parts = [base]
     if ev:
@@ -141,8 +166,10 @@ def build_vision_user_prompt(evidence_text: str = "", riddle_mode: bool = False)
             f"[EXTERNAL VERIFICATION EVIDENCE]\n{ev}\n\n"
             "Gunakan bukti di atas untuk memverifikasi judul lagu, artis, atau fakta secara ketat; jangan mengarang."
         )
-    if riddle_mode:
-        parts.append(RIDDLE_3_LENS_USER_ADDENDUM)
+    if r_kind == "pun":
+        parts.append(RIDDLE_PUN_USER_ADDENDUM)
+    elif r_kind == "state":
+        parts.append(RIDDLE_STATE_USER_ADDENDUM)
     return "\n\n".join(parts)
 
 
@@ -150,9 +177,10 @@ def build_text_quiz_user_prompt(
     question: str,
     options: dict[str, str],
     evidence_text: str = "",
-    riddle_mode: bool = False,
+    riddle_mode: str | bool = "",
 ) -> str:
     """Build compact Text-First user message (~70 tokens) reusing the static Reason-First system prompt."""
+    r_kind = _normalize_riddle_mode(riddle_mode)
     base = (
         f"Soal: {(question or '').strip()}\n"
         f"A. {str(options.get('A', '') or '').strip()}\n"
@@ -167,17 +195,20 @@ def build_text_quiz_user_prompt(
             f"[EXTERNAL VERIFICATION EVIDENCE]\n{ev}\n\n"
             "Gunakan bukti di atas untuk memverifikasi judul lagu, artis, atau fakta secara ketat; jangan mengarang."
         )
-    if riddle_mode:
-        parts.append(RIDDLE_3_LENS_USER_ADDENDUM)
+    if r_kind == "pun":
+        parts.append(RIDDLE_PUN_USER_ADDENDUM)
+    elif r_kind == "state":
+        parts.append(RIDDLE_STATE_USER_ADDENDUM)
     return "\n\n".join(parts)
 
 
 def build_ocr_fallback_user_prompt(
     ocr_text: str,
     evidence_text: str = "",
-    riddle_mode: bool = False,
+    riddle_mode: str | bool = "",
 ) -> str:
     """Build user prompt when falling back from multimodal vision to OCR text."""
+    r_kind = _normalize_riddle_mode(riddle_mode)
     clean_text = (ocr_text or "").strip() or "(teks OCR kosong)"
     ev = (evidence_text or "").strip()
     ev_block = (
@@ -186,8 +217,9 @@ def build_ocr_fallback_user_prompt(
         if ev
         else ""
     )
-    word_lim = "maks 28 kata" if riddle_mode else "maks 18 kata"
-    riddle_block = f"\n\n{RIDDLE_3_LENS_USER_ADDENDUM}" if riddle_mode else ""
+    word_lim = "maks 28 kata" if r_kind == "pun" else "maks 18 kata"
+    addendum = RIDDLE_PUN_USER_ADDENDUM if r_kind == "pun" else (RIDDLE_STATE_USER_ADDENDUM if r_kind == "state" else "")
+    riddle_block = f"\n\n{addendum}" if addendum else ""
     return (
         "Teks hasil OCR dari kartu soal kuis:\n"
         f"```\n{clean_text}\n```\n\n"
@@ -216,8 +248,10 @@ def build_system_prompt(
 
     output_rule = (
         "5. REASON-FIRST COMPACT JSON (NO QUESTION/OPTIONS TRANSCRIPTION): Derive your conclusion inside 'reasoning' FIRST, "
-        "then set 'letter' and 'text' to match THAT EXACT conclusion without contradiction. Emit keys in this EXACT Reason-First order: "
-        '{"reasoning": "<1 crisp sentence MAX 18 words in the question language verifying the rule/calc/pun first>", '
+        "then set 'letter' and 'text' to match THAT EXACT conclusion without contradiction. "
+        "ALWAYS write 'reasoning' as a single plain-text sentence (never a dict or list) in the SAME language as the question "
+        "(Indonesian for Indonesian questions, English for English questions). Emit keys in this EXACT Reason-First order: "
+        '{"reasoning": "<1 crisp sentence MAX 18 words in the SAME language as the question verifying the rule/calc/pun first>", '
         '"letter": "A|B|C|D", "text": "<exact option text matching the reasoning conclusion without translating>", '
         f'"confidence_tier": "{"|".join(CONFIDENCE_TIERS)}", "domain": "{"|".join(DOMAIN_ENUM)}", '
         f'"question_type": "{"|".join(QUESTION_TYPE_ENUM)}", "has_alt_interpretation": false, "alt_letter": ""}}. '
@@ -238,16 +272,17 @@ def build_system_prompt(
         "2. CHARACTER-EXACT READING, RIDDLES & WORDPLAY ANALYSIS: Read every digit, thousands separator, currency symbol, "
         "unit/math/degree symbol, negations/exclusions ('BUKAN', 'KECUALI', 'TIDAK', 'NOT', 'EXCEPT'), superlatives, and "
         "boundary/inclusion conditions with 100% precision. "
-        "For State-Change / Trick Riddles: when a physical-state riddle asks how many items remain without specifying future elapsed time, "
+        "For State-Change / Ambiguous Riddles: when a physical-state riddle asks how many items remain without specifying future elapsed time, "
         "check the immediate literal physical state vs. any assumed future-depletion reading; if both readings map to different options A-D, "
-        "set question_type='RIDDLE_PUN_TRAP', has_alt_interpretation=true, and put the competing option letter in alt_letter. "
+        "set question_type='PUN_JOKE_AMBIGUOUS', has_alt_interpretation=true, and put the competing option letter in alt_letter. "
         "For Humor / Personification Puns: whenever a question attributes a human personality trait, emotion, or speech to a non-human object, "
         "organism, or scientific concept, actively test every option A-D aloud for Indonesian-English phonetic puns or sound-alike wordplay "
-        "(homophones or idiom puns) BEFORE settling on a literal spatial/physical analogy; always set question_type='RIDDLE_PUN_TRAP', "
+        "(homophones or multi-word idiom puns) BEFORE settling on a literal spatial/physical analogy; always set question_type='PUN_JOKE_AMBIGUOUS', "
         "and if both a pun and a literal metaphor exist among options, prefer the clever phonetic/idiom pun when clearly valid AND set "
         "has_alt_interpretation=true with the runner-up in alt_letter. "
-        "Reserve question_type='RIDDLE_PUN_TRAP' ONLY for subjective humor, phonetic puns, wordplay, or ambiguous state riddles; "
-        "classify deductive logic, math, calendar, or biological trick questions with ONE indisputable objective answer as 'MATH_LOGIC' or 'FACTUAL'.\n"
+        "Classify objective arithmetic, calendar, biology, geometry, spatial, or order-swap trick questions that have ONE indisputable objective answer "
+        "once read carefully as 'DEDUCTIVE_LOGIC', 'MATH_LOGIC', or 'FACTUAL' (NEVER 'PUN_JOKE_AMBIGUOUS'). Reserve 'PUN_JOKE_AMBIGUOUS' strictly "
+        "for subjective humor, cross-lingual/phonetic puns, dad jokes, or physical-state riddles with genuinely competing literal vs. implicit interpretations.\n"
         "3. NEAR-MISS & UNIFORMITY CHECK: When two or more options differ by only one word, syllable, digit, or spelling, "
         "compare their exact differences. NEVER pick an option just because a surface word from the prompt appears verbatim in it; "
         "verify that any linguistic transformation, cipher rule, translation, or formula applies UNIFORMLY to EVERY word from start to end.\n"

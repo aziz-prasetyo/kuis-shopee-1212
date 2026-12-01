@@ -59,6 +59,8 @@ class ModelCapabilities:
     vision: bool = True
     thinking: bool = True
     temperature: bool = True
+    top_p: bool = True
+    seed: bool = True
     reasoning_effort: bool = True
     search: bool = True
     tool_choice_forced: bool = True
@@ -73,12 +75,15 @@ class ModelCapabilities:
 
 def _default_caps_for_model(model_id: str) -> ModelCapabilities:
     spec = get_model_spec(model_id)
+    default_seed = not str(model_id or "").strip().lower().startswith("gemini/")
     return ModelCapabilities(
         json_schema=bool(spec.get("supports_json_schema", True)),
         json_object=bool(spec.get("supports_json_object", True)),
         vision=bool(spec.get("supports_vision", True)),
         thinking=bool(spec.get("supports_thinking_extra_body", False)),
         temperature=bool(spec.get("supports_temperature", True)),
+        top_p=bool(spec.get("supports_top_p", True)),
+        seed=bool(spec.get("supports_seed", default_seed)),
         reasoning_effort=bool(spec.get("supports_reasoning_effort", True)),
         default_max_tokens=int(spec.get("default_max_tokens", 1536)),
         min_max_tokens=int(spec.get("min_max_tokens", 0) or 0),
@@ -337,6 +342,8 @@ def degrade_model_caps_on_400(
             ),
         ),
         ("stream_options", ("stream_options", "include_usage")),
+        ("seed", ("seed", "deterministic")),
+        ("top_p", ("top_p", "top-p", "nucleus")),
         ("tool_choice_forced", ("tool_choice", "forced")),
         ("search", ("tools", "tool", "function", "web_search")),
         ("json_schema", ("json_schema", "schema", "strict")),
@@ -359,6 +366,8 @@ def degrade_model_caps_on_400(
 
         fallback_ladder = (
             "stream_options",
+            "seed",
+            "top_p",
             "tool_choice_forced",
             "search",
             "json_schema",
@@ -776,6 +785,8 @@ def _parse_bool_flag(val: Any) -> bool:
 
 def _normalize_question_type(raw_qt: Any) -> str:
     qt = str(raw_qt or "").strip().upper()
+    if qt == "RIDDLE_PUN_TRAP":
+        return "PUN_JOKE_AMBIGUOUS"
     return qt if qt in QUESTION_TYPE_ENUM else ""
 
 
@@ -784,6 +795,54 @@ def _normalize_alt_letter(raw_alt: Any, main_letter: str) -> str:
     if alt in ("A", "B", "C", "D") and alt != (main_letter or "").strip().upper():
         return alt
     return ""
+
+
+def _flatten_reasoning_text(raw_val: Any) -> str:
+    """Flatten structured dict/list or stringified JSON containers into clean plain text."""
+    if raw_val is None:
+        return ""
+    if isinstance(raw_val, dict):
+        parts = [_flatten_reasoning_text(v) for v in raw_val.values()]
+        return " ".join(p for p in parts if p).strip()
+    if isinstance(raw_val, (list, tuple)):
+        parts = [_flatten_reasoning_text(v) for v in raw_val]
+        return " ".join(p for p in parts if p).strip()
+    txt = str(raw_val or "").strip()
+    if not txt:
+        return ""
+    if (txt.startswith("{") and txt.endswith("}")) or (txt.startswith("[") and txt.endswith("]")):
+        try:
+            loaded = json.loads(txt)
+            if isinstance(loaded, (dict, list)):
+                flattened = _flatten_reasoning_text(loaded)
+                if flattened:
+                    return flattened
+        except Exception:
+            pass
+    return re.sub(r"\s+", " ", txt).strip()
+
+
+def _normalize_phonetic_scan(raw_scan: Any) -> dict[str, str]:
+    """Safely normalize optional phonetic_scan dict keyed by A-D."""
+    out: dict[str, str] = {}
+    if not isinstance(raw_scan, dict):
+        return out
+    for k, v in raw_scan.items():
+        key = str(k or "").strip().upper()[:1]
+        if key in ("A", "B", "C", "D"):
+            val = _flatten_reasoning_text(v)
+            if val:
+                out[key] = val[:160]
+    return out
+
+
+def _normalize_idiom_variants(raw_variants: Any) -> list[str]:
+    """Safely normalize optional idiom_variants scratchpad list."""
+    if isinstance(raw_variants, (list, tuple)):
+        return [s for s in (_flatten_reasoning_text(x)[:80] for x in raw_variants[:6]) if s]
+    if isinstance(raw_variants, str) and raw_variants.strip():
+        return [raw_variants.strip()[:80]]
+    return []
 
 
 def parse_quiz_response(raw_text: str) -> dict[str, Any]:
@@ -801,6 +860,8 @@ def parse_quiz_response(raw_text: str) -> dict[str, Any]:
     question_type = ""
     has_alt_interpretation = False
     alt_letter_raw: Any = ""
+    idiom_variants: list[str] = []
+    phonetic_scan: dict[str, str] = {}
 
     parsed_obj = _extract_balanced_json_object(raw)
 
@@ -813,7 +874,7 @@ def parse_quiz_response(raw_text: str) -> dict[str, Any]:
                 if v:
                     options[k] = v
         domain = str(parsed_obj.get("domain", "") or "").strip()
-        reasoning = str(parsed_obj.get("reasoning", "") or "").strip()
+        reasoning = _flatten_reasoning_text(parsed_obj.get("reasoning", ""))
         tier_name, self_conf = _tier_to_score(parsed_obj.get("confidence_tier"), default="HIGH_LOGIC")
         ltr = str(parsed_obj.get("letter", "") or "").strip().upper()[:1]
         if ltr in ("A", "B", "C", "D"):
@@ -822,6 +883,12 @@ def parse_quiz_response(raw_text: str) -> dict[str, Any]:
         question_type = _normalize_question_type(parsed_obj.get("question_type"))
         has_alt_interpretation = _parse_bool_flag(parsed_obj.get("has_alt_interpretation", False))
         alt_letter_raw = parsed_obj.get("alt_letter", "")
+        idiom_variants = _normalize_idiom_variants(
+            parsed_obj.get("en_idioms") if parsed_obj.get("en_idioms") is not None else parsed_obj.get("idiom_variants")
+        )
+        phonetic_scan = _normalize_phonetic_scan(
+            parsed_obj.get("phonetic_hits") if parsed_obj.get("phonetic_hits") is not None else parsed_obj.get("phonetic_scan")
+        )
     else:
         m_ltr = re.search(r'"letter"\s*:\s*"([A-Da-d])"', raw)
         if m_ltr:
@@ -836,7 +903,7 @@ def parse_quiz_response(raw_text: str) -> dict[str, Any]:
                 question = m_q.group(1).strip()
             m_r = re.search(r'"reasoning"\s*:\s*"((?:[^"\\]|\\.)*)', raw)
             if m_r:
-                reasoning = m_r.group(1).strip()
+                reasoning = _flatten_reasoning_text(m_r.group(1))
             m_t = re.search(r'"confidence_tier"\s*:\s*"([A-Z_]+)"', raw)
             if m_t:
                 tier_name, self_conf = _tier_to_score(m_t.group(1), default="MODERATE_UNCERTAIN")
@@ -864,6 +931,10 @@ def parse_quiz_response(raw_text: str) -> dict[str, Any]:
         "question_type": question_type,
         "has_alt_interpretation": has_alt_interpretation,
         "alt_letter": alt_letter,
+        "en_idioms": idiom_variants,
+        "phonetic_hits": phonetic_scan,
+        "idiom_variants": idiom_variants,
+        "phonetic_scan": phonetic_scan,
         "reasoning": reasoning,
         "confidence_tier": tier_name,
         "self_confidence": self_conf,
@@ -1007,7 +1078,7 @@ class SumoPodClient:
         presearch_evidence: str | None = None,
         stream: bool = True,
         text_prompt: str | None = None,
-        riddle_mode: bool = False,
+        riddle_mode: str | bool = "",
     ) -> tuple[dict[str, Any], dict[str, bool], bool]:
         clean_text_prompt = (text_prompt or "").strip()
         use_text_first = bool(clean_text_prompt) and (messages_override is None)
@@ -1076,6 +1147,8 @@ class SumoPodClient:
             "json_object": False,
             "thinking": False,
             "temperature": False,
+            "top_p": False,
+            "seed": False,
             "reasoning_effort": False,
             "search": False,
             "tool_choice_forced": False,
@@ -1087,6 +1160,18 @@ class SumoPodClient:
             if temp_val is not None:
                 kwargs["temperature"] = float(temp_val)
                 used_features["temperature"] = True
+
+        if caps.top_p:
+            top_p_val = profile.get("top_p", 1.0)
+            if top_p_val is not None:
+                kwargs["top_p"] = float(top_p_val)
+                used_features["top_p"] = True
+
+        if caps.seed:
+            seed_val = profile.get("seed", 42)
+            if seed_val is not None:
+                kwargs["seed"] = int(seed_val)
+                used_features["seed"] = True
 
         if want_json_schema:
             kwargs["response_format"] = RESPONSE_FORMAT_JSON_SCHEMA
@@ -1341,7 +1426,7 @@ class SumoPodClient:
         cancel_event: threading.Event | None = None,
         text_prompt: str | None = None,
         fail_on_vision_400: bool = False,
-        riddle_mode: bool = False,
+        riddle_mode: str | bool = "",
     ) -> dict[str, Any]:
         """Invoke SumoPod streaming chat completion with 400 isolation and max-1-round search."""
         clean_text_prompt = (text_prompt or "").strip()
@@ -1350,7 +1435,7 @@ class SumoPodClient:
 
         deadline = hard_deadline or (time.time() + float(profile.get("hard_deadline_sec", HARD_DEADLINE_SEC)))
         stream_enabled = bool(profile.get("stream", True))
-        max_400_retries = 8
+        max_400_retries = 10
         ev_text = (presearch_evidence or "").strip()
         spec = get_model_spec(model_id)
 

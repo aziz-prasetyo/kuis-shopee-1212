@@ -655,9 +655,10 @@ def print_benchmark_table(
     tri_maj_cnt = sum(1 for r in rows if r["dec"] == "TRI-MAJORITY")
     tri_weight_cnt = sum(1 for r in rows if r["dec"] == "TRI-WEIGHTED")
     tri_single_cnt = sum(1 for r in rows if r["dec"] == "TRI-SINGLE")
-    eco_solo_cnt = sum(1 for r in rows if r["dec"] in ("ECO-SOLO", "ECO-SOLO-FAST"))
+    eco_solo_cnt = sum(1 for r in rows if r["dec"] in ("ECO-SOLO", "ECO-SOLO-FAST", "ECO-SOLO-VERIFIED"))
     eco_cons_cnt = sum(1 for r in rows if r["dec"] == "ECO-CONSENSUS")
     eco_ver_cnt = sum(1 for r in rows if r["dec"] == "ECO-VERIFY")
+    eco_single_cnt = sum(1 for r in rows if r["dec"] == "ECO-SINGLE")
     hedge_cnt = sum(1 for r in rows if r.get("hedged"))
     hedge_wins = sum(1 for r in rows if "HEDGE" in r["dec"])
     partial_cnt = sum(1 for r in rows if r["dec"] == "STREAM-PARTIAL")
@@ -675,13 +676,13 @@ def print_benchmark_table(
 
     is_eco_summary = (profile_key == "eco_smart") or (
         profile_key != "pay_to_win"
-        and (eco_solo_cnt + eco_cons_cnt + eco_ver_cnt) > 0
+        and (eco_solo_cnt + eco_cons_cnt + eco_ver_cnt + eco_single_cnt) > 0
         and (tri_cons_cnt + tri_maj_cnt + tri_weight_cnt + tri_single_cnt) == 0
     )
     if is_eco_summary:
         route_summary = (
             f"EcoSolo = {eco_solo_cnt} | EcoCons = {eco_cons_cnt} | EcoVer = {eco_ver_cnt} | "
-            f"Hedge = {hedge_cnt} (menang {hedge_wins})"
+            f"EcoSng = {eco_single_cnt} | Hedge = {hedge_cnt} (menang {hedge_wins})"
         )
     else:
         route_summary = (
@@ -739,6 +740,7 @@ def print_benchmark_table(
         "eco_solo": eco_solo_cnt,
         "eco_consensus": eco_cons_cnt,
         "eco_verify": eco_ver_cnt,
+        "eco_single": eco_single_cnt,
         "hedges": hedge_cnt,
         "hedge_wins": hedge_wins,
         "partials": partial_cnt,
@@ -747,6 +749,7 @@ def print_benchmark_table(
         "web_searches": web_cnt,
         "text_only_count": text_only_cnt,
         "vision_count": vision_cnt,
+        "card_answers": {str(r["no"]): str(r["got"]) for r in rows},
     }
 
 
@@ -1382,6 +1385,7 @@ def print_grand_total_scoreboard(
     tot_es = 0
     tot_ec = 0
     tot_ev = 0
+    tot_esng = 0
     tot_hdg = 0
     tot_part = 0
     tot_fb = 0
@@ -1413,6 +1417,7 @@ def print_grand_total_scoreboard(
         tot_es += int(s.get("eco_solo", 0))
         tot_ec += int(s.get("eco_consensus", 0))
         tot_ev += int(s.get("eco_verify", 0))
+        tot_esng += int(s.get("eco_single", 0))
         tot_hdg += int(s.get("hedge_wins", s.get("hedges", 0)))
         tot_part += int(s.get("partials", 0))
         tot_fb += int(s.get("fallbacks", 0))
@@ -1422,7 +1427,7 @@ def print_grand_total_scoreboard(
         tot_vision += int(s.get("vision_count", max(0, int(s.get("total", 0)) - sec_text_only)))
 
     use_eco_cols = (profile_key == "eco_smart") or (
-        (tot_es + tot_ec + tot_ev) > 0 and (tot_tc + tot_tm + tot_tw + tot_ts) == 0
+        (tot_es + tot_ec + tot_ev + tot_esng) > 0 and (tot_tc + tot_tm + tot_tw + tot_ts) == 0
     )
 
     print("\n" + "#" * width)
@@ -1431,7 +1436,7 @@ def print_grand_total_scoreboard(
     if use_eco_cols:
         print(
             f"{'Session / Suite':<34} {'Pass/Graded':<12} {'Acc%':<7} {'AvgSec':<8} {'MaxSec':<8} "
-            f"{f'<= {deadline_sec:.1f}d':<11} {'EcoSolo':<8} {'EcoCons':<8} {'EcoVer':<7} {'Hedge':<6} {'Part':<5} {'FB':<4} {'ERR'}"
+            f"{f'<= {deadline_sec:.1f}d':<11} {'EcoSolo':<8} {'EcoCons':<8} {'EcoVer':<7} {'EcoSng':<7} {'Hedge':<6} {'Part':<5} {'FB':<4} {'ERR'}"
         )
     else:
         print(
@@ -1455,11 +1460,12 @@ def print_grand_total_scoreboard(
             es = int(s.get("eco_solo", 0))
             ec = int(s.get("eco_consensus", 0))
             ev = int(s.get("eco_verify", 0))
+            esng = int(s.get("eco_single", 0))
             hdg = int(s.get("hedge_wins", s.get("hedges", 0)))
             print(
                 f"{sec_name[:33]:<34} {f'{passed}/{graded}':<12} {f'{sec_acc:.1f}%':<7} "
                 f"{f'{sec_avg:.2f}d':<8} {f'{max_sec:.2f}d':<8} {f'{under}/{timed}':<11} "
-                f"{es:<8} {ec:<8} {ev:<7} {hdg:<6} {part:<5} {fb:<4} {err}"
+                f"{es:<8} {ec:<8} {ev:<7} {esng:<7} {hdg:<6} {part:<5} {fb:<4} {err}"
             )
         else:
             tc = int(s.get("tri_consensus", 0))
@@ -1480,7 +1486,7 @@ def print_grand_total_scoreboard(
         print(
             f"{'GRAND TOTAL':<34} {f'{tot_passed}/{tot_graded}':<12} {f'{tot_acc:.1f}%':<7} "
             f"{f'{tot_avg_sec:.2f}d':<8} {f'{tot_max_sec:.2f}d':<8} {f'{tot_under}/{tot_timed}':<11} "
-            f"{tot_es:<8} {tot_ec:<8} {tot_ev:<7} {tot_hdg:<6} {tot_part:<5} {tot_fb:<4} {tot_err}"
+            f"{tot_es:<8} {tot_ec:<8} {tot_ev:<7} {tot_esng:<7} {tot_hdg:<6} {tot_part:<5} {tot_fb:<4} {tot_err}"
         )
     else:
         print(
@@ -1537,6 +1543,7 @@ def print_grand_total_scoreboard(
         "eco_solo": tot_es,
         "eco_consensus": tot_ec,
         "eco_verify": tot_ev,
+        "eco_single": tot_esng,
         "hedge_wins": tot_hdg,
         "partials": tot_part,
         "fallbacks": tot_fb,
@@ -1767,3 +1774,56 @@ def run_dual_benchmark(
             profile_key=profile_key,
         )
     return summary
+
+
+def compute_stability_report(run_summaries: list[dict[str, Any]]) -> dict[str, Any]:
+    """Compare per-card letters across repeated benchmark runs and compute Flip Rate."""
+    per_card: dict[str, list[str]] = {}
+    for run in run_summaries:
+        if not isinstance(run, dict):
+            continue
+        sections: list[tuple[str, dict[str, Any]]] = []
+        if isinstance(run.get("set_a"), dict):
+            sections.append(("set_a", run["set_a"]))
+        for s_name, s_sec in sorted((run.get("sessions") or {}).items()):
+            if isinstance(s_sec, dict):
+                sections.append((str(s_name), s_sec))
+        if isinstance(run.get("set_b"), dict):
+            sections.append(("set_b", run["set_b"]))
+        for sec_tag, sec in sections:
+            for card_no, ans_letter in (sec.get("card_answers") or {}).items():
+                cid = f"{sec_tag}/{card_no}" if sec_tag not in ("set_a", "set_b") else str(card_no)
+                per_card.setdefault(cid, []).append(str(ans_letter or "").strip().upper())
+
+    flipped_cards: list[tuple[str, list[str]]] = []
+    for cid, seq in per_card.items():
+        if len(set(seq)) > 1:
+            flipped_cards.append((cid, seq))
+
+    total = len(per_card)
+    flipped = len(flipped_cards)
+    flip_rate_pct = round(100.0 * flipped / max(1, total), 1)
+    return {
+        "runs": len(run_summaries),
+        "total_cards": total,
+        "flipped_cards": flipped,
+        "flip_rate_pct": flip_rate_pct,
+        "flipped_details": flipped_cards,
+    }
+
+
+def print_stability_report(run_summaries: list[dict[str, Any]]) -> dict[str, Any]:
+    """Print run-to-run Flip Rate summary across repeated benchmark passes."""
+    rep = compute_stability_report(run_summaries)
+    runs = rep["runs"]
+    total = rep["total_cards"]
+    flipped = rep["flipped_cards"]
+    pct = rep["flip_rate_pct"]
+    print("=" * 132)
+    print(
+        f"STABILITY CONSISTENCY ({runs} runs): Flip Rate: {flipped}/{total} cards changed letter across runs ({pct:.1f}%)"
+    )
+    for cid, seq in rep["flipped_details"]:
+        print(f"  - {cid}: {' -> '.join(seq)}")
+    print("=" * 132)
+    return rep

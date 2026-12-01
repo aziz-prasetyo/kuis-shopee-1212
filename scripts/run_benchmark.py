@@ -12,7 +12,7 @@ SRC_DIR = ROOT_DIR / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from quiz_assistant.benchmark import init_session_manifest, run_dual_benchmark
+from quiz_assistant.benchmark import init_session_manifest, print_stability_report, run_dual_benchmark
 from quiz_assistant.config import (
     DEFAULT_PROFILE,
     DEFAULT_SEARCH_MODE,
@@ -76,6 +76,17 @@ def main() -> None:
         action="store_true",
         help="Force multimodal VISION payload on all cards even when OCR is complete (disables Text-First)",
     )
+    parser.add_argument(
+        "--repeat",
+        type=int,
+        default=1,
+        help="Run benchmark N back-to-back times and report run-to-run Flip Rate (default: 1)",
+    )
+    parser.add_argument(
+        "--stability-check",
+        action="store_true",
+        help="Shortcut for --repeat 2 to verify run-to-run stability and Flip Rate",
+    )
     args = parser.parse_args()
 
     if args.init_manifest:
@@ -98,24 +109,35 @@ def main() -> None:
         )
         return
 
+    repeat_runs = max(1, int(args.repeat or 1))
+    if args.stability_check:
+        repeat_runs = max(repeat_runs, 2)
+
     api_key = load_api_key(allow_interactive=True)
     client = SumoPodClient(api_key=api_key)
     solver = QuizSolver(client=client)
     try:
-        run_dual_benchmark(
-            solver=solver,
-            which=args.which,
-            profile_key=resolve_profile_key(args.profile),
-            search_mode=args.search_mode,
-            benchmark_dir=args.set_a_dir,
-            auto_crop=not args.no_crop,
-            delay_sec=args.delay,
-            smoke_test=not args.no_smoke_test,
-            session_name=args.session,
-            dump_crops_dir=args.dump_crops,
-            dry_run_crops=False,
-            force_vision=args.force_vision,
-        )
+        run_summaries: list[dict] = []
+        for pass_idx in range(1, repeat_runs + 1):
+            if repeat_runs > 1:
+                print(f"\n[STABILITY PASS {pass_idx}/{repeat_runs}]", flush=True)
+            res = run_dual_benchmark(
+                solver=solver,
+                which=args.which,
+                profile_key=resolve_profile_key(args.profile),
+                search_mode=args.search_mode,
+                benchmark_dir=args.set_a_dir,
+                auto_crop=not args.no_crop,
+                delay_sec=args.delay,
+                smoke_test=(not args.no_smoke_test) and (pass_idx == 1),
+                session_name=args.session,
+                dump_crops_dir=args.dump_crops if pass_idx == 1 else None,
+                dry_run_crops=False,
+                force_vision=args.force_vision,
+            )
+            run_summaries.append(res)
+        if repeat_runs >= 2:
+            print_stability_report(run_summaries)
     finally:
         client.close()
 

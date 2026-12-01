@@ -320,7 +320,11 @@ def test_confidence_calibration() -> None:
 
 
 def test_zero_leakage_prompt_audit() -> None:
-    from quiz_assistant.prompts import RIDDLE_3_LENS_USER_ADDENDUM, build_text_quiz_user_prompt
+    from quiz_assistant.prompts import (
+        RIDDLE_PUN_USER_ADDENDUM,
+        RIDDLE_STATE_USER_ADDENDUM,
+        build_text_quiz_user_prompt,
+    )
 
     prompts = [
         build_system_prompt(search_mode=sm, json_mode=jm, ocr_text_mode=om)
@@ -328,12 +332,20 @@ def test_zero_leakage_prompt_audit() -> None:
         for jm in (True, False)
         for om in (True, False)
     ]
-    prompts.append(RIDDLE_3_LENS_USER_ADDENDUM)
+    prompts.append(RIDDLE_PUN_USER_ADDENDUM)
+    prompts.append(RIDDLE_STATE_USER_ADDENDUM)
     prompts.append(
         build_text_quiz_user_prompt(
             "Pertanyaan uji?",
             {"A": "Satu", "B": "Dua", "C": "Tiga", "D": "Empat"},
-            riddle_mode=True,
+            riddle_mode="pun",
+        )
+    )
+    prompts.append(
+        build_text_quiz_user_prompt(
+            "Berapa item tersisa?",
+            {"A": "1", "B": "2", "C": "3", "D": "4"},
+            riddle_mode="state",
         )
     )
     combined = "\n".join(prompts).lower()
@@ -1290,15 +1302,33 @@ def test_strict_two_profiles_and_invalid_profile_raises() -> None:
     assert eco["verifier_max_tokens"] == 768
     assert eco["riddle_verifier_model"] == "gemini/gemini-3.5-flash"
     assert eco["riddle_verifier_reasoning_effort"] == "low"
-    assert eco["riddle_verifier_max_tokens"] == 1024
+    assert eco["riddle_verifier_max_tokens"] == 768
+    assert eco["lyric_verifier_model"] == "gemini/gemini-3.5-flash"
+    assert eco["lyric_verifier_reasoning_effort"] == "low"
+    assert eco["lyric_verifier_max_tokens"] == 768
     assert eco["fast_hedge_model"] == "gemini/gemini-3.1-flash-lite"
     assert eco["vision_fallback_model"] == "gemini/gemini-3.1-flash-lite"
     assert eco["vision_secondary_fallback_model"] == "gemini/gemini-3-flash-preview"
     assert eco["authority_priority"] == ["primary", "verifier"]
-    assert eco["hedge_trigger_sec"] == 2.6
+    assert eco["hedge_trigger_sec"] == 2.5
+    assert eco["hedge_grace_sec"] == 0.35
+    assert eco["partner_grace_sec"] == 2.0
+    assert eco["risky_partner_cap_sec"] == 4.2
+    assert eco["riddle_pun_partner_cap_sec"] == 4.8
     assert eco["dual_cutoff_sec"] == 5.6
     assert eco["hard_deadline_sec"] == 7.2
     assert eco["read_timeout_sec"] == 6.8
+    assert eco["top_p"] == 1.0
+    assert eco["seed"] == 42
+
+    from quiz_assistant.sumopod_client import get_model_caps, reset_model_caps
+
+    reset_model_caps()
+    assert get_model_caps("gemini/gemini-3.1-flash-lite").seed is False
+    assert get_model_caps("gemini/gemini-3.5-flash").seed is False
+    assert get_model_caps("gemini/gemini-4-argon").seed is False
+    assert get_model_caps("gpt-5.6-luna").seed is True
+    assert get_model_caps("gpt-5.6-luna").top_p is True
 
     p2w = cfg.MODEL_PROFILES["pay_to_win"]
     assert p2w["label"] == "Pay-to-Win (D-Day Flagship 3-Model)"
@@ -1716,9 +1746,11 @@ def test_classify_card_risk_and_ocr_question_extraction() -> None:
     r_q, reason_q = classify_card_risk('Siapakah tokoh dalam kutipan "Bhineka Tunggal Ika" ini?\nA. A\nB. B')
     assert r_q is True and reason_q == "quoted-text"
 
-    # 2. Pop-culture, cipher, Indonesian KBBI/language-precision & local-trivia keywords -> risky
+    # 2. Pop-culture/lyric attribution -> lyric_pop:<cue>, cipher & local trivia keywords -> keyword:<cue>
+    flag_lyr, why_lyr = classify_card_risk("Siapa penyanyi lagu tersebut?")
+    assert flag_lyr is True and why_lyr.startswith("lyric_pop:")
+
     for sample, expected_kw in (
-        ("Siapa penyanyi lagu tersebut?", "penyanyi"),
         ("Terjemahkan sandi berikut ini", "terjemahkan"),
         ("Sutradara film terkenal", "sutradara"),
         ("Manakah penulisan kata baku yang benar menurut KBBI?", "kata baku"),
@@ -2267,10 +2299,10 @@ def test_pay_to_win_text_first_vision_400_fallback_riddle_cap_and_zero_guard(mon
         assert fb_calls and fb_calls[0]["max_tokens"] == 320
         assert "4o:B" in b_vis["votes_str"]
 
-        # 2. Anti-irony cap: RIDDLE_PUN_TRAP + has_alt_interpretation caps <= 64% & needs_check=True even on 3-of-3 consensus
+        # 2. Anti-irony cap: PUN_JOKE_AMBIGUOUS + has_alt_interpretation caps <= 62% & needs_check=True even on 3-of-3 consensus
         def _riddle_all_agree(**kwargs):
             return _make_fake_response(
-                '{"reasoning": "Bisa bermakna ganda.", "letter": "A", "text": "Tiga", "confidence_tier": "VERIFIED_FACT", "question_type": "RIDDLE_PUN_TRAP", "has_alt_interpretation": true, "alt_letter": "B"}'
+                '{"reasoning": "Bisa bermakna ganda.", "letter": "A", "text": "Tiga", "confidence_tier": "VERIFIED_FACT", "question_type": "PUN_JOKE_AMBIGUOUS", "has_alt_interpretation": true, "alt_letter": "B"}'
             )
 
         fake_openai.chat.completions.create.side_effect = _riddle_all_agree
@@ -2281,7 +2313,7 @@ def test_pay_to_win_text_first_vision_400_fallback_riddle_cap_and_zero_guard(mon
             bypass_cache=True,
         )
         assert s_rid == 200
-        assert b_rid["confidence_pct"] <= 64
+        assert b_rid["confidence_pct"] <= 62
         assert b_rid["needs_check"] is True
         assert b_rid["alt_letter"] == "B"
 
@@ -3186,9 +3218,9 @@ def test_eco_smart_solo_hedge_verify_and_risky_dual_routing(monkeypatch) -> None
 
     # Verify new general riddle cues classify as risky
     for cue_q, exp_prefix in (
-        ("Apa yang dikatakan atom saat kehilangan elektron?\nA. Aku positif\nB. Aku negatif", "riddle:"),
-        ("Ada 5 lilin menyala. Berapa lilin yang tersisa?\nA. 2\nB. 5", "riddle:"),
-        ("Bagian pada tumbuhan yang paling rendah hati?\nA. Daun\nB. Akar", "riddle:"),
+        ("Apa yang dikatakan atom saat kehilangan elektron?\nA. Aku positif\nB. Aku negatif", "riddle_pun:"),
+        ("Ada 5 lilin menyala. Berapa lilin yang tersisa?\nA. 2\nB. 5", "riddle_state:"),
+        ("Bagian pada tumbuhan yang paling rendah hati?\nA. Daun\nB. Akar", "riddle_pun:"),
     ):
         flag, why = og.classify_card_risk(cue_q)
         assert flag is True and why.startswith(exp_prefix)
@@ -3346,10 +3378,10 @@ def test_eco_smart_solo_hedge_verify_and_risky_dual_routing(monkeypatch) -> None
         assert body_h["hedge_launched"] is True
     finally:
         client_hdg.close()
-        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hedge_trigger_sec", 2.6)
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hedge_trigger_sec", 2.5)
         monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "dual_cutoff_sec", 5.6)
 
-    # 4. Risky card -> concurrent Primary + Verifier -> ECO-CONSENSUS (Conf 99%) and ECO-VERIFY disagreement
+    # 4. Lyric risky card -> concurrent Primary Luna + Verifier G3.5 -> ECO-CONSENSUS (Conf 95%)
     reset_model_caps()
     risky_ocr = 'Q: Potongan lirik "Kukira kita akan bersama" dinyanyikan oleh?\nA. Pamungkas\nB. Tulus\nC. Hindia\nD. Sal'
     monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(risky_ocr), False, False, 10, risky_ocr))
@@ -3384,12 +3416,12 @@ def test_eco_smart_solo_hedge_verify_and_risky_dual_routing(monkeypatch) -> None
             search_mode="off",
             bypass_cache=True,
         )
-        assert set(calls_rsk) == {"gpt-5.6-luna", "gemini/gemini-3.1-flash-lite"}
+        assert set(calls_rsk) == {"gpt-5.6-luna", "gemini/gemini-3.5-flash"}
         assert body_r["decision"] == "ECO-CONSENSUS"
         assert body_r["confidence_pct"] == 95
         assert body_r["needs_check"] is False
         assert body_r["letter"] == "B"
-        assert body_r["votes_str"] == "Luna:B G3.1L:B"
+        assert body_r["votes_str"] == "Luna:B G3.5:B"
     finally:
         client_rsk.close()
         reset_model_caps()
@@ -3452,12 +3484,12 @@ def test_eco_smart_solo_hedge_verify_and_risky_dual_routing(monkeypatch) -> None
         assert body_v400["payload_mode"] == "VISION"
         assert "gpt-5.6-luna" in calls_v400
         assert "gemini/gemini-3-flash-preview" in calls_v400
-        assert "gemini/gemini-3.1-flash-lite" in calls_v400
+        assert "gemini/gemini-3.5-flash" in calls_v400
         assert body_v400["decision"] == "ECO-VERIFY"
         assert body_v400["letter"] == "B"
         assert body_v400["alt_letter"] == "D"
         assert body_v400["confidence_pct"] <= 74
-        assert body_v400["votes_str"] == "G3-Flash:B G3.1L:D"
+        assert body_v400["votes_str"] == "G3-Flash:B G3.5:D"
         assert body_v400["needs_check"] is True
     finally:
         client_v400.close()
@@ -3664,14 +3696,24 @@ def test_epistemic_calibrate_confidence_and_temperature_400_degrade() -> None:
     assert c_obj_solo_vf == 92 and nc_3 is False
 
     c_obj_solo_hl, _, nc_4, _ = calibrate_confidence(
-        "HIGH_LOGIC", "ECO-SOLO", question_type="MATH_LOGIC", profile_routing="eco_smart"
+        "HIGH_LOGIC", "ECO-SOLO", question_type="DEDUCTIVE_LOGIC", profile_routing="eco_smart"
     )
-    assert c_obj_solo_hl == 86 and nc_4 is False
+    assert c_obj_solo_hl == 87 and nc_4 is False
 
     c_fast_solo, _, nc_5, _ = calibrate_confidence(
         "VERIFIED_FACT", "ECO-SOLO-FAST", question_type="FACTUAL", profile_routing="eco_smart"
     )
     assert c_fast_solo == 88 and nc_5 is False
+
+    c_hdg_vf, _, nc_hdg1, _ = calibrate_confidence(
+        "VERIFIED_FACT", "HEDGE-RESCUE", question_type="FACTUAL", is_risky=False, profile_routing="eco_smart"
+    )
+    assert c_hdg_vf == 88 and nc_hdg1 is False
+
+    c_hdg_hl, _, nc_hdg2, _ = calibrate_confidence(
+        "HIGH_LOGIC", "HEDGE-RESCUE", question_type="DEDUCTIVE_LOGIC", is_risky=False, profile_routing="eco_smart"
+    )
+    assert c_hdg_hl == 84 and nc_hdg2 is False
 
     # 2. Lyrics / Pop-Culture rules
     c_lyr_cons, _, nc_6, _ = calibrate_confidence(
@@ -3690,31 +3732,42 @@ def test_epistemic_calibrate_confidence_and_temperature_400_degrade() -> None:
     assert c_lyr_dis <= 74 and nc_7 is True and alt_7 == "D"
 
     c_lyr_solo, _, nc_8, _ = calibrate_confidence(
-        "VERIFIED_FACT", "ECO-SOLO", question_type="LYRIC_POP_CULTURE", profile_routing="eco_smart"
+        "VERIFIED_FACT", "ECO-SINGLE", question_type="LYRIC_POP_CULTURE", profile_routing="eco_smart"
     )
     assert c_lyr_solo <= 72 and nc_8 is True
 
-    # 3. Riddles / Trick / Puns (HARD ANTI-IRONY CAP even on 2-model consensus)
+    # 3. Pun / Ambiguous Riddles (HARD ANTI-IRONY CAP even on 2-model consensus)
     c_rid_cons, _, nc_9, _ = calibrate_confidence(
-        "VERIFIED_FACT", "ECO-CONSENSUS", question_type="RIDDLE_PUN_TRAP", profile_routing="eco_smart"
+        "VERIFIED_FACT", "ECO-CONSENSUS", question_type="PUN_JOKE_AMBIGUOUS", profile_routing="eco_smart"
     )
-    assert c_rid_cons <= 72 and nc_9 is True
+    assert c_rid_cons <= 68 and nc_9 is True
 
     c_rid_alt, _, nc_10, alt_10 = calibrate_confidence(
         "VERIFIED_FACT",
         "ECO-CONSENSUS",
-        question_type="RIDDLE_PUN_TRAP",
+        question_type="PUN_JOKE_AMBIGUOUS",
         has_alt_interpretation=True,
         alt_letter="C",
         primary_letter="A",
         profile_routing="eco_smart",
     )
-    assert c_rid_alt <= 64 and nc_10 is True and alt_10 == "C"
+    assert c_rid_alt <= 62 and nc_10 is True and alt_10 == "C"
+
+    c_rid_sng, _, nc_sng, alt_sng = calibrate_confidence(
+        "HIGH_LOGIC",
+        "ECO-SINGLE",
+        question_type="PUN_JOKE_AMBIGUOUS",
+        has_alt_interpretation=True,
+        alt_letter="B",
+        primary_letter="C",
+        profile_routing="eco_smart",
+    )
+    assert c_rid_sng <= 58 and nc_sng is True and alt_sng == "B"
 
     c_rid_dis, _, nc_11, alt_11 = calibrate_confidence(
         "HIGH_LOGIC",
         "ECO-VERIFY",
-        question_type="RIDDLE_PUN_TRAP",
+        question_type="PUN_JOKE_AMBIGUOUS",
         primary_letter="A",
         secondary_letter="B",
         profile_routing="eco_smart",
@@ -3738,24 +3791,27 @@ def test_epistemic_calibrate_confidence_and_temperature_400_degrade() -> None:
     c_fb, _, nc_15, _ = calibrate_confidence("HIGH_LOGIC", "LOW-CONF-FALLBACK", profile_routing="eco_smart")
     assert c_fb == 35 and nc_15 is True
 
-    # 5. Extended Reason-First JSON parsing (including stringified bool and alt_letter == letter guard)
+    # 5. Extended Reason-First JSON parsing (including en_idioms / phonetic_hits and alt_letter guard)
     parsed = parse_quiz_response(
         json.dumps(
             {
+                "en_idioms": ["first idiom phrase", "second idiom phrase", "third idiom phrase"],
+                "phonetic_hits": {"A": "none", "B": "none", "C": "sounds like idiom word", "D": "none"},
                 "reasoning": "Cek makna kiasan dan literal.",
                 "letter": "C",
                 "text": "Contoh",
                 "confidence_tier": "HIGH_LOGIC",
                 "domain": "LANGUAGE_COMMUNICATION",
-                "question_type": "RIDDLE_PUN_TRAP",
+                "question_type": "PUN_JOKE_AMBIGUOUS",
                 "has_alt_interpretation": True,
                 "alt_letter": "A",
             }
         )
     )
-    assert parsed["question_type"] == "RIDDLE_PUN_TRAP"
+    assert parsed["question_type"] == "PUN_JOKE_AMBIGUOUS"
     assert parsed["has_alt_interpretation"] is True
     assert parsed["alt_letter"] == "A"
+    assert parsed["phonetic_hits"]["C"] == "sounds like idiom word"
 
     # 6. Deterministic temperature=0.0 sent by default and stripped cleanly on HTTP 400
     client = SumoPodClient(api_key="sk-test")
@@ -3893,12 +3949,13 @@ def test_eco_smart_zero_result_guard_fast_hedge_grace_and_early_release(monkeypa
         )
         dt_h = time.time() - t0
         assert body_h["decision"] == "HEDGE-RESCUE"
-        assert body_h["confidence_pct"] <= 82
+        assert body_h["confidence_pct"] == 88
+        assert body_h["needs_check"] is False
         assert dt_h < 0.65
     finally:
         client_h.close()
-        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hedge_trigger_sec", 2.6)
-        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hedge_grace_sec", 0.5)
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hedge_trigger_sec", 2.5)
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hedge_grace_sec", 0.35)
         monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "dual_cutoff_sec", 5.6)
         monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hard_deadline_sec", 7.2)
 
@@ -3982,16 +4039,19 @@ def test_classify_card_risk_excludes_objective_superlatives_and_flags_riddles() 
         flag, why = classify_card_risk(obj_q)
         assert flag is False and why == "standard", f"Objective superlative false-triggered: {obj_q} -> {why}"
 
-    for rid_q in (
-        "Bagian pada tumbuhan yang paling rendah hati?\nA. Daun\nB. Akar",
-        "Hewan apa yang paling sabar?\nA. Semut\nB. Kura-kura",
-        "Teka-teki lucu: pintu apa yang paling berat?\nA. Baja\nB. Pintu diketuk",
-        "Plesetan kota paling sejuk?\nA. Bandung\nB. Kutub",
-        "Apa yang dikatakan atom saat kehilangan elektron?\nA. Positif\nB. Negatif",
-        "Ada 5 lilin menyala, berapa lilin yang tersisa?\nA. 2\nB. 5",
+    for rid_q, exp_pref in (
+        ("Bagian pada tumbuhan yang paling rendah hati?\nA. Daun\nB. Akar", "riddle_pun:"),
+        ("Hewan apa yang paling sabar?\nA. Semut\nB. Kura-kura", "riddle_pun:"),
+        ("Apa bedanya benda X dengan benda Y?\nA. Satu\nB. Dua", "riddle_pun:"),
+        ("Kenapa benda itu selalu diam?\nA. Satu\nB. Dua", "riddle_pun:"),
+        ("Teka-teki lucu: pintu apa yang paling berat?\nA. Baja\nB. Pintu diketuk", "riddle_pun:"),
+        ("Plesetan kota paling sejuk?\nA. Bandung\nB. Kutub", "riddle_pun:"),
+        ("Apa yang dikatakan atom saat kehilangan elektron?\nA. Positif\nB. Negatif", "riddle_pun:"),
+        ("Ada 5 lilin menyala, berapa lilin yang tersisa?\nA. 2\nB. 5", "riddle_state:"),
+        ("Ada 8 lampu menyala lalu 3 mati, berapa masih tersisa?\nA. 5\nB. 8", "riddle_state:"),
     ):
         flag, why = classify_card_risk(rid_q)
-        assert flag is True and why.startswith("riddle:"), f"Riddle missed: {rid_q} -> {why}"
+        assert flag is True and why.startswith(exp_pref), f"Riddle mismatch: {rid_q} -> {why}"
 
 
 def test_grand_total_eco_smart_columns_and_calibration_audit(capsys) -> None:
@@ -4088,91 +4148,239 @@ def test_grand_total_eco_smart_columns_and_calibration_audit(capsys) -> None:
     assert gt["flagged_fail_count"] == 1
 
 
-def test_riddle_3_lens_addendum_smart_verifier_escalation_and_sharpened_calibration(monkeypatch) -> None:
+def test_riddle_pun_vs_state_scratchpad_determinism_and_stability(monkeypatch, capsys) -> None:
+    from quiz_assistant import config as cfg
     from quiz_assistant import solver as solver_mod
+    from quiz_assistant.benchmark import print_stability_report
     from quiz_assistant.prompts import (
-        RIDDLE_3_LENS_USER_ADDENDUM,
+        RIDDLE_PUN_USER_ADDENDUM,
+        RIDDLE_STATE_USER_ADDENDUM,
         build_ocr_fallback_user_prompt,
         build_system_prompt,
         build_text_quiz_user_prompt,
         build_vision_user_prompt,
     )
     from quiz_assistant.solver import QuizSolver, calibrate_confidence
-    from quiz_assistant.sumopod_client import SumoPodClient, reset_model_caps
+    from quiz_assistant.sumopod_client import SumoPodClient, get_model_caps, parse_quiz_response, reset_model_caps
 
-    # 1. Prompt builders: riddle_mode=True appends 3-lens addendum (+ 28 word cap), non-riddle leaves prompt untouched
-    std_txt = build_text_quiz_user_prompt("Berapa 2+2?", {"A": "3", "B": "4", "C": "5", "D": "6"}, riddle_mode=False)
-    rid_txt = build_text_quiz_user_prompt("Benda apa paling sabar?", {"A": "Batu", "B": "Kursi", "C": "Jam", "D": "Pintu"}, riddle_mode=True)
-    assert "[Mode Teka-Teki/Plesetan" not in std_txt
-    assert RIDDLE_3_LENS_USER_ADDENDUM in rid_txt
-    assert "maks 28 kata" in rid_txt
+    # 1. Prompt builders: riddle_mode="pun" vs "state" vs "" (+ 28 word cap only on pun)
+    std_txt = build_text_quiz_user_prompt("Berapa 2+2?", {"A": "3", "B": "4", "C": "5", "D": "6"}, riddle_mode="")
+    state_txt = build_text_quiz_user_prompt("Ada 5 kue, berapa masih tersisa?", {"A": "2", "B": "3", "C": "5", "D": "0"}, riddle_mode="state")
+    pun_txt = build_text_quiz_user_prompt("Benda apa paling sabar?", {"A": "Batu", "B": "Kursi", "C": "Jam", "D": "Pintu"}, riddle_mode="pun")
+    assert RIDDLE_PUN_USER_ADDENDUM not in std_txt and RIDDLE_STATE_USER_ADDENDUM not in std_txt
+    assert RIDDLE_STATE_USER_ADDENDUM in state_txt and RIDDLE_PUN_USER_ADDENDUM not in state_txt
+    assert RIDDLE_PUN_USER_ADDENDUM in pun_txt and "en_idioms" in pun_txt and "phonetic_hits" in pun_txt
 
-    std_vis = build_vision_user_prompt("", riddle_mode=False)
-    rid_vis = build_vision_user_prompt("", riddle_mode=True)
-    assert "maks 18 kata" in std_vis and RIDDLE_3_LENS_USER_ADDENDUM not in std_vis
-    assert "maks 28 kata" in rid_vis and RIDDLE_3_LENS_USER_ADDENDUM in rid_vis
+    std_vis = build_vision_user_prompt("", riddle_mode="")
+    state_vis = build_vision_user_prompt("", riddle_mode="state")
+    pun_vis = build_vision_user_prompt("", riddle_mode="pun")
+    assert "maks 18 kata" in std_vis
+    assert "maks 18 kata" in state_vis and RIDDLE_STATE_USER_ADDENDUM in state_vis and RIDDLE_PUN_USER_ADDENDUM not in state_vis
+    assert "maks 28 kata" in pun_vis and RIDDLE_PUN_USER_ADDENDUM in pun_vis
 
-    rid_ocr_fb = build_ocr_fallback_user_prompt("Soal: ...", riddle_mode=True)
-    assert "maks 28 kata" in rid_ocr_fb and RIDDLE_3_LENS_USER_ADDENDUM in rid_ocr_fb
+    pun_ocr_fb = build_ocr_fallback_user_prompt("Soal: ...", riddle_mode="pun")
+    assert "maks 28 kata" in pun_ocr_fb and RIDDLE_PUN_USER_ADDENDUM in pun_ocr_fb
 
-    # System prompt remains identical across riddle vs non-riddle requests (KV cache stability)
+    # System prompt stays byte-identical across std / state / pun requests; gemini/* omits seed while gpt-5.6-luna sends seed=42
     reset_model_caps()
     seen_sys_prompts: list[str] = []
     seen_user_contents: list[Any] = []
+    seen_kw_list: list[dict] = []
     fake_openai_kw = MagicMock()
-    fake_openai_kw.chat.completions.create.side_effect = lambda **kw: (
+
+    def _kw_side(**kw):
         seen_sys_prompts.append(kw["messages"][0]["content"])
-        or seen_user_contents.append(kw["messages"][1]["content"])
-        or _make_fake_response(
-            '{"reasoning": "Plesetan fonetik cocok.", "letter": "B", "text": "Kursi", "confidence_tier": "HIGH_LOGIC", "question_type": "RIDDLE_PUN_TRAP", "has_alt_interpretation": true, "alt_letter": "A"}'
+        seen_user_contents.append(kw["messages"][1]["content"])
+        seen_kw_list.append(kw)
+        if kw.get("seed") == 42 and "gpt-5.6" in kw["model"]:
+            raise _make_status_error(400, "Unknown parameter: seed")
+        return _make_fake_response(
+            '{"en_idioms": ["keep a cool head", "patiently waiting here", "calm down now"], '
+            '"phonetic_hits": {"A": "none", "B": "pun cocok", "C": "none", "D": "none"}, '
+            '"reasoning": "Plesetan fonetik cocok.", "letter": "B", "text": "Kursi", '
+            '"confidence_tier": "HIGH_LOGIC", "question_type": "PUN_JOKE_AMBIGUOUS", "has_alt_interpretation": true, "alt_letter": "A"}'
         )
-    )
+
+    fake_openai_kw.chat.completions.create.side_effect = _kw_side
     client_kw = SumoPodClient(api_key="sk-test", openai_client=fake_openai_kw)
     try:
         client_kw.complete_quiz(
             model_id="gemini/gemini-3.5-flash",
             img_bytes=_make_dummy_jpeg_bytes(),
-            profile={"max_tokens": 1024, "reasoning_effort": "low", "thinking_enabled": True},
+            profile={"max_tokens": 768, "reasoning_effort": "low", "thinking_enabled": True, "temperature": 0.0, "top_p": 1.0, "seed": 42},
             search_mode="off",
-            riddle_mode=False,
+            riddle_mode="",
         )
         client_kw.complete_quiz(
             model_id="gemini/gemini-3.5-flash",
             img_bytes=_make_dummy_jpeg_bytes(),
-            profile={"max_tokens": 1024, "reasoning_effort": "low", "thinking_enabled": True},
+            profile={"max_tokens": 768, "reasoning_effort": "low", "thinking_enabled": True, "temperature": 0.0, "top_p": 1.0, "seed": 42},
             search_mode="off",
-            riddle_mode=True,
+            riddle_mode="pun",
         )
         assert seen_sys_prompts[0] == seen_sys_prompts[1] == build_system_prompt("off", True, False)
-        assert "[Mode Teka-Teki/Plesetan" not in seen_user_contents[0][1]["text"]
-        assert RIDDLE_3_LENS_USER_ADDENDUM in seen_user_contents[1][1]["text"]
+        assert "seed" not in seen_kw_list[0] and seen_kw_list[0]["top_p"] == 1.0 and seen_kw_list[0]["temperature"] == 0.0
+        assert RIDDLE_PUN_USER_ADDENDUM not in seen_user_contents[0][1]["text"]
+        assert RIDDLE_PUN_USER_ADDENDUM in seen_user_contents[1][1]["text"]
         assert "maks 28 kata" in seen_user_contents[1][1]["text"]
+
+        # seed=42 sent for gpt-5.6-luna and stripped cleanly on HTTP 400 while keeping top_p=1.0
+        res_fb = client_kw.complete_quiz(
+            model_id="gpt-5.6-luna",
+            img_bytes=None,
+            text_prompt="Soal: 2+2?\nA. 3\nB. 4\nC. 5\nD. 6",
+            profile={"max_tokens": 768, "temperature": 0.0, "top_p": 1.0, "seed": 42},
+            search_mode="off",
+        )
+        assert res_fb["letter"] == "B"
+        assert get_model_caps("gpt-5.6-luna").seed is False
+        assert get_model_caps("gpt-5.6-luna").top_p is True
     finally:
         client_kw.close()
         reset_model_caps()
 
-    # 2. eco_smart escalates ONLY riddle: verifier seat to gemini/gemini-3.5-flash (max_tokens=1024, effort="low")
-    #    both on TEXT-ONLY and VISION, while non-riddle risky keeps gemini/gemini-3.1-flash-lite (max_tokens=768).
+    # 2. parse_quiz_response flattens dict/list/stringified reasoning & parses en_idioms / phonetic_hits
+    parsed_dict_rsn = parse_quiz_response(
+        json.dumps(
+            {
+                "en_idioms": ["phrase one two", "phrase three four"],
+                "phonetic_hits": {"A": "none", "B": "homophone match", "C": "none", "D": "none"},
+                "reasoning": {"1": "Cek idiom.", "2": "Bunyi opsi B cocok."},
+                "letter": "B",
+                "text": "Opsi B",
+                "confidence_tier": "HIGH_LOGIC",
+                "question_type": "PUN_JOKE_AMBIGUOUS",
+                "has_alt_interpretation": True,
+                "alt_letter": "A",
+            }
+        )
+    )
+    assert parsed_dict_rsn["reasoning"] == "Cek idiom. Bunyi opsi B cocok."
+    assert "{" not in parsed_dict_rsn["reasoning"]
+    assert parsed_dict_rsn["phonetic_hits"] == {"A": "none", "B": "homophone match", "C": "none", "D": "none"}
+    assert parsed_dict_rsn["en_idioms"] == ["phrase one two", "phrase three four"]
+
+    # 3. riddle_state: MUST stay on gpt-5.6-luna + gemini/gemini-3.1-flash-lite (NOT gemini-3.5-flash) with riddle_mode="state"
+    state_ocr = "Ada 5 buah lampu menyala lalu 2 dimatikan. Berapa lampu yang tersisa?\nA. 2\nB. 3\nC. 5\nD. 0"
+    monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(state_ocr), False, False, 10, state_ocr))
+    reset_model_caps()
+    client_st = SumoPodClient(api_key="sk-test")
+    seen_st: list[tuple[str, str, int]] = []
+    luna_sleep = {"sec": 0.0}
+
+    def _state_complete(**kwargs):
+        mid = kwargs["model_id"]
+        seen_st.append((mid, str(kwargs.get("riddle_mode") or ""), int(kwargs["profile"]["max_tokens"])))
+        if mid == "gpt-5.6-luna":
+            if luna_sleep["sec"] > 0:
+                time.sleep(luna_sleep["sec"])
+            return {
+                "letter": "C",
+                "text": "5",
+                "answer": "C. 5",
+                "domain": "LOGIC_NUMERICAL_REASONING",
+                "question_type": "PUN_JOKE_AMBIGUOUS",
+                "has_alt_interpretation": True,
+                "alt_letter": "A",
+                "reasoning": "Secara fisik saat ini semua 5 unit masih ada.",
+                "confidence_tier": "HIGH_LOGIC",
+                "thoughts": 5,
+                "search_used": False,
+                "ocr_fallback": False,
+                "model": mid,
+            }
+        return {
+            "letter": "A",
+            "text": "2",
+            "answer": "A. 2",
+            "domain": "LOGIC_NUMERICAL_REASONING",
+            "question_type": "PUN_JOKE_AMBIGUOUS",
+            "has_alt_interpretation": True,
+            "alt_letter": "C",
+            "reasoning": "Hanya 2 yang menyisakan sisa setelah habis.",
+            "confidence_tier": "HIGH_LOGIC",
+            "thoughts": 4,
+            "search_used": False,
+            "ocr_fallback": False,
+            "model": mid,
+        }
+
+    monkeypatch.setattr(client_st, "complete_quiz", _state_complete)
+    solver_st = QuizSolver(client=client_st)
+    try:
+        b_st, s_st = solver_st.solve_card_image(
+            img_bytes=_make_dummy_jpeg_bytes(),
+            source="manual",
+            profile_key="eco_smart",
+            search_mode="off",
+            bypass_cache=True,
+        )
+        assert s_st == 200
+        assert {m for m, _, _ in seen_st} == {"gpt-5.6-luna", "gemini/gemini-3.1-flash-lite"}
+        assert "gemini/gemini-3.5-flash" not in {m for m, _, _ in seen_st}
+        assert all(rm == "state" and tok == 768 for _, rm, tok in seen_st)
+        # Disagreement on riddle_state: keeps Authority #1 Luna ("C") and caps <= 58%
+        assert b_st["letter"] == "C"
+        assert b_st["alt_letter"] == "A"
+        assert b_st["question_type"] == "PUN_JOKE_AMBIGUOUS"
+        assert b_st["confidence_pct"] <= 58
+        assert b_st["needs_check"] is True
+
+        # Early partner-grace cutoff on riddle_state when Luna stalls -> ECO-SINGLE + [CONCURRENT-DROP Luna]
+        import contextlib
+        import io
+
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "partner_grace_sec", 0.15)
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "risky_partner_cap_sec", 0.25)
+        luna_sleep["sec"] = 0.9
+        buf_st = io.StringIO()
+        t0_st = time.perf_counter()
+        with contextlib.redirect_stdout(buf_st):
+            b_st2, s_st2 = solver_st.solve_card_image(
+                img_bytes=_make_dummy_jpeg_bytes(),
+                source="manual",
+                profile_key="eco_smart",
+                search_mode="off",
+                bypass_cache=True,
+            )
+        dt_st = time.perf_counter() - t0_st
+        out_st = buf_st.getvalue()
+        assert s_st2 == 200
+        assert dt_st < 0.65
+        assert b_st2["decision"] == "ECO-SINGLE"
+        assert b_st2["hedge_launched"] is False
+        assert b_st2["question_type"] == "PUN_JOKE_AMBIGUOUS"
+        assert "[CONCURRENT-DROP Luna]" in out_st
+    finally:
+        cfg.MODEL_PROFILES["eco_smart"]["partner_grace_sec"] = 2.0
+        cfg.MODEL_PROFILES["eco_smart"]["risky_partner_cap_sec"] = 4.2
+        client_st.close()
+        reset_model_caps()
+
+    # 4. riddle_pun: escalates to gemini/gemini-3.5-flash (max_tokens=768, effort="low"), logs [PUN-SCAN ...],
+    #    and phonetic_hits arbitration prefers explicit sound-alike match (<= 58%).
     riddle_ocr = "Benda apa yang paling sabar menunggu?\nA. Batu\nB. Kursi\nC. Jam\nD. Pintu"
     monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(riddle_ocr), False, False, 10, riddle_ocr))
 
     for fv in (False, True):
         reset_model_caps()
         client_r = SumoPodClient(api_key="sk-test")
-        seen_r: list[tuple[str, dict, bool]] = []
+        seen_r: list[tuple[str, dict, str]] = []
 
         def _riddle_disagree(**kwargs):
             mid = kwargs["model_id"]
-            seen_r.append((mid, dict(kwargs["profile"]), bool(kwargs.get("riddle_mode"))))
+            seen_r.append((mid, dict(kwargs["profile"]), str(kwargs.get("riddle_mode") or "")))
             if mid == "gpt-5.6-luna":
                 return {
                     "letter": "A",
                     "text": "Batu",
                     "answer": "A. Batu",
                     "domain": "LANGUAGE_COMMUNICATION",
-                    "question_type": "RIDDLE_PUN_TRAP",
+                    "question_type": "PUN_JOKE_AMBIGUOUS",
                     "has_alt_interpretation": False,
                     "alt_letter": "",
+                    "en_idioms": ["solid as rock", "wait it out", "hold your horses"],
+                    "phonetic_hits": {"A": "none", "B": "none", "C": "none", "D": "none"},
                     "reasoning": "Batu diam saja secara fisik di tanah.",
                     "confidence_tier": "HIGH_LOGIC",
                     "thoughts": 5,
@@ -4185,10 +4393,12 @@ def test_riddle_3_lens_addendum_smart_verifier_escalation_and_sharpened_calibrat
                 "text": "Kursi",
                 "answer": "B. Kursi",
                 "domain": "LANGUAGE_COMMUNICATION",
-                "question_type": "RIDDLE_PUN_TRAP",
+                "question_type": "PUN_JOKE_AMBIGUOUS",
                 "has_alt_interpretation": True,
                 "alt_letter": "A",
-                "reasoning": "Plesetan bunyi fonetik dari kata Inggris yang terdengar mirip opsi B.",
+                "en_idioms": ["have patience dear", "take a seat", "bide your time"],
+                "phonetic_hits": {"A": "none", "B": "cocok bunyi idiom", "C": "none", "D": "none"},
+                "reasoning": "Opsi B cocok secara pelafalan dengan ungkapan sabar.",
                 "confidence_tier": "HIGH_LOGIC",
                 "thoughts": 12,
                 "search_used": False,
@@ -4199,6 +4409,7 @@ def test_riddle_3_lens_addendum_smart_verifier_escalation_and_sharpened_calibrat
         monkeypatch.setattr(client_r, "complete_quiz", _riddle_disagree)
         solver_r = QuizSolver(client=client_r)
         try:
+            capsys.readouterr()
             b_r, s_r = solver_r.solve_card_image(
                 img_bytes=_make_dummy_jpeg_bytes(),
                 source="manual",
@@ -4207,14 +4418,15 @@ def test_riddle_3_lens_addendum_smart_verifier_escalation_and_sharpened_calibrat
                 bypass_cache=True,
                 force_vision=fv,
             )
+            out_r = capsys.readouterr().out
             assert s_r == 200
             models_called = {m for m, _, _ in seen_r}
             assert models_called == {"gpt-5.6-luna", "gemini/gemini-3.5-flash"}
-            assert all(rm is True for _, _, rm in seen_r)
+            assert all(rm == "pun" for _, _, rm in seen_r)
             g35_prof = next(p for m, p, _ in seen_r if m == "gemini/gemini-3.5-flash")
-            assert g35_prof["max_tokens"] == 1024
+            assert g35_prof["max_tokens"] == 768
             assert g35_prof["reasoning_effort"] == "low"
-            # Pun-aware tie-break picks G3.5 (phonetic pun) over Luna (literal physical analogy), Conf <= 58%, Alt=A
+            assert "[PUN-SCAN G3.5]" in out_r
             assert b_r["decision"] == "ECO-VERIFY"
             assert b_r["letter"] == "B"
             assert b_r["model"] == "gemini/gemini-3.5-flash"
@@ -4226,17 +4438,19 @@ def test_riddle_3_lens_addendum_smart_verifier_escalation_and_sharpened_calibrat
             client_r.close()
             reset_model_caps()
 
-    # Non-riddle risky card MUST keep gemini/gemini-3.1-flash-lite (max_tokens=768) & riddle_mode=False
+    # 5. lyric_pop: fast primary (<=3.0s) escalates verifier to gemini/gemini-3.5-flash and releases at 4.0s cap as ECO-SOLO-VERIFIED (78%)
     non_riddle_ocr = 'Potongan lirik "Melodi senja di tepi pantai"\nA. Penyanyi Satu\nB. Penyanyi Dua\nC. Penyanyi Tiga\nD. Penyanyi Empat'
     monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(non_riddle_ocr), False, False, 10, non_riddle_ocr))
     reset_model_caps()
-    client_nr = SumoPodClient(api_key="sk-test")
-    seen_nr: list[tuple[str, int, bool]] = []
+    monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "lyric_primary_fast_sec", 2.0)
+    monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "lyric_verifier_cap_sec", 0.20)
+    monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "dual_cutoff_sec", 2.0)
+    client_lyr_cap = SumoPodClient(api_key="sk-test")
+    seen_lyr_models: list[tuple[str, int]] = []
 
-    def _non_riddle_complete(**kwargs):
-        mid = kwargs["model_id"]
-        seen_nr.append((mid, int(kwargs["profile"]["max_tokens"]), bool(kwargs.get("riddle_mode"))))
-        if mid == "gpt-5.6-luna":
+    def _lyr_fast_primary(**kwargs):
+        seen_lyr_models.append((kwargs["model_id"], int(kwargs["profile"]["max_tokens"])))
+        if kwargs["model_id"] == "gpt-5.6-luna":
             return {
                 "letter": "B",
                 "text": "Penyanyi Dua",
@@ -4250,48 +4464,53 @@ def test_riddle_3_lens_addendum_smart_verifier_escalation_and_sharpened_calibrat
                 "thoughts": 4,
                 "search_used": False,
                 "ocr_fallback": False,
-                "model": mid,
+                "model": kwargs["model_id"],
             }
+        time.sleep(0.8)
         return {
-            "letter": "C",
-            "text": "Penyanyi Tiga",
-            "answer": "C. Penyanyi Tiga",
+            "letter": "B",
+            "text": "Penyanyi Dua",
+            "answer": "B. Penyanyi Dua",
             "domain": "ARTS_POP_CULTURE",
             "question_type": "LYRIC_POP_CULTURE",
-            "has_alt_interpretation": True,
-            "alt_letter": "B",
-            "reasoning": "Tidak yakin / perlu cek layar",
-            "confidence_tier": "MODERATE_UNCERTAIN",
-            "thoughts": 4,
-            "search_used": False,
-            "ocr_fallback": False,
-            "model": mid,
+            "confidence_tier": "VERIFIED_FACT",
+            "model": kwargs["model_id"],
         }
 
-    monkeypatch.setattr(client_nr, "complete_quiz", _non_riddle_complete)
-    solver_nr = QuizSolver(client=client_nr)
+    monkeypatch.setattr(client_lyr_cap, "complete_quiz", _lyr_fast_primary)
+    solver_lc = QuizSolver(client=client_lyr_cap)
     try:
-        b_nr, s_nr = solver_nr.solve_card_image(
+        t0 = time.time()
+        b_lc, s_lc = solver_lc.solve_card_image(
             img_bytes=_make_dummy_jpeg_bytes(),
             source="manual",
             profile_key="eco_smart",
             search_mode="off",
             bypass_cache=True,
         )
-        assert s_nr == 200
-        assert {m for m, _, _ in seen_nr} == {"gpt-5.6-luna", "gemini/gemini-3.1-flash-lite"}
-        assert all(tok == 768 and rm is False for _, tok, rm in seen_nr)
-        # Authority #1 Luna VERIFIED_FACT with concrete title on ECO-VERIFY calibrates at 72% (needs_check=True, Alt=C)
-        assert b_nr["decision"] == "ECO-VERIFY"
-        assert b_nr["letter"] == "B"
-        assert b_nr["confidence_pct"] == 72
-        assert b_nr["needs_check"] is True
-        assert b_nr["alt_letter"] == "C"
+        dt_lc = time.time() - t0
+        assert s_lc == 200
+        assert {m for m, _ in seen_lyr_models} == {"gpt-5.6-luna", "gemini/gemini-3.5-flash"}
+        assert all(tok == 768 for _, tok in seen_lyr_models)
+        assert b_lc["decision"] == "ECO-SOLO-VERIFIED"
+        assert b_lc["confidence_pct"] == 78
+        assert b_lc["needs_check"] is True
+        assert dt_lc < 0.55
     finally:
-        client_nr.close()
+        client_lyr_cap.close()
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "lyric_primary_fast_sec", 3.0)
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "lyric_verifier_cap_sec", 4.0)
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "dual_cutoff_sec", 5.6)
         reset_model_caps()
 
-    # 3. Direct calibrate_confidence checks for LANGUAGE_CIPHER, LYRIC_POP_CULTURE title disagree, and RIDDLE_PUN_TRAP cap
+    # 6. Direct calibrate_confidence (DEDUCTIVE_LOGIC vs PUN_JOKE_AMBIGUOUS), benchmark EcoSng + hedge invariant, & stability report
+    from quiz_assistant.benchmark import print_benchmark_table
+
+    c_ded, _, nc_ded, _ = calibrate_confidence(
+        "HIGH_LOGIC", "ECO-SINGLE", question_type="DEDUCTIVE_LOGIC", profile_routing="eco_smart"
+    )
+    assert c_ded == 87 and nc_ded is False
+
     c_ciph, d_ciph, nc_ciph, _ = calibrate_confidence(
         "VERIFIED_FACT",
         "ECO-CONSENSUS",
@@ -4318,9 +4537,34 @@ def test_riddle_3_lens_addendum_smart_verifier_escalation_and_sharpened_calibrat
     c_rid_e2e, _, nc_rid_e2e, _ = calibrate_confidence(
         "VERIFIED_FACT",
         "ECO-CONSENSUS",
-        question_type="RIDDLE_PUN_TRAP",
-        risk_reason="riddle:paling sabar",
+        question_type="PUN_JOKE_AMBIGUOUS",
+        risk_reason="riddle_pun:paling sabar",
         profile_routing="eco_smart",
     )
-    assert c_rid_e2e <= 72 and nc_rid_e2e is True
+    assert c_rid_e2e <= 68 and nc_rid_e2e is True
+
+    capsys.readouterr()
+    bm_sum = print_benchmark_table(
+        "TEST-ECOSNG",
+        [
+            {"no": "L05", "label": "State", "crop": "CARD-BOX", "exp": "C", "got": "C", "ok": True, "dec": "ECO-SINGLE", "conf": 58, "think": 0, "needs_check": True, "hedged": False, "sec": 2.1, "ans": "C. 5", "ai_reason": "OK", "gt_reason": "-"},
+            {"no": "B07", "label": "Fact", "crop": "CARD-BOX", "exp": "B", "got": "B", "ok": True, "dec": "HEDGE-RESCUE", "conf": 88, "think": 0, "needs_check": False, "hedged": True, "sec": 3.8, "ans": "B. Venus", "ai_reason": "OK", "gt_reason": "-"},
+        ],
+        profile_key="eco_smart",
+    )
+    bm_out = capsys.readouterr().out
+    assert bm_sum["eco_single"] == 1
+    assert bm_sum["hedge_wins"] == 1 and bm_sum["hedge_wins"] <= bm_sum["hedges"]
+    assert "EcoSng = 1 | Hedge = 1 (menang 1)" in bm_out
+
+    capsys.readouterr()
+    stab = print_stability_report(
+        [
+            {"sessions": {"s1": {"card_answers": {"L01": "B", "L06": "C"}}}, "set_b": {"card_answers": {"B01": "B"}}},
+            {"sessions": {"s1": {"card_answers": {"L01": "B", "L06": "A"}}}, "set_b": {"card_answers": {"B01": "B"}}},
+        ]
+    )
+    stab_out = capsys.readouterr().out
+    assert stab["flipped_cards"] == 1 and stab["total_cards"] == 3
+    assert "STABILITY CONSISTENCY (2 runs): Flip Rate: 1/3 cards changed letter across runs" in stab_out
 
