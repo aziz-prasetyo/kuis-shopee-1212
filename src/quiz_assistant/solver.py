@@ -14,7 +14,9 @@ from .config import (
     DEFAULT_PROFILE,
     EMERGENCY_FAILOVER_FAST_LANE_SEC,
     FAILOVER_MIN_REMAINING_SEC,
+    HEDGE_RESCUE_MAX_TOKENS,
     HEDGE_TRIGGER_SEC,
+    PRIMARY_HOLD_BUFFER_SEC,
     PRIMARY_MODEL,
     VISION_MAX_LONG_EDGE,
     VISION_MIN_LONG_EDGE,
@@ -70,12 +72,16 @@ def compute_calibrated_confidence(
     if truncated_recovery:
         adj -= 12
         tags.append("Truncated-Recovery")
-    if "HEDGE" in decision:
+    if "HEDGE-RESCUE" in decision:
+        tags.append("Hedge-Rescue :tencent")
+    elif "HEDGE" in decision:
         tags.append("Hedge :tencent")
     elif "FAILOVER" in decision:
         tags.append("Failover :tencent")
 
     upper = 76 if truncated_recovery else 98
+    if "HEDGE-RESCUE" in decision:
+        upper = min(upper, 72)
     conf_pct = max(40, min(upper, int(round(adj))))
     return conf_pct, " | ".join(tags)
 
@@ -123,12 +129,13 @@ class QuizSolver:
         t_start: float,
         errors: list[str],
     ) -> tuple[dict[str, Any] | None, str, bool]:
-        """Run primary; fail over on transient error or hedge to backup if Turn 1 stalls past t=4.2s.
+        """Run primary with Hold-for-Primary Fast-Rescue hedge at t=4.3s and transient failover.
 
-        Returns (result, decision, hedge_launched). First valid A-D answer wins.
+        Returns (result, decision, hedge_launched).
         """
         progress = CallProgress()
         hedge_at = t_start + float(prof.get("hedge_after_sec", HEDGE_TRIGGER_SEC))
+        primary_cutoff = hard_deadline - float(prof.get("primary_hold_buffer_sec", PRIMARY_HOLD_BUFFER_SEC))
         suffix = "TENCENT" if ":tencent" in backup_m else "BACKUP"
 
         def _submit(model_id: str, profile: dict[str, Any], mode: str, fresh: bool, prog: CallProgress | None):
@@ -148,52 +155,75 @@ class QuizSolver:
         primary_fut = _submit(primary_m, prof, s_mode, False, progress)
         pending: dict[Future[dict[str, Any]], tuple[str, str]] = {primary_fut: ("primary", "PRIMARY")}
         state = {"backup_launched": False, "hedge_launched": False}
+        rescue_res: dict[str, Any] | None = None
+        rescue_dec = "HEDGE-RESCUE"
 
         def _launch_backup(reason: str) -> bool:
             remaining = hard_deadline - time.time()
+            min_rem = 1.2 if reason == "hedge" else FAILOVER_MIN_REMAINING_SEC
             if (
                 state["backup_launched"]
                 or not backup_m
                 or backup_m == primary_m
-                or remaining < FAILOVER_MIN_REMAINING_SEC
+                or remaining < min_rem
                 or get_model_caps(backup_m).disabled
             ):
                 return False
-            fast_lane = remaining < EMERGENCY_FAILOVER_FAST_LANE_SEC
+
             b_prof = dict(prof)
-            b_mode = s_mode
-            if fast_lane:
-                # Emergency single-turn lane: no thinking, no search.
-                b_prof.update(thinking_enabled=False, reasoning_effort="none", max_tokens=512)
-                b_mode = "off"
-            elif reason == "hedge":
-                # Hedge stays single-turn (effort unchanged) to finish inside the remaining budget.
-                b_mode = "off"
-            dec = f"{'HEDGE' if reason == 'hedge' else 'FAILOVER'}-{suffix}{'-FAST' if fast_lane else ''}"
             if reason == "hedge":
+                # Fast-Rescue Mode: effort=none, json_object, no tools, 384 max_tokens
+                b_prof.update(
+                    thinking_enabled=False,
+                    reasoning_effort="none",
+                    max_tokens=int(prof.get("hedge_rescue_max_tokens", HEDGE_RESCUE_MAX_TOKENS)),
+                    use_json_schema=False,
+                )
+                b_mode = "off"
+                dec = "HEDGE-RESCUE"
                 record_hedge(primary_m, backup_m)
                 state["hedge_launched"] = True
+                lane_tag = "fast-rescue effort=none"
             else:
+                fast_lane = remaining < EMERGENCY_FAILOVER_FAST_LANE_SEC
+                b_mode = s_mode
+                if fast_lane:
+                    b_prof.update(thinking_enabled=False, reasoning_effort="none", max_tokens=512)
+                    b_mode = "off"
+                dec = f"FAILOVER-{suffix}{'-FAST' if fast_lane else ''}"
                 record_failover(primary_m, backup_m)
+                lane_tag = "effort=none fast-lane" if fast_lane else f"effort={b_prof.get('reasoning_effort')}"
+
             state["backup_launched"] = True
             print(
-                f"[{reason.upper()}] {primary_m} -> {backup_m} (fresh socket, "
-                f"{'effort=none fast-lane, ' if fast_lane else ''}t={time.time() - t_start:.2f}s, sisa {remaining:.2f}s)",
+                f"[{reason.upper()}] {primary_m} -> {backup_m} (fresh socket, {lane_tag}, "
+                f"phase={progress.phase}, t={time.time() - t_start:.2f}s, sisa {remaining:.2f}s)",
                 flush=True,
             )
             pending[_submit(backup_m, b_prof, b_mode, True, None)] = ("backup", dec)
             return True
 
         while pending and time.time() < hard_deadline + 0.05:
-            if (
-                not state["backup_launched"]
-                and primary_fut in pending
-                and time.time() >= hedge_at
-                and progress.phase == "turn1"
-            ):
+            now = time.time()
+            # Trigger Fast-Rescue hedge at t >= 4.3s regardless of primary phase (even during web_search/turn2)
+            if not state["backup_launched"] and primary_fut in pending and now >= hedge_at:
                 _launch_backup("hedge")
 
-            done, _ = wait(list(pending), timeout=0.03, return_when=FIRST_COMPLETED)
+            # Hold-for-Primary cutoff: if rescue is already ready and Primary hit cutoff, return rescue
+            if rescue_res is not None and now >= primary_cutoff:
+                for other in pending:
+                    other.cancel()
+                print(
+                    f"[HEDGE-RESCUE-CUTOFF] Primary melebihi cutoff ({primary_cutoff - t_start:.2f}s) -> pakai HEDGE-RESCUE",
+                    flush=True,
+                )
+                return rescue_res, rescue_dec, state["hedge_launched"]
+
+            wait_slice = 0.03
+            if rescue_res is not None:
+                wait_slice = max(0.01, min(0.03, primary_cutoff - now))
+
+            done, _ = wait(list(pending), timeout=wait_slice, return_when=FIRST_COMPLETED)
             for fut in done:
                 role, dec = pending.pop(fut)
                 model_id = primary_m if role == "primary" else backup_m
@@ -210,14 +240,45 @@ class QuizSolver:
                                 f"[CIRCUIT-BREAKER] {primary_m} repeated transient errors -> 90s cooldown",
                                 flush=True,
                             )
-                        if role == "primary":
-                            _launch_backup("failover")
+                    if role == "primary":
+                        if rescue_res is not None:
+                            for other in pending:
+                                other.cancel()
+                            return rescue_res, rescue_dec, state["hedge_launched"]
+                        if not state["backup_launched"]:
+                            if is_transient_error(exc):
+                                _launch_backup("failover")
+                            elif isinstance(exc, TimeoutError):
+                                _launch_backup("hedge")
                     continue
+
                 if res.get("letter") in ("A", "B", "C", "D"):
+                    if role == "primary":
+                        for other in pending:
+                            other.cancel()
+                        return res, dec, state["hedge_launched"]
+                    if dec == "HEDGE-RESCUE" and primary_fut in pending and time.time() < primary_cutoff:
+                        # Hold-for-Primary: store fast rescue while giving Primary until primary_cutoff
+                        rescue_res = res
+                        rescue_dec = dec
+                        print(
+                            f"[HEDGE-RESCUE-READY] {backup_m} siap di t={time.time() - t_start:.2f}s -> "
+                            f"menunggu Primary hingga t={primary_cutoff - t_start:.2f}s...",
+                            flush=True,
+                        )
+                        continue
                     for other in pending:
                         other.cancel()
                     return res, dec, state["hedge_launched"]
+                if role == "primary" and rescue_res is not None:
+                    for other in pending:
+                        other.cancel()
+                    return rescue_res, rescue_dec, state["hedge_launched"]
 
+        if rescue_res is not None:
+            for other in pending:
+                other.cancel()
+            return rescue_res, rescue_dec, state["hedge_launched"]
         if pending:
             errors.append(f"hard deadline reached after {time.time() - t_start:.2f}s")
         return None, "PRIMARY", state["hedge_launched"]

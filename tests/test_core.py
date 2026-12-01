@@ -1268,7 +1268,56 @@ def _valid_quiz_json(letter: str = "B", text: str = "Venus") -> str:
     )
 
 
-def test_adaptive_hedge_to_tencent_on_primary_stall(monkeypatch) -> None:
+def test_hold_for_primary_returns_primary_when_it_beats_cutoff(monkeypatch) -> None:
+    reset_model_caps()
+    from quiz_assistant import config as cfg
+
+    fake_openai = MagicMock()
+    fresh_openai = MagicMock()
+
+    def _primary_before_cutoff(**kwargs):
+        time.sleep(0.55)  # finishes after rescue (0.2s) but before primary_cutoff (1.65s)
+        return _make_fake_response(_valid_quiz_json("A", "Merkurius"))
+
+    fake_openai.chat.completions.create.side_effect = _primary_before_cutoff
+    fresh_openai.chat.completions.create.return_value = _make_fake_response(_valid_quiz_json("B", "Venus"))
+
+    client = SumoPodClient(api_key="sk-test", openai_client=fake_openai)
+    monkeypatch.setattr(client, "_build_fresh_openai", lambda read_timeout: (fresh_openai, MagicMock()))
+    solver = QuizSolver(client=client)
+
+    prof = cfg.MODEL_PROFILES["auto_low_search"]
+    orig_deadline = prof["hard_deadline_sec"]
+    prof["hedge_after_sec"] = 0.2
+    prof["hard_deadline_sec"] = 2.0  # primary_cutoff = 1.65s
+    try:
+        body, status = solver.solve_card_image(
+            img_bytes=_make_dummy_jpeg_bytes(),
+            source="manual",
+            profile_key="auto_low_search",
+            search_mode="auto",
+            bypass_cache=True,
+        )
+        assert status == 200
+        assert body["decision"] == "PRIMARY"
+        assert body["letter"] == "A"
+        assert body["hedge_launched"] is True
+        # Rescue ran in Fast-Rescue Mode and was held rather than cutting off Primary
+        kw = fresh_openai.chat.completions.create.call_args.kwargs
+        assert kw["reasoning_effort"] == "none"
+        assert kw["extra_body"] == {"thinking": {"type": "disabled"}}
+        assert kw["max_tokens"] == 384
+        assert kw["response_format"] == {"type": "json_object"}
+        assert "tools" not in kw
+        assert get_model_state_snapshot(BACKUP_MODEL)["hedges_to"] == 1
+    finally:
+        prof.pop("hedge_after_sec", None)
+        prof["hard_deadline_sec"] = orig_deadline
+        client.close()
+        reset_model_caps()
+
+
+def test_hold_for_primary_returns_rescue_when_primary_stalls_past_cutoff(monkeypatch) -> None:
     reset_model_caps()
     from quiz_assistant import config as cfg
 
@@ -1276,7 +1325,7 @@ def test_adaptive_hedge_to_tencent_on_primary_stall(monkeypatch) -> None:
     fresh_openai = MagicMock()
 
     def _stalled_primary(**kwargs):
-        time.sleep(1.6)  # primary stalls well past the (test-shortened) hedge trigger
+        time.sleep(2.5)  # exceeds primary_cutoff (1.65s)
         return _make_fake_response(_valid_quiz_json("A", "Merkurius"))
 
     fake_openai.chat.completions.create.side_effect = _stalled_primary
@@ -1287,67 +1336,26 @@ def test_adaptive_hedge_to_tencent_on_primary_stall(monkeypatch) -> None:
     solver = QuizSolver(client=client)
 
     prof = cfg.MODEL_PROFILES["auto_low_search"]
-    prof["hedge_after_sec"] = 0.3
+    orig_deadline = prof["hard_deadline_sec"]
+    prof["hedge_after_sec"] = 0.2
+    prof["hard_deadline_sec"] = 2.0  # primary_cutoff = 1.65s
     try:
         t0 = time.time()
         body, status = solver.solve_card_image(
             img_bytes=_make_dummy_jpeg_bytes(),
             source="manual",
             profile_key="auto_low_search",
-            search_mode="auto",
             bypass_cache=True,
         )
         elapsed = time.time() - t0
         assert status == 200
-        assert body["decision"] == "HEDGE-TENCENT"
+        assert body["decision"] == "HEDGE-RESCUE"
         assert body["model"] == BACKUP_MODEL
+        assert body["letter"] == "B"
         assert body["hedge_launched"] is True
-        assert elapsed < 1.4  # did not wait for the stalled primary
-        kw = fresh_openai.chat.completions.create.call_args.kwargs
-        assert kw["reasoning_effort"] == "low"  # >= 2.6s remained
-        assert "tools" not in kw
-        assert get_model_state_snapshot(BACKUP_MODEL)["hedges_to"] == 1
-    finally:
-        prof.pop("hedge_after_sec", None)
-        client.close()
-        reset_model_caps()
-
-
-def test_adaptive_hedge_uses_effort_none_when_budget_below_2_6s(monkeypatch) -> None:
-    reset_model_caps()
-    from quiz_assistant import config as cfg
-
-    fake_openai = MagicMock()
-    fresh_openai = MagicMock()
-
-    def _stalled_primary(**kwargs):
-        time.sleep(1.4)
-        raise _make_status_error(503, "late")
-
-    fake_openai.chat.completions.create.side_effect = _stalled_primary
-    fresh_openai.chat.completions.create.return_value = _make_fake_response(_valid_quiz_json())
-
-    client = SumoPodClient(api_key="sk-test", openai_client=fake_openai)
-    monkeypatch.setattr(client, "_build_fresh_openai", lambda read_timeout: (fresh_openai, MagicMock()))
-    solver = QuizSolver(client=client)
-
-    prof = cfg.MODEL_PROFILES["auto_low_search"]
-    orig_deadline = prof["hard_deadline_sec"]
-    prof["hedge_after_sec"] = 0.5
-    prof["hard_deadline_sec"] = 2.9  # remaining at hedge time ~2.4s (>= 2.2, < 2.6)
-    try:
-        body, status = solver.solve_card_image(
-            img_bytes=_make_dummy_jpeg_bytes(),
-            source="manual",
-            profile_key="auto_low_search",
-            bypass_cache=True,
-        )
-        assert status == 200
-        assert body["decision"] == "HEDGE-TENCENT-FAST"
-        kw = fresh_openai.chat.completions.create.call_args.kwargs
-        assert kw["reasoning_effort"] == "none"
-        assert kw["extra_body"] == {"thinking": {"type": "disabled"}}
-        assert kw["max_tokens"] == 512
+        assert body["confidence_pct"] <= 72
+        assert "Hedge-Rescue :tencent" in body["confidence_detail"]
+        assert 1.5 <= elapsed < 2.2
     finally:
         prof.pop("hedge_after_sec", None)
         prof["hard_deadline_sec"] = orig_deadline
@@ -1355,7 +1363,7 @@ def test_adaptive_hedge_uses_effort_none_when_budget_below_2_6s(monkeypatch) -> 
         reset_model_caps()
 
 
-def test_no_hedge_while_primary_is_in_web_search_or_turn2(monkeypatch) -> None:
+def test_hedge_launches_during_web_search_and_rescues_late_tool_call(monkeypatch) -> None:
     reset_model_caps()
     from quiz_assistant import config as cfg
     from quiz_assistant import sumopod_client as sc
@@ -1371,20 +1379,22 @@ def test_no_hedge_while_primary_is_in_web_search_or_turn2(monkeypatch) -> None:
         choices=[SimpleNamespace(message=SimpleNamespace(content="", reasoning_content="r", tool_calls=tool_calls), finish_reason="tool_calls")],
         usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5, completion_tokens_details=None),
     )
-    resp2 = _make_fake_response(_valid_quiz_json())
-    seq = {"n": 0}
-
-    def _create(**kwargs):
-        seq["n"] += 1
-        return resp1 if seq["n"] == 1 else resp2
 
     fake_openai = MagicMock()
-    fake_openai.chat.completions.create.side_effect = _create
     fresh_openai = MagicMock()
 
+    # Primary hits Turn 1 -> enters web_search (which sleeps past hedge_after_sec) -> Turn 2 raises TimeoutError
+    def _create(**kwargs):
+        if "tools" in kwargs:
+            return resp1
+        raise openai.APITimeoutError(request=httpx.Request("POST", "https://ai.sumopod.com/v1/chat/completions"))
+
+    fake_openai.chat.completions.create.side_effect = _create
+    fresh_openai.chat.completions.create.return_value = _make_fake_response(_valid_quiz_json("B", "Venus"))
+
     def _slow_search(**kw):
-        time.sleep(0.6)  # runs past the hedge trigger while phase == "search"
-        return {"ok": True, "provider": "wiki-id", "results": [], "summary": "1. [Wiki-ID] Venus", "elapsed_ms": 600}
+        time.sleep(0.4)  # passes hedge_after_sec while progress.phase == "search"
+        return {"ok": True, "provider": "wiki-id", "results": [], "summary": "1. [Wiki-ID] Venus", "elapsed_ms": 400}
 
     monkeypatch.setattr(sc, "run_web_search", _slow_search)
     client = SumoPodClient(api_key="sk-test", openai_client=fake_openai)
@@ -1392,8 +1402,11 @@ def test_no_hedge_while_primary_is_in_web_search_or_turn2(monkeypatch) -> None:
     solver = QuizSolver(client=client)
 
     prof = cfg.MODEL_PROFILES["auto_low_search"]
-    prof["hedge_after_sec"] = 0.2
+    orig_deadline = prof["hard_deadline_sec"]
+    prof["hedge_after_sec"] = 0.15
+    prof["hard_deadline_sec"] = 2.6
     try:
+        # Case A: hedge launches EVEN DURING web_search and rescues Turn 2 failure
         body, status = solver.solve_card_image(
             img_bytes=_make_dummy_jpeg_bytes(),
             source="manual",
@@ -1401,14 +1414,52 @@ def test_no_hedge_while_primary_is_in_web_search_or_turn2(monkeypatch) -> None:
             bypass_cache=True,
         )
         assert status == 200
-        assert body["decision"] == "PRIMARY"
-        assert body["hedge_launched"] is False
-        assert fresh_openai.chat.completions.create.call_count == 0
-        assert body["search_used"] is True
+        assert body["decision"] == "HEDGE-RESCUE"
+        assert body["letter"] == "B"
+        assert body["hedge_launched"] is True
+
+        # Case B: late tool call (rem < 2.2s raises TimeoutError inside complete_quiz) -> rescued cleanly, no HTTP 500
+        def _late_t1(**kwargs):
+            time.sleep(0.55)  # remaining < 2.2s on 2.6s deadline -> late tool-call TimeoutError
+            return resp1
+
+        fake_openai.chat.completions.create.side_effect = _late_t1
+        body2, status2 = solver.solve_card_image(
+            img_bytes=_make_dummy_jpeg_bytes(),
+            source="manual",
+            profile_key="auto_low_search",
+            bypass_cache=True,
+        )
+        assert status2 == 200
+        assert body2["decision"] == "HEDGE-RESCUE"
+        assert body2["letter"] == "B"
     finally:
         prof.pop("hedge_after_sec", None)
+        prof["hard_deadline_sec"] = orig_deadline
         client.close()
         reset_model_caps()
+
+
+def test_persistent_tesseract_close_is_idempotent() -> None:
+    import threading
+    import numpy as np
+    from quiz_assistant.ocr_guard import PersistentTesseract
+
+    tess = PersistentTesseract.__new__(PersistentTesseract)
+    tess.lock = threading.Lock()
+    tess._closed = False
+    tess.ready = True
+    tess.handle = 0x1234
+    tess.lib = MagicMock()
+
+    tess.close()
+    tess.close()  # second call must be a no-op
+
+    assert tess.lib.TessBaseAPIEnd.call_count == 1
+    assert tess.lib.TessBaseAPIDelete.call_count == 1
+    assert tess.handle is None
+    assert tess.ready is False
+    assert tess.recognize(np.zeros((10, 10), dtype=np.uint8)) == ""
 
 
 def test_lrclib_triggers_on_quotes_and_music_cues(monkeypatch) -> None:
@@ -1419,7 +1470,7 @@ def test_lrclib_triggers_on_quotes_and_music_cues(monkeypatch) -> None:
     for cue_query in ("lirik lagu apa ini", "song by singer", "album band terbaru", "penyanyi lagu"):
         assert ws._is_lyrics_or_music_query(cue_query) is True
     assert ws._is_lyrics_or_music_query("ibu kota negara australia") is False
-    assert ws.LRCLIB_TIMEOUT_SEC == 0.95
+    assert ws.LRCLIB_TIMEOUT_SEC == 0.9
 
     ws.reset_search_circuit_breakers()
     seen: dict = {"calls": 0, "timeout": None}

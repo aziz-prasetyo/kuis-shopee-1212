@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import ctypes
 import ctypes.util
 import hashlib
@@ -86,6 +87,7 @@ class PersistentTesseract:
         self.handle = None
         self.lock = threading.Lock()
         self.ready = False
+        self._closed = False
 
         candidates = [
             ctypes.util.find_library("tesseract"),
@@ -126,6 +128,10 @@ class PersistentTesseract:
             lib.TessBaseAPIGetUTF8Text.restype = ctypes.c_void_p
             lib.TessDeleteText.argtypes = [ctypes.c_void_p]
             lib.TessBaseAPIClear.argtypes = [ctypes.c_void_p]
+            if hasattr(lib, "TessBaseAPIEnd"):
+                lib.TessBaseAPIEnd.argtypes = [ctypes.c_void_p]
+            if hasattr(lib, "TessBaseAPIDelete"):
+                lib.TessBaseAPIDelete.argtypes = [ctypes.c_void_p]
             if hasattr(lib, "TessBaseAPISetSourceResolution"):
                 lib.TessBaseAPISetSourceResolution.argtypes = [ctypes.c_void_p, ctypes.c_int]
 
@@ -134,6 +140,8 @@ class PersistentTesseract:
                 return
             rc = lib.TessBaseAPIInit3(handle, None, lang.encode("utf-8"))
             if rc != 0:
+                if hasattr(lib, "TessBaseAPIDelete"):
+                    lib.TessBaseAPIDelete(handle)
                 return
 
             lib.TessBaseAPISetPageSegMode(handle, 6)
@@ -142,6 +150,7 @@ class PersistentTesseract:
 
             self.lib = lib
             self.handle = handle
+            atexit.register(self.close)
             if self._self_test():
                 self.ready = True
         except Exception:
@@ -174,6 +183,8 @@ class PersistentTesseract:
         arr = np.ascontiguousarray(gray_u8, dtype=np.uint8)
         h, w = arr.shape
         with self.lock:
+            if self._closed or not self.handle or not self.lib:
+                return ""
             self.lib.TessBaseAPISetImage(self.handle, arr.ctypes.data, w, h, 1, w)
             if hasattr(self.lib, "TessBaseAPISetSourceResolution"):
                 self.lib.TessBaseAPISetSourceResolution(self.handle, 150)
@@ -184,6 +195,28 @@ class PersistentTesseract:
                 self.lib.TessDeleteText(ptr)
             self.lib.TessBaseAPIClear(self.handle)
             return text
+
+    def close(self) -> None:
+        """Release native libtesseract handle cleanly to prevent ObjectCache exit warnings."""
+        with self.lock:
+            if self._closed:
+                return
+            self._closed = True
+            self.ready = False
+            handle = self.handle
+            lib = self.lib
+            self.handle = None
+            if handle and lib:
+                try:
+                    if hasattr(lib, "TessBaseAPIEnd"):
+                        lib.TessBaseAPIEnd(handle)
+                except Exception:
+                    pass
+                try:
+                    if hasattr(lib, "TessBaseAPIDelete"):
+                        lib.TessBaseAPIDelete(handle)
+                except Exception:
+                    pass
 
 
 class OCRGuardEngine:

@@ -17,13 +17,15 @@ BACKUP_MODEL = "deepseek-v4.1-flash-1017:tencent"
 ALL_KNOWN_MODELS = (PRIMARY_MODEL, BACKUP_MODEL)
 
 CONNECT_TIMEOUT_SEC = 1.2
-HARD_DEADLINE_SEC = float(os.getenv("QUIZ_HARD_DEADLINE_SEC", "7.6"))
+HARD_DEADLINE_SEC = float(os.getenv("QUIZ_HARD_DEADLINE_SEC", "7.9"))
 FAILOVER_MIN_REMAINING_SEC = 2.2
 EMERGENCY_FAILOVER_FAST_LANE_SEC = 2.6
-HEDGE_TRIGGER_SEC = 4.2
+HEDGE_TRIGGER_SEC = 4.3
+PRIMARY_HOLD_BUFFER_SEC = 0.35
+HEDGE_RESCUE_MAX_TOKENS = 384
 TOOL_LOOP_MIN_REMAINING_SEC = 2.2
 TRUNCATION_RETRY_MIN_REMAINING_SEC = 2.0
-WEB_SEARCH_TIMEOUT_SEC = 1.15
+WEB_SEARCH_TIMEOUT_SEC = 1.1
 CIRCUIT_BREAKER_COOLDOWN_SEC = 90.0
 RATE_LIMIT_COOLDOWN_SEC = 18.0
 KEEPALIVE_EXPIRY_SEC = 18.0
@@ -60,7 +62,7 @@ MODEL_PROFILES: dict[str, dict[str, Any]] = {
         "image_detail": "high",
         "use_json_schema": USE_JSON_SCHEMA,
         "hard_deadline_sec": HARD_DEADLINE_SEC,
-        "read_timeout_sec": 6.8,
+        "read_timeout_sec": 7.2,
     },
     "deep_no_search": {
         "label": "Deep Logic: v4.1-flash (Reasoning High, No Search)",
@@ -76,7 +78,7 @@ MODEL_PROFILES: dict[str, dict[str, Any]] = {
         "image_detail": "high",
         "use_json_schema": USE_JSON_SCHEMA,
         "hard_deadline_sec": HARD_DEADLINE_SEC,
-        "read_timeout_sec": 6.8,
+        "read_timeout_sec": 7.2,
     },
     "deepseek_fast": {
         "label": "Speed: v4.1-flash (Thinking Off / effort=none)",
@@ -90,8 +92,8 @@ MODEL_PROFILES: dict[str, dict[str, Any]] = {
         "turn2_max_tokens": 512,
         "image_detail": "auto",
         "use_json_schema": USE_JSON_SCHEMA,
-        "hard_deadline_sec": min(HARD_DEADLINE_SEC, 7.4),
-        "read_timeout_sec": 6.4,
+        "hard_deadline_sec": min(HARD_DEADLINE_SEC, 7.6),
+        "read_timeout_sec": 6.6,
     },
     "deepseek_tencent": {
         "label": "Backup Direct: v4.1-flash:tencent (low effort both turns)",
@@ -106,7 +108,7 @@ MODEL_PROFILES: dict[str, dict[str, Any]] = {
         "image_detail": "high",
         "use_json_schema": USE_JSON_SCHEMA,
         "hard_deadline_sec": HARD_DEADLINE_SEC,
-        "read_timeout_sec": 6.8,
+        "read_timeout_sec": 7.2,
     },
 }
 

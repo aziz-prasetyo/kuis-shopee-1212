@@ -951,9 +951,9 @@ class SumoPodClient:
                 if search_res.get("ok"):
                     tool_payload = (
                         f"{tool_summary}\n\n"
-                        "Instruction: Think very briefly (a few short sentences at most), then output ONLY the "
-                        "final valid quiz JSON object immediately (keys: question, options, domain, reasoning, "
-                        "confidence_tier, letter, text). Do not call any tools."
+                        "Instruction: Evidence received. Do not deliberate further; emit the final JSON immediately "
+                        "(keys: question, options, domain, reasoning, confidence_tier, letter, text). "
+                        "Do not call any tools."
                     )
                 else:
                     tool_payload = tool_summary

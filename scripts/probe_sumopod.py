@@ -271,7 +271,7 @@ def _probe_function_tool_loop(client: OpenAI, model_id: str) -> dict[str, Any]:
 
         tc0 = tool_calls[0]
         query = _parse_web_search_query(tc0["function"]["arguments"]) or "Oppenheimer 2023 film director"
-        sr = web_search(query=query, max_results=3, timeout=1.15, max_chars=750)
+        sr = web_search(query=query, max_results=3, timeout=1.1, max_chars=750)
         diag_str = _format_source_diag(sr.get("source_diag") or {})
 
         assistant_msg: dict[str, Any] = {

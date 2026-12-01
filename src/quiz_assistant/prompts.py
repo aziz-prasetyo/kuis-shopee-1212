@@ -102,18 +102,20 @@ USER_VISION_PROMPT = (
 
 _SEARCH_POLICY_RULES: dict[str, str] = {
     "auto": (
-        "6. CONDITIONAL WEB SEARCH (TURN-1 IMMEDIATE TRIGGER): Keep internal thinking concise—avoid long self-debates "
-        "or guessing from uncertain memory. Whenever pop-culture, song lyrics, artist/quote attribution, recent events, "
-        "or obscure trivia has ANY uncertainty, IMMEDIATELY call `web_search` on Turn 1. SKIP `web_search` completely for "
-        "math, numerical discounts, logic riddles, wordplay/ciphers, and standard textbook facts."
+        "6. CONDITIONAL WEB SEARCH (TURN-1 IMMEDIATE TRIGGER): Keep internal thinking brief (target under ~250 tokens)—"
+        "avoid long self-debates or guessing from uncertain memory. Whenever pop-culture, song lyrics, artist/quote "
+        "attribution, recent events, or obscure trivia is uncertain, IMMEDIATELY invoke `web_search` on Turn 1 rather than "
+        "deliberating. SKIP `web_search` completely for math, numerical discounts, logic riddles, wordplay/ciphers, and "
+        "standard textbook facts."
     ),
     "always": (
-        "6. WEB VERIFICATION: Keep internal thinking brief and immediately call the `web_search` function tool with "
-        "a concise query on Turn 1 to verify factual trivia, lyrics, names, or dates before returning the final JSON answer."
+        "6. WEB VERIFICATION: Keep internal thinking brief (under ~250 tokens) and immediately call the `web_search` "
+        "function tool with a concise query on Turn 1 to verify factual trivia, lyrics, names, or dates before returning "
+        "the final JSON answer."
     ),
     "off": (
-        "6. NO EXTERNAL SEARCH: Keep internal thinking concise and solve directly from visual/text grounding "
-        "and internal knowledge without external search."
+        "6. NO EXTERNAL SEARCH: Keep internal thinking brief (under ~250 tokens) and solve directly from visual/text "
+        "grounding and internal knowledge without external search."
     ),
 }
 
@@ -168,7 +170,7 @@ def build_system_prompt(
         "compare their exact differences. NEVER pick an option just because a surface word from the prompt appears verbatim in it; "
         "verify that any linguistic transformation, cipher rule, translation, or formula applies UNIFORMLY to EVERY word from start to end.\n"
         "4. NO FABRICATED FACTS & CONCISE REASONING: Never invent song titles, artist names, or rules, and keep "
-        "internal reasoning brief and direct without repeating checks. Assign confidence_tier strictly: "
+        "internal reasoning brief (target under ~250 tokens) without repeating checks. Assign confidence_tier strictly: "
         "'VERIFIED_FACT' ONLY for certain textbook/math/search-verified facts; 'HIGH_LOGIC' for solid multi-step deductions; "
         "'MODERATE_UNCERTAIN' if pop-culture/lyrics/cipher recall has ANY doubt; 'LOW_GUESS' if guessing.\n"
         f"{output_rule}\n"
