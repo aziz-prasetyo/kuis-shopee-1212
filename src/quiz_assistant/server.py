@@ -48,7 +48,15 @@ def create_app(
 
     @app.route("/health")
     def health() -> tuple[Any, int]:
-        return jsonify({"ok": True, "primary_model": PRIMARY_MODEL, "backup_model": BACKUP_MODEL}), 200
+        return jsonify(
+            {
+                "ok": True,
+                "default_profile": default_profile,
+                "primary_model": PRIMARY_MODEL,
+                "backup_model": BACKUP_MODEL,
+                "profiles": list(MODEL_PROFILES.keys()),
+            }
+        ), 200
 
     @app.route("/")
     def index() -> Response:
@@ -82,10 +90,12 @@ def create_app(
             return jsonify({"error": "unauthorized"}), 403
         try:
             bal = solver.client.fetch_balance()
-            bal["model_caps"] = {
-                PRIMARY_MODEL: get_model_caps(PRIMARY_MODEL).to_dict(),
-                BACKUP_MODEL: get_model_caps(BACKUP_MODEL).to_dict(),
-            }
+            caps_map: dict[str, dict[str, bool]] = {}
+            for prof in MODEL_PROFILES.values():
+                for m_id in (prof.get("primary_model"), prof.get("backup_model")):
+                    if m_id and m_id not in caps_map:
+                        caps_map[m_id] = get_model_caps(m_id).to_dict()
+            bal["model_caps"] = caps_map
             return jsonify(bal), 200
         except Exception as exc:
             return jsonify({"ok": False, "error": str(exc)}), 500

@@ -12,7 +12,14 @@ from typing import Any
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from .config import DEFAULT_PROFILE, HARD_DEADLINE_SEC, VISION_MAX_LONG_EDGE, VISION_MIN_LONG_EDGE, is_colab
+from .config import (
+    DEFAULT_PROFILE,
+    DEFAULT_SEARCH_MODE,
+    HARD_DEADLINE_SEC,
+    VISION_MAX_LONG_EDGE,
+    VISION_MIN_LONG_EDGE,
+    is_colab,
+)
 from .ocr_guard import ensure_vit_resolution
 from .solver import QuizSolver
 
@@ -425,18 +432,21 @@ def print_benchmark_table(title: str, rows: list[dict[str, Any]]) -> dict[str, A
     failover_cnt = sum(1 for r in rows if "FAILOVER" in r["dec"])
     hedge_cnt = sum(1 for r in rows if r.get("hedged"))
     hedge_wins = sum(1 for r in rows if "HEDGE" in r["dec"])
+    partial_cnt = sum(1 for r in rows if r["dec"] == "STREAM-PARTIAL")
+    fallback_cnt = sum(1 for r in rows if r["dec"] == "LOW-CONF-FALLBACK")
+    err_cnt = sum(1 for r in rows if r["got"] == "ERR")
     web_cnt = sum(1 for r in rows if r.get("search_used"))
 
     print(
         f"RINGKASAN {title}: Akurasi = {n_pass}/{len(graded)} ({100 * n_pass / max(1, len(graded)):.0f}%) | "
         f"Rata-rata Conf = {avg_c:.0f}% | WebSearch = {web_cnt} | Failover = {failover_cnt} | "
-        f"Hedge = {hedge_cnt} (menang {hedge_wins}) | "
+        f"Hedge = {hedge_cnt} (menang {hedge_wins}) | Partial = {partial_cnt} | Fallback = {fallback_cnt} | ERR = {err_cnt} | "
         f"Rata-rata Waktu = {avg_s:.2f}d | Maks = {max_s:.2f}d | Lolos <={HARD_DEADLINE_SEC:.1f}d = {under_b}/{len(secs)}"
     )
 
     print(f"\n--- AUDIT PERBANDINGAN PENJELASAN ({title}) ---")
     for r in rows:
-        flag = " [PERLU CEK]" if (not r["ok"] or r["conf"] < 85) else ""
+        flag = " [PERLU CEK]" if (not r["ok"] or r["conf"] < 85 or r.get("needs_check")) else ""
         print(f"• {r['no']} ({r['label']}) | Kunci={r['exp']} vs AI={r['got']} ({r['dec']}, Conf {r['conf']}%){flag}")
         print(f"    Alasan AI    : {r['ai_reason'] or '-'}")
         print(f"    Alasan Kunci : {r['gt_reason'] or '-'}")
@@ -453,6 +463,9 @@ def print_benchmark_table(title: str, rows: list[dict[str, Any]]) -> dict[str, A
         "failovers": failover_cnt,
         "hedges": hedge_cnt,
         "hedge_wins": hedge_wins,
+        "partials": partial_cnt,
+        "fallbacks": fallback_cnt,
+        "errs": err_cnt,
         "web_searches": web_cnt,
     }
 
@@ -487,6 +500,7 @@ def _evaluate_items(
                 "ok": exp != "?" and got == exp,
                 "dec": res.get("decision", "ERR"),
                 "conf": res.get("confidence_pct", 0),
+                "needs_check": bool(res.get("needs_check", False)),
                 "think": res.get("thoughts", 0),
                 "search_used": bool(res.get("search_used")),
                 "hedged": bool(res.get("hedge_launched")),
@@ -504,9 +518,9 @@ def _evaluate_items(
 def run_smoke_test(
     solver: QuizSolver,
     profile_key: str = DEFAULT_PROFILE,
-    search_mode: str = "auto",
+    search_mode: str = DEFAULT_SEARCH_MODE,
 ) -> dict[str, Any]:
-    """Run a 1-card smoke test on the active DeepSeek V4.1 Flash profile."""
+    """Run a 1-card smoke test on the active production profile."""
     sample = UNSEEN_SET_B[0]
     screen = render_synthetic_shopee_screen(sample)
     img_bytes, crop_tag = crop_and_encode(screen, auto_crop=True)
@@ -531,7 +545,7 @@ def run_set_a(
     solver: QuizSolver,
     benchmark_dir: str | None = None,
     profile_key: str = DEFAULT_PROFILE,
-    search_mode: str = "auto",
+    search_mode: str = DEFAULT_SEARCH_MODE,
     auto_crop: bool = True,
     delay_sec: float = 1.5,
 ) -> dict[str, Any] | None:
@@ -573,7 +587,7 @@ def run_set_a(
 def run_set_b(
     solver: QuizSolver,
     profile_key: str = DEFAULT_PROFILE,
-    search_mode: str = "auto",
+    search_mode: str = DEFAULT_SEARCH_MODE,
     auto_crop: bool = True,
     delay_sec: float = 1.5,
 ) -> dict[str, Any]:
@@ -596,7 +610,7 @@ def run_dual_benchmark(
     solver: QuizSolver,
     which: str = "both",
     profile_key: str = DEFAULT_PROFILE,
-    search_mode: str = "auto",
+    search_mode: str = DEFAULT_SEARCH_MODE,
     benchmark_dir: str | None = None,
     auto_crop: bool = True,
     delay_sec: float = 1.5,

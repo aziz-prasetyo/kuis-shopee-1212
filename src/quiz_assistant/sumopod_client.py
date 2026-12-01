@@ -28,6 +28,7 @@ from .config import (
     TOOL_LOOP_MIN_REMAINING_SEC,
     TRUNCATION_RETRY_MIN_REMAINING_SEC,
     WEB_SEARCH_TIMEOUT_SEC,
+    get_model_spec,
 )
 from .ocr_guard import extract_high_contrast_text
 from .prompts import (
@@ -38,6 +39,7 @@ from .prompts import (
     WEB_SEARCH_TOOL,
     build_ocr_fallback_user_prompt,
     build_system_prompt,
+    build_vision_user_prompt,
 )
 from .web_search import NO_RESULTS_JSON, format_source_diag
 from .web_search import web_search as run_web_search
@@ -56,10 +58,19 @@ class ModelCapabilities:
     reasoning_effort: bool = True
     search: bool = True
     tool_choice_forced: bool = True
+    stream_options: bool = True
     disabled: bool = False
 
     def to_dict(self) -> dict[str, bool]:
         return asdict(self)
+
+
+def _default_caps_for_model(model_id: str) -> ModelCapabilities:
+    spec = get_model_spec(model_id)
+    return ModelCapabilities(
+        thinking=bool(spec.get("supports_thinking_extra_body", False)),
+        reasoning_effort=bool(spec.get("supports_reasoning_effort", True)),
+    )
 
 
 @dataclass
@@ -79,7 +90,7 @@ class ModelRuntimeState:
 
 
 MODEL_CAPS: dict[str, ModelCapabilities] = {
-    m: ModelCapabilities() for m in ALL_KNOWN_MODELS
+    m: _default_caps_for_model(m) for m in ALL_KNOWN_MODELS
 }
 MODEL_STATE: dict[str, ModelRuntimeState] = {
     m: ModelRuntimeState() for m in ALL_KNOWN_MODELS
@@ -89,7 +100,10 @@ MODEL_STATE: dict[str, ModelRuntimeState] = {
 def get_model_caps(model_id: str) -> ModelCapabilities:
     """Return a copy of the isolated ModelCapabilities for model_id."""
     with STATE_LOCK:
-        caps = MODEL_CAPS.setdefault(model_id, ModelCapabilities())
+        caps = MODEL_CAPS.get(model_id)
+        if caps is None:
+            caps = _default_caps_for_model(model_id)
+            MODEL_CAPS[model_id] = caps
         return ModelCapabilities(**asdict(caps))
 
 
@@ -98,21 +112,25 @@ def reset_model_caps(model_id: str | None = None) -> None:
     with STATE_LOCK:
         targets = [model_id] if model_id else list(set(MODEL_CAPS.keys()) | set(ALL_KNOWN_MODELS))
         for m in targets:
-            MODEL_CAPS[m] = ModelCapabilities()
+            MODEL_CAPS[m] = _default_caps_for_model(m)
             MODEL_STATE[m] = ModelRuntimeState()
 
 
 def get_model_state_snapshot(model_id: str) -> dict[str, Any]:
     """Return thread-safe runtime metrics for a model."""
     now = time.time()
+    spec = get_model_spec(model_id)
     with STATE_LOCK:
         st = MODEL_STATE.setdefault(model_id, ModelRuntimeState())
         while st.call_times and (now - st.call_times[0]) > 60.0:
             st.call_times.popleft()
-        caps = MODEL_CAPS.setdefault(model_id, ModelCapabilities())
+        caps = MODEL_CAPS.get(model_id)
+        if caps is None:
+            caps = _default_caps_for_model(model_id)
+            MODEL_CAPS[model_id] = caps
         return {
             "model": model_id,
-            "short": "tencent" if ":tencent" in model_id else "v4.1-flash",
+            "short": spec.get("short", model_id[:20]),
             "total": st.session_calls,
             "rpm": len(st.call_times),
             "ema_ms": int(round(st.ema_ms)),
@@ -194,10 +212,56 @@ def record_hedge(from_model: str, to_model: str) -> None:
 
 
 class CallProgress:
-    """Thread-visible phase marker so the solver can hedge only while Turn 1 is stalled."""
+    """Thread-safe phase marker & partial stream accumulator for Zero-ERR rescue."""
 
-    def __init__(self) -> None:
+    def __init__(self, model_id: str = "") -> None:
+        self._lock = threading.Lock()
         self.phase = "turn1"  # "turn1" | "search" | "turn2"
+        self.model_id = model_id
+        self.content_buf = ""
+        self.reasoning_buf = ""
+        self.bytes_received = 0
+        self.finish_reason = ""
+
+    def set_turn(self, phase: str, model_id: str | None = None, reset_content: bool = False) -> None:
+        with self._lock:
+            self.phase = phase
+            if model_id:
+                self.model_id = model_id
+            if reset_content:
+                self.content_buf = ""
+                self.finish_reason = ""
+
+    def append_content(self, text: str) -> None:
+        if not text:
+            return
+        with self._lock:
+            self.content_buf += text
+            self.bytes_received += len(text.encode("utf-8", errors="ignore"))
+
+    def append_reasoning(self, text: str) -> None:
+        if not text:
+            return
+        with self._lock:
+            self.reasoning_buf += text
+            self.bytes_received += len(text.encode("utf-8", errors="ignore"))
+
+    def set_finish_reason(self, reason: str) -> None:
+        if not reason:
+            return
+        with self._lock:
+            self.finish_reason = reason
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "phase": self.phase,
+                "model_id": self.model_id,
+                "content_buf": self.content_buf,
+                "reasoning_buf": self.reasoning_buf,
+                "bytes_received": self.bytes_received,
+                "finish_reason": self.finish_reason,
+            }
 
 
 def degrade_model_caps_on_400(
@@ -209,17 +273,21 @@ def degrade_model_caps_on_400(
     low = (error_text or "").lower()
 
     keyword_order: list[tuple[str, tuple[str, ...]]] = [
+        ("stream_options", ("stream_options", "include_usage")),
         ("tool_choice_forced", ("tool_choice", "forced")),
         ("search", ("tools", "tool", "function", "web_search")),
-        ("json_schema", ("json_schema", "response_format", "schema", "strict")),
-        ("json_object", ("json_object", "response_format")),
-        ("reasoning_effort", ("reasoning_effort", "effort")),
+        ("json_schema", ("json_schema", "schema", "strict")),
+        ("json_object", ("json_object", "response_format", "response_mime_type")),
+        ("reasoning_effort", ("reasoning_effort", "effort", "reasoning", "thinking_budget", "unsupported")),
         ("thinking", ("thinking", "extra_body")),
         ("vision", ("image", "vision", "image_url", "multimodal")),
     ]
 
     with STATE_LOCK:
-        caps = MODEL_CAPS.setdefault(model_id, ModelCapabilities())
+        caps = MODEL_CAPS.get(model_id)
+        if caps is None:
+            caps = _default_caps_for_model(model_id)
+            MODEL_CAPS[model_id] = caps
 
         for feat, hints in keyword_order:
             if used_features.get(feat) and getattr(caps, feat) and any(h in low for h in hints):
@@ -227,6 +295,7 @@ def degrade_model_caps_on_400(
                 return True, feat
 
         fallback_ladder = (
+            "stream_options",
             "tool_choice_forced",
             "search",
             "json_schema",
@@ -435,6 +504,55 @@ def _recover_from_reasoning(reasoning_content: str) -> dict[str, Any] | None:
                 "truncated_recovery": True,
             }
     return None
+
+
+def extract_partial_stream_answer(content_buf: str, reasoning_buf: str) -> dict[str, Any] | None:
+    """Best-effort extraction from partial streaming content/reasoning buffers (capped <= 55%)."""
+    c_raw = (content_buf or "").strip()
+    r_raw = (reasoning_buf or "").strip()
+    if not c_raw and not r_raw:
+        return None
+
+    candidate: dict[str, Any] | None = None
+    if c_raw:
+        p = parse_quiz_response(c_raw)
+        if p.get("letter") in ("A", "B", "C", "D"):
+            candidate = p
+    if candidate is None and r_raw:
+        candidate = _recover_from_reasoning(r_raw)
+    if candidate is None:
+        combined = f"{r_raw}\n{c_raw}".strip()
+        m_all = re.findall(
+            r"(?:jawaban|answer|opsi|option|pilih|jadi|->|\*\*)\s*[:=\-]?\s*\*?\*?([A-D])\b(?:\.\s*([^\n\.\*]{1,60}))?",
+            combined[-1500:],
+            flags=re.I,
+        )
+        if not m_all:
+            m_all = re.findall(r"\b([A-D])\s*[\.\)]\s*([^\n]{2,50})", combined[-800:])
+        if m_all:
+            ltr_raw, body_raw = m_all[-1]
+            ltr = ltr_raw.upper()
+            body = (body_raw or "").strip()
+            candidate = {
+                "question": "",
+                "options": {},
+                "domain": "",
+                "reasoning": "",
+                "confidence_tier": "LOW_GUESS",
+                "self_confidence": TIER_SCORE_MAP["LOW_GUESS"],
+                "letter": ltr,
+                "text": body,
+                "answer": f"{ltr}. {body}" if body else ltr,
+            }
+
+    if candidate is None or candidate.get("letter") not in ("A", "B", "C", "D"):
+        return None
+
+    candidate["confidence_tier"] = "LOW_GUESS"
+    candidate["self_confidence"] = TIER_SCORE_MAP["LOW_GUESS"]
+    candidate["reasoning"] = "Waktu hampir habis — ragu, wajib cek layar!"
+    candidate["partial_stream"] = True
+    return candidate
 
 
 def _parse_web_search_query(raw_args: str) -> str:
@@ -687,12 +805,18 @@ class SumoPodClient:
         allow_tools: bool = True,
         messages_override: list[dict[str, Any]] | None = None,
         ocr_fallback_override: bool | None = None,
+        presearch_evidence: str | None = None,
+        stream: bool = True,
     ) -> tuple[dict[str, Any], dict[str, bool], bool]:
         use_vision = bool(b64_img) and caps.vision
         ocr_fallback = ocr_fallback_override if ocr_fallback_override is not None else False
+        spec = get_model_spec(model_id)
 
         want_json_schema = bool(profile.get("use_json_schema", False)) and caps.json_schema
-        json_mode = want_json_schema or caps.json_object
+        # Keep JSON prompt instructions enabled even if response_format degrades on HTTP 400.
+        json_mode = True
+        ev_text = (presearch_evidence or "").strip()
+        effective_allow_tools = allow_tools and not bool(ev_text)
 
         if messages_override is not None:
             messages = messages_override
@@ -706,17 +830,17 @@ class SumoPodClient:
                             "detail": profile.get("image_detail", "high"),
                         },
                     },
-                    {"type": "text", "text": USER_VISION_PROMPT},
+                    {"type": "text", "text": build_vision_user_prompt(ev_text)},
                 ]
             elif img_bytes is not None:
                 ocr_fallback = True
                 ocr_text = extract_high_contrast_text(img_bytes)
-                user_content = build_ocr_fallback_user_prompt(ocr_text)
+                user_content = build_ocr_fallback_user_prompt(ocr_text, evidence_text=ev_text)
             else:
-                user_content = USER_VISION_PROMPT
+                user_content = build_vision_user_prompt(ev_text) if ev_text else USER_VISION_PROMPT
 
             sys_prompt = build_system_prompt(
-                search_mode=search_mode,
+                search_mode="off" if ev_text else search_mode,
                 json_mode=json_mode,
                 ocr_text_mode=ocr_fallback,
             )
@@ -740,6 +864,7 @@ class SumoPodClient:
             "reasoning_effort": False,
             "search": False,
             "tool_choice_forced": False,
+            "stream_options": False,
         }
 
         if want_json_schema:
@@ -751,12 +876,12 @@ class SumoPodClient:
 
         extra_body: dict[str, Any] = {}
         thinking_enabled = bool(profile.get("thinking_enabled", True))
-        if caps.thinking:
+        if spec.get("supports_thinking_extra_body") and caps.thinking:
             extra_body["thinking"] = {"type": "enabled" if thinking_enabled else "disabled"}
             used_features["thinking"] = True
 
         effort = profile.get("reasoning_effort")
-        if caps.reasoning_effort:
+        if spec.get("supports_reasoning_effort") and caps.reasoning_effort:
             if thinking_enabled and effort:
                 kwargs["reasoning_effort"] = effort
                 used_features["reasoning_effort"] = True
@@ -767,7 +892,7 @@ class SumoPodClient:
         if extra_body:
             kwargs["extra_body"] = extra_body
 
-        if allow_tools and caps.search and search_mode in ("auto", "always"):
+        if effective_allow_tools and caps.search and search_mode in ("auto", "always"):
             if search_mode == "always":
                 if remaining >= TOOL_LOOP_MIN_REMAINING_SEC:
                     kwargs["tools"] = [WEB_SEARCH_TOOL]
@@ -782,22 +907,179 @@ class SumoPodClient:
                 kwargs["tool_choice"] = "auto"
                 used_features["search"] = True
 
+        if stream:
+            kwargs["stream"] = True
+            if caps.stream_options:
+                kwargs["stream_options"] = {"include_usage": True}
+                used_features["stream_options"] = True
+
         return kwargs, used_features, ocr_fallback
 
-    def _invoke_once(
+    @staticmethod
+    def _collect_stream_parts(
+        response: Any,
+        deadline: float,
+        progress: CallProgress | None = None,
+    ) -> dict[str, Any]:
+        """Collect content, reasoning_content, tool_calls, and usage from stream or single response."""
+        is_stream = hasattr(response, "__iter__") and not isinstance(response, (dict, str, bytes))
+        if not is_stream:
+            parts = extract_completion_parts(response)
+            if progress is not None:
+                if parts["reasoning_content"]:
+                    progress.append_reasoning(parts["reasoning_content"])
+                if parts["content"]:
+                    progress.append_content(parts["content"])
+                if parts["finish_reason"]:
+                    progress.set_finish_reason(parts["finish_reason"])
+            return parts
+
+        content_pieces: list[str] = []
+        reason_pieces: list[str] = []
+        tool_acc: dict[int, dict[str, Any]] = {}
+        finish_reason = ""
+        search_sources: list[dict[str, Any]] = []
+        search_used = False
+        in_tok = 0
+        out_tok = 0
+        thoughts_tok = 0
+
+        try:
+            for chunk in response:
+                usage = _get_field(chunk, "usage")
+                if usage:
+                    in_tok = int(_get_field(usage, "prompt_tokens", in_tok) or in_tok)
+                    out_tok = int(_get_field(usage, "completion_tokens", out_tok) or out_tok)
+                    details = _get_field(usage, "completion_tokens_details")
+                    thoughts_tok = int(_get_field(details, "reasoning_tokens", thoughts_tok) or thoughts_tok)
+
+                choices = _get_field(chunk, "choices") or []
+                choice0 = choices[0] if choices else None
+                if choice0 is not None:
+                    fr = str(_get_field(choice0, "finish_reason", "") or "").strip().lower()
+                    if fr:
+                        finish_reason = fr
+                        if progress is not None:
+                            progress.set_finish_reason(fr)
+
+                    delta = _get_field(choice0, "delta") or _get_field(choice0, "message")
+                    if delta is not None:
+                        raw_c = _get_field(delta, "content", "")
+                        if isinstance(raw_c, list):
+                            txt_c = "".join(
+                                item if isinstance(item, str) else str(item.get("text", ""))
+                                for item in raw_c
+                                if isinstance(item, (str, dict))
+                            )
+                        else:
+                            txt_c = str(raw_c or "")
+                        if txt_c:
+                            content_pieces.append(txt_c)
+                            if progress is not None:
+                                progress.append_content(txt_c)
+
+                        raw_r = _get_field(delta, "reasoning_content", "") or _get_field(delta, "reasoning", "")
+                        txt_r = str(raw_r or "")
+                        if txt_r:
+                            reason_pieces.append(txt_r)
+                            if progress is not None:
+                                progress.append_reasoning(txt_r)
+
+                        raw_tcs = _get_field(delta, "tool_calls") or []
+                        if isinstance(raw_tcs, list):
+                            for tc in raw_tcs:
+                                idx = int(_get_field(tc, "index", 0) or 0)
+                                slot = tool_acc.setdefault(
+                                    idx,
+                                    {
+                                        "id": f"call_{idx}",
+                                        "type": "function",
+                                        "function": {"name": "", "arguments": ""},
+                                    },
+                                )
+                                tc_id = _get_field(tc, "id")
+                                if tc_id:
+                                    slot["id"] = str(tc_id)
+                                tc_type = _get_field(tc, "type")
+                                if tc_type:
+                                    slot["type"] = str(tc_type)
+                                fn = _get_field(tc, "function")
+                                if fn is not None:
+                                    fn_name = _get_field(fn, "name")
+                                    if fn_name:
+                                        slot["function"]["name"] += str(fn_name)
+                                    fn_args = _get_field(fn, "arguments")
+                                    if fn_args:
+                                        slot["function"]["arguments"] += (
+                                            fn_args if isinstance(fn_args, str) else json.dumps(fn_args)
+                                        )
+
+                for container in (_get_field(choice0, "delta") if choice0 else None, choice0, chunk):
+                    if container is None:
+                        continue
+                    for key in ("annotations", "citations", "search_results", "web_search"):
+                        val = _get_field(container, key)
+                        if not val:
+                            continue
+                        if isinstance(val, list) and val:
+                            search_used = True
+                            for item in val:
+                                dumped = item if isinstance(item, dict) else _as_dict(item)
+                                if dumped:
+                                    search_sources.append(dumped)
+                        elif isinstance(val, dict) and val:
+                            search_used = True
+                            search_sources.append(val)
+
+                if time.time() >= deadline:
+                    break
+        finally:
+            close_fn = getattr(response, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+
+        content_str = "".join(content_pieces).strip()
+        reasoning_str = "".join(reason_pieces).strip()
+        if thoughts_tok == 0 and reasoning_str:
+            thoughts_tok = max(1, len(reasoning_str) // 4)
+        tool_calls = [
+            tool_acc[k]
+            for k in sorted(tool_acc.keys())
+            if tool_acc[k]["function"]["name"]
+        ]
+
+        return {
+            "content": content_str,
+            "reasoning_content": reasoning_str,
+            "tool_calls": tool_calls,
+            "finish_reason": finish_reason,
+            "search_used": search_used,
+            "search_sources": search_sources,
+            "in_tok": in_tok,
+            "out_tok": out_tok,
+            "thoughts": thoughts_tok,
+        }
+
+    def _invoke_and_collect(
         self,
         kwargs: dict[str, Any],
         model_id: str,
         fresh_connection: bool,
         read_timeout: float,
-    ) -> Any:
+        deadline: float,
+        progress: CallProgress | None = None,
+    ) -> dict[str, Any]:
         fresh_http: httpx.Client | None = None
         client_to_use = self._client
         if fresh_connection:
             client_to_use, fresh_http = self._build_fresh_openai(read_timeout)
         record_call_start(model_id)
         try:
-            return client_to_use.chat.completions.create(**kwargs)
+            resp = client_to_use.chat.completions.create(**kwargs)
+            return self._collect_stream_parts(resp, deadline=deadline, progress=progress)
         finally:
             if fresh_http is not None:
                 try:
@@ -816,13 +1098,17 @@ class SumoPodClient:
         mime_type: str = "image/jpeg",
         b64_img: str | None = None,
         progress: CallProgress | None = None,
+        presearch_evidence: str | None = None,
+        presearch_meta: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Invoke SumoPod chat completion with HTTP 400 isolation and max-1-round web_search loop."""
+        """Invoke SumoPod streaming chat completion with 400 isolation and max-1-round search."""
         if b64_img is None and img_bytes is not None:
             b64_img = base64.b64encode(img_bytes).decode("ascii")
 
         deadline = hard_deadline or (time.time() + float(profile.get("hard_deadline_sec", HARD_DEADLINE_SEC)))
-        max_400_retries = 6
+        stream_enabled = bool(profile.get("stream", True))
+        max_400_retries = 8
+        ev_text = (presearch_evidence or "").strip()
 
         for _ in range(max_400_retries):
             caps = get_model_caps(model_id)
@@ -830,11 +1116,11 @@ class SumoPodClient:
                 raise RuntimeError(f"Model {model_id} disabled after repeated HTTP 400 rejections")
 
             if progress is not None:
-                progress.phase = "turn1"
+                progress.set_turn("turn1", model_id=model_id, reset_content=True)
             remaining = deadline - time.time()
             if remaining <= 0.35:
                 raise TimeoutError(f"Hard deadline reached before calling {model_id}")
-            read_to = min(float(profile.get("read_timeout_sec", 6.8)), max(0.8, remaining - 0.15))
+            read_to = min(float(profile.get("read_timeout_sec", 7.55)), max(0.8, remaining - 0.05))
 
             kwargs, used_features, ocr_fallback = self._build_request_kwargs(
                 model_id=model_id,
@@ -847,11 +1133,20 @@ class SumoPodClient:
                 read_timeout=read_to,
                 remaining=remaining,
                 allow_tools=True,
+                presearch_evidence=ev_text or None,
+                stream=stream_enabled,
             )
 
             t0 = time.time()
             try:
-                response = self._invoke_once(kwargs, model_id, fresh_connection, read_to)
+                parts = self._invoke_and_collect(
+                    kwargs=kwargs,
+                    model_id=model_id,
+                    fresh_connection=fresh_connection,
+                    read_timeout=read_to,
+                    deadline=deadline,
+                    progress=progress,
+                )
             except Exception as exc:
                 status = extract_status_code(exc)
                 if status == 400:
@@ -865,18 +1160,19 @@ class SumoPodClient:
                 raise
 
             dt_turn1 = time.time() - t0
-            parts = extract_completion_parts(response)
             total_in = parts["in_tok"]
             total_out = parts["out_tok"]
             total_thoughts = parts["thoughts"]
             reasoning_acc = parts["reasoning_content"]
             finish_reason = parts["finish_reason"]
-            search_used = parts["search_used"]
-            search_sources = parts["search_sources"]
-            search_query = ""
-            search_ms = 0
-            search_provider = ""
-            search_diag = ""
+            search_used = parts["search_used"] or bool(ev_text)
+            search_sources = list(parts["search_sources"])
+            search_query = str((presearch_meta or {}).get("query", "") or "") if ev_text else ""
+            search_ms = int((presearch_meta or {}).get("elapsed_ms", 0) or 0) if ev_text else 0
+            search_provider = str((presearch_meta or {}).get("provider", "") or "") if ev_text else ""
+            search_diag = str((presearch_meta or {}).get("diag", "") or "") if ev_text else ""
+            if ev_text and presearch_meta and presearch_meta.get("results"):
+                search_sources = list(presearch_meta["results"])
             final_content = parts["content"]
             total_dt = dt_turn1
             turn2_messages_base: list[dict[str, Any]] | None = None
@@ -886,7 +1182,6 @@ class SumoPodClient:
             if tool_calls:
                 rem_after_t1 = deadline - time.time()
                 if rem_after_t1 < TOOL_LOOP_MIN_REMAINING_SEC:
-                    # Insufficient budget: do NOT run web_search; use Turn 1 content if already valid
                     if final_content:
                         candidate = parse_quiz_response(final_content)
                         if candidate.get("letter") in ("A", "B", "C", "D"):
@@ -923,7 +1218,7 @@ class SumoPodClient:
                 search_query = _parse_web_search_query(first_tc["function"]["arguments"])
                 search_budget = min(WEB_SEARCH_TIMEOUT_SEC, max(0.5, rem_after_t1 - 1.5))
                 if progress is not None:
-                    progress.phase = "search"
+                    progress.set_turn("search")
                 search_res = run_web_search(
                     query=search_query,
                     max_results=3,
@@ -931,7 +1226,7 @@ class SumoPodClient:
                     max_chars=750,
                 )
                 if progress is not None:
-                    progress.phase = "turn2"
+                    progress.set_turn("turn2", reset_content=True)
                 search_used = True
                 search_sources = search_res.get("results") or []
                 search_ms = int(search_res.get("elapsed_ms", 0))
@@ -978,7 +1273,6 @@ class SumoPodClient:
                     raise TimeoutError(f"Hard deadline reached after web_search before Turn 2 on {model_id}")
                 t2_timeout = max(0.8, rem_for_t2 - 0.15)
                 t2_profile = dict(profile)
-                # Keep effort identical to Turn 1 so the cached prompt prefix (KV cache) stays valid.
                 t2_profile["thinking_enabled"] = bool(
                     profile.get("turn2_thinking_enabled", profile.get("thinking_enabled", True))
                 )
@@ -997,10 +1291,17 @@ class SumoPodClient:
                     allow_tools=False,
                     messages_override=turn2_messages,
                     ocr_fallback_override=ocr_fallback,
+                    stream=stream_enabled,
                 )
-                resp2 = self._invoke_once(t2_kwargs, model_id, fresh_connection, t2_timeout)
+                parts2 = self._invoke_and_collect(
+                    kwargs=t2_kwargs,
+                    model_id=model_id,
+                    fresh_connection=fresh_connection,
+                    read_timeout=t2_timeout,
+                    deadline=deadline,
+                    progress=progress,
+                )
                 total_dt = time.time() - t0
-                parts2 = extract_completion_parts(resp2)
                 total_in += parts2["in_tok"]
                 total_out += parts2["out_tok"]
                 total_thoughts += parts2["thoughts"]
@@ -1025,7 +1326,7 @@ class SumoPodClient:
 
             if needs_guard and parsed.get("letter") not in ("A", "B", "C", "D"):
                 if progress is not None:
-                    progress.phase = "turn2"
+                    progress.set_turn("turn2", reset_content=False)
                 rem_retry = deadline - time.time()
                 if rem_retry >= TRUNCATION_RETRY_MIN_REMAINING_SEC:
                     retry_timeout = max(0.8, rem_retry - 0.15)
@@ -1056,10 +1357,17 @@ class SumoPodClient:
                         allow_tools=False,
                         messages_override=nudge_msgs,
                         ocr_fallback_override=ocr_fallback,
+                        stream=stream_enabled,
                     )
-                    resp_retry = self._invoke_once(retry_kwargs, model_id, fresh_connection, retry_timeout)
+                    parts_r = self._invoke_and_collect(
+                        kwargs=retry_kwargs,
+                        model_id=model_id,
+                        fresh_connection=fresh_connection,
+                        read_timeout=retry_timeout,
+                        deadline=deadline,
+                        progress=progress,
+                    )
                     total_dt = time.time() - t0
-                    parts_r = extract_completion_parts(resp_retry)
                     total_in += parts_r["in_tok"]
                     total_out += parts_r["out_tok"]
                     total_thoughts += parts_r["thoughts"]

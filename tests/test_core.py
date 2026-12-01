@@ -155,8 +155,10 @@ def test_isolated_capability_degradation_on_400() -> None:
     def _side_effect(**kwargs):
         seen_payloads.append(kwargs)
         model = kwargs["model"]
-        if model == BACKUP_MODEL:
-            # Reject tools -> then json_object -> then vision
+        if model == "deepseek-v4.1-flash-1017:tencent":
+            # Reject stream_options -> tools -> then json_object -> then vision
+            if "stream_options" in kwargs:
+                raise _make_status_error(400, "stream_options not supported")
             if "tools" in kwargs:
                 raise _make_status_error(400, "tools function not supported")
             if kwargs.get("response_format", {}).get("type") == "json_object":
@@ -183,15 +185,16 @@ def test_isolated_capability_degradation_on_400() -> None:
     client = SumoPodClient(api_key="sk-test", openai_client=fake_openai)
     try:
         res = client.complete_quiz(
-            model_id=BACKUP_MODEL,
+            model_id="deepseek-v4.1-flash-1017:tencent",
             img_bytes=_make_dummy_jpeg_bytes(),
-            profile=get_profile("deepseek_tencent"),
+            profile=get_profile("deepseek_legacy"),
             search_mode="auto",
         )
         assert res["letter"] == "B"
         assert res["ocr_fallback"] is True
 
-        backup_caps = get_model_caps(BACKUP_MODEL)
+        backup_caps = get_model_caps("deepseek-v4.1-flash-1017:tencent")
+        assert backup_caps.stream_options is False
         assert backup_caps.search is False
         assert backup_caps.json_object is False
         assert backup_caps.vision is False
@@ -203,7 +206,9 @@ def test_isolated_capability_degradation_on_400() -> None:
         assert primary_caps.json_schema is True
         assert primary_caps.json_object is True
         assert primary_caps.vision is True
-        assert primary_caps.thinking is True
+        assert primary_caps.thinking is False  # Gemini 3.8 does not use DeepSeek thinking extra_body
+        ds_caps = get_model_caps("deepseek-v4.1-flash-1017")
+        assert ds_caps.thinking is True
     finally:
         client.close()
         reset_model_caps()
@@ -240,11 +245,11 @@ def test_failover_and_90s_circuit_breaker(monkeypatch) -> None:
     img_bytes = _make_dummy_jpeg_bytes()
 
     try:
-        # 1st 503 -> immediate failover to :tencent on fresh socket
+        # 1st 503 -> immediate failover to rescue BACKUP_MODEL on fresh socket
         body1, status1 = solver.solve_card_image(img_bytes=img_bytes, source="manual", bypass_cache=True)
         assert status1 == 200
         assert body1["model"] == BACKUP_MODEL
-        assert body1["decision"] == "FAILOVER-TENCENT"
+        assert body1["decision"] == "FAILOVER-GPT-4.1-MINI"
         assert body1["failover_used"] is True
         assert fresh_openai.chat.completions.create.call_count == 1
         assert fresh_openai.chat.completions.create.call_args.kwargs["model"] == BACKUP_MODEL
@@ -252,12 +257,12 @@ def test_failover_and_90s_circuit_breaker(monkeypatch) -> None:
         # 2nd 503 -> trips 90s circuit breaker on primary
         body2, status2 = solver.solve_card_image(img_bytes=img_bytes, source="manual", bypass_cache=True)
         assert status2 == 200
-        assert body2["decision"] == "FAILOVER-TENCENT"
+        assert body2["decision"] == "FAILOVER-GPT-4.1-MINI"
         in_cd, rem = is_model_in_cooldown(PRIMARY_MODEL)
         assert in_cd is True
         assert rem > 60.0
 
-        # 3rd call -> skips primary altogether and routes directly to :tencent
+        # 3rd call -> skips primary altogether and routes directly to BACKUP_MODEL
         fake_openai.chat.completions.create.reset_mock()
         fake_openai.chat.completions.create.side_effect = None
         fake_openai.chat.completions.create.return_value = _make_fake_response(valid_json)
@@ -286,20 +291,25 @@ def test_failover_skipped_when_insufficient_remaining_time() -> None:
 
     from quiz_assistant import config as cfg
 
-    orig_profiles = cfg.MODEL_PROFILES["auto_low_search"]["hard_deadline_sec"]
-    cfg.MODEL_PROFILES["auto_low_search"]["hard_deadline_sec"] = 1.5
+    orig_profiles = cfg.MODEL_PROFILES["gemini_pro"]["hard_deadline_sec"]
+    cfg.MODEL_PROFILES["gemini_pro"]["hard_deadline_sec"] = 1.5
     try:
+        # Zero-ERR policy: even when budget is too short for failover and 0 model bytes arrived,
+        # solver returns HTTP 200 LOW-CONF-FALLBACK (35%, needs_check=True) rather than HTTP 500 ERR.
         body, status = solver.solve_card_image(
             img_bytes=_make_dummy_jpeg_bytes(),
             source="manual",
-            profile_key="deepseek_primary",
+            profile_key="gemini_pro",
             bypass_cache=True,
         )
-        assert status == 500
-        assert "error" in body
+        assert status == 200
+        assert body["decision"] == "LOW-CONF-FALLBACK"
+        assert body["confidence_pct"] == 35
+        assert body["needs_check"] is True
+        assert body["letter"] in ("A", "B", "C", "D")
         assert fake_openai.chat.completions.create.call_count == 1
     finally:
-        cfg.MODEL_PROFILES["auto_low_search"]["hard_deadline_sec"] = orig_profiles
+        cfg.MODEL_PROFILES["gemini_pro"]["hard_deadline_sec"] = orig_profiles
         client.close()
         reset_model_caps()
 
@@ -889,9 +899,9 @@ def test_thinking_truncation_guard_retry_and_recovery() -> None:
     client = SumoPodClient(api_key="sk-test", openai_client=fake_openai)
     try:
         res1 = client.complete_quiz(
-            model_id=PRIMARY_MODEL,
+            model_id="deepseek-v4.1-flash-1017",
             img_bytes=_make_dummy_jpeg_bytes(),
-            profile=get_profile("deepseek_primary"),
+            profile=get_profile("deepseek_legacy"),
             search_mode="off",
             hard_deadline=time.time() + 6.0,
         )
@@ -911,9 +921,9 @@ def test_thinking_truncation_guard_retry_and_recovery() -> None:
         fake_openai.chat.completions.create.return_value = reasoning_with_conclusion
 
         res2 = client.complete_quiz(
-            model_id=PRIMARY_MODEL,
+            model_id="deepseek-v4.1-flash-1017",
             img_bytes=_make_dummy_jpeg_bytes(),
-            profile=get_profile("deepseek_primary"),
+            profile=get_profile("deepseek_legacy"),
             search_mode="off",
             hard_deadline=time.time() + 1.4,
         )
@@ -933,25 +943,51 @@ def test_top_level_reasoning_effort_and_non_thinking_params() -> None:
     )
     client = SumoPodClient(api_key="sk-test", openai_client=fake_openai)
     try:
+        # DeepSeek receives both reasoning_effort and DeepSeek extra_body.thinking
         client.complete_quiz(
-            model_id=PRIMARY_MODEL,
+            model_id="deepseek-v4.1-flash-1017",
             img_bytes=_make_dummy_jpeg_bytes(),
-            profile=get_profile("deepseek_primary"),
+            profile=get_profile("deepseek_legacy"),
             search_mode="off",
         )
-        kw_primary = fake_openai.chat.completions.create.call_args.kwargs
-        assert kw_primary["reasoning_effort"] == "low"
-        assert kw_primary["extra_body"] == {"thinking": {"type": "enabled"}}
+        kw_ds = fake_openai.chat.completions.create.call_args.kwargs
+        assert kw_ds["reasoning_effort"] == "low"
+        assert kw_ds["extra_body"] == {"thinking": {"type": "enabled"}}
 
+        # Gemini / GPT-6 / Haiku receive reasoning_effort without DeepSeek extra_body.thinking
         client.complete_quiz(
             model_id=PRIMARY_MODEL,
             img_bytes=_make_dummy_jpeg_bytes(),
-            profile=get_profile("deepseek_fast"),
+            profile=get_profile("gemini_pro"),
             search_mode="off",
         )
-        kw_fast = fake_openai.chat.completions.create.call_args.kwargs
-        assert kw_fast["reasoning_effort"] == "none"
-        assert kw_fast["extra_body"] == {"thinking": {"type": "disabled"}}
+        kw_gem = fake_openai.chat.completions.create.call_args.kwargs
+        assert kw_gem["reasoning_effort"] == "low"
+        assert "extra_body" not in kw_gem
+
+        # gpt-4.1 and gpt-4.1-mini NEVER receive reasoning_effort or extra_body.thinking
+        for non_r in ("gpt-4.1", "gpt-4.1-mini"):
+            client.complete_quiz(
+                model_id=non_r,
+                img_bytes=_make_dummy_jpeg_bytes(),
+                profile={"max_tokens": 512, "thinking_enabled": True, "reasoning_effort": "low"},
+                search_mode="off",
+            )
+            kw_mini = fake_openai.chat.completions.create.call_args.kwargs
+            assert "reasoning_effort" not in kw_mini
+            assert "extra_body" not in kw_mini
+
+        # Gemini 3.8 and GPT-6 Luna receive reasoning_effort="low" without DeepSeek extra_body.thinking
+        for r_model in ("gemini/gemini-3.8-flash", "gpt-6-luna"):
+            client.complete_quiz(
+                model_id=r_model,
+                img_bytes=_make_dummy_jpeg_bytes(),
+                profile={"max_tokens": 1024, "thinking_enabled": True, "reasoning_effort": "low"},
+                search_mode="off",
+            )
+            kw_r = fake_openai.chat.completions.create.call_args.kwargs
+            assert kw_r["reasoning_effort"] == "low"
+            assert "extra_body" not in kw_r
     finally:
         client.close()
         reset_model_caps()
@@ -1038,9 +1074,9 @@ def test_consistent_low_effort_across_turn1_and_turn2(monkeypatch) -> None:
     client = SumoPodClient(api_key="sk-test", openai_client=fake_openai)
     try:
         res = client.complete_quiz(
-            model_id=PRIMARY_MODEL,
+            model_id="deepseek-v4.1-flash-1017",
             img_bytes=_make_dummy_jpeg_bytes(),
-            profile=get_profile("auto_low_search"),
+            profile=get_profile("deepseek_legacy"),
             search_mode="auto",
         )
         assert res["letter"] == "B"
@@ -1091,27 +1127,27 @@ def test_emergency_failover_fast_lane_under_2_6s(monkeypatch) -> None:
     monkeypatch.setattr(client, "_build_fresh_openai", lambda read_timeout: (fresh_openai, MagicMock()))
     solver = QuizSolver(client=client)
 
-    orig_deadline = cfg.MODEL_PROFILES["auto_low_search"]["hard_deadline_sec"]
-    # Force remaining time after primary 503 to ~2.35s (>= 2.2s and < 2.5s)
-    cfg.MODEL_PROFILES["auto_low_search"]["hard_deadline_sec"] = 2.40
+    orig_deadline = cfg.MODEL_PROFILES["gemini_pro"]["hard_deadline_sec"]
+    # Force remaining time after primary 503 to ~2.35s (>= 2.2s and < 2.6s)
+    cfg.MODEL_PROFILES["gemini_pro"]["hard_deadline_sec"] = 2.40
     try:
         body, status = solver.solve_card_image(
             img_bytes=_make_dummy_jpeg_bytes(),
             source="manual",
-            profile_key="auto_low_search",
+            profile_key="gemini_pro",
             search_mode="auto",
             bypass_cache=True,
         )
         assert status == 200
-        assert body["decision"] == "FAILOVER-TENCENT-FAST"
+        assert body["decision"] == "FAILOVER-GPT-4.1-MINI-FAST"
         assert body["model"] == BACKUP_MODEL
         kw = fresh_openai.chat.completions.create.call_args.kwargs
-        assert kw["reasoning_effort"] == "none"
-        assert kw["extra_body"] == {"thinking": {"type": "disabled"}}
+        assert "reasoning_effort" not in kw  # gpt-4.1-mini never receives reasoning_effort
+        assert "extra_body" not in kw
         assert kw["max_tokens"] == 512
         assert "tools" not in kw
     finally:
-        cfg.MODEL_PROFILES["auto_low_search"]["hard_deadline_sec"] = orig_deadline
+        cfg.MODEL_PROFILES["gemini_pro"]["hard_deadline_sec"] = orig_deadline
         client.close()
         reset_model_caps()
 
@@ -1153,22 +1189,21 @@ def test_web_search_ssl_circuit_breaker(monkeypatch) -> None:
     ws.reset_search_circuit_breakers()
 
 
-def test_lrclib_and_wikipedia_formatting(monkeypatch) -> None:
+def test_web_search_and_relevance_filtering(monkeypatch) -> None:
     from quiz_assistant import web_search as ws
 
     ws.reset_search_circuit_breakers()
     monkeypatch.setattr(ws, "_search_ddg_instant", lambda q, max_results=2, timeout=0.75: [])
-    monkeypatch.setattr(ws, "_search_ddgs_web", lambda q, max_results=3, timeout=1.0: [])
     monkeypatch.setattr(
         ws,
-        "_search_lrclib",
-        lambda q, max_results=2, timeout=0.9: [
+        "_search_ddgs_web",
+        lambda q, max_results=3, timeout=1.2: [
             {
                 "title": "Hati-Hati di Jalan - Tulus",
-                "snippet": "Album: Manusia | Kukira kita akan bersama...",
-                "url": "https://lrclib.net",
-                "source": "lrclib",
-                "tag": "[LRCLIB]",
+                "snippet": "Kukira kita akan bersama, begitu banyak yang sama...",
+                "url": "https://example.com",
+                "source": "web-ddgs",
+                "tag": "[Web]",
             }
         ],
     )
@@ -1177,9 +1212,9 @@ def test_lrclib_and_wikipedia_formatting(monkeypatch) -> None:
         "_search_wiki_id",
         lambda q, max_results=2, timeout=0.85: [
             {
-                "title": "Manusia (album Tulus)",
-                "snippet": "Album studio keempat karya Tulus.",
-                "url": "https://id.wikipedia.org/wiki/Manusia",
+                "title": "Kukira Kau Rumah",
+                "snippet": "Film drama Indonesia tahun 2021 karya Umay Shahab.",
+                "url": "https://id.wikipedia.org/wiki/Kukira_Kau_Rumah",
                 "source": "wiki-id",
                 "tag": "[Wiki-ID]",
             }
@@ -1187,12 +1222,32 @@ def test_lrclib_and_wikipedia_formatting(monkeypatch) -> None:
     )
     monkeypatch.setattr(ws, "_search_wiki_en", lambda q, max_results=2, timeout=0.85: [])
 
-    res = ws.web_search('lirik lagu "Kukira kita akan bersama"', timeout=1.15, max_chars=750)
+    # With candidate_options & exact_phrase, irrelevant movie article is dropped while Tulus match stays
+    res = ws.web_search(
+        "Kukira kita akan bersama, begitu banyak yang sama",
+        timeout=1.25,
+        max_chars=750,
+        candidate_options=["Pamungkas", "Tulus", "Hindia", "Nadin Amizah"],
+        exact_phrase="Kukira kita akan bersama, begitu banyak yang sama",
+    )
     assert res["ok"] is True
-    assert "lrclib" in res["sources_ok"]
-    assert "[LRCLIB]" in res["summary"]
-    assert "[Wiki-ID]" in res["summary"]
+    assert "web-ddgs" in res["sources_ok"]
+    assert "wiki-id" not in res["sources_ok"]
+    assert "Kukira Kau Rumah" not in res["summary"]
+    assert "Hati-Hati di Jalan" in res["summary"]
     assert len(res["summary"]) <= 750
+
+    # If ONLY the irrelevant movie article is returned, relevance filter drops everything -> ok=False
+    monkeypatch.setattr(ws, "_search_ddgs_web", lambda q, max_results=3, timeout=1.2: [])
+    res_empty = ws.web_search(
+        "Kukira kita akan bersama, begitu banyak yang sama",
+        timeout=1.25,
+        candidate_options=["Pamungkas", "Tulus", "Hindia", "Nadin Amizah"],
+        exact_phrase="Kukira kita akan bersama, begitu banyak yang sama",
+    )
+    assert res_empty["ok"] is False
+    assert res_empty["provider"] == "none"
+    ws.reset_search_circuit_breakers()
 
 
 def test_deepseek_vit_resolution_alignment() -> None:
@@ -1219,39 +1274,35 @@ def test_deepseek_vit_resolution_alignment() -> None:
         assert max(check_big.size) == 1280
 
 
-def test_deep_no_search_profile_forces_search_off() -> None:
-    reset_model_caps()
-    fake_openai = MagicMock()
-    fake_openai.chat.completions.create.return_value = _make_fake_response(
-        json.dumps(
-            {
-                "question": "Logika?",
-                "options": {"A": "1", "B": "2", "C": "3", "D": "4"},
-                "domain": "LOGIC_NUMERICAL_REASONING",
-                "reasoning": "Deduksi logika.",
-                "confidence_tier": "HIGH_LOGIC",
-                "letter": "B",
-                "text": "2",
-            }
-        )
-    )
-    client = SumoPodClient(api_key="sk-test", openai_client=fake_openai)
-    solver = QuizSolver(client=client)
-    try:
-        body, status = solver.solve_card_image(
-            img_bytes=_make_dummy_jpeg_bytes(),
-            source="manual",
-            profile_key="deep_no_search",
-            search_mode="always",
-            bypass_cache=True,
-        )
-        assert status == 200
-        kw = fake_openai.chat.completions.create.call_args.kwargs
-        assert kw["reasoning_effort"] == "high"
-        assert "tools" not in kw
-    finally:
-        client.close()
-        reset_model_caps()
+def test_profile_aliases_and_locked_production_defaults() -> None:
+    from quiz_assistant import config as cfg
+
+    assert list(cfg.MODEL_PROFILES.keys()) == [
+        "gemini_pro",
+        "gpt41_mini_fast",
+        "gpt41_pro",
+        "gpt6_fast",
+        "haiku_balanced",
+        "gemini_lite",
+        "deepseek_legacy",
+    ]
+    assert cfg.DEFAULT_PROFILE == "gemini_pro"
+    assert cfg.DEFAULT_SEARCH_MODE == "off"
+    assert cfg.HEDGE_TRIGGER_SEC == 3.5
+    assert cfg.HEDGE_RESCUE_MAX_TOKENS == 512
+    assert cfg.PRIMARY_HOLD_BUFFER_SEC == 0.35
+    assert cfg.HARD_DEADLINE_SEC == 7.9
+    assert cfg.resolve_profile_key("auto_low_search") == "gemini_pro"
+    assert cfg.resolve_profile_key("deepseek_primary") == "deepseek_legacy"
+    assert cfg.MODEL_PROFILES["gemini_pro"]["primary_model"] == "gemini/gemini-3.8-flash"
+    assert cfg.MODEL_PROFILES["gemini_pro"]["backup_model"] == "gpt-4.1-mini"
+    assert cfg.MODEL_PROFILES["gpt41_pro"]["primary_model"] == "gpt-4.1"
+    assert cfg.MODEL_PROFILES["gpt41_pro"]["backup_model"] == "gpt-4.1-mini"
+    assert cfg.MODEL_PROFILES["gpt41_mini_fast"]["primary_model"] == "gpt-4.1-mini"
+    assert cfg.MODEL_PROFILES["gpt41_mini_fast"]["backup_model"] == "gemini/gemini-3.5-flash-lite"
+    for key, prof in cfg.MODEL_PROFILES.items():
+        if key != "gpt41_mini_fast":
+            assert prof["backup_model"] == "gpt-4.1-mini", f"{key} must use gpt-4.1-mini rescue"
 
 
 def _valid_quiz_json(letter: str = "B", text: str = "Venus") -> str:
@@ -1286,7 +1337,7 @@ def test_hold_for_primary_returns_primary_when_it_beats_cutoff(monkeypatch) -> N
     monkeypatch.setattr(client, "_build_fresh_openai", lambda read_timeout: (fresh_openai, MagicMock()))
     solver = QuizSolver(client=client)
 
-    prof = cfg.MODEL_PROFILES["auto_low_search"]
+    prof = cfg.MODEL_PROFILES["gemini_pro"]
     orig_deadline = prof["hard_deadline_sec"]
     prof["hedge_after_sec"] = 0.2
     prof["hard_deadline_sec"] = 2.0  # primary_cutoff = 1.65s
@@ -1294,7 +1345,7 @@ def test_hold_for_primary_returns_primary_when_it_beats_cutoff(monkeypatch) -> N
         body, status = solver.solve_card_image(
             img_bytes=_make_dummy_jpeg_bytes(),
             source="manual",
-            profile_key="auto_low_search",
+            profile_key="gemini_pro",
             search_mode="auto",
             bypass_cache=True,
         )
@@ -1302,11 +1353,13 @@ def test_hold_for_primary_returns_primary_when_it_beats_cutoff(monkeypatch) -> N
         assert body["decision"] == "PRIMARY"
         assert body["letter"] == "A"
         assert body["hedge_launched"] is True
-        # Rescue ran in Fast-Rescue Mode and was held rather than cutting off Primary
+        # Rescue ran with gpt-4.1-mini in Fast-Rescue Mode (no reasoning_effort, no thinking, no tools)
         kw = fresh_openai.chat.completions.create.call_args.kwargs
-        assert kw["reasoning_effort"] == "none"
-        assert kw["extra_body"] == {"thinking": {"type": "disabled"}}
-        assert kw["max_tokens"] == 384
+        assert kw["model"] == "gpt-4.1-mini"
+        assert "reasoning_effort" not in kw
+        assert "extra_body" not in kw
+        assert kw["max_tokens"] == 512
+        assert kw["stream"] is True
         assert kw["response_format"] == {"type": "json_object"}
         assert "tools" not in kw
         assert get_model_state_snapshot(BACKUP_MODEL)["hedges_to"] == 1
@@ -1329,13 +1382,14 @@ def test_hold_for_primary_returns_rescue_when_primary_stalls_past_cutoff(monkeyp
         return _make_fake_response(_valid_quiz_json("A", "Merkurius"))
 
     fake_openai.chat.completions.create.side_effect = _stalled_primary
+    # Case 1: HEDGE-RESCUE with VERIFIED_FACT -> confidence <= 78% and needs_check=False
     fresh_openai.chat.completions.create.return_value = _make_fake_response(_valid_quiz_json("B", "Venus"))
 
     client = SumoPodClient(api_key="sk-test", openai_client=fake_openai)
     monkeypatch.setattr(client, "_build_fresh_openai", lambda read_timeout: (fresh_openai, MagicMock()))
     solver = QuizSolver(client=client)
 
-    prof = cfg.MODEL_PROFILES["auto_low_search"]
+    prof = cfg.MODEL_PROFILES["gemini_pro"]
     orig_deadline = prof["hard_deadline_sec"]
     prof["hedge_after_sec"] = 0.2
     prof["hard_deadline_sec"] = 2.0  # primary_cutoff = 1.65s
@@ -1344,7 +1398,7 @@ def test_hold_for_primary_returns_rescue_when_primary_stalls_past_cutoff(monkeyp
         body, status = solver.solve_card_image(
             img_bytes=_make_dummy_jpeg_bytes(),
             source="manual",
-            profile_key="auto_low_search",
+            profile_key="gemini_pro",
             bypass_cache=True,
         )
         elapsed = time.time() - t0
@@ -1353,9 +1407,35 @@ def test_hold_for_primary_returns_rescue_when_primary_stalls_past_cutoff(monkeyp
         assert body["model"] == BACKUP_MODEL
         assert body["letter"] == "B"
         assert body["hedge_launched"] is True
-        assert body["confidence_pct"] <= 72
-        assert "Hedge-Rescue :tencent" in body["confidence_detail"]
+        assert body["confidence_pct"] <= 78
+        assert body["needs_check"] is False  # VERIFIED_FACT on fast-rescue
+        assert "Hedge-Rescue" in body["confidence_detail"]
         assert 1.5 <= elapsed < 2.2
+
+        # Case 2: HEDGE-RESCUE with confidence_tier != VERIFIED_FACT -> needs_check=True
+        fresh_openai.chat.completions.create.return_value = _make_fake_response(
+            json.dumps(
+                {
+                    "question": "Planet terpanas?",
+                    "options": {"A": "Merkurius", "B": "Venus", "C": "Mars", "D": "Jupiter"},
+                    "domain": "SCIENCE_TECH",
+                    "reasoning": "Deduksi logika.",
+                    "confidence_tier": "HIGH_LOGIC",
+                    "letter": "B",
+                    "text": "Venus",
+                }
+            )
+        )
+        body2, status2 = solver.solve_card_image(
+            img_bytes=_make_dummy_jpeg_bytes(),
+            source="manual",
+            profile_key="gemini_pro",
+            bypass_cache=True,
+        )
+        assert status2 == 200
+        assert body2["decision"] == "HEDGE-RESCUE"
+        assert body2["confidence_pct"] <= 78
+        assert body2["needs_check"] is True
     finally:
         prof.pop("hedge_after_sec", None)
         prof["hard_deadline_sec"] = orig_deadline
@@ -1401,7 +1481,7 @@ def test_hedge_launches_during_web_search_and_rescues_late_tool_call(monkeypatch
     monkeypatch.setattr(client, "_build_fresh_openai", lambda read_timeout: (fresh_openai, MagicMock()))
     solver = QuizSolver(client=client)
 
-    prof = cfg.MODEL_PROFILES["auto_low_search"]
+    prof = cfg.MODEL_PROFILES["gemini_pro"]
     orig_deadline = prof["hard_deadline_sec"]
     prof["hedge_after_sec"] = 0.15
     prof["hard_deadline_sec"] = 2.6
@@ -1410,7 +1490,8 @@ def test_hedge_launches_during_web_search_and_rescues_late_tool_call(monkeypatch
         body, status = solver.solve_card_image(
             img_bytes=_make_dummy_jpeg_bytes(),
             source="manual",
-            profile_key="auto_low_search",
+            profile_key="gemini_pro",
+            search_mode="auto",
             bypass_cache=True,
         )
         assert status == 200
@@ -1427,7 +1508,8 @@ def test_hedge_launches_during_web_search_and_rescues_late_tool_call(monkeypatch
         body2, status2 = solver.solve_card_image(
             img_bytes=_make_dummy_jpeg_bytes(),
             source="manual",
-            profile_key="auto_low_search",
+            profile_key="gemini_pro",
+            search_mode="auto",
             bypass_cache=True,
         )
         assert status2 == 200
@@ -1462,40 +1544,218 @@ def test_persistent_tesseract_close_is_idempotent() -> None:
     assert tess.recognize(np.zeros((10, 10), dtype=np.uint8)) == ""
 
 
-def test_lrclib_triggers_on_quotes_and_music_cues(monkeypatch) -> None:
+def test_web_search_skips_lrclib_on_raw_lyric_quotes(monkeypatch) -> None:
     from quiz_assistant import web_search as ws
 
     assert ws._is_lyrics_or_music_query('"Kukira kita akan bersama"') is True
-    assert ws._is_lyrics_or_music_query("\u201cis this the real life\u201d") is True
-    for cue_query in ("lirik lagu apa ini", "song by singer", "album band terbaru", "penyanyi lagu"):
-        assert ws._is_lyrics_or_music_query(cue_query) is True
-    assert ws._is_lyrics_or_music_query("ibu kota negara australia") is False
-    assert ws.LRCLIB_TIMEOUT_SEC == 0.9
+    assert ws.LRCLIB_TIMEOUT_SEC == 1.2
 
     ws.reset_search_circuit_breakers()
-    seen: dict = {"calls": 0, "timeout": None}
+    seen: dict = {"lrclib_calls": 0}
 
-    def _lrclib(q, max_results=2, timeout=0.95):
-        seen["calls"] += 1
-        seen["timeout"] = timeout
-        return [{"title": "Judul - Artis", "snippet": "Album: X", "url": "https://lrclib.net", "source": "lrclib", "tag": "[LRCLIB]"}]
+    def _lrclib(q, max_results=2, timeout=1.2):
+        seen["lrclib_calls"] += 1
+        return []
 
     monkeypatch.setattr(ws, "_search_lrclib", _lrclib)
     monkeypatch.setattr(ws, "_search_ddg_instant", lambda q, max_results=2, timeout=0.75: [])
-    monkeypatch.setattr(ws, "_search_ddgs_web", lambda q, max_results=3, timeout=1.0: [])
+    monkeypatch.setattr(
+        ws,
+        "_search_ddgs_web",
+        lambda q, max_results=3, timeout=1.2: [
+            {
+                "title": "Hati-Hati di Jalan - Tulus",
+                "snippet": "Kukira kita akan bersama",
+                "url": "https://y",
+                "source": "web-ddgs",
+                "tag": "[Web]",
+            }
+        ],
+    )
     monkeypatch.setattr(ws, "_search_wiki_id", lambda q, max_results=2, timeout=0.85: [])
     monkeypatch.setattr(ws, "_search_wiki_en", lambda q, max_results=2, timeout=0.85: [])
 
-    res = ws.web_search('"potongan lirik"', timeout=1.15)
-    assert seen["calls"] == 1
-    assert seen["timeout"] <= 0.95
-    assert "lrclib" in res["sources_ok"]
-    assert "lrclib:" in ws.format_source_diag(res["source_diag"])
-
-    seen["calls"] = 0
-    ws.web_search("ibu kota negara australia", timeout=1.15)
-    assert seen["calls"] == 0  # non-lyric query must not hit LRCLIB
+    res = ws.web_search(
+        "Kukira kita akan bersama, begitu banyak yang sama",
+        timeout=1.25,
+        lrclib_query="Kukira kita akan bersama",
+        candidate_options=["Pamungkas", "Tulus", "Hindia", "Nadin Amizah"],
+    )
+    assert seen["lrclib_calls"] == 0
+    assert res["ok"] is True
+    assert "web-ddgs" in res["sources_ok"]
     ws.reset_search_circuit_breakers()
+
+
+def test_proactive_presearch_and_1_turn_vision(monkeypatch) -> None:
+    from quiz_assistant.ocr_guard import extract_presearch_queries, should_presearch
+    from quiz_assistant import solver as solver_mod
+
+    # Pure math/contractions must NOT trigger presearch
+    assert should_presearch("What's 2 + 2? You don't need web") is False
+    assert should_presearch("Harga jaket Rp200.000 didiskon 50%") is False
+
+    # Quoted spans >= 10 chars and general keywords MUST trigger presearch
+    sample_ocr = (
+        "9 Detik Tersisa\n"
+        'Potongan lirik "Kukira kita akan bersama, begitu banyak yang sama" dipopulerkan oleh penyanyi...\n'
+        "A. Pamungkas\nB. Tulus\nC. Hindia\nD. Nadin Amizah"
+    )
+    assert should_presearch(sample_ocr) is True
+    gen_q, lrc_q = extract_presearch_queries(sample_ocr)
+    assert lrc_q == "Kukira kita akan bersama, begitu banyak yang sama"
+    assert "Kukira kita akan bersama" in gen_q
+
+    reset_model_caps()
+    fake_openai = MagicMock()
+    seen_kw: list[dict] = []
+
+    def _vision_once(**kwargs):
+        seen_kw.append(kwargs)
+        return _make_fake_response(
+            json.dumps(
+                {
+                    "question": "Potongan lirik...",
+                    "options": {"A": "Pamungkas", "B": "Tulus", "C": "Hindia", "D": "Nadin Amizah"},
+                    "domain": "ARTS_POP_CULTURE",
+                    "reasoning": "Lagu Hati-Hati di Jalan oleh Tulus sesuai LRCLIB.",
+                    "confidence_tier": "VERIFIED_FACT",
+                    "letter": "B",
+                    "text": "Tulus",
+                }
+            )
+        )
+
+    fake_openai.chat.completions.create.side_effect = _vision_once
+    monkeypatch.setattr(
+        solver_mod,
+        "run_local_ocr_guard",
+        lambda b: (len(sample_ocr), False, False, 18, sample_ocr),
+    )
+    monkeypatch.setattr(
+        solver_mod,
+        "run_web_search",
+        lambda **kw: {
+            "ok": True,
+            "provider": "lrclib",
+            "sources_ok": ["lrclib"],
+            "source_diag": {"lrclib": {"ok": True, "count": 1, "ms": 80, "error": ""}},
+            "results": [{"title": 'Track: "Hati-Hati di Jalan" | Artist: Tulus | Album: Manusia'}],
+            "summary": '1. [LRCLIB] Track: "Hati-Hati di Jalan" | Artist: Tulus | Album: Manusia',
+            "elapsed_ms": 80,
+        },
+    )
+
+    client = SumoPodClient(api_key="sk-test", openai_client=fake_openai)
+    solver = QuizSolver(client=client)
+    try:
+        body, status = solver.solve_card_image(
+            img_bytes=_make_dummy_jpeg_bytes(),
+            source="manual",
+            profile_key="gemini_pro",
+            search_mode="auto",
+            bypass_cache=True,
+        )
+        assert status == 200
+        assert body["decision"] == "PRIMARY+WEB"
+        assert body["search_used"] is True
+        assert body["letter"] == "B"
+        assert len(seen_kw) == 1  # Strictly 1 LLM turn (no extra tool loop!)
+        assert "tools" not in seen_kw[0]
+        user_txt = seen_kw[0]["messages"][1]["content"][1]["text"]
+        assert "[EXTERNAL VERIFICATION EVIDENCE]" in user_txt
+        assert "Hati-Hati di Jalan" in user_txt
+        # System prompt must stay byte-identical to static off-mode prompt (KV cache!)
+        assert seen_kw[0]["messages"][0]["content"] == build_system_prompt("off", True, False)
+    finally:
+        client.close()
+        reset_model_caps()
+
+
+def test_streaming_chunks_and_partial_zero_err_resolution(monkeypatch) -> None:
+    reset_model_caps()
+    from quiz_assistant import config as cfg
+
+    # 1. Verify streaming chunk parsing (delta.content + delta.reasoning_content + usage)
+    fake_openai = MagicMock()
+    chunks = [
+        SimpleNamespace(
+            choices=[SimpleNamespace(delta=SimpleNamespace(content="", reasoning_content="Analisa... "), finish_reason=None)],
+            usage=None,
+        ),
+        SimpleNamespace(
+            choices=[SimpleNamespace(delta=SimpleNamespace(content='{"letter": "C", ', reasoning_content="Canberra!"), finish_reason=None)],
+            usage=None,
+        ),
+        SimpleNamespace(
+            choices=[SimpleNamespace(delta=SimpleNamespace(content='"text": "Canberra", "confidence_tier": "VERIFIED_FACT"}', reasoning_content=""), finish_reason="stop")],
+            usage=SimpleNamespace(prompt_tokens=100, completion_tokens=30, completion_tokens_details=SimpleNamespace(reasoning_tokens=12)),
+        ),
+    ]
+    fake_openai.chat.completions.create.return_value = iter(chunks)
+    client = SumoPodClient(api_key="sk-test", openai_client=fake_openai)
+    try:
+        res = client.complete_quiz(
+            model_id=PRIMARY_MODEL,
+            img_bytes=_make_dummy_jpeg_bytes(),
+            profile=get_profile("gemini_pro"),
+            search_mode="off",
+        )
+        assert res["letter"] == "C"
+        assert res["text"] == "Canberra"
+        assert res["thoughts"] == 12
+        assert fake_openai.chat.completions.create.call_args.kwargs["stream"] is True
+    finally:
+        client.close()
+        reset_model_caps()
+
+    # 2. Verify STREAM-PARTIAL Zero-ERR resolution when deadline hits mid-stream after partial deltas
+    reset_model_caps()
+    fake_openai2 = MagicMock()
+    fresh_openai2 = MagicMock()
+
+    def _slow_partial_stream(**kwargs):
+        def _gen():
+            yield SimpleNamespace(
+                choices=[SimpleNamespace(delta=SimpleNamespace(content="", reasoning_content="Opsi B adalah Venus... Jawaban akhir: B. Venus"), finish_reason=None)],
+                usage=None,
+            )
+            time.sleep(1.5)
+            yield SimpleNamespace(
+                choices=[SimpleNamespace(delta=SimpleNamespace(content="", reasoning_content="more"), finish_reason="stop")],
+                usage=None,
+            )
+        return _gen()
+
+    fake_openai2.chat.completions.create.side_effect = _slow_partial_stream
+    fresh_openai2.chat.completions.create.side_effect = _make_status_error(503, "rescue unavailable")
+    client2 = SumoPodClient(api_key="sk-test", openai_client=fake_openai2)
+    monkeypatch.setattr(client2, "_build_fresh_openai", lambda read_timeout: (fresh_openai2, MagicMock()))
+    solver2 = QuizSolver(client=client2)
+
+    prof = cfg.MODEL_PROFILES["gemini_pro"]
+    orig_dl = prof["hard_deadline_sec"]
+    prof["hard_deadline_sec"] = 0.75
+    prof["hedge_after_sec"] = 0.25
+    try:
+        body, status = solver2.solve_card_image(
+            img_bytes=_make_dummy_jpeg_bytes(),
+            source="manual",
+            profile_key="gemini_pro",
+            search_mode="off",
+            bypass_cache=True,
+        )
+        assert status == 200
+        assert body["decision"] == "STREAM-PARTIAL"
+        assert body["letter"] == "B"
+        assert body["confidence_pct"] <= 55
+        assert body["needs_check"] is True
+        assert body["reasoning"] == "Waktu hampir habis — ragu, wajib cek layar!"
+    finally:
+        prof.pop("hedge_after_sec", None)
+        prof["hard_deadline_sec"] = orig_dl
+        client2.close()
+        reset_model_caps()
 
 
 def test_lyric_quorum_waits_for_web_source(monkeypatch) -> None:
@@ -1536,3 +1796,69 @@ def test_benchmark_summary_reports_hedge_counts(capsys) -> None:
     out = capsys.readouterr().out
     assert summary["hedges"] == 2 and summary["hedge_wins"] == 1 and summary["failovers"] == 0
     assert "Hedge = 2 (menang 1)" in out
+
+
+def test_multiline_ocr_quote_extraction_and_probe_finalists() -> None:
+    from quiz_assistant.ocr_guard import extract_presearch_queries, extract_quoted_spans, should_presearch
+    import importlib.util
+    from pathlib import Path
+
+    wrapped_ocr = (
+        "©) Detik Tersisa\n"
+        "Potongan lirik \u201cKukira kita akan\n"
+        'bersama, begitu banyak yang sama" dipopulerkan oleh penyanyi...\n'
+        "AA Pamungkas\n"
+        "B Tulus\n"
+        "C Hindia\n"
+        "D Nadin Amizah"
+    )
+    spans = extract_quoted_spans(wrapped_ocr)
+    assert spans == ["Kukira kita akan bersama, begitu banyak yang sama"]
+    assert should_presearch(wrapped_ocr) is True
+    gen_q, lrc_q = extract_presearch_queries(wrapped_ocr)
+    assert gen_q == "Kukira kita akan bersama, begitu banyak yang sama"
+    assert lrc_q == "Kukira kita akan bersama, begitu banyak yang sama"
+    assert "Pamungkas" not in gen_q
+
+    probe_path = Path(__file__).resolve().parents[1] / "scripts" / "probe_models.py"
+    spec = importlib.util.spec_from_file_location("probe_models", probe_path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(mod)
+    assert mod.CANDIDATE_MODELS == (
+        "gpt-4.1-mini",
+        "gpt-4.1",
+        "gemini/gemini-3.8-flash",
+        "gpt-6-luna",
+    )
+
+
+def test_lyric_quorum_does_not_cutoff_slow_web_ddgs_when_lrclib_empty(monkeypatch) -> None:
+    from quiz_assistant import web_search as ws
+
+    ws.reset_search_circuit_breakers()
+
+    def _slow_yahoo(q, max_results=3, timeout=1.2):
+        time.sleep(0.65)  # slower than wiki pair (~10ms) + 0.45s grace, but within 1.25s total timeout
+        return [{"title": "TULUS - Hati-Hati di Jalan", "snippet": "Kukira kita akan bersama", "url": "https://y", "source": "web-ddgs", "tag": "[Web]"}]
+
+    monkeypatch.setattr(ws, "_search_ddgs_web", _slow_yahoo)
+    monkeypatch.setattr(ws, "_search_ddg_instant", lambda q, max_results=2, timeout=0.75: [])
+    monkeypatch.setattr(ws, "_search_lrclib", lambda q, max_results=2, timeout=1.2: [])
+    monkeypatch.setattr(
+        ws, "_search_wiki_id",
+        lambda q, max_results=2, timeout=0.85: [{"title": "Kukira Kau Rumah", "snippet": "film 2021", "url": "u", "source": "wiki-id", "tag": "[Wiki-ID]"}],
+    )
+    monkeypatch.setattr(
+        ws, "_search_wiki_en",
+        lambda q, max_results=2, timeout=0.85: [{"title": "En", "snippet": "en", "url": "u2", "source": "wiki-en", "tag": "[Wiki-EN]"}],
+    )
+    res = ws.web_search(
+        "Kukira kita akan bersama, begitu banyak yang sama",
+        timeout=1.25,
+        lrclib_query="Kukira kita akan bersama, begitu banyak yang sama",
+    )
+    assert res["ok"] is True
+    assert "web-ddgs" in res["sources_ok"]
+    assert "Hati-Hati di Jalan" in res["summary"]
+    ws.reset_search_circuit_breakers()

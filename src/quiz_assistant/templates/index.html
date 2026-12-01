@@ -2,7 +2,7 @@
 <html lang="id">
 <head>
   <meta charset="UTF-8">
-  <title>Asisten Kuis 12.12 — DeepSeek V4.1 Flash</title>
+  <title>Asisten Kuis 12.12 — SumoPod Multi-Model AI</title>
   <style>
     * { box-sizing: border-box; }
     body {
@@ -258,7 +258,7 @@
 <body>
   <div class="wrap">
     <div class="topbar">
-      <strong>Kuis 12.12 — DeepSeek V4.1 Flash</strong>
+      <strong>Kuis 12.12 — SumoPod Multi-Model AI</strong>
       <div class="badges">
         <span id="balanceBadge" class="badge balance" title="Klik untuk segarkan saldo SumoPod">Saldo: --</span>
         <span id="clockBadge" class="badge clock">12:12 --:--</span>
@@ -298,15 +298,15 @@
         <label><input type="checkbox" id="stopSpecToggle" checked> Stop jika Penonton</label>
       </div>
       <div class="controls-grid">
-        <select id="profileSelect" style="flex:1.5;" title="Profil Model DeepSeek / Failover">
+        <select id="profileSelect" style="flex:1.5;" title="Profil Model SumoPod / Fast-Rescue">
           {% for key, prof in profiles.items() %}
           <option value="{{ key }}"{% if key == default_profile %} selected{% endif %}>{{ prof.label }}</option>
           {% endfor %}
         </select>
         <select id="searchModeSelect" style="flex:0.8;" title="Kebijakan Web Search">
+          <option value="off"{% if default_search_mode == 'off' %} selected{% endif %}>Search: Off (Default)</option>
           <option value="auto"{% if default_search_mode == 'auto' %} selected{% endif %}>Search: Auto</option>
           <option value="always"{% if default_search_mode == 'always' %} selected{% endif %}>Search: Always</option>
-          <option value="off"{% if default_search_mode == 'off' %} selected{% endif %}>Search: Off</option>
         </select>
       </div>
       <div class="controls-grid">
@@ -523,8 +523,33 @@
       } catch {}
     }
 
-    function speakAnswer(letter, text, ttsLang = "id", confPct = 90) {
-      playDing(confPct < 70 ? 660 : 940);
+    function playWarningDing() {
+      try {
+        initAudio();
+        if (!audioCtx) return;
+        const now = audioCtx.currentTime;
+        [520, 420].forEach((freq, idx) => {
+          const t0 = now + idx * 0.14;
+          const osc = audioCtx.createOscillator();
+          const gain = audioCtx.createGain();
+          osc.type = 'triangle';
+          osc.frequency.setValueAtTime(freq, t0);
+          gain.gain.setValueAtTime(0.14, t0);
+          gain.gain.exponentialRampToValueAtTime(0.001, t0 + 0.12);
+          osc.connect(gain);
+          gain.connect(audioCtx.destination);
+          osc.start(t0);
+          osc.stop(t0 + 0.13);
+        });
+      } catch {}
+    }
+
+    function speakAnswer(letter, text, ttsLang = "id", confPct = 90, needsCheck = false) {
+      if (needsCheck || confPct < 70) {
+        playWarningDing();
+      } else {
+        playDing(940);
+      }
       const mode = ttsModeEl.value;
       if (mode === "off" || !('speechSynthesis' in window)) return;
       try {
@@ -555,8 +580,8 @@
     function updateQuotaUI(stats, balance) {
       if (stats) lastStats = stats;
       if (balance) updateBalanceUI(balance);
-      const pr = (lastStats && lastStats.primary) || { short: "v4.1-flash", total: 0, rpm: 0, ema_ms: 0 };
-      const bk = (lastStats && lastStats.backup) || { short: "tencent", total: 0, failovers_to: 0 };
+      const pr = (lastStats && lastStats.primary) || { short: "primary", total: 0, rpm: 0, ema_ms: 0 };
+      const bk = (lastStats && lastStats.backup) || { short: "rescue", total: 0, failovers_to: 0 };
       const sessSpend = (lastBalance && typeof lastBalance.session_spend === 'number')
         ? `$${lastBalance.session_spend.toFixed(4)}`
         : "--";
@@ -1082,21 +1107,22 @@
         const lang = data.lang || "id";
         const ttsLang = data.tts_lang || "id";
         const confPct = typeof data.confidence_pct === 'number' ? data.confidence_pct : 80;
+        const needsCheck = Boolean(data.needs_check) || confPct < 70;
 
-        resultCard.className = (letter ? `result-card opt-${letter}` : "result-card") + (confPct < 70 ? " low-conf" : "");
+        resultCard.className = (letter ? `result-card opt-${letter}` : "result-card") + (needsCheck ? " low-conf" : "");
         letterBox.textContent = letter;
         answerText.textContent = letter ? text : data.answer;
 
         confRow.style.display = "flex";
-        if (confPct >= 85) {
+        if (needsCheck) {
+          confBadge.className = "conf-pill conf-low";
+          confBadge.textContent = `WASPADA / PERLU CEK: Keyakinan ${confPct}%`;
+        } else if (confPct >= 85) {
           confBadge.className = "conf-pill conf-high";
           confBadge.textContent = `Keyakinan: ${confPct}% (Sangat Kuat)`;
-        } else if (confPct >= 70) {
+        } else {
           confBadge.className = "conf-pill conf-mid";
           confBadge.textContent = `Keyakinan: ${confPct}% (Cukup Kuat)`;
-        } else {
-          confBadge.className = "conf-pill conf-low";
-          confBadge.textContent = `WASPADA: Keyakinan ${confPct}% (Cek Layar!)`;
         }
 
         if (data.reasoning) {
@@ -1112,7 +1138,7 @@
         const webTag = data.search_used ? " +WEB" : "";
         const thTag = data.thoughts ? ` think=${data.thoughts}` : "";
         metaEl.textContent = `#${solvedCount}/10 [${langTag}]${decTag}${webTag} | ${elapsed}d (Guard ${data.ocr_ms}ms + LLM ${data.llm_ms}ms${thTag}) | ${data.model}${specTag}`;
-        speakAnswer(letter, text, ttsLang, confPct);
+        speakAnswer(letter, text, ttsLang, confPct, needsCheck);
         refreshBalance();
       } catch (err) {
         resultCard.className = "result-card opt-ERR";

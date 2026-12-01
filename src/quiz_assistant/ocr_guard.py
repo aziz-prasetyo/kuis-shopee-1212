@@ -321,12 +321,131 @@ def classify_ocr_text(raw_text: str) -> tuple[int, bool, bool]:
     return compact_len, is_spectator, is_non_quiz
 
 
-def run_local_ocr_guard(img_bytes: bytes) -> tuple[int, bool, bool, int]:
-    """Run zero-quota OCR guard and return (compact_len, is_spectator, is_non_quiz, ocr_ms)."""
+PRESEARCH_KEYWORDS = (
+    "lirik",
+    "lyrics",
+    "lagu",
+    "song",
+    "penyanyi",
+    "singer",
+    "band",
+    "album",
+    "judul",
+    "film",
+    "sutradara",
+    "pencipta",
+    "dipopulerkan",
+    "kutipan",
+    "peribahasa",
+    "idiom",
+    "kepanjangan",
+)
+
+_PRESEARCH_KW_RE = re.compile(
+    r"\b(?:" + "|".join(re.escape(k) for k in PRESEARCH_KEYWORDS) + r")\b",
+    re.I,
+)
+_PRESEARCH_LYRIC_ONLY_RE = re.compile(
+    r"\b(?:lirik|lyrics|lagu|song|penyanyi|singer|band|album|dipopulerkan|pencipta)\b",
+    re.I,
+)
+_DBL_QUOTE_SPAN_RE = re.compile(r'["\u201c]([^"\u201c\u201d\n]{10,180})["\u201d]')
+_SGL_QUOTE_SPAN_RE = re.compile(
+    r"(?<![A-Za-z0-9])['\u2018]([^'\u2018\u2019\n]{10,180})['\u2019](?![A-Za-z0-9])"
+)
+_UI_NOISE_LINE_RE = re.compile(
+    r"(?:detik tersisa|hanya pemain aktif|mode penonton|pemain saat ini|potensi|kuis shopee|sm-a\d+|koin\s*:)",
+    re.I,
+)
+_OPTION_LINE_RE = re.compile(r"^(?:[A-Da-d][\.\)\:]\s*|[A-D]{1,2}\s+.+|\d{1,2}\s*$)")
+
+
+def _clean_ocr_lines(raw_text: str) -> str:
+    lines = [re.sub(r"\s+", " ", ln).strip() for ln in (raw_text or "").splitlines()]
+    return "\n".join(ln for ln in lines if ln)
+
+
+def extract_quoted_spans(text: str) -> list[str]:
+    """Extract clean quoted substrings >= 10 chars (handling multi-line OCR wraps)."""
+    normalized = re.sub(r"\s+", " ", text or "").strip()
+    spans: list[str] = []
+    seen: set[str] = set()
+    for pat in (_DBL_QUOTE_SPAN_RE, _SGL_QUOTE_SPAN_RE):
+        for m in pat.finditer(normalized):
+            cand = re.sub(r"\s+", " ", m.group(1)).strip(" \t\r\n.,;:!?\"'“”‘’")
+            if len(cand) >= 10 and cand.lower() not in seen:
+                seen.add(cand.lower())
+                spans.append(cand)
+    return spans
+
+
+def should_presearch(ocr_text: str) -> bool:
+    """Zero-leakage detector: trigger 1-turn pre-search only on quotes >= 10 chars or general media/fact cues."""
+    txt = (ocr_text or "").strip()
+    if not txt:
+        return False
+    if extract_quoted_spans(txt):
+        return True
+    return bool(_PRESEARCH_KW_RE.search(txt))
+
+
+def extract_ocr_options(ocr_text: str) -> list[str]:
+    """Extract visible A-D candidate option texts from OCR lines (handling badge artifacts like 'AA')."""
+    options: list[str] = []
+    seen: set[str] = set()
+    for raw_ln in (ocr_text or "").splitlines():
+        ln = re.sub(r"\s+", " ", raw_ln).strip()
+        if not ln or _UI_NOISE_LINE_RE.search(ln):
+            continue
+        m = re.match(r"^(?:[A-Da-d][\.\)\:\-]|(?:[A-D]{2}|[B-D]|[A](?=\s+[A-Z0-9])))\s+(.+)$", ln)
+        if not m:
+            continue
+        body = m.group(1).strip(" \t\r\n.,;:")
+        if 1 <= len(body) <= 80 and body.lower() not in seen:
+            seen.add(body.lower())
+            options.append(body)
+    return options
+
+
+def extract_presearch_queries(ocr_text: str) -> tuple[str, str]:
+    """Return (general_query, lrclib_quoted_query) stripped of Shopee UI framing and A-D options."""
+    cleaned = _clean_ocr_lines(ocr_text)
+    if not cleaned:
+        return "", ""
+
+    quotes = extract_quoted_spans(cleaned)
+    lrclib_query = max(quotes, key=len) if quotes else ""
+
+    q_lines: list[str] = []
+    for ln in cleaned.splitlines():
+        if _UI_NOISE_LINE_RE.search(ln):
+            continue
+        if _OPTION_LINE_RE.match(ln):
+            continue
+        if len(ln) <= 2:
+            continue
+        q_lines.append(ln)
+
+    question_core = re.sub(r"\s+", " ", " ".join(q_lines)).strip()
+    if not question_core:
+        question_core = re.sub(r"\s+", " ", cleaned).strip()
+
+    if lrclib_query and _PRESEARCH_LYRIC_ONLY_RE.search(cleaned):
+        general_query = lrclib_query[:140]
+    elif lrclib_query:
+        general_query = (f"{lrclib_query} {question_core}" if len(lrclib_query) < 28 else lrclib_query)[:140]
+    else:
+        general_query = question_core[:140]
+
+    return general_query.strip(), lrclib_query.strip()
+
+
+def run_local_ocr_guard(img_bytes: bytes) -> tuple[int, bool, bool, int, str]:
+    """Run zero-quota OCR guard and return (compact_len, is_spectator, is_non_quiz, ocr_ms, cleaned_text)."""
     t0 = time.time()
     engine = get_ocr_engine()
     if not engine.available:
-        return 0, False, False, 0
+        return 0, False, False, 0, ""
 
     try:
         im = Image.open(io.BytesIO(img_bytes)).convert("L")
@@ -337,10 +456,11 @@ def run_local_ocr_guard(img_bytes: bytes) -> tuple[int, bool, bool, int]:
             im = im.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.BILINEAR)
         raw_text = engine.recognize_image(im)
         compact_len, is_spectator, is_non_quiz = classify_ocr_text(raw_text)
+        cleaned_text = _clean_ocr_lines(raw_text)
         ocr_ms = int((time.time() - t0) * 1000)
-        return compact_len, is_spectator, is_non_quiz, ocr_ms
+        return compact_len, is_spectator, is_non_quiz, ocr_ms, cleaned_text
     except Exception:
-        return 0, False, False, int((time.time() - t0) * 1000)
+        return 0, False, False, int((time.time() - t0) * 1000), ""
 
 
 def extract_high_contrast_text(img_bytes: bytes) -> str:

@@ -2,14 +2,14 @@
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/aziz-prasetyo/kuis-shopee-1212/blob/main/notebooks/colab_runner.ipynb)
 
-Live quiz assistant for **Kuis Shopee 12.12**, powered by **DeepSeek V4.1 Flash** (`deepseek-v4.1-flash-1017` with automatic failover to `deepseek-v4.1-flash-1017:tencent`) via **SumoPod AI**, engineered to run identically on both **local machines** and **Google Colab High-RAM** runtimes without manual code copy-paste.
+Live quiz assistant for **Kuis Shopee 12.12**, powered by **SumoPod Multi-Model AI** (defaulting to `gemini/gemini-3.8-flash` primary + `gpt-4.1-mini` fast-rescue, with selectable profiles for `gpt-6-luna`, `claude-haiku-5-5`, `gemini/gemini-3.5-flash-lite`, and `deepseek-v4.1-flash-1017`), engineered to run identically on both **local machines** and **Google Colab High-RAM** runtimes without manual code copy-paste.
 
 ## Architecture Highlights
 
-- **Single-Model + Fast Failover (7.6s Hard Deadline):** Calls `deepseek-v4.1-flash-1017` via the official `openai` Python SDK + shared `httpx.Client` keep-alive pool (`1.2s` connect timeout). On transient `503`/`502`/`429` or fast connect errors with `>= 2.2s` remaining, immediately fails over on a fresh socket to `deepseek-v4.1-flash-1017:tencent` (with a 90s circuit breaker on repeated 503s).
-- **Isolated Per-Model Capabilities (`MODEL_CAPS`):** Automatic HTTP 400 degradation (`tool_choice_forced` -> `search` -> `json_schema` -> `json_object` -> `reasoning_effort` -> `thinking` -> `vision` to high-contrast Tesseract OCR fallback) never disables working features on the primary model.
-- **Client-Side Conditional Web Search (`auto` / `always` / `off`):** Standard OpenAI `function` tool calling (`web_search` backed by DuckDuckGo `ddgs` + Indonesian/English Wikipedia fallback, 1.6s timeout, bounded 1-round loop inside the 7.6s deadline) with static cache-stable system prompts and `json_object` output by default.
-- **Zero-Quota Guards & D-Day UI:** In-memory `PersistentTesseract` guard (`libtesseract` + subprocess fallback), visual dHash cache (ignoring top 24% timer area), white-card auto-cropper, 500ms stabilization FSM, calibrated confidence badges, auto ID/EN TTS, and live SumoPod `/v2/user/info` balance tracking.
+- **Model-Agnostic Profiles & Parameter Filtering:** Select among `gemini_pro` (default), `gpt6_fast`, `haiku_balanced`, `gemini_lite`, and `deepseek_legacy`. Provider-specific flags (`reasoning_effort`, DeepSeek `thinking` extra_body, `stream_options`, `response_format`) are filtered per model family and independently degraded per model on HTTP 400.
+- **Proactive OCR Pre-Search (1-Turn Grounded Vision):** Reuses zero-quota `PersistentTesseract` text to detect quoted lyrics/clues or general media/fact cues (`lirik`, `lagu`, `penyanyi`, `film`, `sutradara`, `idiom`, `kepanjangan`), concurrently querying **LRCLIB**, Indonesian/English **Wikipedia**, and non-DDG web backends (with WSL SSL circuit breaker), and injects `[EXTERNAL VERIFICATION EVIDENCE]` into Turn-1 Vision (`tools` omitted) for 1-turn grounded accuracy.
+- **Streaming + Zero-`ERR` 4-Tier Resolution (`stream=True`):** Launches Hold-for-Primary Fast-Rescue (`gpt-4.1-mini`) at `t = 3.2s` inside the `7.9s` hard deadline, resolving strictly via `PRIMARY`/`PRIMARY+WEB` -> `HEDGE-RESCUE` (`<= 68%`, `needs_check=True`) -> `STREAM-PARTIAL` (`<= 55%`, `needs_check=True`) -> `LOW-CONF-FALLBACK` (`35%`, `needs_check=True`) without returning HTTP 500 `ERR` on valid screens.
+- **Zero-Quota Guards & D-Day UI:** Visual dHash cache (ignoring top 24% timer area), `[544, 1280]` ViT resolution alignment, white-card auto-cropper, 500ms stabilization FSM, `WASPADA / PERLU CEK` confidence alerts + warning ding, auto ID/EN TTS, and live SumoPod `/v2/user/info` balance tracking.
 
 ## Environment Setup
 
@@ -28,14 +28,16 @@ Live quiz assistant for **Kuis Shopee 12.12**, powered by **DeepSeek V4.1 Flash*
 
 ## Commands
 
-### 1. SumoPod Capability & Latency Probe
+### 1. Multi-Model Shootout Probe (Recommended) & DeepSeek Legacy Probe
 ```bash
+python scripts/probe_models.py
+# Or legacy DeepSeek-only probe:
 python scripts/probe_sumopod.py
 ```
 
 ### 2. Dual Benchmark Suite (Set A + Set B)
 ```bash
-python scripts/run_benchmark.py --set both --profile deepseek_primary --search-mode auto
+python scripts/run_benchmark.py --set both --profile gemini_pro --search-mode off
 ```
 
 ### 3. Local D-Day Server

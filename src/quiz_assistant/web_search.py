@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import json
+import math
 import re
 import ssl
 import threading
@@ -13,17 +14,17 @@ from typing import Any
 
 import httpx
 
-DEFAULT_SEARCH_TIMEOUT_SEC = 1.1
+DEFAULT_SEARCH_TIMEOUT_SEC = 1.25
 QUORUM_GRACE_SEC = 0.28
-WEB_DDGS_TIMEOUT_SEC = 0.95
+WEB_DDGS_TIMEOUT_SEC = 1.2
 WIKI_TIMEOUT_SEC = 0.85
-LRCLIB_TIMEOUT_SEC = 0.9
+LRCLIB_TIMEOUT_SEC = 1.2
 LYRICS_QUORUM_GRACE_SEC = 0.45
 WIKTIONARY_TIMEOUT_SEC = 0.85
 DDG_IA_TIMEOUT_SEC = 0.75
 DEFAULT_MAX_RESULTS = 3
 DEFAULT_MAX_CHARS = 750
-WIKIMEDIA_USER_AGENT = "ShopeeQuizAssistant/1.0 (https://github.com/local-dev)"
+WIKIMEDIA_USER_AGENT = "ShopeeQuizAssistant/1.0 (https://github.com/aziz-prasetyo/kuis-shopee-1212)"
 
 NO_RESULTS_JSON = json.dumps(
     {
@@ -40,6 +41,11 @@ NO_RESULTS_JSON = json.dumps(
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _WS_RE = re.compile(r"\s+")
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
+_RELEVANCE_STOPWORDS = frozenset({
+    "yang", "dan", "atau", "dari", "pada", "untuk", "dengan", "oleh", "ke", "di", "ini", "itu",
+    "the", "and", "for", "with", "from", "that", "this", "not", "are", "was", "were", "all",
+    "apa", "siapa", "manakah", "adalah", "akan", "tidak", "bukan",
+})
 
 _SEARCH_STATE_LOCK = threading.Lock()
 _SSL_DISABLED_SOURCES: set[str] = set()
@@ -124,7 +130,8 @@ def _search_ddgs_web(
     from ddgs import DDGS
 
     def _run_backend(backend_name: str, budget: float) -> list[dict[str, str]]:
-        with DDGS(timeout=max(1, int(round(budget)))) as ddgs:
+        ddgs_timeout = max(2, int(math.ceil(budget)))
+        with DDGS(timeout=ddgs_timeout) as ddgs:
             raw = ddgs.text(
                 query,
                 region="id-id",
@@ -366,18 +373,18 @@ def _search_lrclib(
         artist = _clean_text(str(row.get("artistName") or ""))
         album = _clean_text(str(row.get("albumName") or ""))
         plain_lyrics = _clean_text(str(row.get("plainLyrics") or ""))
-        title = f"{track} - {artist}" if (track and artist) else (track or artist)
-        if not title:
+        if not (track or artist):
             continue
-        excerpt = plain_lyrics[:180]
-        parts = [f"Album: {album}"] if album else []
-        if excerpt:
-            parts.append(excerpt)
-        snippet = " | ".join(parts) or title
+        title = f'Track: "{track or "-"}" | Artist: {artist or "-"} | Album: {album or "-"}'
+        excerpt = plain_lyrics[:120]
+        snippet = excerpt if excerpt else f"{track} - {artist}".strip(" -")
         items.append(
             {
                 "title": title,
                 "snippet": snippet,
+                "track": track or "-",
+                "artist": artist or "-",
+                "album": album or "-",
                 "url": "https://lrclib.net",
                 "source": "lrclib",
                 "tag": "[LRCLIB]",
@@ -439,9 +446,15 @@ def format_compact_snippets(
     used_chars = 0
     for idx, item in enumerate(results[:max_items], start=1):
         tag = item.get("tag") or "[Web]"
+        source = item.get("source") or ""
         title = _clean_text(item.get("title", ""))
         snippet = _clean_text(item.get("snippet", ""))
-        if title and snippet:
+        if source == "lrclib" and (item.get("track") or item.get("artist")):
+            track_v = _clean_text(str(item.get("track") or "-"))
+            artist_v = _clean_text(str(item.get("artist") or "-"))
+            album_v = _clean_text(str(item.get("album") or "-"))
+            line = f'{idx}. [LRCLIB] Track: "{track_v}" | Artist: {artist_v} | Album: {album_v}'
+        elif title and snippet:
             line = f"{idx}. {tag} {title}: {snippet}"
         elif title:
             line = f"{idx}. {tag} {title}"
@@ -473,19 +486,73 @@ def format_source_diag(diag: dict[str, dict[str, Any]]) -> str:
     return ", ".join(parts) or "none"
 
 
+def filter_relevant_results(
+    results: list[dict[str, str]],
+    candidate_options: list[str] | None = None,
+    exact_phrase: str | None = None,
+) -> list[dict[str, str]]:
+    """Keep only snippets matching at least one candidate option keyword or exact quoted phrase."""
+    opts = [_WS_RE.sub(" ", str(o or "")).strip().lower() for o in (candidate_options or []) if str(o or "").strip()]
+    phrase = _WS_RE.sub(" ", (exact_phrase or "")).strip().lower()
+    if not opts and not phrase:
+        return list(results)
+
+    opt_tokens: set[str] = set()
+    for opt in opts:
+        for tok in _TOKEN_RE.findall(opt):
+            if len(tok) >= 3 and tok not in _RELEVANCE_STOPWORDS:
+                opt_tokens.add(tok)
+
+    phrase_words = _TOKEN_RE.findall(phrase) if phrase else []
+    phrase_grams: list[str] = []
+    if len(phrase_words) >= 4:
+        phrase_grams = [" ".join(phrase_words[i : i + 4]) for i in range(len(phrase_words) - 3)]
+
+    kept: list[dict[str, str]] = []
+    for item in results:
+        raw_hay = f"{item.get('title', '')} {item.get('snippet', '')}".lower()
+        hay_norm = " ".join(_TOKEN_RE.findall(raw_hay))
+        hay_tokens = set(_TOKEN_RE.findall(raw_hay))
+
+        matched = False
+        if opts:
+            for opt in opts:
+                if len(opt) >= 3 and opt in raw_hay:
+                    matched = True
+                    break
+            if not matched and opt_tokens and (opt_tokens & hay_tokens):
+                matched = True
+
+        if not matched and phrase:
+            phrase_norm = " ".join(phrase_words)
+            if phrase_norm and len(phrase_norm) >= 8 and phrase_norm in hay_norm:
+                matched = True
+            elif phrase_grams and any(gram in hay_norm for gram in phrase_grams):
+                matched = True
+
+        if matched:
+            kept.append(item)
+    return kept
+
+
 def web_search(
     query: str,
     max_results: int = DEFAULT_MAX_RESULTS,
     timeout: float = DEFAULT_SEARCH_TIMEOUT_SEC,
     max_chars: int = DEFAULT_MAX_CHARS,
     quorum_grace: float = QUORUM_GRACE_SEC,
+    lrclib_query: str | None = None,
+    candidate_options: list[str] | None = None,
+    exact_phrase: str | None = None,
 ) -> dict[str, Any]:
-    """Run resilient multi-source search concurrently with SSL breaker & Early-Return Quorum."""
+    """Run resilient multi-source search concurrently with SSL breaker, quorum, and relevance filter."""
     t0 = time.time()
     overall_timeout = max(0.25, float(timeout))
     clean_q = _WS_RE.sub(" ", (query or "").strip())
+    clean_lrc_q = _WS_RE.sub(" ", (lrclib_query or "").strip())
+    clean_phrase = _WS_RE.sub(" ", (exact_phrase or clean_lrc_q or "").strip())
 
-    if not clean_q:
+    if not clean_q and not clean_lrc_q:
         return {
             "ok": False,
             "provider": "none",
@@ -498,7 +565,10 @@ def web_search(
             "elapsed_ms": 0,
         }
 
-    is_lyrics = _is_lyrics_or_music_query(clean_q)
+    if not clean_q:
+        clean_q = clean_lrc_q
+
+    is_lyrics = bool(clean_lrc_q) or _is_lyrics_or_music_query(clean_q)
     is_word = _is_word_or_idiom_query(clean_q)
 
     tasks: list[tuple[str, Any, tuple[Any, ...]]] = [
@@ -516,12 +586,6 @@ def web_search(
         tasks.append(("ddg-ia", _search_ddg_instant, (clean_q, 2, min(DDG_IA_TIMEOUT_SEC, overall_timeout))))
     else:
         source_diag["ddg-ia"] = {"ok": False, "count": 0, "ms": 0, "error": "circuit_breaker_ssl_disabled"}
-
-    if is_lyrics:
-        if not is_source_ssl_disabled("lrclib"):
-            tasks.append(("lrclib", _search_lrclib, (clean_q, 2, min(LRCLIB_TIMEOUT_SEC, overall_timeout))))
-        else:
-            source_diag["lrclib"] = {"ok": False, "count": 0, "ms": 0, "error": "circuit_breaker_ssl_disabled"}
 
     if is_word:
         tasks.append(("wiktionary", _search_wiktionary, (clean_q, 2, min(WIKTIONARY_TIMEOUT_SEC, overall_timeout))))
@@ -573,14 +637,17 @@ def web_search(
                     sources_found.add(src_name)
                     collected.extend(res_list)
 
+            has_lyric_source = (
+                "web-ddgs" in sources_found
+                or ("web-ddgs" in completed_sources or "web-ddgs" not in active_names)
+            )
             wiki_quorum = (
                 "wiki-id" in completed_sources
                 and "wiki-en" in completed_sources
                 and len(collected) > 0
-                # For lyric/quote queries wait for LRCLIB so exact-lyric sources are not cut off.
-                and (not is_lyrics or "lrclib" in completed_sources or "lrclib" not in active_names)
+                and (not is_lyrics or has_lyric_source)
             )
-            lyrics_quorum = is_lyrics and ("lrclib" in sources_found)
+            lyrics_quorum = is_lyrics and ("web-ddgs" in sources_found)
             if not quorum_triggered and (wiki_quorum or lyrics_quorum):
                 quorum_triggered = True
                 grace = max(0.05, float(quorum_grace))
@@ -601,10 +668,17 @@ def web_search(
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
 
-    canonical_order = ["lrclib", "web-ddgs", "ddg-ia", "wiki-id", "wiki-en", "wiktionary"]
-    sources_ok = [s for s in canonical_order if s in sources_found]
+    filtered = filter_relevant_results(
+        collected,
+        candidate_options=candidate_options,
+        exact_phrase=clean_phrase or None,
+    )
+    filtered_sources = {item.get("source", "") for item in filtered if item.get("source")}
 
-    if not collected:
+    canonical_order = ["web-ddgs", "ddg-ia", "wiki-id", "wiki-en", "wiktionary"]
+    sources_ok = [s for s in canonical_order if s in filtered_sources]
+
+    if not filtered:
         elapsed_ms = int((time.time() - t0) * 1000)
         return {
             "ok": False,
@@ -618,7 +692,8 @@ def web_search(
             "elapsed_ms": elapsed_ms,
         }
 
-    ranked = _rank_and_dedup(clean_q, collected)
+    rank_q = f"{clean_q} {clean_lrc_q}".strip() if clean_lrc_q else clean_q
+    ranked = _rank_and_dedup(rank_q, filtered)
     summary = format_compact_snippets(ranked, max_items=6, max_chars=max_chars)
     elapsed_ms = int((time.time() - t0) * 1000)
     return {

@@ -83,7 +83,7 @@ def main() -> None:
 
     local_url = f"http://{args.host}:{port}/?t={token}"
     print("\n============================================================", flush=True)
-    print("ASISTEN KUIS 12.12 — DEEPSEEK V4.1 FLASH (LOCAL SERVER)", flush=True)
+    print("ASISTEN KUIS 12.12 — SUMOPOD MULTI-MODEL AI (LOCAL SERVER)", flush=True)
     print(f"Profil Default : {prof_key} ({MODEL_PROFILES[prof_key]['label']})", flush=True)
     print(f"Search Mode    : {args.search_mode}", flush=True)
     print(f"Buka di browser:\n{local_url}", flush=True)

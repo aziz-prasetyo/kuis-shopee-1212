@@ -120,15 +120,34 @@ _SEARCH_POLICY_RULES: dict[str, str] = {
 }
 
 
-def build_ocr_fallback_user_prompt(ocr_text: str) -> str:
+def build_vision_user_prompt(evidence_text: str = "") -> str:
+    """Build Turn-1 Vision user prompt, optionally grounded with pre-fetched external evidence."""
+    ev = (evidence_text or "").strip()
+    if not ev:
+        return USER_VISION_PROMPT
+    return (
+        f"{USER_VISION_PROMPT}\n\n"
+        f"[EXTERNAL VERIFICATION EVIDENCE]\n{ev}\n\n"
+        "Gunakan bukti di atas untuk memverifikasi judul lagu, artis, atau fakta secara ketat; jangan mengarang."
+    )
+
+
+def build_ocr_fallback_user_prompt(ocr_text: str, evidence_text: str = "") -> str:
     """Build user prompt when falling back from multimodal vision to OCR text."""
     clean_text = (ocr_text or "").strip() or "(teks OCR kosong)"
+    ev = (evidence_text or "").strip()
+    ev_block = (
+        f"\n\n[EXTERNAL VERIFICATION EVIDENCE]\n{ev}\n\n"
+        "Gunakan bukti di atas untuk memverifikasi judul lagu, artis, atau fakta secara ketat; jangan mengarang."
+        if ev
+        else ""
+    )
     return (
         "Teks hasil OCR dari kartu soal kuis:\n"
         f"```\n{clean_text}\n```\n\n"
         "Ekstrak pertanyaan serta opsi A-D dari teks OCR tersebut, bandingkan opsi yang mirip secara teliti, "
         "tulis alasan singkat (maks 15 kata, bahasa sama dengan soal), pilih confidence_tier secara jujur, "
-        "dan tentukan jawaban paling benar."
+        f"dan tentukan jawaban paling benar.{ev_block}"
     )
 
 
@@ -165,14 +184,17 @@ def build_system_prompt(
         "including faded gray options. Ignore timers, 'Detik Tersisa', 'Hanya pemain aktif yang bisa menjawab', "
         "player/coin counts, and chat.\n"
         "2. OPERATOR & PREMISE ANALYSIS: Inspect negations/exclusions ('BUKAN', 'KECUALI', 'TIDAK', 'NOT', 'EXCEPT'), "
-        "superlatives, implicit constraints, and literal vs. figurative framing.\n"
+        "superlatives, implicit constraints, and literal vs. figurative framing. For literal physical-state riddles "
+        "without a stated future time window, evaluate the immediate present state.\n"
         "3. NEAR-MISS & UNIFORMITY CHECK: When two or more options differ by only one word, syllable, digit, or spelling, "
         "compare their exact differences. NEVER pick an option just because a surface word from the prompt appears verbatim in it; "
         "verify that any linguistic transformation, cipher rule, translation, or formula applies UNIFORMLY to EVERY word from start to end.\n"
-        "4. NO FABRICATED FACTS & CONCISE REASONING: Never invent song titles, artist names, or rules, and keep "
-        "internal reasoning brief (target under ~250 tokens) without repeating checks. Assign confidence_tier strictly: "
-        "'VERIFIED_FACT' ONLY for certain textbook/math/search-verified facts; 'HIGH_LOGIC' for solid multi-step deductions; "
-        "'MODERATE_UNCERTAIN' if pop-culture/lyrics/cipher recall has ANY doubt; 'LOW_GUESS' if guessing.\n"
+        "4. STRICT EVIDENCE GROUNDING & HONEST UNCERTAINTY: NEVER fabricate song titles, artist names, or obscure trivia. "
+        "When `[EXTERNAL VERIFICATION EVIDENCE]` is present in the user message, ground song titles, artists, and facts strictly "
+        "in that evidence. Keep internal reasoning brief (under ~250 tokens). If uncertain about pop-culture, lyrics, or facts "
+        "without matching evidence, set confidence_tier to 'MODERATE_UNCERTAIN' or 'LOW_GUESS' and include "
+        "'Judul/fakta belum terverifikasi, perlu cek' in reasoning. Assign 'VERIFIED_FACT' ONLY for certain facts/math/evidence-verified answers; "
+        "'HIGH_LOGIC' for solid multi-step deductions.\n"
         f"{output_rule}\n"
         f"{search_rule}"
     )
