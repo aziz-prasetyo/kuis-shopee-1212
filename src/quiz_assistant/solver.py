@@ -33,6 +33,7 @@ from .config import (
     get_profile,
     normalize_search_mode,
     resolve_profile_key,
+    resolve_time_aware_model,
 )
 from .ocr_guard import (
     classify_card_risk,
@@ -43,12 +44,16 @@ from .ocr_guard import (
     extract_ocr_options,
     extract_ocr_question_and_options,
     extract_presearch_queries,
+    extract_structured_card_ocr,
     has_tesseract,
     normalize_vision_jpeg,
+    question_has_embedded_graphic,
     run_local_ocr_guard,
     should_presearch,
 )
-from .prompts import TIER_SCORE_MAP
+from .prompts import TIER_SCORE_MAP, build_text_quiz_user_prompt
+
+_DEFAULT_RUN_LOCAL_OCR_GUARD = run_local_ocr_guard
 from .sumopod_client import (
     CallProgress,
     SumoPodClient,
@@ -116,12 +121,23 @@ def compute_calibrated_confidence(
         cap = 85 if tier_name == "VERIFIED_FACT" else 72
         conf_pct = max(40, min(cap, int(round(min(adj, cap)))))
         return conf_pct, " | ".join(tags)
-    if decision == "DUAL-CONSENSUS":
-        tags.append("Dual-Consensus")
+    if decision in ("ECO-CONSENSUS", "DUAL-CONSENSUS"):
+        tags.append("Eco-Consensus" if decision == "ECO-CONSENSUS" else "Dual-Consensus")
         conf_pct = max(40, min(99, int(round(99 - (6 if ocr_fallback else 0) - (8 if json_fallback else 0)))))
         return conf_pct, " | ".join(tags)
-    if decision in ("PRIMARY-FAST", "PRIMARY-DEEP"):
-        label = "Primary-Fast" if decision == "PRIMARY-FAST" else "Primary-Deep"
+    if decision == "ECO-VERIFY":
+        tags.append(f"Eco-Verify{suffix}")
+        raw_v = min(adj, 82)
+        if truncated_recovery:
+            raw_v -= 8
+        conf_pct = max(40, min(82, int(round(raw_v))))
+        return conf_pct, " | ".join(tags)
+    if decision in ("PRIMARY-FAST", "PRIMARY-DEEP", "ECO-SOLO"):
+        label = (
+            "Primary-Fast"
+            if decision == "PRIMARY-FAST"
+            else ("Primary-Deep" if decision == "PRIMARY-DEEP" else "Eco-Solo")
+        )
         tags.append(label)
         cap = 94 if tier_name == "VERIFIED_FACT" else 98
         conf_pct = max(40, min(cap, int(round(min(adj, 94 if tier_name == "VERIFIED_FACT" else adj)))))
@@ -1036,6 +1052,320 @@ class QuizSolver:
 
         return None, "PRIMARY", False
 
+    def _solve_eco_smart(
+        self,
+        *,
+        img_bytes: bytes | None,
+        b64_img: str | None,
+        text_prompt: str | None,
+        payload_mode: str,
+        prof: dict[str, Any],
+        s_mode: str,
+        mime_type: str,
+        hard_deadline: float,
+        t_start: float,
+        is_risky: bool,
+        risk_reason: str,
+        presearch_evidence: str | None,
+        presearch_meta: dict[str, Any] | None,
+        errors: list[str],
+    ) -> tuple[dict[str, Any] | None, str, bool]:
+        """Run Eco-Smart Text-First routing (1 call standard, 2 concurrent calls risky)."""
+        primary_m = resolve_time_aware_model(prof["primary_model"])
+        verifier_m = resolve_time_aware_model(prof.get("verifier_model") or "hy4")
+        hedge_m = resolve_time_aware_model(prof.get("fast_hedge_model") or "deepseek-v4.1-flash:auto")
+        vision_fb_m = resolve_time_aware_model(prof.get("vision_fallback_model") or "gemini/gemini-3-flash-preview")
+        verifier_vis_fb = resolve_time_aware_model(
+            prof.get("verifier_vision_fallback") or "gemini/gemini-3.1-flash-lite"
+        )
+        hedge_vis_fb = resolve_time_aware_model(
+            prof.get("hedge_vision_fallback") or "gemini/gemini-3.1-flash-lite"
+        )
+
+        if payload_mode == "VISION":
+            if not get_model_caps(primary_m).vision:
+                primary_m = vision_fb_m
+            if not get_model_caps(verifier_m).vision:
+                verifier_m = verifier_vis_fb
+            if not get_model_caps(hedge_m).vision:
+                hedge_m = hedge_vis_fb
+
+        def _usable(mid: str) -> bool:
+            in_cd, _ = is_model_in_cooldown(mid)
+            return bool(mid) and not get_model_caps(mid).disabled and not in_cd
+
+        def _role_profile(mid: str, effort_key: str, max_tok_key: str, default_tok: int) -> dict[str, Any]:
+            spec = get_model_spec(mid)
+            effort = prof.get(effort_key, spec.get("default_reasoning_effort"))
+            thinking_on = bool(spec.get("supports_thinking_extra_body", False)) and bool(
+                prof.get("thinking_enabled", True)
+            )
+            return {
+                **prof,
+                "thinking_enabled": thinking_on,
+                "reasoning_effort": effort,
+                "max_tokens": int(prof.get(max_tok_key, default_tok)),
+                "use_json_schema": bool(prof.get("use_json_schema", False)),
+                "stream": True,
+            }
+
+        primary_prof = _role_profile(primary_m, "primary_reasoning_effort", "primary_max_tokens", 512)
+        verifier_prof = _role_profile(verifier_m, "verifier_reasoning_effort", "verifier_max_tokens", 512)
+        hedge_prof = _role_profile(hedge_m, "hedge_reasoning_effort", "hedge_max_tokens", 320)
+
+        primary_prog = CallProgress(model_id=primary_m)
+        verifier_prog = CallProgress(model_id=verifier_m)
+        hedge_prog = CallProgress(model_id=hedge_m)
+
+        def _submit(
+            model_id: str,
+            r_prof: dict[str, Any],
+            fresh: bool,
+            prog: CallProgress,
+            cancel_ev: threading.Event | None = None,
+        ) -> Future[dict[str, Any]]:
+            return self._executor.submit(
+                self.client.complete_quiz,
+                model_id=model_id,
+                img_bytes=img_bytes if payload_mode == "VISION" else None,
+                b64_img=b64_img if payload_mode == "VISION" else None,
+                profile=r_prof,
+                search_mode=s_mode,
+                hard_deadline=hard_deadline,
+                fresh_connection=fresh,
+                mime_type=mime_type,
+                progress=prog,
+                presearch_evidence=presearch_evidence,
+                presearch_meta=presearch_meta,
+                cancel_event=cancel_ev,
+                text_prompt=text_prompt if payload_mode == "TEXT-ONLY" else None,
+            )
+
+        def _format_two_votes(
+            p_res: dict[str, Any],
+            v_res: dict[str, Any],
+        ) -> tuple[dict[str, str], str]:
+            p_spec = get_model_spec(primary_m)
+            v_spec = get_model_spec(verifier_m)
+            p_lbl = str(p_spec.get("short") or primary_m)[:10]
+            v_lbl = str(v_spec.get("short") or verifier_m)[:10]
+            if p_lbl == v_lbl:
+                p_lbl = f"{p_lbl[:8]}1"
+                v_lbl = f"{v_lbl[:8]}2"
+            p_l = str(p_res.get("letter") or "-")
+            v_l = str(v_res.get("letter") or "-")
+            return {p_lbl: p_l, v_lbl: v_l}, f"{p_lbl}:{p_l} {v_lbl}:{v_l}"
+
+        def _resolve_authority(
+            p_res: dict[str, Any],
+            v_res: dict[str, Any],
+            used_hedge: bool,
+        ) -> tuple[dict[str, Any], str, bool]:
+            votes_map, votes_str = _format_two_votes(p_res, v_res)
+            if p_res.get("letter") == v_res.get("letter"):
+                chosen = dict(p_res)
+                chosen["votes"] = votes_map
+                chosen["votes_str"] = votes_str
+                return chosen, "ECO-CONSENSUS", used_hedge
+            prio = list(prof.get("authority_priority") or ["primary", "verifier"])
+            winner_role = prio[0] if prio else "primary"
+            chosen = dict(v_res if winner_role == "verifier" else p_res)
+            chosen["votes"] = votes_map
+            chosen["votes_str"] = votes_str
+            return chosen, "ECO-VERIFY", used_hedge
+
+        dual_cutoff = min(
+            t_start + float(prof.get("dual_cutoff_sec", 5.8)),
+            hard_deadline - float(prof.get("primary_hold_buffer_sec", PRIMARY_HOLD_BUFFER_SEC)),
+        )
+        hedge_at = t_start + float(prof.get("hedge_trigger_sec", 2.8))
+        verify_min_rem = float(prof.get("verify_min_remaining_sec", 3.0))
+        hedge_launched = False
+
+        # Branch A: Risky card -> concurrent Primary + Verifier at t = 0.0s
+        if is_risky:
+            p_cancel = threading.Event()
+            v_cancel = threading.Event()
+            p_fut = _submit(primary_m, primary_prof, False, primary_prog, p_cancel) if _usable(primary_m) else None
+            use_verifier = _usable(verifier_m) and verifier_m != primary_m
+            active_v_model = verifier_m if use_verifier else hedge_m
+            v_prof = verifier_prof if use_verifier else hedge_prof
+            v_prog = verifier_prog if use_verifier else hedge_prog
+            v_fut = (
+                _submit(active_v_model, v_prof, True, v_prog, v_cancel)
+                if (_usable(active_v_model) and active_v_model != primary_m)
+                else None
+            )
+            pending: dict[Future[dict[str, Any]], str] = {}
+            if p_fut is not None:
+                pending[p_fut] = "primary"
+            if v_fut is not None:
+                pending[v_fut] = "verifier"
+            print(
+                f"[ECO-SMART RISKY | {payload_mode} | {risk_reason}] Concurrent: {primary_m} + {active_v_model} "
+                f"(cutoff={max(0.1, dual_cutoff - t_start):.2f}s)",
+                flush=True,
+            )
+
+            p_res: dict[str, Any] | None = None
+            v_res: dict[str, Any] | None = None
+            while pending and time.time() < dual_cutoff:
+                wait_slice = max(0.01, min(0.03, dual_cutoff - time.time()))
+                done, _ = wait(list(pending), timeout=wait_slice, return_when=FIRST_COMPLETED)
+                for fut in done:
+                    role = pending.pop(fut)
+                    mid = primary_m if role == "primary" else active_v_model
+                    try:
+                        res = fut.result()
+                    except Exception as exc:
+                        status = extract_status_code(exc)
+                        errors.append(f"{mid}({status or type(exc).__name__}): {str(exc)[:100]}")
+                        print(f"[ECO-ERR-{role.upper()}] {errors[-1]}", flush=True)
+                        if is_transient_error(exc):
+                            record_transient_error(mid, status_code=status, error_msg=str(exc))
+                        continue
+                    if res.get("letter") not in ("A", "B", "C", "D"):
+                        continue
+                    if role == "primary":
+                        p_res = res
+                    else:
+                        v_res = res
+                    if p_res is not None and v_res is not None:
+                        return _resolve_authority(p_res, v_res, False)
+
+            for other in pending:
+                (p_cancel if pending[other] == "primary" else v_cancel).set()
+                other.cancel()
+            if p_res is not None:
+                return p_res, "ECO-SOLO", False
+            if v_res is not None:
+                return v_res, "HEDGE-RESCUE", False
+
+            for snap_src, mid in ((primary_prog.snapshot(), primary_m), (v_prog.snapshot(), active_v_model)):
+                if snap_src["content_buf"] or snap_src["reasoning_buf"]:
+                    partial = extract_partial_stream_answer(snap_src["content_buf"], snap_src["reasoning_buf"])
+                    if partial is not None and partial.get("letter") in ("A", "B", "C", "D"):
+                        partial["model"] = mid
+                        partial["search_used"] = bool(presearch_evidence)
+                        return partial, "STREAM-PARTIAL", False
+            return None, "PRIMARY", False
+
+        # Branch B: Standard card -> 1 call Primary solo (+ hedge on stall / verify only on uncertain)
+        p_cancel = threading.Event()
+        h_cancel = threading.Event()
+        p_fut = _submit(primary_m, primary_prof, False, primary_prog, p_cancel) if _usable(primary_m) else None
+        pending_s: dict[Future[dict[str, Any]], str] = {}
+        if p_fut is not None:
+            pending_s[p_fut] = "primary"
+        elif _usable(hedge_m):
+            hedge_launched = True
+            pending_s[_submit(hedge_m, hedge_prof, True, hedge_prog, h_cancel)] = "hedge"
+
+        hedge_res: dict[str, Any] | None = None
+        while pending_s and time.time() < dual_cutoff:
+            now = time.time()
+            if (
+                not hedge_launched
+                and p_fut in pending_s
+                and now >= hedge_at
+                and _usable(hedge_m)
+                and (hard_deadline - now) >= 1.0
+            ):
+                hedge_launched = True
+                record_hedge(primary_m, hedge_m)
+                print(
+                    f"[ECO-HEDGE] {primary_m} stall at t={now - t_start:.2f}s -> launching {hedge_m}",
+                    flush=True,
+                )
+                pending_s[_submit(hedge_m, hedge_prof, True, hedge_prog, h_cancel)] = "hedge"
+
+            wait_slice = max(0.01, min(0.03, dual_cutoff - now))
+            done, _ = wait(list(pending_s), timeout=wait_slice, return_when=FIRST_COMPLETED)
+            for fut in done:
+                role = pending_s.pop(fut)
+                mid = primary_m if role == "primary" else hedge_m
+                try:
+                    res = fut.result()
+                except Exception as exc:
+                    status = extract_status_code(exc)
+                    errors.append(f"{mid}({status or type(exc).__name__}): {str(exc)[:100]}")
+                    print(f"[ECO-ERR-{role.upper()}] {errors[-1]}", flush=True)
+                    if is_transient_error(exc):
+                        record_transient_error(mid, status_code=status, error_msg=str(exc))
+                    if role == "primary":
+                        if hedge_res is not None:
+                            return hedge_res, "HEDGE-RESCUE", hedge_launched
+                        if not hedge_launched and _usable(hedge_m) and (hard_deadline - time.time()) >= 1.2:
+                            hedge_launched = True
+                            record_hedge(primary_m, hedge_m)
+                            pending_s[_submit(hedge_m, hedge_prof, True, hedge_prog, h_cancel)] = "hedge"
+                    continue
+
+                if res.get("letter") not in ("A", "B", "C", "D"):
+                    continue
+
+                if role == "hedge":
+                    if p_fut in pending_s and time.time() < dual_cutoff:
+                        hedge_res = res
+                        continue
+                    return res, "HEDGE-RESCUE", hedge_launched
+
+                # role == "primary" succeeded cleanly!
+                h_cancel.set()
+                for other in pending_s:
+                    other.cancel()
+
+                tier_p = res.get("confidence_tier") or "HIGH_LOGIC"
+                if tier_p in ("VERIFIED_FACT", "HIGH_LOGIC"):
+                    return res, "ECO-SOLO", hedge_launched
+
+                rem_budget = hard_deadline - time.time()
+                if rem_budget >= verify_min_rem and _usable(verifier_m) and verifier_m != primary_m:
+                    print(
+                        f"[ECO-ESCALATE] {primary_m}={res['letter']} ({tier_p}, sisa {rem_budget:.2f}s) -> {verifier_m}",
+                        flush=True,
+                    )
+                    try:
+                        v_res = self.client.complete_quiz(
+                            model_id=verifier_m,
+                            img_bytes=img_bytes if payload_mode == "VISION" else None,
+                            b64_img=b64_img if payload_mode == "VISION" else None,
+                            profile=verifier_prof,
+                            search_mode=s_mode,
+                            hard_deadline=hard_deadline,
+                            fresh_connection=True,
+                            mime_type=mime_type,
+                            progress=verifier_prog,
+                            presearch_evidence=presearch_evidence,
+                            presearch_meta=presearch_meta,
+                            text_prompt=text_prompt if payload_mode == "TEXT-ONLY" else None,
+                        )
+                        if v_res.get("letter") in ("A", "B", "C", "D"):
+                            return _resolve_authority(res, v_res, hedge_launched)
+                    except Exception as exc:
+                        status = extract_status_code(exc)
+                        errors.append(f"{verifier_m}({status or type(exc).__name__}): {str(exc)[:100]}")
+                        if is_transient_error(exc):
+                            record_transient_error(verifier_m, status_code=status, error_msg=str(exc))
+                return res, "ECO-SOLO", hedge_launched
+
+        p_cancel.set()
+        h_cancel.set()
+        for other in pending_s:
+            other.cancel()
+        if hedge_res is not None:
+            return hedge_res, "HEDGE-RESCUE", hedge_launched
+
+        for snap_src, mid in ((primary_prog.snapshot(), primary_m), (hedge_prog.snapshot(), hedge_m)):
+            if snap_src["content_buf"] or snap_src["reasoning_buf"]:
+                partial = extract_partial_stream_answer(snap_src["content_buf"], snap_src["reasoning_buf"])
+                if partial is not None and partial.get("letter") in ("A", "B", "C", "D"):
+                    partial["model"] = mid
+                    partial["search_used"] = bool(presearch_evidence)
+                    return partial, "STREAM-PARTIAL", hedge_launched
+
+        return None, "PRIMARY", hedge_launched
+
     def solve_card_image(
         self,
         img_bytes: bytes,
@@ -1046,26 +1376,63 @@ class QuizSolver:
         bypass_cache: bool = False,
         mime_type: str = "image/jpeg",
         raw_card_img: Image.Image | None = None,
+        force_vision: bool = False,
     ) -> tuple[dict[str, Any], int]:
         """Solve a Shopee 12.12 quiz screenshot with proactive pre-search and Zero-ERR fallback."""
         prof_key = resolve_profile_key(profile_key)
         prof = get_profile(prof_key)
         s_mode = prof.get("force_search_mode") or normalize_search_mode(search_mode)
 
-        primary_m = prof["primary_model"]
-        backup_m = prof.get("backup_model") or (BACKUP_MODEL if primary_m != BACKUP_MODEL else PRIMARY_MODEL)
+        primary_m = resolve_time_aware_model(prof["primary_model"])
+        backup_m = resolve_time_aware_model(
+            prof.get("backup_model") or (BACKUP_MODEL if primary_m != BACKUP_MODEL else PRIMARY_MODEL)
+        )
 
         t_start = time.time()
-        ocr_input_bytes = img_bytes
-        if raw_card_img is not None:
-            raw_buf = io.BytesIO()
-            (raw_card_img if raw_card_img.mode == "RGB" else raw_card_img.convert("RGB")).save(
-                raw_buf, format="PNG", compress_level=0
-            )
-            ocr_input_bytes = raw_buf.getvalue()
-        guard_len, is_spectator, is_non_quiz, ocr_ms, ocr_text = run_local_ocr_guard(ocr_input_bytes)
-        is_risky, risk_reason = classify_card_risk(ocr_text)
-        ocr_question, ocr_options = extract_ocr_question_and_options(ocr_text)
+        raw_rgb_for_graphic: Image.Image | None = raw_card_img
+        struct_q_box: tuple[int, int, int, int] | None = None
+        has_graphic = False
+
+        if run_local_ocr_guard is _DEFAULT_RUN_LOCAL_OCR_GUARD:
+            ocr_src = raw_card_img
+            if ocr_src is None and img_bytes:
+                try:
+                    with Image.open(io.BytesIO(img_bytes)) as _im:
+                        ocr_src = _im.convert("RGB")
+                except Exception:
+                    ocr_src = None
+            if ocr_src is not None:
+                struct = extract_structured_card_ocr(ocr_src)
+                ocr_text = struct.clean_text
+                is_spectator = struct.is_spectator
+                is_non_quiz = struct.is_non_quiz
+                ocr_ms = struct.ocr_ms
+                guard_len = len(re.sub(r"\s+", " ", ocr_text).strip())
+                is_risky, risk_reason = classify_card_risk(ocr_text, structured=struct)
+                ocr_question = struct.question or ""
+                ocr_options = dict(struct.options or {})
+                struct_q_box = struct.question_box
+                raw_rgb_for_graphic = (
+                    ocr_src.crop(struct.card_bbox)
+                    if (struct.card_bbox is not None and ocr_src.size[1] > int(ocr_src.size[0] * 1.45))
+                    else ocr_src
+                )
+                has_graphic = question_has_embedded_graphic(raw_rgb_for_graphic, struct_q_box)
+            else:
+                guard_len, is_spectator, is_non_quiz, ocr_ms, ocr_text = 0, False, False, 0, ""
+                is_risky, risk_reason = False, "standard"
+                ocr_question, ocr_options = "", {}
+        else:
+            ocr_input_bytes = img_bytes
+            if raw_card_img is not None:
+                raw_buf = io.BytesIO()
+                (raw_card_img if raw_card_img.mode == "RGB" else raw_card_img.convert("RGB")).save(
+                    raw_buf, format="PNG", compress_level=0
+                )
+                ocr_input_bytes = raw_buf.getvalue()
+            guard_len, is_spectator, is_non_quiz, ocr_ms, ocr_text = run_local_ocr_guard(ocr_input_bytes)
+            is_risky, risk_reason = classify_card_risk(ocr_text)
+            ocr_question, ocr_options = extract_ocr_question_and_options(ocr_text)
 
         if source == "auto":
             if is_spectator and stop_on_spectator:
@@ -1141,14 +1508,29 @@ class QuizSolver:
                             flush=True,
                         )
 
-        img_bytes = normalize_vision_jpeg(
-            img_bytes,
-            min_long_edge=VISION_MIN_LONG_EDGE,
-            max_long_edge=VISION_MAX_LONG_EDGE,
-            min_width=VISION_MIN_WIDTH,
-            enhance_low_contrast=True,
+        complete_ocr = bool((ocr_question or "").strip()) and all(
+            bool(str((ocr_options or {}).get(k, "")).strip()) for k in ("A", "B", "C", "D")
         )
-        b64_img = base64.b64encode(img_bytes).decode("ascii")
+        want_text_first = (prof.get("payload_preference") == "text_first") and (not force_vision)
+        if want_text_first and complete_ocr and (not has_graphic):
+            payload_mode = "TEXT-ONLY"
+            text_payload: str | None = build_text_quiz_user_prompt(
+                ocr_question,
+                ocr_options,
+                evidence_text=presearch_evidence or "",
+            )
+            b64_img = ""
+        else:
+            payload_mode = "VISION"
+            text_payload = None
+            img_bytes = normalize_vision_jpeg(
+                img_bytes,
+                min_long_edge=VISION_MIN_LONG_EDGE,
+                max_long_edge=VISION_MAX_LONG_EDGE,
+                min_width=VISION_MIN_WIDTH,
+                enhance_low_contrast=True,
+            )
+            b64_img = base64.b64encode(img_bytes).decode("ascii")
         t_llm_start = time.time()
 
         in_cd, cd_rem = is_model_in_cooldown(primary_m)
@@ -1161,7 +1543,24 @@ class QuizSolver:
         errors: list[str] = []
         cooldown_progress = CallProgress(model_id=backup_m)
 
-        if prof.get("routing") == "tri_ensemble":
+        if prof.get("routing") == "eco_smart":
+            result, decision, hedge_launched = self._solve_eco_smart(
+                img_bytes=img_bytes if payload_mode == "VISION" else None,
+                b64_img=b64_img if payload_mode == "VISION" else None,
+                text_prompt=text_payload,
+                payload_mode=payload_mode,
+                prof=prof,
+                s_mode=s_mode,
+                mime_type=mime_type,
+                hard_deadline=hard_deadline,
+                t_start=t_start,
+                is_risky=is_risky,
+                risk_reason=risk_reason,
+                presearch_evidence=presearch_evidence,
+                presearch_meta=presearch_meta,
+                errors=errors,
+            )
+        elif prof.get("routing") == "tri_ensemble":
             result, decision, hedge_launched = self._solve_tri_ensemble(
                 img_bytes=img_bytes,
                 b64_img=b64_img,
@@ -1245,6 +1644,9 @@ class QuizSolver:
             "PRIMARY-FAST",
             "PRIMARY-DEEP",
             "DUAL-CONSENSUS",
+            "ECO-SOLO",
+            "ECO-CONSENSUS",
+            "ECO-VERIFY",
             "TRI-CONSENSUS",
             "TRI-MAJORITY",
             "TRI-WEIGHTED",
@@ -1284,9 +1686,9 @@ class QuizSolver:
                 or conf_pct < 70
                 or bool(result.get("truncated_recovery"))
             )
-        elif decision in ("DUAL-CONSENSUS", "TRI-CONSENSUS", "TRI-MAJORITY"):
+        elif decision in ("DUAL-CONSENSUS", "ECO-CONSENSUS", "TRI-CONSENSUS", "TRI-MAJORITY"):
             needs_check = conf_pct < 70
-        elif decision == "TRI-WEIGHTED":
+        elif decision in ("ECO-VERIFY", "TRI-WEIGHTED"):
             needs_check = True
         elif decision == "TRI-SINGLE":
             needs_check = conf_pct < 80 or bool(result.get("truncated_recovery"))
@@ -1330,6 +1732,7 @@ class QuizSolver:
             "search_query": result.get("search_query") or "",
             "search_provider": result.get("search_provider") or "",
             "spectator": is_spectator,
+            "payload_mode": payload_mode,
             "ocr_ms": ocr_ms,
             "llm_ms": llm_ms,
             "total_sec": round(total_dt, 2),
@@ -1356,7 +1759,7 @@ class QuizSolver:
         ocr_tag = " + OCR-Fallback" if result.get("ocr_fallback") else ""
         votes_tag = f" | votes={payload_out['votes_str']}" if payload_out["votes_str"] else ""
         print(
-            f"[{decision} | Conf {conf_pct}% ({conf_detail}) | {lang.upper()}->TTS:{tts_lang.upper()}] "
+            f"[{decision} | {payload_mode} | Conf {conf_pct}% ({conf_detail}) | {lang.upper()}->TTS:{tts_lang.upper()}] "
             f"{result['model']} (total {total_dt:.2f}d | Guard {ocr_ms}ms + LLM {llm_ms}ms | think={payload_out['thoughts']}{web_tag}{ocr_tag}{votes_tag})\n"
             f"  Q ({domain}): {question or '(tidak terekstrak)'}\n"
             f"  Opsi: {format_options_line(options)}\n"

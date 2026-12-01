@@ -132,6 +132,7 @@ def create_app(
             search_mode=payload.get("search_mode", default_search_mode),
             stop_on_spectator=bool(payload.get("stop_on_spectator", True)),
             bypass_cache=(payload.get("source", "manual") != "auto"),
+            force_vision=bool(payload.get("force_vision", False)),
         )
         return jsonify(body), status
 

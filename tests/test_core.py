@@ -1300,6 +1300,7 @@ def test_profile_aliases_and_locked_production_defaults() -> None:
     from quiz_assistant import config as cfg
 
     assert list(cfg.MODEL_PROFILES.keys()) == [
+        "eco_smart",
         "pay_to_win",
         "smart_dual",
         "gemini_pro",
@@ -1310,7 +1311,7 @@ def test_profile_aliases_and_locked_production_defaults() -> None:
         "gemini_lite",
         "deepseek_legacy",
     ]
-    assert cfg.DEFAULT_PROFILE == "pay_to_win"
+    assert cfg.DEFAULT_PROFILE == "eco_smart"
     assert cfg.DEFAULT_SEARCH_MODE == "off"
     assert cfg.HEDGE_TRIGGER_SEC == 3.5
     assert cfg.HEDGE_RESCUE_MAX_TOKENS == 512
@@ -1321,6 +1322,18 @@ def test_profile_aliases_and_locked_production_defaults() -> None:
     assert cfg.PAY_TO_WIN_HARD_DEADLINE_SEC == 7.7
     assert cfg.resolve_profile_key("auto_low_search") == "smart_dual"
     assert cfg.resolve_profile_key("deepseek_primary") == "deepseek_legacy"
+
+    eco = cfg.MODEL_PROFILES["eco_smart"]
+    assert eco["routing"] == "eco_smart"
+    assert eco["payload_preference"] == "text_first"
+    assert eco["primary_model"] == "gemini/gemini-3-flash-preview"
+    assert eco["verifier_model"] == "hy4"
+    assert eco["fast_hedge_model"] == "deepseek-v4.1-flash:auto"
+    assert eco["vision_fallback_model"] == "gemini/gemini-3-flash-preview"
+    assert eco["hedge_trigger_sec"] == 2.8
+    assert eco["verify_min_remaining_sec"] == 3.0
+    assert eco["dual_cutoff_sec"] == 5.8
+    assert eco["hard_deadline_sec"] == 7.2
 
     p2w = cfg.MODEL_PROFILES["pay_to_win"]
     assert p2w["label"] == "Pay-to-Win Tri-Ensemble (Gemini 4 Argon + 3.5 Flash + GPT-4o)"
@@ -1357,7 +1370,7 @@ def test_profile_aliases_and_locked_production_defaults() -> None:
     assert cfg.MODEL_PROFILES["gpt41_mini_fast"]["primary_model"] == "gpt-4.1-mini"
     assert cfg.MODEL_PROFILES["gpt41_mini_fast"]["backup_model"] == "gemini/gemini-3.5-flash-lite"
     for key, prof in cfg.MODEL_PROFILES.items():
-        if key not in ("pay_to_win", "smart_dual", "gpt41_mini_fast"):
+        if key not in ("eco_smart", "pay_to_win", "smart_dual", "gpt41_mini_fast"):
             assert prof["backup_model"] == "gpt-4.1-mini", f"{key} must use gpt-4.1-mini rescue"
 
 
@@ -3419,3 +3432,433 @@ def test_warmup_pool_handles_read_timeout_and_partial_failures(monkeypatch, tmp_
     out = capsys.readouterr().out
     assert "[BENCHMARK] Warmup TLS: WARN (['TO', 'TO', 'TO']) (5001ms) | Saldo SumoPod: N/A" in out
     assert res["set_b"]["total"] == 15
+
+
+def test_question_has_embedded_graphic_and_text_first_auto_vision_fallback(monkeypatch) -> None:
+    from PIL import ImageDraw
+    from quiz_assistant import ocr_guard as og
+    from quiz_assistant import solver as solver_mod
+    from quiz_assistant.ocr_guard import StructuredCardOCR, question_has_embedded_graphic
+    from quiz_assistant.sumopod_client import SumoPodClient, reset_model_caps
+
+    # 1. Pure text Synthetic card -> zero embedded graphic
+    scr = render_synthetic_shopee_screen(UNSEEN_SET_B[6])  # Venus (standard)
+    det = og.detect_white_card_bbox(scr)
+    card_rgb = scr.crop(det["bbox"])
+    opt_boxes, _ = og.detect_option_boxes(card_rgb)
+    assert opt_boxes is not None
+    q_box, _, _ = og.detect_question_box(card_rgb, opt_boxes)
+    assert question_has_embedded_graphic(card_rgb, q_box) is False
+
+    # 2. Draw a vivid saturated flag/artwork patch covering >10% of question_box -> True
+    graphic_card = card_rgb.copy()
+    draw = ImageDraw.Draw(graphic_card)
+    qx1, qy1, qx2, qy2 = q_box
+    draw.rectangle([qx1 + 4, qy1 + 2, qx1 + max(40, (qx2 - qx1) // 3), qy2 - 2], fill=(225, 25, 35))
+    assert question_has_embedded_graphic(graphic_card, q_box) is True
+
+    # 3. Solver dynamic payload_mode selection (TEXT-ONLY vs VISION fallback)
+    reset_model_caps()
+    client_s = SumoPodClient(api_key="test-key")
+    recorded_calls: list[dict] = []
+
+    def _fake_complete_quiz(**kwargs):
+        recorded_calls.append(kwargs)
+        return {
+            "question": "",
+            "options": {},
+            "domain": "SCIENCE_TECH",
+            "reasoning": "Venus terpanas akibat efek rumah kaca.",
+            "confidence_tier": "VERIFIED_FACT",
+            "self_confidence": 96,
+            "letter": "B",
+            "text": "Venus",
+            "answer": "B. Venus",
+            "thoughts": 5,
+            "search_used": False,
+            "ocr_fallback": False,
+            "model": kwargs["model_id"],
+        }
+
+    monkeypatch.setattr(client_s, "complete_quiz", _fake_complete_quiz)
+    solver = solver_mod.QuizSolver(client=client_s)
+
+    try:
+        # Case A: Clean complete OCR, no graphic -> TEXT-ONLY (zero image bytes sent)
+        recorded_calls.clear()
+        monkeypatch.setattr(
+            solver_mod,
+            "extract_structured_card_ocr",
+            lambda im: StructuredCardOCR(
+                question="Apa nama planet kedua dari Matahari?",
+                options={"A": "Merkurius", "B": "Venus", "C": "Mars", "D": "Jupiter"},
+                question_box=q_box,
+                clean_text="Q: Apa nama planet kedua dari Matahari?\nA. Merkurius\nB. Venus\nC. Mars\nD. Jupiter",
+                structured=True,
+                ocr_ms=42,
+            ),
+        )
+        body_txt, st_txt = solver.solve_card_image(
+            img_bytes=b"placeholder",
+            raw_card_img=card_rgb,
+            source="manual",
+            profile_key="eco_smart",
+            search_mode="off",
+            bypass_cache=True,
+        )
+        assert st_txt == 200
+        assert body_txt["payload_mode"] == "TEXT-ONLY"
+        assert len(recorded_calls) == 1
+        assert recorded_calls[0]["b64_img"] is None
+        assert recorded_calls[0]["text_prompt"].startswith("Soal: Apa nama planet kedua dari Matahari?")
+
+        # Case B: Graphic in question_box -> auto VISION fallback
+        recorded_calls.clear()
+        body_vis_g, _ = solver.solve_card_image(
+            img_bytes=b"placeholder",
+            raw_card_img=graphic_card,
+            source="manual",
+            profile_key="eco_smart",
+            search_mode="off",
+            bypass_cache=True,
+        )
+        assert body_vis_g["payload_mode"] == "VISION"
+        assert recorded_calls[0]["b64_img"] is not None
+        assert recorded_calls[0]["text_prompt"] is None
+
+        # Case C: Incomplete OCR (missing D) -> auto VISION fallback
+        recorded_calls.clear()
+        monkeypatch.setattr(
+            solver_mod,
+            "extract_structured_card_ocr",
+            lambda im: StructuredCardOCR(
+                question="Apa nama planet kedua dari Matahari?",
+                options={"A": "Merkurius", "B": "Venus", "C": "Mars", "D": ""},
+                question_box=q_box,
+                clean_text="Q: Apa nama planet kedua dari Matahari?\nA. Merkurius\nB. Venus\nC. Mars",
+                structured=True,
+                ocr_ms=40,
+            ),
+        )
+        body_vis_inc, _ = solver.solve_card_image(
+            img_bytes=b"placeholder",
+            raw_card_img=card_rgb,
+            source="manual",
+            profile_key="eco_smart",
+            search_mode="off",
+            bypass_cache=True,
+        )
+        assert body_vis_inc["payload_mode"] == "VISION"
+        assert recorded_calls[0]["b64_img"] is not None
+
+        # Case D: Complete OCR but force_vision=True -> VISION
+        recorded_calls.clear()
+        monkeypatch.setattr(
+            solver_mod,
+            "extract_structured_card_ocr",
+            lambda im: StructuredCardOCR(
+                question="Apa nama planet kedua dari Matahari?",
+                options={"A": "Merkurius", "B": "Venus", "C": "Mars", "D": "Jupiter"},
+                question_box=q_box,
+                clean_text="Q: Apa nama planet kedua dari Matahari?\nA. Merkurius\nB. Venus\nC. Mars\nD. Jupiter",
+                structured=True,
+                ocr_ms=40,
+            ),
+        )
+        body_fv, _ = solver.solve_card_image(
+            img_bytes=b"placeholder",
+            raw_card_img=card_rgb,
+            source="manual",
+            profile_key="eco_smart",
+            search_mode="off",
+            bypass_cache=True,
+            force_vision=True,
+        )
+        assert body_fv["payload_mode"] == "VISION"
+        assert recorded_calls[0]["b64_img"] is not None
+    finally:
+        client_s.close()
+        reset_model_caps()
+
+
+def test_wib_night_window_and_time_aware_model_resolver() -> None:
+    from datetime import datetime
+    from quiz_assistant.config import (
+        WIB_TZ,
+        get_model_spec,
+        is_sumopod_night_window,
+        resolve_time_aware_model,
+    )
+
+    # Inside 20:05-07:55 WIB night window
+    for h, m in ((20, 5), (23, 59), (0, 30), (7, 55)):
+        dt = datetime(2026, 12, 2, h, m, tzinfo=WIB_TZ)
+        assert is_sumopod_night_window(dt) is True
+        assert resolve_time_aware_model("deepseek-v4.1-flash:auto", dt) == "deepseek-v4.1-flash:night"
+        assert resolve_time_aware_model("deepseek-v4-pro:auto", dt) == "deepseek-v4-pro"
+
+    # Outside night window (5-minute safety margin around boundaries + midday peak)
+    for h, m in ((7, 56), (12, 12), (20, 4)):
+        dt = datetime(2026, 12, 2, h, m, tzinfo=WIB_TZ)
+        assert is_sumopod_night_window(dt) is False
+        assert resolve_time_aware_model("deepseek-v4.1-flash:auto", dt) == "deepseek-v4.1-flash-1017"
+        assert resolve_time_aware_model("deepseek-v4-pro:auto", dt) == "hy4"
+
+    # Unrelated models stay unchanged & specs report vision capability flags accurately
+    assert resolve_time_aware_model("hy4") == "hy4"
+    assert get_model_spec("hy4")["supports_vision"] is False
+    assert get_model_spec("gemini/gemini-3-flash-preview")["supports_vision"] is True
+
+
+def test_eco_smart_solo_hedge_verify_and_risky_dual_routing(monkeypatch) -> None:
+    from quiz_assistant import config as cfg
+    from quiz_assistant import ocr_guard as og
+    from quiz_assistant import solver as solver_mod
+    from quiz_assistant.sumopod_client import SumoPodClient, reset_model_caps
+
+    # Verify new general riddle cues classify as risky
+    for cue_q, exp_prefix in (
+        ("Apa yang dikatakan atom saat kehilangan elektron?\nA. Aku positif\nB. Aku negatif", "riddle:"),
+        ("Ada 5 lilin menyala. Berapa lilin yang tersisa?\nA. 2\nB. 5", "riddle:"),
+        ("Bagian pada tumbuhan yang paling rendah hati?\nA. Daun\nB. Akar", "riddle:"),
+    ):
+        flag, why = og.classify_card_risk(cue_q)
+        assert flag is True and why.startswith(exp_prefix)
+
+    # 1. Standard card -> ECO-SOLO (1 call only!)
+    reset_model_caps()
+    client_solo = SumoPodClient(api_key="test-key")
+    solo_ocr = "Q: Ibu kota Jepang?\nA. Osaka\nB. Tokyo\nC. Kyoto\nD. Sapporo"
+    monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(solo_ocr), False, False, 10, solo_ocr))
+
+    calls_solo: list[str] = []
+
+    def _solo_complete(**kwargs):
+        calls_solo.append(kwargs["model_id"])
+        assert kwargs.get("text_prompt", "").startswith("Soal: ")
+        return {
+            "question": "",
+            "options": {},
+            "domain": "GEOGRAPHY_HISTORY_CULTURE",
+            "reasoning": "Ibu kota Jepang adalah Tokyo.",
+            "confidence_tier": "VERIFIED_FACT",
+            "self_confidence": 96,
+            "letter": "B",
+            "text": "Tokyo",
+            "answer": "B. Tokyo",
+            "thoughts": 4,
+            "search_used": False,
+            "ocr_fallback": False,
+            "model": kwargs["model_id"],
+        }
+
+    monkeypatch.setattr(client_solo, "complete_quiz", _solo_complete)
+    solver = solver_mod.QuizSolver(client=client_solo)
+    try:
+        body, status = solver.solve_card_image(
+            img_bytes=b"img",
+            source="manual",
+            profile_key="eco_smart",
+            search_mode="off",
+            bypass_cache=True,
+        )
+        assert status == 200
+        assert body["decision"] == "ECO-SOLO"
+        assert body["payload_mode"] == "TEXT-ONLY"
+        assert body["letter"] == "B"
+        assert body["needs_check"] is False
+        assert calls_solo == ["gemini/gemini-3-flash-preview"]
+    finally:
+        client_solo.close()
+
+    # 2. Standard card with primary MODERATE_UNCERTAIN -> escalates to verifier_model -> ECO-VERIFY / ECO-CONSENSUS
+    reset_model_caps()
+    client_esc = SumoPodClient(api_key="test-key")
+    calls_esc: list[str] = []
+
+    def _esc_complete(**kwargs):
+        calls_esc.append(kwargs["model_id"])
+        if len(calls_esc) == 1:
+            return {
+                "question": "",
+                "options": {},
+                "domain": "GEOGRAPHY_HISTORY_CULTURE",
+                "reasoning": "Ragu antara A dan B.",
+                "confidence_tier": "MODERATE_UNCERTAIN",
+                "self_confidence": 72,
+                "letter": "A",
+                "text": "Osaka",
+                "answer": "A. Osaka",
+                "thoughts": 8,
+                "search_used": False,
+                "ocr_fallback": False,
+                "model": kwargs["model_id"],
+            }
+        return {
+            "question": "",
+            "options": {},
+            "domain": "GEOGRAPHY_HISTORY_CULTURE",
+            "reasoning": "Tokyo adalah ibu kota resmi.",
+            "confidence_tier": "VERIFIED_FACT",
+            "self_confidence": 96,
+            "letter": "B",
+            "text": "Tokyo",
+            "answer": "B. Tokyo",
+            "thoughts": 0,
+            "search_used": False,
+            "ocr_fallback": False,
+            "model": kwargs["model_id"],
+        }
+
+    monkeypatch.setattr(client_esc, "complete_quiz", _esc_complete)
+    solver_esc = solver_mod.QuizSolver(client=client_esc)
+    try:
+        body_e, _ = solver_esc.solve_card_image(
+            img_bytes=b"img",
+            source="manual",
+            profile_key="eco_smart",
+            search_mode="off",
+            bypass_cache=True,
+        )
+        assert calls_esc == ["gemini/gemini-3-flash-preview", "hy4"]
+        assert body_e["decision"] == "ECO-VERIFY"
+        assert body_e["letter"] == "A"  # authority_priority = ["primary", "verifier"]
+        assert body_e["confidence_pct"] <= 82
+        assert body_e["needs_check"] is True
+        assert "hy4:B" in body_e["votes_str"]
+    finally:
+        client_esc.close()
+
+    # 3. Standard card stalling past hedge_trigger_sec -> fast_hedge_model rescue -> HEDGE-RESCUE
+    reset_model_caps()
+    monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hedge_trigger_sec", 0.05)
+    monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "dual_cutoff_sec", 0.22)
+    client_hdg = SumoPodClient(api_key="test-key")
+    expected_hedge_id = cfg.resolve_time_aware_model("deepseek-v4.1-flash:auto")
+    calls_hdg: list[str] = []
+
+    def _hdg_complete(**kwargs):
+        calls_hdg.append(kwargs["model_id"])
+        if kwargs["model_id"] == "gemini/gemini-3-flash-preview":
+            time.sleep(0.35)
+            return {"letter": "A", "text": "Osaka", "answer": "A. Osaka", "confidence_tier": "HIGH_LOGIC", "model": kwargs["model_id"]}
+        return {
+            "question": "",
+            "options": {},
+            "domain": "GEOGRAPHY_HISTORY_CULTURE",
+            "reasoning": "Tokyo cepat terverifikasi.",
+            "confidence_tier": "VERIFIED_FACT",
+            "self_confidence": 96,
+            "letter": "B",
+            "text": "Tokyo",
+            "answer": "B. Tokyo",
+            "thoughts": 5,
+            "search_used": False,
+            "ocr_fallback": False,
+            "model": kwargs["model_id"],
+        }
+
+    monkeypatch.setattr(client_hdg, "complete_quiz", _hdg_complete)
+    solver_hdg = solver_mod.QuizSolver(client=client_hdg)
+    try:
+        body_h, _ = solver_hdg.solve_card_image(
+            img_bytes=b"img",
+            source="manual",
+            profile_key="eco_smart",
+            search_mode="off",
+            bypass_cache=True,
+        )
+        assert expected_hedge_id in calls_hdg
+        assert body_h["decision"] == "HEDGE-RESCUE"
+        assert body_h["letter"] == "B"
+        assert body_h["hedge_launched"] is True
+    finally:
+        client_hdg.close()
+
+    # 4. Risky card -> concurrent Primary + Verifier -> ECO-CONSENSUS (Conf 99%)
+    reset_model_caps()
+    risky_ocr = 'Q: Potongan lirik "Kukira kita akan bersama" dinyanyikan oleh?\nA. Pamungkas\nB. Tulus\nC. Hindia\nD. Sal'
+    monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(risky_ocr), False, False, 10, risky_ocr))
+    client_rsk = SumoPodClient(api_key="test-key")
+    calls_rsk: list[str] = []
+
+    def _rsk_complete(**kwargs):
+        calls_rsk.append(kwargs["model_id"])
+        return {
+            "question": "",
+            "options": {},
+            "domain": "ARTS_POP_CULTURE",
+            "reasoning": "Lagu Hati-Hati di Jalan oleh Tulus.",
+            "confidence_tier": "VERIFIED_FACT",
+            "self_confidence": 96,
+            "letter": "B",
+            "text": "Tulus",
+            "answer": "B. Tulus",
+            "thoughts": 4,
+            "search_used": False,
+            "ocr_fallback": False,
+            "model": kwargs["model_id"],
+        }
+
+    monkeypatch.setattr(client_rsk, "complete_quiz", _rsk_complete)
+    solver_rsk = solver_mod.QuizSolver(client=client_rsk)
+    try:
+        body_r, _ = solver_rsk.solve_card_image(
+            img_bytes=b"img",
+            source="manual",
+            profile_key="eco_smart",
+            search_mode="off",
+            bypass_cache=True,
+        )
+        assert set(calls_rsk) == {"gemini/gemini-3-flash-preview", "hy4"}
+        assert body_r["decision"] == "ECO-CONSENSUS"
+        assert body_r["confidence_pct"] == 99
+        assert body_r["needs_check"] is False
+        assert body_r["letter"] == "B"
+    finally:
+        client_rsk.close()
+        reset_model_caps()
+
+
+def test_benchmark_cost_summary_handles_balances_and_none(capsys) -> None:
+    from quiz_assistant.benchmark import format_cost_summary_line, print_grand_total_scoreboard
+
+    line_ok = format_cost_summary_line(5.0, 4.965, 32, 3)
+    assert line_ok == (
+        "Cost Summary: Start=$5.0000 | End=$4.9650 | Actual Spend=$0.0350 ($0.0010 / card) "
+        "| Text-Only=32/35 | Vision=3/35"
+    )
+
+    line_none = format_cost_summary_line(None, None, 10, 5)
+    assert line_none == "Cost Summary: Start=N/A | End=N/A | Actual Spend=N/A | Text-Only=10/15 | Vision=5/15"
+
+    capsys.readouterr()
+    gt = print_grand_total_scoreboard(
+        [
+            (
+                "Set B (15 Synthetic)",
+                {
+                    "total": 15,
+                    "graded": 15,
+                    "passed": 15,
+                    "accuracy_pct": 100.0,
+                    "avg_sec": 1.2,
+                    "max_sec": 2.1,
+                    "sum_sec": 18.0,
+                    "timed_count": 15,
+                    "avg_conf": 95.0,
+                    "sum_conf": 1425.0,
+                    "conf_count": 15,
+                    "under_deadline": 15,
+                    "text_only_count": 14,
+                    "vision_count": 1,
+                },
+            )
+        ],
+        start_balance=None,
+        end_balance=None,
+    )
+    out = capsys.readouterr().out
+    assert "Cost Summary: Start=N/A | End=N/A | Actual Spend=N/A | Text-Only=14/15 | Vision=1/15" in out
+    assert gt["actual_spend"] is None
+    assert gt["text_only_count"] == 14 and gt["vision_count"] == 1

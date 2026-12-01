@@ -118,6 +118,29 @@ def build_vision_user_prompt(evidence_text: str = "") -> str:
     )
 
 
+def build_text_quiz_user_prompt(
+    question: str,
+    options: dict[str, str],
+    evidence_text: str = "",
+) -> str:
+    """Build compact Text-First user message (~70 tokens) reusing the static Reason-First system prompt."""
+    base = (
+        f"Soal: {(question or '').strip()}\n"
+        f"A. {str(options.get('A', '') or '').strip()}\n"
+        f"B. {str(options.get('B', '') or '').strip()}\n"
+        f"C. {str(options.get('C', '') or '').strip()}\n"
+        f"D. {str(options.get('D', '') or '').strip()}"
+    )
+    ev = (evidence_text or "").strip()
+    if not ev:
+        return base
+    return (
+        f"{base}\n\n"
+        f"[EXTERNAL VERIFICATION EVIDENCE]\n{ev}\n\n"
+        "Gunakan bukti di atas untuk memverifikasi judul lagu, artis, atau fakta secara ketat; jangan mengarang."
+    )
+
+
 def build_ocr_fallback_user_prompt(ocr_text: str, evidence_text: str = "") -> str:
     """Build user prompt when falling back from multimodal vision to OCR text."""
     clean_text = (ocr_text or "").strip() or "(teks OCR kosong)"

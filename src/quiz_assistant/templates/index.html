@@ -1149,8 +1149,9 @@
         const decTag = data.decision ? ` [${data.decision}]` : "";
         const webTag = data.search_used ? " +WEB" : "";
         const votesTag = data.votes_str ? ` | votes=${data.votes_str}` : "";
+        const payloadTag = data.payload_mode ? ` [${data.payload_mode}]` : "";
         const thTag = data.thoughts ? ` think=${data.thoughts}` : "";
-        metaEl.textContent = `#${solvedCount}/10 [${langTag}]${decTag}${riskTag}${webTag} | ${elapsed}d (Guard ${data.ocr_ms}ms + LLM ${data.llm_ms}ms${thTag})${votesTag} | ${data.model}${specTag}`;
+        metaEl.textContent = `#${solvedCount}/10 [${langTag}]${decTag}${payloadTag}${riskTag}${webTag} | ${elapsed}d (Guard ${data.ocr_ms}ms + LLM ${data.llm_ms}ms${thTag})${votesTag} | ${data.model}${specTag}`;
         speakAnswer(letter, text, ttsLang, confPct, needsCheck);
         refreshBalance();
       } catch (err) {

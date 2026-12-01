@@ -71,6 +71,11 @@ def main() -> None:
         action="store_true",
         help="Run ONLY crop + contrast enhancement + local OCR guard without calling SumoPod API",
     )
+    parser.add_argument(
+        "--force-vision",
+        action="store_true",
+        help="Force multimodal VISION payload on all cards even when OCR is complete (disables Text-First)",
+    )
     args = parser.parse_args()
 
     if args.init_manifest:
@@ -109,6 +114,7 @@ def main() -> None:
             session_name=args.session,
             dump_crops_dir=args.dump_crops,
             dry_run_crops=False,
+            force_vision=args.force_vision,
         )
     finally:
         client.close()

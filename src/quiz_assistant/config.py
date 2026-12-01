@@ -4,10 +4,35 @@ from __future__ import annotations
 
 import os
 import sys
+from datetime import datetime
 from getpass import getpass
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
+
+WIB_TZ = ZoneInfo("Asia/Jakarta")
+
+
+def is_sumopod_night_window(now: datetime | None = None) -> bool:
+    """Return True strictly inside 20:05-07:55 WIB (5-min safety margin for SumoPod off-peak/night)."""
+    if now is None:
+        dt = datetime.now(WIB_TZ)
+    elif now.tzinfo is None:
+        dt = now.replace(tzinfo=WIB_TZ)
+    else:
+        dt = now.astimezone(WIB_TZ)
+    mins = dt.hour * 60 + dt.minute
+    return mins >= (20 * 60 + 5) or mins <= (7 * 60 + 55)
+
+
+def resolve_time_aware_model(model_id: str, now: datetime | None = None) -> str:
+    """Resolve ':auto' SumoPod model aliases cleanly according to current WIB time window."""
+    if model_id == "deepseek-v4.1-flash:auto":
+        return "deepseek-v4.1-flash:night" if is_sumopod_night_window(now) else "deepseek-v4.1-flash-1017"
+    if model_id == "deepseek-v4-pro:auto":
+        return "deepseek-v4-pro" if is_sumopod_night_window(now) else "hy4"
+    return model_id
 
 SUMOPOD_BASE_URL = os.getenv("SUMOPOD_BASE_URL", "https://ai.sumopod.com/v1").rstrip("/")
 SUMOPOD_USER_INFO_URL = os.getenv("SUMOPOD_USER_INFO_URL", "https://ai.sumopod.com/v2/user/info")
@@ -20,18 +45,33 @@ MODEL_SPECS: dict[str, dict[str, Any]] = {
         "short": "gemini-3-flash",
         "provider": "google",
         "provider_code": "G",
+        "supports_vision": True,
         "supports_json_object": True,
         "supports_json_schema": True,
         "supports_reasoning_effort": True,
         "supports_thinking_extra_body": False,
         "default_reasoning_effort": "low",
-        "est_in_per_1m": 0.15,
-        "est_out_per_1m": 0.60,
+        "est_in_per_1m": 0.50,
+        "est_out_per_1m": 3.00,
+    },
+    "gemini/gemini-3.1-flash-lite": {
+        "short": "g3.1-flash-lite",
+        "provider": "google",
+        "provider_code": "G",
+        "supports_vision": True,
+        "supports_json_object": True,
+        "supports_json_schema": True,
+        "supports_reasoning_effort": True,
+        "supports_thinking_extra_body": False,
+        "default_reasoning_effort": "low",
+        "est_in_per_1m": 0.25,
+        "est_out_per_1m": 1.50,
     },
     "gemini/gemini-4-argon": {
         "short": "gemini-4-argon",
         "provider": "google",
         "provider_code": "G",
+        "supports_vision": True,
         "supports_json_object": True,
         "supports_json_schema": True,
         "supports_reasoning_effort": True,
@@ -44,6 +84,7 @@ MODEL_SPECS: dict[str, dict[str, Any]] = {
         "short": "gemini-3.5-flash",
         "provider": "google",
         "provider_code": "G",
+        "supports_vision": True,
         "supports_json_object": True,
         "supports_json_schema": True,
         "supports_reasoning_effort": True,
@@ -56,6 +97,7 @@ MODEL_SPECS: dict[str, dict[str, Any]] = {
         "short": "gemini-3.8-flash",
         "provider": "google",
         "provider_code": "G",
+        "supports_vision": True,
         "supports_json_object": True,
         "supports_json_schema": True,
         "supports_reasoning_effort": True,
@@ -68,6 +110,7 @@ MODEL_SPECS: dict[str, dict[str, Any]] = {
         "short": "gemini-3.5-flash-lite",
         "provider": "google",
         "provider_code": "G",
+        "supports_vision": True,
         "supports_json_object": True,
         "supports_json_schema": True,
         "supports_reasoning_effort": True,
@@ -80,6 +123,7 @@ MODEL_SPECS: dict[str, dict[str, Any]] = {
         "short": "claude-sonnet-5-5",
         "provider": "anthropic",
         "provider_code": "C",
+        "supports_vision": True,
         "supports_json_object": False,
         "supports_json_schema": False,
         "supports_reasoning_effort": False,
@@ -94,6 +138,7 @@ MODEL_SPECS: dict[str, dict[str, Any]] = {
         "short": "claude-haiku-4-5",
         "provider": "anthropic",
         "provider_code": "C",
+        "supports_vision": True,
         "supports_json_object": False,
         "supports_json_schema": False,
         "supports_reasoning_effort": False,
@@ -106,18 +151,20 @@ MODEL_SPECS: dict[str, dict[str, Any]] = {
         "short": "claude-haiku-5-5",
         "provider": "anthropic",
         "provider_code": "C",
+        "supports_vision": True,
         "supports_json_object": False,
         "supports_json_schema": False,
         "supports_reasoning_effort": False,
         "supports_thinking_extra_body": False,
         "default_reasoning_effort": None,
-        "est_in_per_1m": 0.80,
-        "est_out_per_1m": 4.00,
+        "est_in_per_1m": 0.10,
+        "est_out_per_1m": 0.50,
     },
     "gpt-5.4": {
         "short": "gpt-5.4",
         "provider": "openai",
         "provider_code": "O",
+        "supports_vision": True,
         "supports_json_object": True,
         "supports_json_schema": True,
         "supports_reasoning_effort": True,
@@ -130,6 +177,7 @@ MODEL_SPECS: dict[str, dict[str, Any]] = {
         "short": "gpt-5.4-mini",
         "provider": "openai",
         "provider_code": "O",
+        "supports_vision": True,
         "supports_json_object": True,
         "supports_json_schema": True,
         "supports_reasoning_effort": True,
@@ -138,10 +186,24 @@ MODEL_SPECS: dict[str, dict[str, Any]] = {
         "est_in_per_1m": 0.30,
         "est_out_per_1m": 1.20,
     },
+    "gpt-5.6-luna": {
+        "short": "gpt-5.6-luna",
+        "provider": "openai",
+        "provider_code": "O",
+        "supports_vision": True,
+        "supports_json_object": True,
+        "supports_json_schema": True,
+        "supports_reasoning_effort": True,
+        "supports_thinking_extra_body": False,
+        "default_reasoning_effort": "low",
+        "est_in_per_1m": 0.20,
+        "est_out_per_1m": 1.20,
+    },
     "gpt-4o": {
         "short": "gpt-4o",
         "provider": "openai",
         "provider_code": "O",
+        "supports_vision": True,
         "supports_json_object": True,
         "supports_json_schema": True,
         "supports_reasoning_effort": False,
@@ -154,6 +216,7 @@ MODEL_SPECS: dict[str, dict[str, Any]] = {
         "short": "gpt-6-luna",
         "provider": "openai",
         "provider_code": "O",
+        "supports_vision": True,
         "supports_json_object": True,
         "supports_json_schema": True,
         "supports_reasoning_effort": True,
@@ -166,6 +229,7 @@ MODEL_SPECS: dict[str, dict[str, Any]] = {
         "short": "gpt-4.1-mini",
         "provider": "openai",
         "provider_code": "O",
+        "supports_vision": True,
         "supports_json_object": True,
         "supports_json_schema": True,
         "supports_reasoning_effort": False,
@@ -178,6 +242,7 @@ MODEL_SPECS: dict[str, dict[str, Any]] = {
         "short": "gpt-4.1",
         "provider": "openai",
         "provider_code": "O",
+        "supports_vision": True,
         "supports_json_object": True,
         "supports_json_schema": True,
         "supports_reasoning_effort": False,
@@ -186,10 +251,54 @@ MODEL_SPECS: dict[str, dict[str, Any]] = {
         "est_in_per_1m": 2.00,
         "est_out_per_1m": 8.00,
     },
+    "hy4": {
+        "short": "hy4",
+        "provider": "tencent",
+        "provider_code": "H",
+        "supports_vision": False,
+        "supports_json_object": True,
+        "supports_json_schema": True,
+        "supports_reasoning_effort": False,
+        "supports_thinking_extra_body": False,
+        "default_reasoning_effort": None,
+        "default_max_tokens": 512,
+        "min_max_tokens": 0,
+        "est_in_per_1m": 0.417,
+        "est_out_per_1m": 1.25,
+    },
+    "hy4-flash": {
+        "short": "hy4-flash",
+        "provider": "tencent",
+        "provider_code": "H",
+        "supports_vision": False,
+        "supports_json_object": True,
+        "supports_json_schema": True,
+        "supports_reasoning_effort": False,
+        "supports_thinking_extra_body": False,
+        "default_reasoning_effort": None,
+        "default_max_tokens": 384,
+        "min_max_tokens": 0,
+        "est_in_per_1m": 0.035,
+        "est_out_per_1m": 0.14,
+    },
     "deepseek-v4.1-flash-1017": {
         "short": "v4.1-flash",
         "provider": "deepseek",
         "provider_code": "D",
+        "supports_vision": False,
+        "supports_json_object": True,
+        "supports_json_schema": True,
+        "supports_reasoning_effort": True,
+        "supports_thinking_extra_body": True,
+        "default_reasoning_effort": "low",
+        "est_in_per_1m": 0.15,
+        "est_out_per_1m": 0.60,
+    },
+    "deepseek-v4.1-flash:night": {
+        "short": "v4.1-night",
+        "provider": "deepseek",
+        "provider_code": "D",
+        "supports_vision": False,
         "supports_json_object": True,
         "supports_json_schema": True,
         "supports_reasoning_effort": True,
@@ -202,6 +311,7 @@ MODEL_SPECS: dict[str, dict[str, Any]] = {
         "short": "tencent",
         "provider": "deepseek",
         "provider_code": "D",
+        "supports_vision": False,
         "supports_json_object": True,
         "supports_json_schema": True,
         "supports_reasoning_effort": True,
@@ -210,10 +320,26 @@ MODEL_SPECS: dict[str, dict[str, Any]] = {
         "est_in_per_1m": 0.15,
         "est_out_per_1m": 0.60,
     },
+    "deepseek-v4-pro": {
+        "short": "ds-v4-pro",
+        "provider": "deepseek",
+        "provider_code": "D",
+        "supports_vision": False,
+        "supports_json_object": True,
+        "supports_json_schema": True,
+        "supports_reasoning_effort": False,
+        "supports_thinking_extra_body": False,
+        "default_reasoning_effort": None,
+        "default_max_tokens": 512,
+        "min_max_tokens": 0,
+        "est_in_per_1m": 0.66,
+        "est_out_per_1m": 1.98,
+    },
     "qwen4-max": {
         "short": "qwen4-max",
         "provider": "alibaba",
         "provider_code": "Q",
+        "supports_vision": True,
         "supports_json_object": True,
         "supports_json_schema": True,
         "supports_reasoning_effort": True,
@@ -221,13 +347,44 @@ MODEL_SPECS: dict[str, dict[str, Any]] = {
         "default_reasoning_effort": None,
         "default_max_tokens": 768,
         "min_max_tokens": 0,
-        "est_in_per_1m": 0.40,
-        "est_out_per_1m": 1.60,
+        "est_in_per_1m": 0.75,
+        "est_out_per_1m": 2.25,
+    },
+    "qwen3.7-plus": {
+        "short": "qwen3.7-plus",
+        "provider": "alibaba",
+        "provider_code": "Q",
+        "supports_vision": True,
+        "supports_json_object": True,
+        "supports_json_schema": True,
+        "supports_reasoning_effort": False,
+        "supports_thinking_extra_body": False,
+        "default_reasoning_effort": None,
+        "default_max_tokens": 512,
+        "min_max_tokens": 0,
+        "est_in_per_1m": 0.32,
+        "est_out_per_1m": 1.28,
+    },
+    "qwen3.8-flash": {
+        "short": "qwen3.8-flash",
+        "provider": "alibaba",
+        "provider_code": "Q",
+        "supports_vision": True,
+        "supports_json_object": True,
+        "supports_json_schema": True,
+        "supports_reasoning_effort": False,
+        "supports_thinking_extra_body": False,
+        "default_reasoning_effort": None,
+        "default_max_tokens": 384,
+        "min_max_tokens": 0,
+        "est_in_per_1m": 0.15,
+        "est_out_per_1m": 0.47,
     },
     "seed-2-0-pro": {
         "short": "seed-2-0-pro",
         "provider": "bytedance",
         "provider_code": "S",
+        "supports_vision": True,
         "supports_json_object": True,
         "supports_json_schema": True,
         "supports_reasoning_effort": True,
@@ -235,13 +392,59 @@ MODEL_SPECS: dict[str, dict[str, Any]] = {
         "default_reasoning_effort": None,
         "default_max_tokens": 768,
         "min_max_tokens": 0,
-        "est_in_per_1m": 0.40,
-        "est_out_per_1m": 1.60,
+        "est_in_per_1m": 0.50,
+        "est_out_per_1m": 3.00,
+    },
+    "mimo-v2.6-pro": {
+        "short": "mimo-v2.6-pro",
+        "provider": "xiaomi",
+        "provider_code": "M",
+        "supports_vision": False,
+        "supports_json_object": True,
+        "supports_json_schema": True,
+        "supports_reasoning_effort": False,
+        "supports_thinking_extra_body": False,
+        "default_reasoning_effort": None,
+        "default_max_tokens": 512,
+        "min_max_tokens": 0,
+        "est_in_per_1m": 0.435,
+        "est_out_per_1m": 0.87,
+    },
+    "MiniMax-M3.1-Flash": {
+        "short": "minimax-m3.1-flash",
+        "provider": "minimax",
+        "provider_code": "X",
+        "supports_vision": False,
+        "supports_json_object": True,
+        "supports_json_schema": True,
+        "supports_reasoning_effort": False,
+        "supports_thinking_extra_body": False,
+        "default_reasoning_effort": None,
+        "default_max_tokens": 384,
+        "min_max_tokens": 0,
+        "est_in_per_1m": 0.15,
+        "est_out_per_1m": 0.60,
+    },
+    "glm-5.3-flash": {
+        "short": "glm-5.3-flash",
+        "provider": "zhipu",
+        "provider_code": "Z",
+        "supports_vision": False,
+        "supports_json_object": True,
+        "supports_json_schema": True,
+        "supports_reasoning_effort": False,
+        "supports_thinking_extra_body": False,
+        "default_reasoning_effort": None,
+        "default_max_tokens": 384,
+        "min_max_tokens": 0,
+        "est_in_per_1m": 0.015,
+        "est_out_per_1m": 0.25,
     },
     "kimi-k3": {
         "short": "kimi-k3",
         "provider": "moonshot",
         "provider_code": "K",
+        "supports_vision": False,
         "supports_json_object": True,
         "supports_json_schema": True,
         "supports_reasoning_effort": True,
@@ -256,16 +459,23 @@ MODEL_SPECS: dict[str, dict[str, Any]] = {
 
 
 def get_model_spec(model_id: str) -> dict[str, Any]:
-    """Return capability & pricing metadata for model_id, using safe family heuristics if custom."""
+    """Return capability & pricing metadata for model_id, resolving :auto aliases and safe heuristics."""
+    resolved = resolve_time_aware_model(model_id)
+    if resolved in MODEL_SPECS:
+        return dict(MODEL_SPECS[resolved])
     if model_id in MODEL_SPECS:
         return dict(MODEL_SPECS[model_id])
-    low = (model_id or "").lower()
+    low = (resolved or "").lower()
     is_anthropic = ("claude" in low) or ("anthropic" in low)
     is_deepseek = "deepseek" in low
     is_gemini = "gemini" in low
     is_qwen = "qwen" in low
     is_bytedance = ("seed" in low) or ("doubao" in low) or ("bytedance" in low)
     is_moonshot = ("kimi" in low) or ("moonshot" in low)
+    is_tencent = low.startswith("hy") or ("hunyuan" in low)
+    is_xiaomi = "mimo" in low
+    is_minimax = "minimax" in low
+    is_zhipu = ("glm" in low) or ("zhipu" in low)
     is_gpt5 = "gpt-5" in low
     is_openai_non_reasoning = any(x in low for x in ("gpt-4.1", "gpt-4o"))
     if is_anthropic:
@@ -280,6 +490,14 @@ def get_model_spec(model_id: str) -> dict[str, Any]:
         provider = "bytedance"
     elif is_moonshot:
         provider = "moonshot"
+    elif is_tencent:
+        provider = "tencent"
+    elif is_xiaomi:
+        provider = "xiaomi"
+    elif is_minimax:
+        provider = "minimax"
+    elif is_zhipu:
+        provider = "zhipu"
     else:
         provider = "openai"
     provider_code = {
@@ -290,8 +508,15 @@ def get_model_spec(model_id: str) -> dict[str, Any]:
         "alibaba": "Q",
         "bytedance": "S",
         "moonshot": "K",
+        "tencent": "H",
+        "xiaomi": "M",
+        "minimax": "X",
+        "zhipu": "Z",
     }[provider]
-    supports_effort = not (is_anthropic or is_openai_non_reasoning)
+    supports_vision = not (is_deepseek or is_tencent or is_xiaomi or is_minimax or is_zhipu or is_moonshot)
+    supports_effort = not (
+        is_anthropic or is_openai_non_reasoning or is_tencent or is_xiaomi or is_minimax or is_zhipu
+    )
     if not supports_effort:
         default_effort: str | None = None
     elif is_gpt5:
@@ -300,18 +525,19 @@ def get_model_spec(model_id: str) -> dict[str, Any]:
         default_effort = None
     else:
         default_effort = "low"
-    short = model_id.split("/")[-1] if model_id else "model"
+    short = resolved.split("/")[-1] if resolved else "model"
     is_claude_sonnet = is_anthropic and ("sonnet" in low)
-    default_max_tok = 1024 if (is_claude_sonnet or is_moonshot) else (768 if supports_effort else 320)
+    default_max_tok = 1024 if (is_claude_sonnet or is_moonshot) else (768 if supports_effort else 384)
     min_max_tok = 1024 if is_claude_sonnet else 0
     return {
         "short": short[:24],
         "provider": provider,
         "provider_code": provider_code,
+        "supports_vision": supports_vision,
         "supports_json_object": not is_anthropic,
         "supports_json_schema": not is_anthropic,
         "supports_reasoning_effort": supports_effort,
-        "supports_thinking_extra_body": is_deepseek,
+        "supports_thinking_extra_body": is_deepseek and ("v4-pro" not in low),
         "default_reasoning_effort": default_effort,
         "default_max_tokens": default_max_tok,
         "min_max_tokens": min_max_tok,
@@ -358,11 +584,38 @@ PROFILE_ALIASES: dict[str, str] = {
     "deepseek_tencent": "deepseek_legacy",
 }
 
-DEFAULT_PROFILE = os.getenv("QUIZ_DEFAULT_PROFILE", "pay_to_win")
+DEFAULT_PROFILE = os.getenv("QUIZ_DEFAULT_PROFILE", "eco_smart")
 if DEFAULT_PROFILE in PROFILE_ALIASES:
     DEFAULT_PROFILE = PROFILE_ALIASES[DEFAULT_PROFILE]
 
 MODEL_PROFILES: dict[str, dict[str, Any]] = {
+    "eco_smart": {
+        "label": "Eco-Smart (Murah, Cepat & Tepat — G3-Flash + HY4 + DeepSeek)",
+        "routing": "eco_smart",
+        "payload_preference": "text_first",
+        "primary_model": "gemini/gemini-3-flash-preview",
+        "verifier_model": "hy4",
+        "fast_hedge_model": "deepseek-v4.1-flash:auto",
+        "vision_fallback_model": "gemini/gemini-3-flash-preview",
+        "verifier_vision_fallback": "gemini/gemini-3.1-flash-lite",
+        "hedge_vision_fallback": "gemini/gemini-3.1-flash-lite",
+        "backup_model": "deepseek-v4.1-flash:auto",
+        "authority_priority": ["primary", "verifier"],
+        "primary_reasoning_effort": "low",
+        "primary_max_tokens": 512,
+        "verifier_reasoning_effort": None,
+        "verifier_max_tokens": 512,
+        "hedge_reasoning_effort": None,
+        "hedge_max_tokens": 320,
+        "hedge_trigger_sec": 2.8,
+        "verify_min_remaining_sec": 3.0,
+        "dual_cutoff_sec": 5.8,
+        "hard_deadline_sec": 7.2,
+        "read_timeout_sec": 6.8,
+        "use_json_schema": USE_JSON_SCHEMA,
+        "stream": True,
+        "image_detail": "high",
+    },
     "pay_to_win": {
         "label": "Pay-to-Win Tri-Ensemble (Gemini 4 Argon + 3.5 Flash + GPT-4o)",
         "routing": "tri_ensemble",
@@ -550,7 +803,7 @@ MODEL_PROFILES: dict[str, dict[str, Any]] = {
 }
 
 if DEFAULT_PROFILE not in MODEL_PROFILES:
-    DEFAULT_PROFILE = "pay_to_win"
+    DEFAULT_PROFILE = "eco_smart"
 
 
 def is_colab() -> bool:

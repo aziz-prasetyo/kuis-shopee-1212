@@ -29,6 +29,7 @@ from .config import (
     TRUNCATION_RETRY_MIN_REMAINING_SEC,
     WEB_SEARCH_TIMEOUT_SEC,
     get_model_spec,
+    resolve_time_aware_model,
 )
 from .ocr_guard import extract_high_contrast_text
 from .prompts import (
@@ -72,6 +73,7 @@ def _default_caps_for_model(model_id: str) -> ModelCapabilities:
     return ModelCapabilities(
         json_schema=bool(spec.get("supports_json_schema", True)),
         json_object=bool(spec.get("supports_json_object", True)),
+        vision=bool(spec.get("supports_vision", True)),
         thinking=bool(spec.get("supports_thinking_extra_body", False)),
         reasoning_effort=bool(spec.get("supports_reasoning_effort", True)),
         default_max_tokens=int(spec.get("default_max_tokens", 1536)),
@@ -936,8 +938,11 @@ class SumoPodClient:
         ocr_fallback_override: bool | None = None,
         presearch_evidence: str | None = None,
         stream: bool = True,
+        text_prompt: str | None = None,
     ) -> tuple[dict[str, Any], dict[str, bool], bool]:
-        use_vision = bool(b64_img) and caps.vision
+        clean_text_prompt = (text_prompt or "").strip()
+        use_text_first = bool(clean_text_prompt) and (messages_override is None)
+        use_vision = (not use_text_first) and bool(b64_img) and caps.vision
         ocr_fallback = ocr_fallback_override if ocr_fallback_override is not None else False
         spec = get_model_spec(model_id)
 
@@ -950,8 +955,11 @@ class SumoPodClient:
         if messages_override is not None:
             messages = messages_override
         else:
-            if use_vision:
-                user_content: Any = [
+            if use_text_first:
+                ocr_fallback = False
+                user_content: Any = clean_text_prompt
+            elif use_vision:
+                user_content = [
                     {
                         "type": "image_url",
                         "image_url": {
@@ -1251,9 +1259,12 @@ class SumoPodClient:
         presearch_evidence: str | None = None,
         presearch_meta: dict[str, Any] | None = None,
         cancel_event: threading.Event | None = None,
+        text_prompt: str | None = None,
     ) -> dict[str, Any]:
         """Invoke SumoPod streaming chat completion with 400 isolation and max-1-round search."""
-        if b64_img is None and img_bytes is not None:
+        model_id = resolve_time_aware_model(model_id)
+        clean_text_prompt = (text_prompt or "").strip()
+        if (not clean_text_prompt) and b64_img is None and img_bytes is not None:
             b64_img = base64.b64encode(img_bytes).decode("ascii")
 
         deadline = hard_deadline or (time.time() + float(profile.get("hard_deadline_sec", HARD_DEADLINE_SEC)))
@@ -1289,6 +1300,7 @@ class SumoPodClient:
                 allow_tools=True,
                 presearch_evidence=ev_text or None,
                 stream=stream_enabled,
+                text_prompt=clean_text_prompt or None,
             )
 
             t0 = time.time()

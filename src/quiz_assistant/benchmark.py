@@ -665,6 +665,8 @@ def print_benchmark_table(
     fallback_cnt = sum(1 for r in rows if r["dec"] == "LOW-CONF-FALLBACK")
     err_cnt = sum(1 for r in rows if r["got"] == "ERR")
     web_cnt = sum(1 for r in rows if r.get("search_used"))
+    text_only_cnt = sum(1 for r in rows if str(r.get("payload_mode") or "").upper() == "TEXT-ONLY")
+    vision_cnt = sum(1 for r in rows if str(r.get("payload_mode") or "").upper() != "TEXT-ONLY")
 
     print(
         f"RINGKASAN {title}: Akurasi = {n_pass}/{len(graded)} ({100 * n_pass / max(1, len(graded)):.0f}%) | "
@@ -672,7 +674,8 @@ def print_benchmark_table(
         f"Tri-Weighted = {tri_weight_cnt} | Tri-Single = {tri_single_cnt} | "
         f"Fast-Solo = {fast_solo_cnt} | Dual-Consensus = {dual_cons_cnt} | "
         f"Primary-Deep = {primary_deep_cnt} | Fast-Rescue = {fast_rescue_cnt} | "
-        f"WebSearch = {web_cnt} | Failover = {failover_cnt} | Hedge = {hedge_cnt} (menang {hedge_wins}) | "
+        f"WebSearch = {web_cnt} | TextOnly = {text_only_cnt} | Vision = {vision_cnt} | "
+        f"Failover = {failover_cnt} | Hedge = {hedge_cnt} (menang {hedge_wins}) | "
         f"Partial = {partial_cnt} | Fallback = {fallback_cnt} | ERR = {err_cnt} | "
         f"Rata-rata Waktu = {avg_s:.2f}d | Maks = {max_s:.2f}d | Lolos <={deadline_sec:.1f}d = {under_b}/{len(secs)}"
     )
@@ -719,6 +722,8 @@ def print_benchmark_table(
         "fallbacks": fallback_cnt,
         "errs": err_cnt,
         "web_searches": web_cnt,
+        "text_only_count": text_only_cnt,
+        "vision_count": vision_cnt,
     }
 
 
@@ -748,6 +753,7 @@ def _evaluate_items(
     dump_crops_dir: str | Path | None = None,
     dry_run_crops: bool = False,
     section_tag: str = "set",
+    force_vision: bool = False,
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     dump_path = Path(dump_crops_dir) if dump_crops_dir else None
@@ -821,6 +827,7 @@ def _evaluate_items(
             stop_on_spectator=False,
             bypass_cache=True,
             raw_card_img=raw_card_rgb,
+            force_vision=force_vision,
         )
         got = res.get("letter", "ERR") if status == 200 else "ERR"
         rows.append(
@@ -836,6 +843,7 @@ def _evaluate_items(
                 "needs_check": bool(res.get("needs_check", False)),
                 "is_risky": bool(res.get("is_risky", False)),
                 "risk_reason": str(res.get("risk_reason") or "standard"),
+                "payload_mode": str(res.get("payload_mode") or "VISION"),
                 "votes_str": str(res.get("votes_str") or ""),
                 "votes": dict(res.get("votes") or {}),
                 "think": res.get("thoughts", 0),
@@ -937,6 +945,7 @@ def run_set_a(
     delay_sec: float = 1.5,
     dump_crops_dir: str | Path | None = None,
     dry_run_crops: bool = False,
+    force_vision: bool = False,
 ) -> dict[str, Any] | None:
     """Run Set A benchmark over loose root live quiz screenshots (silent when daily sessions exist)."""
     target_dir = benchmark_dir or ("/content/benchmark_soal" if is_colab() else "benchmark_soal")
@@ -979,6 +988,7 @@ def run_set_a(
         dump_crops_dir=dump_crops_dir,
         dry_run_crops=dry_run_crops,
         section_tag="set_a",
+        force_vision=force_vision,
     )
     if dry_run_crops:
         return _summarize_dry_run_rows(rows)
@@ -1178,6 +1188,7 @@ def run_live_session(
     delay_sec: float = 1.5,
     dump_crops_dir: str | Path | None = None,
     dry_run_crops: bool = False,
+    force_vision: bool = False,
 ) -> dict[str, Any] | None:
     """Run benchmark for a single daily live session directory backed by manifest.json."""
     s_dir = Path(session_dir)
@@ -1202,6 +1213,7 @@ def run_live_session(
         dump_crops_dir=dump_crops_dir,
         dry_run_crops=dry_run_crops,
         section_tag=s_dir.name,
+        force_vision=force_vision,
     )
     if dry_run_crops:
         return _summarize_dry_run_rows(rows)
@@ -1222,6 +1234,7 @@ def run_live_sessions(
     delay_sec: float = 1.5,
     dump_crops_dir: str | Path | None = None,
     dry_run_crops: bool = False,
+    force_vision: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """Auto-discover and run all chronological daily sessions under benchmark_dir."""
     sessions = discover_live_sessions(benchmark_dir)
@@ -1244,15 +1257,41 @@ def run_live_sessions(
             delay_sec=delay_sec,
             dump_crops_dir=dump_crops_dir,
             dry_run_crops=dry_run_crops,
+            force_vision=force_vision,
         )
         if res is not None:
             results[s_dir.name] = res
     return results
 
 
+def format_cost_summary_line(
+    start_balance: float | None,
+    end_balance: float | None,
+    text_only_count: int,
+    vision_count: int,
+    total_cards: int | None = None,
+) -> str:
+    """Format fault-tolerant live spend summary line for GRAND TOTAL REGRESSION SCOREBOARD."""
+    n_cards = total_cards if total_cards is not None else (int(text_only_count) + int(vision_count))
+    start_s = f"${float(start_balance):.4f}" if start_balance is not None else "N/A"
+    end_s = f"${float(end_balance):.4f}" if end_balance is not None else "N/A"
+    if start_balance is not None and end_balance is not None:
+        spend = max(0.0, float(start_balance) - float(end_balance))
+        per_card = (spend / float(n_cards)) if n_cards > 0 else 0.0
+        spend_s = f"${spend:.4f} (${per_card:.4f} / card)"
+    else:
+        spend_s = "N/A"
+    return (
+        f"Cost Summary: Start={start_s} | End={end_s} | Actual Spend={spend_s} "
+        f"| Text-Only={int(text_only_count)}/{n_cards} | Vision={int(vision_count)}/{n_cards}"
+    )
+
+
 def print_grand_total_scoreboard(
     section_summaries: list[tuple[str, dict[str, Any]]],
     deadline_sec: float = HARD_DEADLINE_SEC,
+    start_balance: float | None = None,
+    end_balance: float | None = None,
 ) -> dict[str, Any]:
     """Print aggregate Grand Total Regression Scoreboard across all tested sessions."""
     valid_sections = [(name, sec) for name, sec in section_summaries if isinstance(sec, dict) and sec.get("total")]
@@ -1281,6 +1320,8 @@ def print_grand_total_scoreboard(
     tot_part = 0
     tot_fb = 0
     tot_err = 0
+    tot_text_only = 0
+    tot_vision = 0
 
     for sec_name, s in valid_sections:
         graded = int(s.get("graded", 0))
@@ -1298,6 +1339,8 @@ def print_grand_total_scoreboard(
         part = int(s.get("partials", 0))
         fb = int(s.get("fallbacks", 0))
         err = int(s.get("errs", 0))
+        sec_text_only = int(s.get("text_only_count", 0))
+        sec_vision = int(s.get("vision_count", max(0, int(s.get("total", 0)) - sec_text_only)))
 
         tot_graded += graded
         tot_passed += passed
@@ -1314,6 +1357,8 @@ def print_grand_total_scoreboard(
         tot_part += part
         tot_fb += fb
         tot_err += err
+        tot_text_only += sec_text_only
+        tot_vision += sec_vision
 
         sec_acc = float(s.get("accuracy_pct", 0.0))
         sec_avg = float(s.get("avg_sec", 0.0))
@@ -1332,8 +1377,14 @@ def print_grand_total_scoreboard(
         f"{f'{tot_avg_sec:.2f}d':<8} {f'{tot_max_sec:.2f}d':<8} {f'{tot_under}/{tot_timed}':<11} "
         f"{tot_tc:<8} {tot_tm:<7} {tot_tw:<7} {tot_ts:<7} {tot_part:<5} {tot_fb:<4} {tot_err}"
     )
+    print(format_cost_summary_line(start_balance, end_balance, tot_text_only, tot_vision))
     print("#" * width + "\n", flush=True)
 
+    actual_spend = (
+        round(max(0.0, float(start_balance) - float(end_balance)), 4)
+        if (start_balance is not None and end_balance is not None)
+        else None
+    )
     return {
         "sessions_count": len(valid_sections),
         "graded": tot_graded,
@@ -1351,6 +1402,11 @@ def print_grand_total_scoreboard(
         "partials": tot_part,
         "fallbacks": tot_fb,
         "errs": tot_err,
+        "text_only_count": tot_text_only,
+        "vision_count": tot_vision,
+        "start_balance": start_balance,
+        "end_balance": end_balance,
+        "actual_spend": actual_spend,
     }
 
 
@@ -1362,6 +1418,7 @@ def run_set_b(
     delay_sec: float = 1.5,
     dump_crops_dir: str | Path | None = None,
     dry_run_crops: bool = False,
+    force_vision: bool = False,
 ) -> dict[str, Any]:
     """Run Set B benchmark over 15 unseen synthetic Shopee 12.12 cards."""
     items = [
@@ -1384,6 +1441,7 @@ def run_set_b(
         dump_crops_dir=dump_crops_dir,
         dry_run_crops=dry_run_crops,
         section_tag="set_b",
+        force_vision=force_vision,
     )
     if dry_run_crops:
         return _summarize_dry_run_rows(rows)
@@ -1403,18 +1461,26 @@ def run_dual_benchmark(
     session_name: str | None = None,
     dump_crops_dir: str | Path | None = None,
     dry_run_crops: bool = False,
+    force_vision: bool = False,
 ) -> dict[str, Any]:
     """Warm up pool and run Set A, discovered daily live sessions, Set B, and Grand Total Scoreboard."""
+    start_balance: float | None = None
     if not dry_run_crops and solver is not None:
         try:
             ok_w, codes_w, ms_w, bal = solver.client.warmup_pool()
         except Exception as exc:
             ok_w, codes_w, ms_w, bal = False, [type(exc).__name__], 0, None
-        bal_str = (
-            f"${float(bal['balance']):.4f}"
-            if (isinstance(bal, dict) and bal.get("balance") is not None)
-            else "N/A"
-        )
+        if isinstance(bal, dict) and bal.get("balance") is not None:
+            start_balance = float(bal["balance"])
+        elif hasattr(solver.client, "fetch_balance"):
+            try:
+                bal_f = solver.client.fetch_balance(timeout=5.0)
+                if isinstance(bal_f, dict) and bal_f.get("balance") is not None:
+                    bal = bal_f
+                    start_balance = float(bal_f["balance"])
+            except Exception:
+                pass
+        bal_str = f"${start_balance:.4f}" if start_balance is not None else "N/A"
         warm_status = "OK" if ok_w else f"WARN ({codes_w})"
         print(f"[BENCHMARK] Warmup TLS: {warm_status} ({ms_w}ms) | Saldo SumoPod: {bal_str}")
         print(f"[BENCHMARK] Profil: {profile_key} | Search Mode: {search_mode} | Set: {session_name or which}\n")
@@ -1448,6 +1514,7 @@ def run_dual_benchmark(
             delay_sec=delay_sec,
             dump_crops_dir=dump_crops_dir,
             dry_run_crops=dry_run_crops,
+            force_vision=force_vision,
         )
         if s_res is not None:
             summary["sessions"][s_dir.name] = s_res
@@ -1466,6 +1533,7 @@ def run_dual_benchmark(
                     delay_sec=delay_sec,
                     dump_crops_dir=dump_crops_dir,
                     dry_run_crops=dry_run_crops,
+                    force_vision=force_vision,
                 )
                 summary["set_a"] = set_a_res
                 if set_a_res is not None:
@@ -1480,6 +1548,7 @@ def run_dual_benchmark(
                     delay_sec=delay_sec,
                     dump_crops_dir=dump_crops_dir,
                     dry_run_crops=dry_run_crops,
+                    force_vision=force_vision,
                 )
                 summary["sessions"] = live_map
                 for s_name, s_res in live_map.items():
@@ -1494,6 +1563,7 @@ def run_dual_benchmark(
                     delay_sec=delay_sec,
                     dump_crops_dir=dump_crops_dir,
                     dry_run_crops=dry_run_crops,
+                    force_vision=force_vision,
                 )
                 summary["set_a"] = set_a_res
 
@@ -1506,6 +1576,7 @@ def run_dual_benchmark(
                 delay_sec=delay_sec,
                 dump_crops_dir=dump_crops_dir,
                 dry_run_crops=dry_run_crops,
+                force_vision=force_vision,
             )
             summary["set_b"] = set_b_res
             if set_b_res is not None:
@@ -1528,5 +1599,26 @@ def run_dual_benchmark(
             flush=True,
         )
     elif section_summaries:
-        summary["grand_total"] = print_grand_total_scoreboard(section_summaries, deadline_sec=deadline_sec)
+        end_balance: float | None = None
+        if solver is not None:
+            if hasattr(solver.client, "fetch_balance"):
+                try:
+                    bal_end = solver.client.fetch_balance(timeout=5.0)
+                    if isinstance(bal_end, dict) and bal_end.get("balance") is not None:
+                        end_balance = float(bal_end["balance"])
+                except Exception:
+                    pass
+            if end_balance is None and hasattr(solver.client, "get_cached_balance"):
+                try:
+                    cached_end = solver.client.get_cached_balance()
+                    if isinstance(cached_end, dict) and cached_end.get("balance") is not None:
+                        end_balance = float(cached_end["balance"])
+                except Exception:
+                    pass
+        summary["grand_total"] = print_grand_total_scoreboard(
+            section_summaries,
+            deadline_sec=deadline_sec,
+            start_balance=start_balance,
+            end_balance=end_balance,
+        )
     return summary

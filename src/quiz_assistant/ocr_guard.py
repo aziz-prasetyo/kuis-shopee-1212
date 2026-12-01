@@ -540,6 +540,31 @@ _RISK_KW_RE = re.compile(
     + r")\b",
     re.I,
 )
+_RIDDLE_CUE_RE = re.compile(
+    r"\b(?:apa\s+yang\s+dikatakan|berapa\b[^?\n]{0,40}\btersisa|paling)\b",
+    re.I,
+)
+
+
+def question_has_embedded_graphic(
+    raw_card_rgb: Image.Image,
+    question_box: tuple[int, int, int, int] | None,
+) -> bool:
+    """Return True if >2.5% of question_box area contains saturated colored pixels (flags/artwork/logos)."""
+    if question_box is None or raw_card_rgb is None:
+        return False
+    x1, y1, x2, y2 = question_box
+    w, h = raw_card_rgb.size
+    cx1, cy1 = max(0, int(x1)), max(0, int(y1))
+    cx2, cy2 = min(w, int(x2)), min(h, int(y2))
+    if cx2 <= cx1 or cy2 <= cy1:
+        return False
+    rgb = raw_card_rgb if raw_card_rgb.mode == "RGB" else raw_card_rgb.convert("RGB")
+    arr = np.asarray(rgb.crop((cx1, cy1, cx2, cy2)), dtype=np.int16)
+    if arr.size == 0:
+        return False
+    chroma = arr.max(axis=2) - arr.min(axis=2)
+    return float((chroma > 45).mean()) > 0.025
 
 
 @dataclass
@@ -596,6 +621,10 @@ def classify_card_risk(
                 ratio = SequenceMatcher(None, cands[i], cands[j]).ratio()
                 if ratio >= 0.78:
                     return True, f"near-miss:{ratio:.2f}"
+        m_riddle = _RIDDLE_CUE_RE.search(q_clean)
+        if m_riddle:
+            cue = re.sub(r"\s+", " ", m_riddle.group(0).lower()).strip()[:24]
+            return True, f"riddle:{cue}"
         return False, "standard"
 
     cleaned = _clean_ocr_lines(ocr_text)
@@ -627,6 +656,11 @@ def classify_card_risk(
                 ratio = SequenceMatcher(None, candidates[i], candidates[j]).ratio()
                 if ratio >= 0.78:
                     return True, f"near-miss:{ratio:.2f}"
+
+    m_riddle = _RIDDLE_CUE_RE.search(flat_cleaned)
+    if m_riddle:
+        cue = re.sub(r"\s+", " ", m_riddle.group(0).lower()).strip()[:24]
+        return True, f"riddle:{cue}"
 
     return False, "standard"
 
