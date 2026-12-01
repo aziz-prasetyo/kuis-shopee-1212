@@ -1007,6 +1007,7 @@ class SumoPodClient:
         presearch_evidence: str | None = None,
         stream: bool = True,
         text_prompt: str | None = None,
+        riddle_mode: bool = False,
     ) -> tuple[dict[str, Any], dict[str, bool], bool]:
         clean_text_prompt = (text_prompt or "").strip()
         use_text_first = bool(clean_text_prompt) and (messages_override is None)
@@ -1035,14 +1036,14 @@ class SumoPodClient:
                             "detail": profile.get("image_detail", "high"),
                         },
                     },
-                    {"type": "text", "text": build_vision_user_prompt(ev_text)},
+                    {"type": "text", "text": build_vision_user_prompt(ev_text, riddle_mode=riddle_mode)},
                 ]
             elif img_bytes is not None:
                 ocr_fallback = True
                 ocr_text = extract_high_contrast_text(img_bytes)
-                user_content = build_ocr_fallback_user_prompt(ocr_text, evidence_text=ev_text)
+                user_content = build_ocr_fallback_user_prompt(ocr_text, evidence_text=ev_text, riddle_mode=riddle_mode)
             else:
-                user_content = build_vision_user_prompt(ev_text) if ev_text else USER_VISION_PROMPT
+                user_content = build_vision_user_prompt(ev_text, riddle_mode=riddle_mode)
 
             sys_prompt = build_system_prompt(
                 search_mode="off" if ev_text else search_mode,
@@ -1340,6 +1341,7 @@ class SumoPodClient:
         cancel_event: threading.Event | None = None,
         text_prompt: str | None = None,
         fail_on_vision_400: bool = False,
+        riddle_mode: bool = False,
     ) -> dict[str, Any]:
         """Invoke SumoPod streaming chat completion with 400 isolation and max-1-round search."""
         clean_text_prompt = (text_prompt or "").strip()
@@ -1380,6 +1382,7 @@ class SumoPodClient:
                 presearch_evidence=ev_text or None,
                 stream=stream_enabled,
                 text_prompt=clean_text_prompt or None,
+                riddle_mode=riddle_mode,
             )
 
             t0 = time.time()

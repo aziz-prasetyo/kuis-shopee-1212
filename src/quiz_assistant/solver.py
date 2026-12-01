@@ -63,6 +63,36 @@ from .sumopod_client import (
 from .web_search import format_source_diag
 from .web_search import web_search as run_web_search
 
+_PHONETIC_PUN_TERM_RE = re.compile(
+    r"\b(?:"
+    r"plesetan|pelafalan|homofon|homophone|pun|wordplay|sound[\s-]?alike|phonetic|fonetik"
+    r"|bunyi(?:nya)?\s+(?:mirip|sama|seperti)"
+    r"|terdengar\s+(?:seperti|mirip)"
+    r"|sounds?\s+like"
+    r"|dibaca\s+(?:seperti|mirip)"
+    r"|idiom\s+(?:inggris|english)"
+    r")\b",
+    re.I,
+)
+_QUOTED_TITLE_RE = re.compile(r"[\"'“‘][^\"'”’]{2,60}[\"'”’]")
+_WORK_TITLE_RE = re.compile(
+    r"\b(?:lagu|album|film|novel|buku|karya|single|berjudul|judul(?:nya)?|song|titled|movie|series)\s+[A-Z0-9][^\.,;]{1,40}"
+)
+_UNCERTAIN_TITLE_RE = re.compile(r"\b(?:tidak\s+yakin|perlu\s+cek)\b", re.I)
+
+
+def _reasoning_detects_phonetic_pun(reasoning: str) -> bool:
+    """Return True when reasoning explicitly notes a phonetic/homophone or idiom pun."""
+    return bool(_PHONETIC_PUN_TERM_RE.search(reasoning or ""))
+
+
+def _has_concrete_work_title(reasoning: str) -> bool:
+    """Return True when reasoning cites a concrete title rather than hedging with uncertainty."""
+    txt = (reasoning or "").strip()
+    if not txt or _UNCERTAIN_TITLE_RE.search(txt):
+        return False
+    return bool(_QUOTED_TITLE_RE.search(txt) or _WORK_TITLE_RE.search(txt))
+
 
 def compute_calibrated_confidence(
     tier_name: str,
@@ -216,6 +246,7 @@ def calibrate_confidence(
     rescue_model_short: str = "",
     profile_routing: str = "",
     consensus_count: int = 0,
+    reasoning: str = "",
 ) -> tuple[int, str, bool, str]:
     """Deterministic epistemic confidence calibration shared by eco_smart and pay_to_win."""
     tier = (tier_name or "HIGH_LOGIC").strip().upper()
@@ -233,11 +264,8 @@ def calibrate_confidence(
     if decision == "LOW-CONF-FALLBACK":
         return 35, "LOW_GUESS | OCR-Last-Resort", True, ""
 
-    is_riddle_or_ambig = (
-        (qtype == "RIDDLE_PUN_TRAP")
-        or str(risk_reason or "").lower().startswith("riddle:")
-        or bool(has_alt_interpretation)
-    )
+    risk_is_riddle = str(risk_reason or "").lower().startswith("riddle:")
+    is_riddle_card = (qtype == "RIDDLE_PUN_TRAP") or risk_is_riddle
     is_lyric_pop = (qtype == "LYRIC_POP_CULTURE") or (not qtype and domain == "ARTS_POP_CULTURE")
 
     tags: list[str] = [tier]
@@ -271,7 +299,16 @@ def calibrate_confidence(
     suffix = f" {rescue_model_short}" if rescue_model_short else ""
     final_alt = (sec_l or alt) if (is_disagree or is_majority) else alt
 
-    if is_riddle_or_ambig:
+    is_cipher_consensus = (qtype == "LANGUAGE_CIPHER") and is_consensus and (not is_riddle_card)
+    is_lyric_verified_title_disagree = (
+        is_lyric_pop
+        and (not is_riddle_card)
+        and (decision == "ECO-VERIFY")
+        and (tier == "VERIFIED_FACT")
+        and _has_concrete_work_title(reasoning)
+    )
+
+    if is_riddle_card or (has_alt_interpretation and not is_cipher_consensus and not is_lyric_verified_title_disagree):
         if is_disagree:
             cap = 56
             tags.append(f"Eco-Verify{suffix}" if decision == "ECO-VERIFY" else "Tri-Weighted")
@@ -309,7 +346,15 @@ def calibrate_confidence(
             return conf_pct, " | ".join(tags), True, final_alt
         if is_disagree:
             tags.append(f"Eco-Verify{suffix}" if decision == "ECO-VERIFY" else "Tri-Weighted")
-            base_d = 74 if decision == "ECO-VERIFY" else 72
+            if decision == "ECO-VERIFY":
+                if tier == "VERIFIED_FACT" and (_has_concrete_work_title(reasoning) or not has_alt_interpretation):
+                    base_d = 72
+                elif has_alt_interpretation:
+                    base_d = 56
+                else:
+                    base_d = 72
+            else:
+                base_d = 72
             cap = 62 if tier == "MODERATE_UNCERTAIN" else (48 if tier == "LOW_GUESS" else base_d)
             conf_pct = max(35, min(cap, cap - penalty))
             return conf_pct, " | ".join(tags), True, final_alt
@@ -320,15 +365,19 @@ def calibrate_confidence(
 
     # Objective Non-Ambiguous (FACTUAL, MATH_LOGIC, LANGUAGE_CIPHER)
     if is_consensus:
-        tags.append("Tri-Consensus" if is_tri_consensus else "Eco-Consensus")
-        if tier == "VERIFIED_FACT":
-            cap = (99 if consensus_count >= 3 else 98) if is_tri_consensus else 97
-        elif tier == "HIGH_LOGIC":
-            cap = 97 if is_tri_consensus else 93
-        elif tier == "MODERATE_UNCERTAIN":
-            cap = 62
+        if is_cipher_consensus and has_alt_interpretation:
+            tags.append("Cipher-Consensus")
+            cap = 84 if tier in ("VERIFIED_FACT", "HIGH_LOGIC") else (62 if tier == "MODERATE_UNCERTAIN" else 48)
         else:
-            cap = 48
+            tags.append("Tri-Consensus" if is_tri_consensus else "Eco-Consensus")
+            if tier == "VERIFIED_FACT":
+                cap = (99 if consensus_count >= 3 else 98) if is_tri_consensus else 97
+            elif tier == "HIGH_LOGIC":
+                cap = 97 if is_tri_consensus else 93
+            elif tier == "MODERATE_UNCERTAIN":
+                cap = 62
+            else:
+                cap = 48
         conf_pct = max(35, min(cap, cap - penalty))
         needs_check = tier in ("MODERATE_UNCERTAIN", "LOW_GUESS") or truncated_recovery or conf_pct < 70
         return conf_pct, " | ".join(tags), needs_check, final_alt
@@ -503,6 +552,7 @@ class QuizSolver:
         presearch_evidence: str | None,
         presearch_meta: dict[str, Any] | None,
         errors: list[str],
+        riddle_mode: bool = False,
     ) -> tuple[dict[str, Any] | None, str, bool]:
         """Run Cross-Provider Tri-Ensemble with Text-First, 2-of-3 early lock, and Vision 400 fallback."""
         raw_members = list(prof.get("ensemble_models") or [])
@@ -615,6 +665,7 @@ class QuizSolver:
                 "presearch_meta": presearch_meta,
                 "cancel_event": sl["cancel_event"],
                 "text_prompt": text_prompt if payload_mode == "TEXT-ONLY" else None,
+                "riddle_mode": riddle_mode,
             }
             if payload_mode == "VISION" and sl.get("vision_fallback_model") and not sl.get("vis_fb_attempted"):
                 submit_kw["fail_on_vision_400"] = True
@@ -889,10 +940,14 @@ class QuizSolver:
         presearch_evidence: str | None,
         presearch_meta: dict[str, Any] | None,
         errors: list[str],
+        riddle_mode: bool = False,
     ) -> tuple[dict[str, Any] | None, str, bool]:
         """Run Eco-Smart Text-First routing (1 call standard, 2 concurrent calls risky)."""
         primary_m = prof["primary_model"]
-        verifier_m = prof.get("verifier_model") or "gemini/gemini-3.1-flash-lite"
+        is_riddle_card = bool(riddle_mode) or str(risk_reason or "").lower().startswith("riddle:")
+        riddle_verifier_m = str(prof.get("riddle_verifier_model") or "")
+        use_riddle_verifier = is_riddle_card and bool(riddle_verifier_m)
+        verifier_m = riddle_verifier_m if use_riddle_verifier else (prof.get("verifier_model") or "gemini/gemini-3.1-flash-lite")
         hedge_m = prof.get("fast_hedge_model") or "gemini/gemini-3.1-flash-lite"
         vision_fb_m = prof.get("vision_fallback_model") or "gemini/gemini-3.1-flash-lite"
         vision_sec_fb_m = prof.get("vision_secondary_fallback_model") or "gemini/gemini-3-flash-preview"
@@ -928,7 +983,11 @@ class QuizSolver:
             }
 
         primary_prof = _role_profile(primary_m, "primary_reasoning_effort", "primary_max_tokens", 768)
-        verifier_prof = _role_profile(verifier_m, "verifier_reasoning_effort", "verifier_max_tokens", 768)
+        verifier_prof = (
+            _role_profile(verifier_m, "riddle_verifier_reasoning_effort", "riddle_verifier_max_tokens", 1024)
+            if use_riddle_verifier
+            else _role_profile(verifier_m, "verifier_reasoning_effort", "verifier_max_tokens", 768)
+        )
         hedge_prof = _role_profile(hedge_m, "hedge_reasoning_effort", "hedge_max_tokens", 768)
 
         if payload_mode == "VISION":
@@ -983,6 +1042,7 @@ class QuizSolver:
                 "presearch_meta": presearch_meta,
                 "cancel_event": cancel_ev,
                 "text_prompt": text_prompt if payload_mode == "TEXT-ONLY" else None,
+                "riddle_mode": is_riddle_card,
             }
             if fail_on_vision_400:
                 submit_kw["fail_on_vision_400"] = True
@@ -1020,7 +1080,19 @@ class QuizSolver:
                 chosen["votes_str"] = votes_str
                 return chosen, "ECO-CONSENSUS", used_hedge
             prio = list(prof.get("authority_priority") or ["primary", "verifier"])
-            winner_role = prio[0] if prio else "primary"
+            if is_riddle_card:
+                p_pun = _reasoning_detects_phonetic_pun(str(p_res.get("reasoning") or ""))
+                v_pun = _reasoning_detects_phonetic_pun(str(v_res.get("reasoning") or ""))
+                if p_pun and not v_pun:
+                    winner_role = "primary"
+                elif v_pun and not p_pun:
+                    winner_role = "verifier"
+                elif riddle_verifier_m and v_mid == riddle_verifier_m:
+                    winner_role = "verifier"
+                else:
+                    winner_role = prio[0] if prio else "primary"
+            else:
+                winner_role = prio[0] if prio else "primary"
             chosen = dict(v_res if winner_role == "verifier" else p_res)
             _merge_epistemic_fields(p_res, v_res, chosen, disagreed=True, winner_role=winner_role)
             chosen["votes"] = votes_map
@@ -1516,6 +1588,7 @@ class QuizSolver:
                             flush=True,
                         )
 
+        is_riddle_card = str(risk_reason or "").lower().startswith("riddle:")
         complete_ocr = bool((ocr_question or "").strip()) and all(
             bool(str((ocr_options or {}).get(k, "")).strip()) for k in ("A", "B", "C", "D")
         )
@@ -1526,6 +1599,7 @@ class QuizSolver:
                 ocr_question,
                 ocr_options,
                 evidence_text=presearch_evidence or "",
+                riddle_mode=is_riddle_card,
             )
             b64_img = ""
         else:
@@ -1563,6 +1637,7 @@ class QuizSolver:
                 presearch_evidence=presearch_evidence,
                 presearch_meta=presearch_meta,
                 errors=errors,
+                riddle_mode=is_riddle_card,
             )
         elif routing == "tri_ensemble":
             result, decision, hedge_launched = self._solve_tri_ensemble(
@@ -1578,6 +1653,7 @@ class QuizSolver:
                 presearch_evidence=presearch_evidence,
                 presearch_meta=presearch_meta,
                 errors=errors,
+                riddle_mode=is_riddle_card,
             )
         else:
             raise ValueError(f"Routing profil tidak didukung: {routing!r}")
@@ -1644,6 +1720,7 @@ class QuizSolver:
             rescue_model_short=rescue_short,
             profile_routing=str(prof.get("routing") or ""),
             consensus_count=int(result.get("consensus_count", 0)),
+            reasoning=reasoning,
         )
         lang = detect_lang_profile(f"{question} {format_options_line(options)}")
         tts_lang = detect_tts_lang(body, lang)

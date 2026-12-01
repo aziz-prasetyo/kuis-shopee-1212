@@ -99,6 +99,7 @@ def create_app(
                     for m_id in (
                         prof.get("primary_model"),
                         prof.get("verifier_model"),
+                        prof.get("riddle_verifier_model"),
                         prof.get("fast_hedge_model"),
                         prof.get("vision_fallback_model"),
                         prof.get("vision_secondary_fallback_model"),

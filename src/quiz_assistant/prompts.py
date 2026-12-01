@@ -101,6 +101,16 @@ USER_VISION_PROMPT = (
     "tanpa menyalin ulang soal/opsi."
 )
 
+RIDDLE_3_LENS_USER_ADDENDUM = (
+    "[Mode Teka-Teki/Plesetan — Wajib cek 3 sudut sebelum memilih:]\n"
+    "1) Terjemahkan sifat/idiom kunci pada pertanyaan ke idiom atau frasa bahasa Inggris yang umum.\n"
+    "2) Ucapkan setiap opsi A–D secara fonetik (bunyi Indonesia & Inggris) untuk mendeteksi plesetan bunyi "
+    "(homofon/tebak-tebakan) dengan idiom tersebut.\n"
+    "3) Jika ada plesetan bunyi yang jelas dan cerdas, prioritaskan plesetan tersebut daripada analogi fisik literal, "
+    "lalu tulis opsi analogi literalnya di alt_letter dengan has_alt_interpretation=true.\n"
+    "(Khusus mode ini, 'reasoning' boleh hingga maks 28 kata.)"
+)
+
 _SEARCH_POLICY_RULES: dict[str, str] = {
     "auto": (
         "6. CONDITIONAL WEB SEARCH (TURN-1 IMMEDIATE TRIGGER): Keep internal thinking brief (target under ~250 tokens)—"
@@ -121,22 +131,26 @@ _SEARCH_POLICY_RULES: dict[str, str] = {
 }
 
 
-def build_vision_user_prompt(evidence_text: str = "") -> str:
+def build_vision_user_prompt(evidence_text: str = "", riddle_mode: bool = False) -> str:
     """Build Turn-1 Vision user prompt, optionally grounded with pre-fetched external evidence."""
+    base = USER_VISION_PROMPT.replace("maks 18 kata", "maks 28 kata", 1) if riddle_mode else USER_VISION_PROMPT
     ev = (evidence_text or "").strip()
-    if not ev:
-        return USER_VISION_PROMPT
-    return (
-        f"{USER_VISION_PROMPT}\n\n"
-        f"[EXTERNAL VERIFICATION EVIDENCE]\n{ev}\n\n"
-        "Gunakan bukti di atas untuk memverifikasi judul lagu, artis, atau fakta secara ketat; jangan mengarang."
-    )
+    parts = [base]
+    if ev:
+        parts.append(
+            f"[EXTERNAL VERIFICATION EVIDENCE]\n{ev}\n\n"
+            "Gunakan bukti di atas untuk memverifikasi judul lagu, artis, atau fakta secara ketat; jangan mengarang."
+        )
+    if riddle_mode:
+        parts.append(RIDDLE_3_LENS_USER_ADDENDUM)
+    return "\n\n".join(parts)
 
 
 def build_text_quiz_user_prompt(
     question: str,
     options: dict[str, str],
     evidence_text: str = "",
+    riddle_mode: bool = False,
 ) -> str:
     """Build compact Text-First user message (~70 tokens) reusing the static Reason-First system prompt."""
     base = (
@@ -146,17 +160,23 @@ def build_text_quiz_user_prompt(
         f"C. {str(options.get('C', '') or '').strip()}\n"
         f"D. {str(options.get('D', '') or '').strip()}"
     )
+    parts = [base]
     ev = (evidence_text or "").strip()
-    if not ev:
-        return base
-    return (
-        f"{base}\n\n"
-        f"[EXTERNAL VERIFICATION EVIDENCE]\n{ev}\n\n"
-        "Gunakan bukti di atas untuk memverifikasi judul lagu, artis, atau fakta secara ketat; jangan mengarang."
-    )
+    if ev:
+        parts.append(
+            f"[EXTERNAL VERIFICATION EVIDENCE]\n{ev}\n\n"
+            "Gunakan bukti di atas untuk memverifikasi judul lagu, artis, atau fakta secara ketat; jangan mengarang."
+        )
+    if riddle_mode:
+        parts.append(RIDDLE_3_LENS_USER_ADDENDUM)
+    return "\n\n".join(parts)
 
 
-def build_ocr_fallback_user_prompt(ocr_text: str, evidence_text: str = "") -> str:
+def build_ocr_fallback_user_prompt(
+    ocr_text: str,
+    evidence_text: str = "",
+    riddle_mode: bool = False,
+) -> str:
     """Build user prompt when falling back from multimodal vision to OCR text."""
     clean_text = (ocr_text or "").strip() or "(teks OCR kosong)"
     ev = (evidence_text or "").strip()
@@ -166,13 +186,15 @@ def build_ocr_fallback_user_prompt(ocr_text: str, evidence_text: str = "") -> st
         if ev
         else ""
     )
+    word_lim = "maks 28 kata" if riddle_mode else "maks 18 kata"
+    riddle_block = f"\n\n{RIDDLE_3_LENS_USER_ADDENDUM}" if riddle_mode else ""
     return (
         "Teks hasil OCR dari kartu soal kuis:\n"
         f"```\n{clean_text}\n```\n\n"
-        "Baca soal serta opsi A-D dari teks OCR tersebut, verifikasi hitungan/aturan di 'reasoning' lebih dulu (maks 18 kata), "
+        f"Baca soal serta opsi A-D dari teks OCR tersebut, verifikasi hitungan/aturan di 'reasoning' lebih dulu ({word_lim}), "
         "lalu pastikan 'letter' dan 'text' persis sama dengan kesimpulan tersebut dalam JSON ringkas urutan Reason-First "
         f"(reasoning, letter, text, confidence_tier, domain, question_type, has_alt_interpretation, alt_letter) "
-        f"tanpa menyalin ulang soal atau daftar opsi.{ev_block}"
+        f"tanpa menyalin ulang soal atau daftar opsi.{ev_block}{riddle_block}"
     )
 
 
@@ -223,7 +245,9 @@ def build_system_prompt(
         "organism, or scientific concept, actively test every option A-D aloud for Indonesian-English phonetic puns or sound-alike wordplay "
         "(homophones or idiom puns) BEFORE settling on a literal spatial/physical analogy; always set question_type='RIDDLE_PUN_TRAP', "
         "and if both a pun and a literal metaphor exist among options, prefer the clever phonetic/idiom pun when clearly valid AND set "
-        "has_alt_interpretation=true with the runner-up in alt_letter.\n"
+        "has_alt_interpretation=true with the runner-up in alt_letter. "
+        "Reserve question_type='RIDDLE_PUN_TRAP' ONLY for subjective humor, phonetic puns, wordplay, or ambiguous state riddles; "
+        "classify deductive logic, math, calendar, or biological trick questions with ONE indisputable objective answer as 'MATH_LOGIC' or 'FACTUAL'.\n"
         "3. NEAR-MISS & UNIFORMITY CHECK: When two or more options differ by only one word, syllable, digit, or spelling, "
         "compare their exact differences. NEVER pick an option just because a surface word from the prompt appears verbatim in it; "
         "verify that any linguistic transformation, cipher rule, translation, or formula applies UNIFORMLY to EVERY word from start to end.\n"
