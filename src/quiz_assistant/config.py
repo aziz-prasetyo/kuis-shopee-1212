@@ -16,56 +16,158 @@ PRIMARY_MODEL = "gemini/gemini-3.8-flash"
 BACKUP_MODEL = "gpt-4.1-mini"
 
 MODEL_SPECS: dict[str, dict[str, Any]] = {
-    "gemini/gemini-3.8-flash": {
-        "short": "gemini-3.8-flash",
+    "gemini/gemini-3-flash-preview": {
+        "short": "gemini-3-flash",
+        "provider": "google",
+        "provider_code": "G",
+        "supports_json_object": True,
+        "supports_json_schema": True,
+        "supports_reasoning_effort": True,
+        "supports_thinking_extra_body": False,
+        "default_reasoning_effort": "low",
+        "est_in_per_1m": 0.15,
+        "est_out_per_1m": 0.60,
+    },
+    "gemini/gemini-4-argon": {
+        "short": "gemini-4-argon",
+        "provider": "google",
+        "provider_code": "G",
+        "supports_json_object": True,
+        "supports_json_schema": True,
         "supports_reasoning_effort": True,
         "supports_thinking_extra_body": False,
         "default_reasoning_effort": "low",
         "est_in_per_1m": 0.30,
         "est_out_per_1m": 2.50,
     },
-    "gpt-6-luna": {
-        "short": "gpt-6-luna",
+    "gemini/gemini-3.5-flash": {
+        "short": "gemini-3.5-flash",
+        "provider": "google",
+        "provider_code": "G",
+        "supports_json_object": True,
+        "supports_json_schema": True,
         "supports_reasoning_effort": True,
         "supports_thinking_extra_body": False,
         "default_reasoning_effort": "low",
-        "est_in_per_1m": 0.25,
-        "est_out_per_1m": 2.00,
+        "est_in_per_1m": 0.15,
+        "est_out_per_1m": 0.60,
     },
-    "claude-haiku-5-5": {
-        "short": "claude-haiku-5-5",
+    "gemini/gemini-3.8-flash": {
+        "short": "gemini-3.8-flash",
+        "provider": "google",
+        "provider_code": "G",
+        "supports_json_object": True,
+        "supports_json_schema": True,
         "supports_reasoning_effort": True,
         "supports_thinking_extra_body": False,
         "default_reasoning_effort": "low",
-        "est_in_per_1m": 0.80,
-        "est_out_per_1m": 4.00,
+        "est_in_per_1m": 0.30,
+        "est_out_per_1m": 2.50,
     },
     "gemini/gemini-3.5-flash-lite": {
         "short": "gemini-3.5-flash-lite",
+        "provider": "google",
+        "provider_code": "G",
+        "supports_json_object": True,
+        "supports_json_schema": True,
         "supports_reasoning_effort": True,
         "supports_thinking_extra_body": False,
         "default_reasoning_effort": "low",
         "est_in_per_1m": 0.10,
         "est_out_per_1m": 0.40,
     },
-    "deepseek-v4.1-flash-1017": {
-        "short": "v4.1-flash",
-        "supports_reasoning_effort": True,
-        "supports_thinking_extra_body": True,
-        "default_reasoning_effort": "low",
-        "est_in_per_1m": 0.15,
-        "est_out_per_1m": 0.60,
+    "claude-sonnet-5-5": {
+        "short": "claude-sonnet-5-5",
+        "provider": "anthropic",
+        "provider_code": "C",
+        "supports_json_object": False,
+        "supports_json_schema": False,
+        "supports_reasoning_effort": False,
+        "supports_thinking_extra_body": False,
+        "default_reasoning_effort": None,
+        "default_max_tokens": 1024,
+        "min_max_tokens": 1024,
+        "est_in_per_1m": 3.00,
+        "est_out_per_1m": 15.00,
     },
-    "deepseek-v4.1-flash-1017:tencent": {
-        "short": "tencent",
+    "claude-haiku-4-5": {
+        "short": "claude-haiku-4-5",
+        "provider": "anthropic",
+        "provider_code": "C",
+        "supports_json_object": False,
+        "supports_json_schema": False,
+        "supports_reasoning_effort": False,
+        "supports_thinking_extra_body": False,
+        "default_reasoning_effort": None,
+        "est_in_per_1m": 0.80,
+        "est_out_per_1m": 4.00,
+    },
+    "claude-haiku-5-5": {
+        "short": "claude-haiku-5-5",
+        "provider": "anthropic",
+        "provider_code": "C",
+        "supports_json_object": False,
+        "supports_json_schema": False,
+        "supports_reasoning_effort": False,
+        "supports_thinking_extra_body": False,
+        "default_reasoning_effort": None,
+        "est_in_per_1m": 0.80,
+        "est_out_per_1m": 4.00,
+    },
+    "gpt-5.4": {
+        "short": "gpt-5.4",
+        "provider": "openai",
+        "provider_code": "O",
+        "supports_json_object": True,
+        "supports_json_schema": True,
         "supports_reasoning_effort": True,
-        "supports_thinking_extra_body": True,
+        "supports_thinking_extra_body": False,
+        "default_reasoning_effort": "none",
+        "est_in_per_1m": 2.50,
+        "est_out_per_1m": 10.00,
+    },
+    "gpt-5.4-mini": {
+        "short": "gpt-5.4-mini",
+        "provider": "openai",
+        "provider_code": "O",
+        "supports_json_object": True,
+        "supports_json_schema": True,
+        "supports_reasoning_effort": True,
+        "supports_thinking_extra_body": False,
+        "default_reasoning_effort": "none",
+        "est_in_per_1m": 0.30,
+        "est_out_per_1m": 1.20,
+    },
+    "gpt-4o": {
+        "short": "gpt-4o",
+        "provider": "openai",
+        "provider_code": "O",
+        "supports_json_object": True,
+        "supports_json_schema": True,
+        "supports_reasoning_effort": False,
+        "supports_thinking_extra_body": False,
+        "default_reasoning_effort": None,
+        "est_in_per_1m": 2.50,
+        "est_out_per_1m": 10.00,
+    },
+    "gpt-6-luna": {
+        "short": "gpt-6-luna",
+        "provider": "openai",
+        "provider_code": "O",
+        "supports_json_object": True,
+        "supports_json_schema": True,
+        "supports_reasoning_effort": True,
+        "supports_thinking_extra_body": False,
         "default_reasoning_effort": "low",
-        "est_in_per_1m": 0.15,
-        "est_out_per_1m": 0.60,
+        "est_in_per_1m": 0.25,
+        "est_out_per_1m": 2.00,
     },
     "gpt-4.1-mini": {
         "short": "gpt-4.1-mini",
+        "provider": "openai",
+        "provider_code": "O",
+        "supports_json_object": True,
+        "supports_json_schema": True,
         "supports_reasoning_effort": False,
         "supports_thinking_extra_body": False,
         "default_reasoning_effort": None,
@@ -74,11 +176,39 @@ MODEL_SPECS: dict[str, dict[str, Any]] = {
     },
     "gpt-4.1": {
         "short": "gpt-4.1",
+        "provider": "openai",
+        "provider_code": "O",
+        "supports_json_object": True,
+        "supports_json_schema": True,
         "supports_reasoning_effort": False,
         "supports_thinking_extra_body": False,
         "default_reasoning_effort": None,
         "est_in_per_1m": 2.00,
         "est_out_per_1m": 8.00,
+    },
+    "deepseek-v4.1-flash-1017": {
+        "short": "v4.1-flash",
+        "provider": "deepseek",
+        "provider_code": "D",
+        "supports_json_object": True,
+        "supports_json_schema": True,
+        "supports_reasoning_effort": True,
+        "supports_thinking_extra_body": True,
+        "default_reasoning_effort": "low",
+        "est_in_per_1m": 0.15,
+        "est_out_per_1m": 0.60,
+    },
+    "deepseek-v4.1-flash-1017:tencent": {
+        "short": "tencent",
+        "provider": "deepseek",
+        "provider_code": "D",
+        "supports_json_object": True,
+        "supports_json_schema": True,
+        "supports_reasoning_effort": True,
+        "supports_thinking_extra_body": True,
+        "default_reasoning_effort": "low",
+        "est_in_per_1m": 0.15,
+        "est_out_per_1m": 0.60,
     },
 }
 
@@ -88,14 +218,36 @@ def get_model_spec(model_id: str) -> dict[str, Any]:
     if model_id in MODEL_SPECS:
         return dict(MODEL_SPECS[model_id])
     low = (model_id or "").lower()
+    is_anthropic = ("claude" in low) or ("anthropic" in low)
     is_deepseek = "deepseek" in low
-    is_non_reasoning = any(x in low for x in ("gpt-4.1", "gpt-4o"))
+    is_gemini = "gemini" in low
+    is_gpt5 = "gpt-5" in low
+    is_openai_non_reasoning = any(x in low for x in ("gpt-4.1", "gpt-4o"))
+    provider = (
+        "anthropic"
+        if is_anthropic
+        else ("deepseek" if is_deepseek else ("google" if is_gemini else "openai"))
+    )
+    provider_code = {"google": "G", "anthropic": "C", "deepseek": "D", "openai": "O"}[provider]
+    supports_effort = not (is_anthropic or is_openai_non_reasoning)
+    default_effort: str | None = (
+        None if not supports_effort else ("none" if is_gpt5 else "low")
+    )
     short = model_id.split("/")[-1] if model_id else "model"
+    is_claude_sonnet = is_anthropic and ("sonnet" in low)
+    default_max_tok = 1024 if is_claude_sonnet else (768 if supports_effort else 320)
+    min_max_tok = 1024 if is_claude_sonnet else 0
     return {
         "short": short[:24],
-        "supports_reasoning_effort": not is_non_reasoning,
+        "provider": provider,
+        "provider_code": provider_code,
+        "supports_json_object": not is_anthropic,
+        "supports_json_schema": not is_anthropic,
+        "supports_reasoning_effort": supports_effort,
         "supports_thinking_extra_body": is_deepseek,
-        "default_reasoning_effort": None if is_non_reasoning else "low",
+        "default_reasoning_effort": default_effort,
+        "default_max_tokens": default_max_tok,
+        "min_max_tokens": min_max_tok,
         "est_in_per_1m": 0.30,
         "est_out_per_1m": 1.50,
     }
@@ -104,7 +256,10 @@ def get_model_spec(model_id: str) -> dict[str, Any]:
 ALL_KNOWN_MODELS = tuple(MODEL_SPECS.keys())
 
 CONNECT_TIMEOUT_SEC = 1.2
-HARD_DEADLINE_SEC = float(os.getenv("QUIZ_HARD_DEADLINE_SEC", "7.9"))
+HARD_DEADLINE_SEC = float(os.getenv("QUIZ_HARD_DEADLINE_SEC", "7.4"))
+PAY_TO_WIN_HARD_DEADLINE_SEC = float(os.getenv("QUIZ_PAY_TO_WIN_HARD_DEADLINE_SEC", "7.7"))
+ENSEMBLE_CUTOFF_SEC = float(os.getenv("QUIZ_ENSEMBLE_CUTOFF_SEC", "6.8"))
+DEEP_CUTOFF_SEC = float(os.getenv("QUIZ_DEEP_CUTOFF_SEC", "6.5"))
 FAILOVER_MIN_REMAINING_SEC = 2.2
 EMERGENCY_FAILOVER_FAST_LANE_SEC = 2.6
 HEDGE_TRIGGER_SEC = 3.5
@@ -127,7 +282,7 @@ if DEFAULT_SEARCH_MODE not in SEARCH_MODES:
     DEFAULT_SEARCH_MODE = "off"
 
 PROFILE_ALIASES: dict[str, str] = {
-    "auto_low_search": "gemini_pro",
+    "auto_low_search": "smart_dual",
     "deepseek_primary": "deepseek_legacy",
     "deep_no_search": "deepseek_legacy",
     "deepseek_deep": "deepseek_legacy",
@@ -135,13 +290,85 @@ PROFILE_ALIASES: dict[str, str] = {
     "deepseek_tencent": "deepseek_legacy",
 }
 
-DEFAULT_PROFILE = os.getenv("QUIZ_DEFAULT_PROFILE", "gemini_pro")
+DEFAULT_PROFILE = os.getenv("QUIZ_DEFAULT_PROFILE", "pay_to_win")
 if DEFAULT_PROFILE in PROFILE_ALIASES:
     DEFAULT_PROFILE = PROFILE_ALIASES[DEFAULT_PROFILE]
 
 MODEL_PROFILES: dict[str, dict[str, Any]] = {
+    "pay_to_win": {
+        "label": "Pay-to-Win Tri-Ensemble (Gemini 4 Argon + 3.5 Flash + GPT-4o)",
+        "routing": "tri_ensemble",
+        "primary_model": "gemini/gemini-4-argon",
+        "backup_model": "gpt-4o",
+        "ensemble_models": [
+            {
+                "model_id": "gemini/gemini-4-argon",
+                "label": "G4-Argon",
+                "provider": "google",
+                "code": "G4",
+                "reasoning_effort": "low",
+                "max_tokens": 1024,
+                "priority": 1,
+            },
+            {
+                "model_id": "gemini/gemini-3.5-flash",
+                "label": "G3.5-Flash",
+                "provider": "google",
+                "code": "G3.5",
+                "reasoning_effort": "low",
+                "max_tokens": 768,
+                "priority": 2,
+            },
+            {
+                "model_id": "gpt-4o",
+                "label": "GPT-4o",
+                "provider": "openai",
+                "code": "4o",
+                "reasoning_effort": None,
+                "max_tokens": 320,
+                "priority": 3,
+            },
+        ],
+        "ensemble_provider_priority": ["google", "openai", "anthropic"],
+        "ensemble_cutoff_sec": ENSEMBLE_CUTOFF_SEC,
+        "thinking_enabled": True,
+        "reasoning_effort": "low",
+        "max_tokens": 1024,
+        "stream": True,
+        "image_detail": "high",
+        "use_json_schema": USE_JSON_SCHEMA,
+        "hard_deadline_sec": PAY_TO_WIN_HARD_DEADLINE_SEC,
+        "read_timeout_sec": 7.5,
+    },
+    "smart_dual": {
+        "label": "Smart-Dual (GPT-4.1-mini Fast + Gemini 3.8 Deep)",
+        "routing": "smart_dual",
+        "primary_model": "gpt-4.1-mini",
+        "deep_model": "gemini/gemini-3.8-flash",
+        "fast_hedge_model": "gemini/gemini-3.5-flash-lite",
+        "backup_model": "gemini/gemini-3.8-flash",
+        "thinking_enabled": False,
+        "reasoning_effort": None,
+        "max_tokens": 256,
+        "fast_max_tokens": 256,
+        "deep_max_tokens": 768,
+        "deep_thinking_enabled": True,
+        "deep_reasoning_effort": "low",
+        "turn2_thinking_enabled": False,
+        "turn2_reasoning_effort": None,
+        "turn2_max_tokens": 256,
+        "fast_hedge_after_sec": 3.2,
+        "escalate_min_remaining_sec": 4.0,
+        "deep_cutoff_sec": DEEP_CUTOFF_SEC,
+        "primary_hold_buffer_sec": PRIMARY_HOLD_BUFFER_SEC,
+        "stream": True,
+        "image_detail": "high",
+        "use_json_schema": USE_JSON_SCHEMA,
+        "hard_deadline_sec": HARD_DEADLINE_SEC,
+        "read_timeout_sec": 7.0,
+    },
     "gemini_pro": {
-        "label": "Gemini 3.8 Flash (Default Primary + GPT-4.1-mini Rescue)",
+        "label": "Gemini 3.8 Flash (Primary + GPT-4.1-mini Rescue)",
         "primary_model": "gemini/gemini-3.8-flash",
         "backup_model": BACKUP_MODEL,
         "thinking_enabled": True,
@@ -154,7 +381,7 @@ MODEL_PROFILES: dict[str, dict[str, Any]] = {
         "image_detail": "high",
         "use_json_schema": USE_JSON_SCHEMA,
         "hard_deadline_sec": HARD_DEADLINE_SEC,
-        "read_timeout_sec": 7.55,
+        "read_timeout_sec": 7.0,
     },
     "gpt41_mini_fast": {
         "label": "GPT-4.1-mini (Ultra-Fast + Gemini Flash-Lite Rescue)",
@@ -170,7 +397,7 @@ MODEL_PROFILES: dict[str, dict[str, Any]] = {
         "image_detail": "high",
         "use_json_schema": USE_JSON_SCHEMA,
         "hard_deadline_sec": HARD_DEADLINE_SEC,
-        "read_timeout_sec": 7.55,
+        "read_timeout_sec": 7.0,
     },
     "gpt41_pro": {
         "label": "GPT-4.1 Flagship (Non-Reasoning + GPT-4.1-mini Rescue)",
@@ -186,7 +413,7 @@ MODEL_PROFILES: dict[str, dict[str, Any]] = {
         "image_detail": "high",
         "use_json_schema": USE_JSON_SCHEMA,
         "hard_deadline_sec": HARD_DEADLINE_SEC,
-        "read_timeout_sec": 7.55,
+        "read_timeout_sec": 7.0,
     },
     "gpt6_fast": {
         "label": "GPT-6 Luna (Fast Primary + GPT-4.1-mini Rescue)",
@@ -202,7 +429,7 @@ MODEL_PROFILES: dict[str, dict[str, Any]] = {
         "image_detail": "high",
         "use_json_schema": USE_JSON_SCHEMA,
         "hard_deadline_sec": HARD_DEADLINE_SEC,
-        "read_timeout_sec": 7.55,
+        "read_timeout_sec": 7.0,
     },
     "haiku_balanced": {
         "label": "Claude Haiku 5.5 (Balanced + GPT-4.1-mini Rescue)",
@@ -218,7 +445,7 @@ MODEL_PROFILES: dict[str, dict[str, Any]] = {
         "image_detail": "high",
         "use_json_schema": USE_JSON_SCHEMA,
         "hard_deadline_sec": HARD_DEADLINE_SEC,
-        "read_timeout_sec": 7.55,
+        "read_timeout_sec": 7.0,
     },
     "gemini_lite": {
         "label": "Gemini 3.5 Flash-Lite (Ultra-Fast + GPT-4.1-mini Rescue)",
@@ -234,7 +461,7 @@ MODEL_PROFILES: dict[str, dict[str, Any]] = {
         "image_detail": "high",
         "use_json_schema": USE_JSON_SCHEMA,
         "hard_deadline_sec": HARD_DEADLINE_SEC,
-        "read_timeout_sec": 7.55,
+        "read_timeout_sec": 7.0,
     },
     "deepseek_legacy": {
         "label": "DeepSeek V4.1 Flash (Legacy + GPT-4.1-mini Rescue)",
@@ -250,12 +477,12 @@ MODEL_PROFILES: dict[str, dict[str, Any]] = {
         "image_detail": "high",
         "use_json_schema": USE_JSON_SCHEMA,
         "hard_deadline_sec": HARD_DEADLINE_SEC,
-        "read_timeout_sec": 7.55,
+        "read_timeout_sec": 7.0,
     },
 }
 
 if DEFAULT_PROFILE not in MODEL_PROFILES:
-    DEFAULT_PROFILE = "gemini_pro"
+    DEFAULT_PROFILE = "pay_to_win"
 
 
 def is_colab() -> bool:

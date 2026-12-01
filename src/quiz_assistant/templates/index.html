@@ -332,8 +332,8 @@
 
       <div class="quota-bar" id="quotaBar">
         <span><strong>Soal: 0/10</strong></span>
-        <span>v4.1-flash: 0</span>
-        <span>:tencent: 0</span>
+        <span>Primary: 0</span>
+        <span>Ensemble: 0</span>
         <span>Sesi: --</span>
       </div>
     </div>
@@ -390,7 +390,7 @@
     const autoStatusEl = document.getElementById('autoStatus');
 
     const DEFAULT_BTN_TEXT = "JAWAB SEKARANG (SPASI)";
-    const FETCH_TIMEOUT_MS = 9000;
+    const FETCH_TIMEOUT_MS = 8800;
     const STABLE_DURATION_MS = 500;
 
     const savedTop = localStorage.getItem('kuis_v7_top');
@@ -580,11 +580,22 @@
     function updateQuotaUI(stats, balance) {
       if (stats) lastStats = stats;
       if (balance) updateBalanceUI(balance);
-      const pr = (lastStats && lastStats.primary) || { short: "primary", total: 0, rpm: 0, ema_ms: 0 };
-      const bk = (lastStats && lastStats.backup) || { short: "rescue", total: 0, failovers_to: 0 };
       const sessSpend = (lastBalance && typeof lastBalance.session_spend === 'number')
         ? `$${lastBalance.session_spend.toFixed(4)}`
         : "--";
+      const ens = (lastStats && Array.isArray(lastStats.ensemble) && lastStats.ensemble.length > 0)
+        ? lastStats.ensemble
+        : null;
+      if (ens) {
+        const ensHtml = ens.map(m => `<span>${m.short}: ${m.total} (${m.ema_ms}ms)</span>`).join('');
+        quotaBar.innerHTML =
+          `<span><strong>Soal: ${solvedCount}/10</strong></span>` +
+          ensHtml +
+          `<span>Sesi: ${sessSpend}</span>`;
+        return;
+      }
+      const pr = (lastStats && lastStats.primary) || { short: "primary", total: 0, rpm: 0, ema_ms: 0 };
+      const bk = (lastStats && lastStats.backup) || { short: "rescue", total: 0, failovers_to: 0 };
       quotaBar.innerHTML =
         `<span><strong>Soal: ${solvedCount}/10</strong></span>` +
         `<span>${pr.short}: ${pr.total} (${pr.ema_ms}ms)</span>` +
@@ -1032,7 +1043,7 @@
       confRow.style.display = "none";
       reasoningBox.style.display = "none";
       reasoningBox.textContent = "";
-      metaEl.textContent = `DeepSeek V4.1 (${profileSelect.options[profileSelect.selectedIndex].text})...`;
+      metaEl.textContent = `SumoPod AI (${profileSelect.options[profileSelect.selectedIndex].text})...`;
 
       if (source === "manual") {
         lastSolvedGrid = preCheck.inkGrid;
@@ -1133,11 +1144,13 @@
         }
 
         const langTag = lang.toUpperCase();
+        const riskTag = data.is_risky ? " [RISK]" : "";
         const specTag = data.spectator ? " [PENONTON]" : "";
         const decTag = data.decision ? ` [${data.decision}]` : "";
         const webTag = data.search_used ? " +WEB" : "";
+        const votesTag = data.votes_str ? ` | votes=${data.votes_str}` : "";
         const thTag = data.thoughts ? ` think=${data.thoughts}` : "";
-        metaEl.textContent = `#${solvedCount}/10 [${langTag}]${decTag}${webTag} | ${elapsed}d (Guard ${data.ocr_ms}ms + LLM ${data.llm_ms}ms${thTag}) | ${data.model}${specTag}`;
+        metaEl.textContent = `#${solvedCount}/10 [${langTag}]${decTag}${riskTag}${webTag} | ${elapsed}d (Guard ${data.ocr_ms}ms + LLM ${data.llm_ms}ms${thTag})${votesTag} | ${data.model}${specTag}`;
         speakAnswer(letter, text, ttsLang, confPct, needsCheck);
         refreshBalance();
       } catch (err) {

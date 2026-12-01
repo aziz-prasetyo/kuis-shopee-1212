@@ -18,6 +18,7 @@ from .config import (
     HARD_DEADLINE_SEC,
     VISION_MAX_LONG_EDGE,
     VISION_MIN_LONG_EDGE,
+    get_profile,
     is_colab,
 )
 from .ocr_guard import ensure_vit_resolution
@@ -401,25 +402,33 @@ def crop_and_encode(pil_img: Image.Image, auto_crop: bool = True) -> tuple[bytes
     return buf.getvalue(), crop_info
 
 
-def print_benchmark_table(title: str, rows: list[dict[str, Any]]) -> dict[str, Any]:
+def print_benchmark_table(
+    title: str,
+    rows: list[dict[str, Any]],
+    deadline_sec: float = HARD_DEADLINE_SEC,
+) -> dict[str, Any]:
     """Print formatted benchmark summary table and side-by-side explanation audit."""
-    print("\n" + "=" * 130)
+    has_votes = any(bool(r.get("votes_str")) for r in rows)
+    width = 150 if has_votes else 130
+    print("\n" + "=" * width)
     print(f"RAPOR {title}")
-    print("-" * 130)
+    print("-" * width)
+    votes_hdr = f" {'Votes':<19}" if has_votes else ""
     print(
         f"{'#':<4} {'Item':<22} {'Crop':<14} {'Kunci':<5} {'AI':<4} {'Hasil':<5} "
-        f"{'Keputusan':<17} {'Conf%':<6} {'Think':<6} {'Web':<4} {'Waktu':<6} {'Jawaban'}"
+        f"{'Keputusan':<17} {'Conf%':<6} {'Think':<6} {'Web':<4} {'Waktu':<6}{votes_hdr} {'Jawaban'}"
     )
-    print("-" * 130)
+    print("-" * width)
     for r in rows:
         st = "PASS" if r["ok"] else ("N/A" if r["exp"] == "?" else "FAIL")
         web_flag = "YES" if r.get("search_used") else "-"
+        votes_col = f" {str(r.get('votes_str') or '-'):<19}" if has_votes else ""
         print(
             f"{r['no']:<4} {r['label'][:21]:<22} {r['crop']:<14} {r['exp']:<5} {r['got']:<4} "
             f"{st:<5} {r['dec']:<17} {str(r['conf'])+'%':<6} {r['think']:<6} {web_flag:<4} "
-            f"{r['sec']:<5.2f}d {r['ans'][:28]}"
+            f"{r['sec']:<5.2f}d{votes_col} {r['ans'][:28]}"
         )
-    print("=" * 130)
+    print("=" * width)
 
     graded = [r for r in rows if r["exp"] != "?"]
     n_pass = sum(1 for r in graded if r["ok"])
@@ -428,29 +437,46 @@ def print_benchmark_table(title: str, rows: list[dict[str, Any]]) -> dict[str, A
     avg_s = sum(secs) / max(1, len(secs))
     max_s = max(secs) if secs else 0.0
     avg_c = sum(confs) / max(1, len(confs))
-    under_b = sum(1 for s in secs if s <= HARD_DEADLINE_SEC)
+    under_b = sum(1 for s in secs if s <= deadline_sec)
+    tri_cons_cnt = sum(1 for r in rows if r["dec"] == "TRI-CONSENSUS")
+    tri_maj_cnt = sum(1 for r in rows if r["dec"] == "TRI-MAJORITY")
+    tri_weight_cnt = sum(1 for r in rows if r["dec"] == "TRI-WEIGHTED")
+    tri_single_cnt = sum(1 for r in rows if r["dec"] == "TRI-SINGLE")
     failover_cnt = sum(1 for r in rows if "FAILOVER" in r["dec"])
     hedge_cnt = sum(1 for r in rows if r.get("hedged"))
     hedge_wins = sum(1 for r in rows if "HEDGE" in r["dec"])
-    partial_cnt = sum(1 for r in rows if r["dec"] == "STREAM-PARTIAL")
+    fast_solo_cnt = sum(1 for r in rows if r["dec"] == "PRIMARY-FAST")
+    dual_cons_cnt = sum(1 for r in rows if r["dec"] == "DUAL-CONSENSUS")
+    primary_deep_cnt = sum(1 for r in rows if r["dec"] == "PRIMARY-DEEP")
+    fast_rescue_cnt = sum(1 for r in rows if r["dec"] == "FAST-RESCUE")
+    partial_cnt = sum(1 for r in rows if r["dec"] in ("STREAM-PARTIAL", "STREAM-PARTIAL-DEEP"))
     fallback_cnt = sum(1 for r in rows if r["dec"] == "LOW-CONF-FALLBACK")
     err_cnt = sum(1 for r in rows if r["got"] == "ERR")
     web_cnt = sum(1 for r in rows if r.get("search_used"))
 
     print(
         f"RINGKASAN {title}: Akurasi = {n_pass}/{len(graded)} ({100 * n_pass / max(1, len(graded)):.0f}%) | "
-        f"Rata-rata Conf = {avg_c:.0f}% | WebSearch = {web_cnt} | Failover = {failover_cnt} | "
-        f"Hedge = {hedge_cnt} (menang {hedge_wins}) | Partial = {partial_cnt} | Fallback = {fallback_cnt} | ERR = {err_cnt} | "
-        f"Rata-rata Waktu = {avg_s:.2f}d | Maks = {max_s:.2f}d | Lolos <={HARD_DEADLINE_SEC:.1f}d = {under_b}/{len(secs)}"
+        f"Rata-rata Conf = {avg_c:.0f}% | Tri-Consensus = {tri_cons_cnt} | Tri-Majority = {tri_maj_cnt} | "
+        f"Tri-Weighted = {tri_weight_cnt} | Tri-Single = {tri_single_cnt} | "
+        f"Fast-Solo = {fast_solo_cnt} | Dual-Consensus = {dual_cons_cnt} | "
+        f"Primary-Deep = {primary_deep_cnt} | Fast-Rescue = {fast_rescue_cnt} | "
+        f"WebSearch = {web_cnt} | Failover = {failover_cnt} | Hedge = {hedge_cnt} (menang {hedge_wins}) | "
+        f"Partial = {partial_cnt} | Fallback = {fallback_cnt} | ERR = {err_cnt} | "
+        f"Rata-rata Waktu = {avg_s:.2f}d | Maks = {max_s:.2f}d | Lolos <={deadline_sec:.1f}d = {under_b}/{len(secs)}"
     )
 
     print(f"\n--- AUDIT PERBANDINGAN PENJELASAN ({title}) ---")
     for r in rows:
+        risk_tag = f" [RISK:{r.get('risk_reason', 'yes')}]" if r.get("is_risky") else ""
+        votes_tag = f" | votes={r['votes_str']}" if r.get("votes_str") else ""
         flag = " [PERLU CEK]" if (not r["ok"] or r["conf"] < 85 or r.get("needs_check")) else ""
-        print(f"• {r['no']} ({r['label']}) | Kunci={r['exp']} vs AI={r['got']} ({r['dec']}, Conf {r['conf']}%){flag}")
+        print(
+            f"• {r['no']} ({r['label']}) | Kunci={r['exp']} vs AI={r['got']} "
+            f"({r['dec']}, Conf {r['conf']}%{votes_tag}){risk_tag}{flag}"
+        )
         print(f"    Alasan AI    : {r['ai_reason'] or '-'}")
         print(f"    Alasan Kunci : {r['gt_reason'] or '-'}")
-    print("-" * 130 + "\n")
+    print("-" * width + "\n")
 
     return {
         "total": len(rows),
@@ -460,6 +486,14 @@ def print_benchmark_table(title: str, rows: list[dict[str, Any]]) -> dict[str, A
         "avg_sec": round(avg_s, 2),
         "max_sec": round(max_s, 2),
         "under_deadline": under_b,
+        "tri_consensus": tri_cons_cnt,
+        "tri_majority": tri_maj_cnt,
+        "tri_weighted": tri_weight_cnt,
+        "tri_single": tri_single_cnt,
+        "fast_solo": fast_solo_cnt,
+        "dual_consensus": dual_cons_cnt,
+        "primary_deep": primary_deep_cnt,
+        "fast_rescue": fast_rescue_cnt,
         "failovers": failover_cnt,
         "hedges": hedge_cnt,
         "hedge_wins": hedge_wins,
@@ -501,6 +535,10 @@ def _evaluate_items(
                 "dec": res.get("decision", "ERR"),
                 "conf": res.get("confidence_pct", 0),
                 "needs_check": bool(res.get("needs_check", False)),
+                "is_risky": bool(res.get("is_risky", False)),
+                "risk_reason": str(res.get("risk_reason") or "standard"),
+                "votes_str": str(res.get("votes_str") or ""),
+                "votes": dict(res.get("votes") or {}),
                 "think": res.get("thoughts", 0),
                 "search_used": bool(res.get("search_used")),
                 "hedged": bool(res.get("hedge_launched")),
@@ -581,7 +619,8 @@ def run_set_a(
             items.append((f"A{idx:02d}", os.path.basename(p), im.copy(), gt_obj["answer"], gt_obj["explanation"]))
 
     rows = _evaluate_items(solver, items, profile_key, search_mode, auto_crop, delay_sec)
-    return print_benchmark_table("SET A — 10 SOAL REKAMAN LIVE (ZERO-LEAKAGE)", rows)
+    deadline_sec = float(get_profile(profile_key).get("hard_deadline_sec", HARD_DEADLINE_SEC))
+    return print_benchmark_table("SET A — 10 SOAL REKAMAN LIVE (ZERO-LEAKAGE)", rows, deadline_sec=deadline_sec)
 
 
 def run_set_b(
@@ -603,7 +642,8 @@ def run_set_b(
         for item in UNSEEN_SET_B
     ]
     rows = _evaluate_items(solver, items, profile_key, search_mode, auto_crop, delay_sec)
-    return print_benchmark_table("SET B — 15 SOAL BARU SINTETIS (UNSEEN 5 PILAR)", rows)
+    deadline_sec = float(get_profile(profile_key).get("hard_deadline_sec", HARD_DEADLINE_SEC))
+    return print_benchmark_table("SET B — 15 SOAL BARU SINTETIS (UNSEEN 5 PILAR)", rows, deadline_sec=deadline_sec)
 
 
 def run_dual_benchmark(

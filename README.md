@@ -2,13 +2,13 @@
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/aziz-prasetyo/kuis-shopee-1212/blob/main/notebooks/colab_runner.ipynb)
 
-Live quiz assistant for **Kuis Shopee 12.12**, powered by **SumoPod Multi-Model AI** (defaulting to `gemini/gemini-3.8-flash` primary + `gpt-4.1-mini` fast-rescue, with selectable profiles for `gpt-6-luna`, `claude-haiku-5-5`, `gemini/gemini-3.5-flash-lite`, and `deepseek-v4.1-flash-1017`), engineered to run identically on both **local machines** and **Google Colab High-RAM** runtimes without manual code copy-paste.
+Live quiz assistant for **Kuis Shopee 12.12**, powered by **SumoPod Multi-Model AI** (defaulting to **`smart_dual`**: `gpt-4.1-mini` fast-first + `gemini/gemini-3.8-flash` concurrent/escalated deep verification on risky cards, with selectable profiles for `gemini_pro`, `gpt41_mini_fast`, `gpt41_pro`, `gpt6_fast`, `haiku_balanced`, `gemini_lite`, and `deepseek_legacy`), engineered to run identically on both **local machines** and **Google Colab High-RAM** runtimes without manual code copy-paste.
 
 ## Architecture Highlights
 
-- **Model-Agnostic Profiles & Parameter Filtering:** Select among `gemini_pro` (default), `gpt6_fast`, `haiku_balanced`, `gemini_lite`, and `deepseek_legacy`. Provider-specific flags (`reasoning_effort`, DeepSeek `thinking` extra_body, `stream_options`, `response_format`) are filtered per model family and independently degraded per model on HTTP 400.
-- **Proactive OCR Pre-Search (1-Turn Grounded Vision):** Reuses zero-quota `PersistentTesseract` text to detect quoted lyrics/clues or general media/fact cues (`lirik`, `lagu`, `penyanyi`, `film`, `sutradara`, `idiom`, `kepanjangan`), concurrently querying **LRCLIB**, Indonesian/English **Wikipedia**, and non-DDG web backends (with WSL SSL circuit breaker), and injects `[EXTERNAL VERIFICATION EVIDENCE]` into Turn-1 Vision (`tools` omitted) for 1-turn grounded accuracy.
-- **Streaming + Zero-`ERR` 4-Tier Resolution (`stream=True`):** Launches Hold-for-Primary Fast-Rescue (`gpt-4.1-mini`) at `t = 3.2s` inside the `7.9s` hard deadline, resolving strictly via `PRIMARY`/`PRIMARY+WEB` -> `HEDGE-RESCUE` (`<= 68%`, `needs_check=True`) -> `STREAM-PARTIAL` (`<= 55%`, `needs_check=True`) -> `LOW-CONF-FALLBACK` (`35%`, `needs_check=True`) without returning HTTP 500 `ERR` on valid screens.
+- **Smart-Dual Risk-Aware Routing (`smart_dual`, Default):** Standard cards run `gpt-4.1-mini` (`max_tokens=256`, `stream=True`, 1 call, ~1.5–2.5s); high-risk cards (quoted lyrics/clues, pop-culture/cipher keywords, or `SequenceMatcher >= 0.78` near-miss options) launch `gpt-4.1-mini` + `gemini/gemini-3.8-flash` (`effort=low`) concurrently at `t=0`, resolving via `DUAL-CONSENSUS` (99%), `PRIMARY-DEEP` (94%), `STREAM-PARTIAL-DEEP` (<=65%), or risk-capped `FAST-RESCUE` (<=58% red warning).
+- **Compact Answer-First JSON & Anti-Vagueness Grounding:** Emits `letter` and `text` in the first ~10 tokens without repeating `question`/`options` (reusing local OCR text instead), preventing stream truncation and eliminating false `VERIFIED_FACT` guesses.
+- **Zero-`ERR` 4-Tier Fallback & Isolated Capabilities (`MODEL_CAPS`):** Provider-specific flags (`reasoning_effort`, DeepSeek `thinking` extra_body, `stream_options`, `response_format`) are filtered per model family and degraded independently per model on HTTP 400; `DEFAULT_SEARCH_MODE = "off"` with optional relevance-filtered web search (`auto`/`always`).
 - **Zero-Quota Guards & D-Day UI:** Visual dHash cache (ignoring top 24% timer area), `[544, 1280]` ViT resolution alignment, white-card auto-cropper, 500ms stabilization FSM, `WASPADA / PERLU CEK` confidence alerts + warning ding, auto ID/EN TTS, and live SumoPod `/v2/user/info` balance tracking.
 
 ## Environment Setup
@@ -37,7 +37,7 @@ python scripts/probe_sumopod.py
 
 ### 2. Dual Benchmark Suite (Set A + Set B)
 ```bash
-python scripts/run_benchmark.py --set both --profile gemini_pro --search-mode off
+python scripts/run_benchmark.py --set both --profile smart_dual --search-mode off
 ```
 
 ### 3. Local D-Day Server

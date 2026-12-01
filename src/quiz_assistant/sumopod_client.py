@@ -68,6 +68,8 @@ class ModelCapabilities:
 def _default_caps_for_model(model_id: str) -> ModelCapabilities:
     spec = get_model_spec(model_id)
     return ModelCapabilities(
+        json_schema=bool(spec.get("supports_json_schema", True)),
+        json_object=bool(spec.get("supports_json_object", True)),
         thinking=bool(spec.get("supports_thinking_extra_body", False)),
         reasoning_effort=bool(spec.get("supports_reasoning_effort", True)),
     )
@@ -212,7 +214,7 @@ def record_hedge(from_model: str, to_model: str) -> None:
 
 
 class CallProgress:
-    """Thread-safe phase marker & partial stream accumulator for Zero-ERR rescue."""
+    """Thread-safe phase marker, stream handle, and partial buffer for Zero-ERR rescue."""
 
     def __init__(self, model_id: str = "") -> None:
         self._lock = threading.Lock()
@@ -222,6 +224,41 @@ class CallProgress:
         self.reasoning_buf = ""
         self.bytes_received = 0
         self.finish_reason = ""
+        self._stream: Any = None
+        self._aborted = False
+
+    def set_stream(self, stream_obj: Any) -> None:
+        close_now = False
+        with self._lock:
+            if self._aborted:
+                close_now = True
+            else:
+                self._stream = stream_obj
+        if close_now and stream_obj is not None:
+            close_fn = getattr(stream_obj, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+
+    def clear_stream(self) -> None:
+        with self._lock:
+            self._stream = None
+
+    def abort_stream(self) -> None:
+        stream_obj = None
+        with self._lock:
+            self._aborted = True
+            stream_obj = self._stream
+            self._stream = None
+        if stream_obj is not None:
+            close_fn = getattr(stream_obj, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
 
     def set_turn(self, phase: str, model_id: str | None = None, reset_content: bool = False) -> None:
         with self._lock:
@@ -507,7 +544,7 @@ def _recover_from_reasoning(reasoning_content: str) -> dict[str, Any] | None:
 
 
 def extract_partial_stream_answer(content_buf: str, reasoning_buf: str) -> dict[str, Any] | None:
-    """Best-effort extraction from partial streaming content/reasoning buffers (capped <= 55%)."""
+    """Best-effort extraction from partial streaming content/reasoning buffers."""
     c_raw = (content_buf or "").strip()
     r_raw = (reasoning_buf or "").strip()
     if not c_raw and not r_raw:
@@ -518,6 +555,28 @@ def extract_partial_stream_answer(content_buf: str, reasoning_buf: str) -> dict[
         p = parse_quiz_response(c_raw)
         if p.get("letter") in ("A", "B", "C", "D"):
             candidate = p
+        else:
+            m_ltr = re.search(r'"letter"\s*:\s*"([A-Da-d])"', c_raw)
+            if m_ltr:
+                ltr = m_ltr.group(1).upper()
+                m_txt = re.search(r'"text"\s*:\s*"((?:[^"\\]|\\.)*)', c_raw)
+                body = m_txt.group(1).strip() if m_txt else ""
+                m_dom = re.search(r'"domain"\s*:\s*"([A-Z_]+)"', c_raw)
+                candidate = {
+                    "question": "",
+                    "options": {},
+                    "domain": m_dom.group(1) if m_dom else "",
+                    "reasoning": "",
+                    "confidence_tier": "LOW_GUESS",
+                    "self_confidence": TIER_SCORE_MAP["LOW_GUESS"],
+                    "letter": ltr,
+                    "text": body,
+                    "answer": f"{ltr}. {body}" if body else ltr,
+                }
+            else:
+                m_rsn = re.search(r'"reasoning"\s*:\s*"((?:[^"\\]|\\.)*)', c_raw)
+                if m_rsn and m_rsn.group(1).strip():
+                    candidate = _recover_from_reasoning(m_rsn.group(1))
     if candidate is None and r_raw:
         candidate = _recover_from_reasoning(r_raw)
     if candidate is None:
@@ -595,11 +654,71 @@ def _tier_to_score(tier_raw: Any, default: str = "HIGH_LOGIC") -> tuple[str, int
     return default, TIER_SCORE_MAP[default]
 
 
+def _strip_markdown_fences(raw_text: str) -> str:
+    """Strip Markdown code fences around or inside model JSON responses."""
+    raw = (raw_text or "").strip()
+    if "```" not in raw:
+        return raw
+    raw = re.sub(r"```(?:json|JSON)?\s*", "", raw)
+    return raw.replace("```", "").strip()
+
+
+def _extract_balanced_json_object(raw_text: str) -> dict[str, Any] | None:
+    """Extract the best valid JSON dict from text with prose/fences/trailing text."""
+    text = _strip_markdown_fences(raw_text)
+    if not text:
+        return None
+    try:
+        direct = json.loads(text)
+        if isinstance(direct, dict):
+            return direct
+    except Exception:
+        pass
+
+    candidates: list[dict[str, Any]] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        if text[i] != "{":
+            i += 1
+            continue
+        depth = 0
+        in_str = False
+        escape = False
+        j = i
+        while j < n:
+            ch = text[j]
+            if escape:
+                escape = False
+            elif ch == "\\" and in_str:
+                escape = True
+            elif ch == '"':
+                in_str = not in_str
+            elif not in_str:
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        snippet = text[i : j + 1]
+                        try:
+                            obj = json.loads(snippet)
+                            if isinstance(obj, dict):
+                                if str(obj.get("letter", "")).strip().upper()[:1] in ("A", "B", "C", "D"):
+                                    return obj
+                                candidates.append(obj)
+                        except Exception:
+                            pass
+                        break
+            j += 1
+        i += 1
+
+    return candidates[0] if candidates else None
+
+
 def parse_quiz_response(raw_text: str) -> dict[str, Any]:
     """Resiliently parse JSON or plain-text model output into standardized fields."""
-    raw = (raw_text or "").strip()
-    if raw.startswith("```"):
-        raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.I | re.S).strip()
+    raw = _strip_markdown_fences(raw_text)
 
     question = ""
     options: dict[str, str] = {}
@@ -610,20 +729,7 @@ def parse_quiz_response(raw_text: str) -> dict[str, Any]:
     letter = ""
     body = ""
 
-    parsed_obj: dict[str, Any] | None = None
-    try:
-        candidate = json.loads(raw)
-        if isinstance(candidate, dict):
-            parsed_obj = candidate
-    except Exception:
-        m_brace = re.search(r"\{.*\}", raw, flags=re.S)
-        if m_brace:
-            try:
-                candidate = json.loads(m_brace.group(0))
-                if isinstance(candidate, dict):
-                    parsed_obj = candidate
-            except Exception:
-                parsed_obj = None
+    parsed_obj = _extract_balanced_json_object(raw)
 
     if parsed_obj is not None:
         question = str(parsed_obj.get("question", "") or "").strip()
@@ -644,12 +750,15 @@ def parse_quiz_response(raw_text: str) -> dict[str, Any]:
         m_ltr = re.search(r'"letter"\s*:\s*"([A-Da-d])"', raw)
         if m_ltr:
             letter = m_ltr.group(1).upper()
-            m_txt = re.search(r'"text"\s*:\s*"([^"]*)', raw)
+            m_txt = re.search(r'"text"\s*:\s*"((?:[^"\\]|\\.)*)', raw)
             body = m_txt.group(1).strip() if m_txt else ""
-            m_q = re.search(r'"question"\s*:\s*"([^"]*)', raw)
+            m_dom = re.search(r'"domain"\s*:\s*"([A-Z_]+)"', raw)
+            if m_dom:
+                domain = m_dom.group(1).strip()
+            m_q = re.search(r'"question"\s*:\s*"((?:[^"\\]|\\.)*)', raw)
             if m_q:
                 question = m_q.group(1).strip()
-            m_r = re.search(r'"reasoning"\s*:\s*"([^"]*)', raw)
+            m_r = re.search(r'"reasoning"\s*:\s*"((?:[^"\\]|\\.)*)', raw)
             if m_r:
                 reasoning = m_r.group(1).strip()
             m_t = re.search(r'"confidence_tier"\s*:\s*"([A-Z_]+)"', raw)
@@ -672,6 +781,7 @@ def parse_quiz_response(raw_text: str) -> dict[str, Any]:
         "letter": letter,
         "text": body,
         "answer": full,
+        "parsed_json": parsed_obj is not None,
     }
 
 
@@ -750,7 +860,7 @@ class SumoPodClient:
             ),
             timeout=httpx.Timeout(
                 connect=CONNECT_TIMEOUT_SEC,
-                read=HARD_DEADLINE_SEC,
+                read=max(HARD_DEADLINE_SEC, 8.0),
                 write=2.0,
                 pool=CONNECT_TIMEOUT_SEC,
             ),
@@ -849,10 +959,15 @@ class SumoPodClient:
                 {"role": "user", "content": user_content},
             ]
 
+        req_max_tokens = int(profile.get("max_tokens", spec.get("default_max_tokens", 1536)))
+        min_max_tokens = int(spec.get("min_max_tokens", 0) or 0)
+        if min_max_tokens > 0 and req_max_tokens < min_max_tokens:
+            req_max_tokens = min_max_tokens
+
         kwargs: dict[str, Any] = {
             "model": model_id,
             "messages": messages,
-            "max_tokens": int(profile.get("max_tokens", 1536)),
+            "max_tokens": req_max_tokens,
             "timeout": max(0.8, float(read_timeout)),
         }
 
@@ -882,11 +997,8 @@ class SumoPodClient:
 
         effort = profile.get("reasoning_effort")
         if spec.get("supports_reasoning_effort") and caps.reasoning_effort:
-            if thinking_enabled and effort:
-                kwargs["reasoning_effort"] = effort
-                used_features["reasoning_effort"] = True
-            elif not thinking_enabled:
-                kwargs["reasoning_effort"] = "none"
+            if effort is not None and str(effort).strip() != "":
+                kwargs["reasoning_effort"] = str(effort).strip()
                 used_features["reasoning_effort"] = True
 
         if extra_body:
@@ -920,6 +1032,7 @@ class SumoPodClient:
         response: Any,
         deadline: float,
         progress: CallProgress | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
         """Collect content, reasoning_content, tool_calls, and usage from stream or single response."""
         is_stream = hasattr(response, "__iter__") and not isinstance(response, (dict, str, bytes))
@@ -944,8 +1057,13 @@ class SumoPodClient:
         out_tok = 0
         thoughts_tok = 0
 
+        if progress is not None:
+            progress.set_stream(response)
+
         try:
             for chunk in response:
+                if (cancel_event is not None and cancel_event.is_set()) or time.time() >= deadline:
+                    break
                 usage = _get_field(chunk, "usage")
                 if usage:
                     in_tok = int(_get_field(usage, "prompt_tokens", in_tok) or in_tok)
@@ -1031,9 +1149,11 @@ class SumoPodClient:
                             search_used = True
                             search_sources.append(val)
 
-                if time.time() >= deadline:
+                if (cancel_event is not None and cancel_event.is_set()) or time.time() >= deadline:
                     break
         finally:
+            if progress is not None:
+                progress.clear_stream()
             close_fn = getattr(response, "close", None)
             if callable(close_fn):
                 try:
@@ -1071,7 +1191,10 @@ class SumoPodClient:
         read_timeout: float,
         deadline: float,
         progress: CallProgress | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
+        if cancel_event is not None and cancel_event.is_set():
+            raise TimeoutError(f"Cancelled before calling {model_id}")
         fresh_http: httpx.Client | None = None
         client_to_use = self._client
         if fresh_connection:
@@ -1079,7 +1202,16 @@ class SumoPodClient:
         record_call_start(model_id)
         try:
             resp = client_to_use.chat.completions.create(**kwargs)
-            return self._collect_stream_parts(resp, deadline=deadline, progress=progress)
+            return self._collect_stream_parts(
+                resp,
+                deadline=deadline,
+                progress=progress,
+                cancel_event=cancel_event,
+            )
+        except Exception:
+            if cancel_event is not None and cancel_event.is_set():
+                raise TimeoutError(f"Cancelled in-flight request for {model_id}")
+            raise
         finally:
             if fresh_http is not None:
                 try:
@@ -1100,6 +1232,7 @@ class SumoPodClient:
         progress: CallProgress | None = None,
         presearch_evidence: str | None = None,
         presearch_meta: dict[str, Any] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
         """Invoke SumoPod streaming chat completion with 400 isolation and max-1-round search."""
         if b64_img is None and img_bytes is not None:
@@ -1109,8 +1242,11 @@ class SumoPodClient:
         stream_enabled = bool(profile.get("stream", True))
         max_400_retries = 8
         ev_text = (presearch_evidence or "").strip()
+        spec = get_model_spec(model_id)
 
         for _ in range(max_400_retries):
+            if cancel_event is not None and cancel_event.is_set():
+                raise TimeoutError(f"Cancelled {model_id}")
             caps = get_model_caps(model_id)
             if caps.disabled:
                 raise RuntimeError(f"Model {model_id} disabled after repeated HTTP 400 rejections")
@@ -1120,7 +1256,7 @@ class SumoPodClient:
             remaining = deadline - time.time()
             if remaining <= 0.35:
                 raise TimeoutError(f"Hard deadline reached before calling {model_id}")
-            read_to = min(float(profile.get("read_timeout_sec", 7.55)), max(0.8, remaining - 0.05))
+            read_to = min(float(profile.get("read_timeout_sec", 7.0)), max(0.8, remaining - 0.05))
 
             kwargs, used_features, ocr_fallback = self._build_request_kwargs(
                 model_id=model_id,
@@ -1146,8 +1282,11 @@ class SumoPodClient:
                     read_timeout=read_to,
                     deadline=deadline,
                     progress=progress,
+                    cancel_event=cancel_event,
                 )
             except Exception as exc:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise TimeoutError(f"Cancelled {model_id}") from exc
                 status = extract_status_code(exc)
                 if status == 400:
                     can_retry, degraded = degrade_model_caps_on_400(model_id, str(exc), used_features)
@@ -1158,6 +1297,9 @@ class SumoPodClient:
                     if can_retry and (deadline - time.time()) > 0.9:
                         continue
                 raise
+
+            if cancel_event is not None and cancel_event.is_set():
+                raise TimeoutError(f"Cancelled {model_id}")
 
             dt_turn1 = time.time() - t0
             total_in = parts["in_tok"]
@@ -1186,6 +1328,10 @@ class SumoPodClient:
                         candidate = parse_quiz_response(final_content)
                         if candidate.get("letter") in ("A", "B", "C", "D"):
                             record_success(model_id, total_dt * 1000.0)
+                            used_rf_early = bool(used_features["json_schema"] or used_features["json_object"])
+                            candidate_json_fb = (
+                                bool(spec.get("supports_json_object", True)) and not used_rf_early
+                            ) or (not bool(candidate.get("parsed_json", True)))
                             candidate.update(
                                 {
                                     "model": model_id,
@@ -1199,7 +1345,7 @@ class SumoPodClient:
                                     "search_query": "",
                                     "search_ms": 0,
                                     "ocr_fallback": ocr_fallback,
-                                    "json_fallback": not (used_features["json_schema"] or used_features["json_object"]),
+                                    "json_fallback": candidate_json_fb,
                                     "fresh_connection": fresh_connection,
                                     "used_vision": used_features["vision"],
                                     "truncated_recovery": False,
@@ -1246,9 +1392,8 @@ class SumoPodClient:
                 if search_res.get("ok"):
                     tool_payload = (
                         f"{tool_summary}\n\n"
-                        "Instruction: Evidence received. Do not deliberate further; emit the final JSON immediately "
-                        "(keys: question, options, domain, reasoning, confidence_tier, letter, text). "
-                        "Do not call any tools."
+                        "Instruction: Evidence received. Do not deliberate further; emit the Reason-First JSON immediately "
+                        "(keys: reasoning, letter, text, confidence_tier, domain). Do not call any tools."
                     )
                 else:
                     tool_payload = tool_summary
@@ -1300,6 +1445,7 @@ class SumoPodClient:
                     read_timeout=t2_timeout,
                     deadline=deadline,
                     progress=progress,
+                    cancel_event=cancel_event,
                 )
                 total_dt = time.time() - t0
                 total_in += parts2["in_tok"]
@@ -1335,8 +1481,8 @@ class SumoPodClient:
                         {
                             "role": "user",
                             "content": (
-                                "Previous response was truncated or malformed. Output ONLY the valid quiz JSON object "
-                                "immediately with keys: question, options, domain, reasoning, confidence_tier, letter, text."
+                                "Previous response was truncated or malformed. Output ONLY the valid Reason-First quiz JSON object "
+                                "immediately with keys: reasoning, letter, text, confidence_tier, domain."
                             ),
                         }
                     ]
@@ -1366,6 +1512,7 @@ class SumoPodClient:
                         read_timeout=retry_timeout,
                         deadline=deadline,
                         progress=progress,
+                        cancel_event=cancel_event,
                     )
                     total_dt = time.time() - t0
                     total_in += parts_r["in_tok"]
@@ -1395,6 +1542,10 @@ class SumoPodClient:
                 raise RuntimeError(f"Invalid/unparseable completion from {model_id}: {final_content[:90]}")
 
             record_success(model_id, total_dt * 1000.0)
+            used_rf = bool(used_features["json_schema"] or used_features["json_object"])
+            json_fallback = (bool(spec.get("supports_json_object", True)) and not used_rf) or (
+                not bool(parsed.get("parsed_json", True))
+            )
             parsed.update(
                 {
                     "model": model_id,
@@ -1410,7 +1561,7 @@ class SumoPodClient:
                     "search_provider": search_provider,
                     "search_diag": search_diag,
                     "ocr_fallback": ocr_fallback,
-                    "json_fallback": not (used_features["json_schema"] or used_features["json_object"]),
+                    "json_fallback": json_fallback,
                     "fresh_connection": fresh_connection,
                     "used_vision": used_features["vision"],
                     "truncated_recovery": truncated_recovery,

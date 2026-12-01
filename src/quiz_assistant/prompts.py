@@ -30,32 +30,18 @@ DOMAIN_ENUM = [
 QUIZ_JSON_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
-        "question": {"type": "string"},
-        "options": {
-            "type": "object",
-            "properties": {
-                "A": {"type": "string"},
-                "B": {"type": "string"},
-                "C": {"type": "string"},
-                "D": {"type": "string"},
-            },
-            "required": ["A", "B", "C", "D"],
-            "additionalProperties": False,
-        },
-        "domain": {"type": "string", "enum": DOMAIN_ENUM},
         "reasoning": {"type": "string"},
-        "confidence_tier": {"type": "string", "enum": CONFIDENCE_TIERS},
         "letter": {"type": "string", "enum": ["A", "B", "C", "D"]},
         "text": {"type": "string"},
+        "confidence_tier": {"type": "string", "enum": CONFIDENCE_TIERS},
+        "domain": {"type": "string", "enum": DOMAIN_ENUM},
     },
     "required": [
-        "question",
-        "options",
-        "domain",
         "reasoning",
-        "confidence_tier",
         "letter",
         "text",
+        "confidence_tier",
+        "domain",
     ],
     "additionalProperties": False,
 }
@@ -95,9 +81,9 @@ WEB_SEARCH_TOOL: dict[str, Any] = {
 }
 
 USER_VISION_PROMPT = (
-    "Ekstrak pertanyaan serta opsi A-D secara persis dari gambar, bandingkan opsi yang mirip secara teliti, "
-    "tulis alasan singkat (maks 15 kata, bahasa sama dengan soal), pilih confidence_tier secara jujur, "
-    "dan tentukan jawaban paling benar."
+    "Baca soal serta opsi A-D secara teliti, verifikasi hitungan/aturan di 'reasoning' lebih dulu (maks 15 kata), "
+    "lalu pastikan 'letter' dan 'text' persis sama dengan kesimpulan Anda dalam JSON Reason-First "
+    "(reasoning, letter, text, confidence_tier, domain) tanpa menyalin ulang soal/opsi."
 )
 
 _SEARCH_POLICY_RULES: dict[str, str] = {
@@ -145,9 +131,9 @@ def build_ocr_fallback_user_prompt(ocr_text: str, evidence_text: str = "") -> st
     return (
         "Teks hasil OCR dari kartu soal kuis:\n"
         f"```\n{clean_text}\n```\n\n"
-        "Ekstrak pertanyaan serta opsi A-D dari teks OCR tersebut, bandingkan opsi yang mirip secara teliti, "
-        "tulis alasan singkat (maks 15 kata, bahasa sama dengan soal), pilih confidence_tier secara jujur, "
-        f"dan tentukan jawaban paling benar.{ev_block}"
+        "Baca soal serta opsi A-D dari teks OCR tersebut, verifikasi hitungan/aturan di 'reasoning' lebih dulu (maks 15 kata), "
+        "lalu pastikan 'letter' dan 'text' persis sama dengan kesimpulan tersebut dalam JSON ringkas urutan Reason-First "
+        f"(reasoning, letter, text, confidence_tier, domain) tanpa menyalin ulang soal atau daftar opsi.{ev_block}"
     )
 
 
@@ -168,11 +154,12 @@ def build_system_prompt(
     )
 
     output_rule = (
-        "5. COMPACT REASONING & EXACT OPTION MATCH: Write 'reasoning' in ONE crisp sentence (MAX 15 words) in the SAME "
-        "language as the question. Copy the winning option's exact original wording into 'text' without translating. "
-        "Return ONLY a valid JSON object (no markdown fences) with exact keys: question, options (object with keys A, B, C, D), "
-        f"domain ({' | '.join(DOMAIN_ENUM)}), reasoning, confidence_tier ({' | '.join(CONFIDENCE_TIERS)}), "
-        "letter (A|B|C|D), text."
+        "5. REASON-FIRST COMPACT JSON (NO QUESTION/OPTIONS TRANSCRIPTION): Derive your conclusion inside 'reasoning' FIRST, "
+        "then set 'letter' and 'text' to match THAT EXACT conclusion without contradiction. Emit keys in this EXACT Reason-First order: "
+        '{"reasoning": "<ONE crisp sentence MAX 15 words in the question language verifying calculation/rule first>", '
+        '"letter": "A|B|C|D", "text": "<exact option wording matching the reasoning conclusion without translating>", '
+        f'"confidence_tier": "{"|".join(CONFIDENCE_TIERS)}", "domain": "{"|".join(DOMAIN_ENUM)}"}}. '
+        "Return ONLY the valid JSON object (no markdown fences) and do NOT include 'question' or 'options' fields."
         if json_mode
         else "5. COMPACT OUTPUT: Output STRICTLY one line: LETTER. EXACT OPTION TEXT."
     )
@@ -180,21 +167,21 @@ def build_system_prompt(
     return (
         f"You are an expert, rigorously factual multiple-choice quiz solver analyzing {grounding_src} "
         "(Indonesian, English, or mixed). Follow these 6 rules strictly:\n"
-        "1. FULL VISUAL GROUNDING: Transcribe the exact question and all four options (A, B, C, D), "
-        "including faded gray options. Ignore timers, 'Detik Tersisa', 'Hanya pemain aktif yang bisa menjawab', "
-        "player/coin counts, and chat.\n"
+        "1. FULL VISUAL GROUNDING: Read the exact question and all four options (A, B, C, D) silently from the card, "
+        "including faded gray options. Do NOT waste output tokens transcribing them into JSON. "
+        "Ignore timers, 'Detik Tersisa', 'Hanya pemain aktif yang bisa menjawab', player/coin counts, and chat.\n"
         "2. OPERATOR & PREMISE ANALYSIS: Inspect negations/exclusions ('BUKAN', 'KECUALI', 'TIDAK', 'NOT', 'EXCEPT'), "
         "superlatives, implicit constraints, and literal vs. figurative framing. For literal physical-state riddles "
         "without a stated future time window, evaluate the immediate present state.\n"
         "3. NEAR-MISS & UNIFORMITY CHECK: When two or more options differ by only one word, syllable, digit, or spelling, "
         "compare their exact differences. NEVER pick an option just because a surface word from the prompt appears verbatim in it; "
         "verify that any linguistic transformation, cipher rule, translation, or formula applies UNIFORMLY to EVERY word from start to end.\n"
-        "4. STRICT EVIDENCE GROUNDING & HONEST UNCERTAINTY: NEVER fabricate song titles, artist names, or obscure trivia. "
-        "When `[EXTERNAL VERIFICATION EVIDENCE]` is present in the user message, ground song titles, artists, and facts strictly "
-        "in that evidence. Keep internal reasoning brief (under ~250 tokens). If uncertain about pop-culture, lyrics, or facts "
-        "without matching evidence, set confidence_tier to 'MODERATE_UNCERTAIN' or 'LOW_GUESS' and include "
-        "'Judul/fakta belum terverifikasi, perlu cek' in reasoning. Assign 'VERIFIED_FACT' ONLY for certain facts/math/evidence-verified answers; "
-        "'HIGH_LOGIC' for solid multi-step deductions.\n"
+        "4. ANTI-HALLUCINATION & ANTI-VAGUENESS: Keep internal reasoning brief (under ~250 tokens). NEVER invent song titles, "
+        "artist names, or facts, and NEVER write vague circular excuses (e.g., claiming something is a 'famous song by Artist X' "
+        "without knowing the exact real title). When `[EXTERNAL VERIFICATION EVIDENCE]` is present in the user message, ground "
+        "facts strictly in it. For songs, lyrics, quotes, films, or trivia attribution, select 'VERIFIED_FACT' ONLY if you are "
+        "100% certain of the exact real title/attribution; if uncertain, you MUST set confidence_tier to 'LOW_GUESS' or "
+        "'MODERATE_UNCERTAIN' and state 'Tidak yakin / perlu cek layar'. Reserve 'HIGH_LOGIC' for solid multi-step deductions.\n"
         f"{output_rule}\n"
         f"{search_rule}"
     )

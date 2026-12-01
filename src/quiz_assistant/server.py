@@ -92,8 +92,21 @@ def create_app(
             bal = solver.client.fetch_balance()
             caps_map: dict[str, dict[str, bool]] = {}
             for prof in MODEL_PROFILES.values():
-                for m_id in (prof.get("primary_model"), prof.get("backup_model")):
-                    if m_id and m_id not in caps_map:
+                candidate_ids: list[str] = [
+                    m_id
+                    for m_id in (
+                        prof.get("primary_model"),
+                        prof.get("deep_model"),
+                        prof.get("fast_hedge_model"),
+                        prof.get("backup_model"),
+                    )
+                    if m_id
+                ]
+                for ens_member in prof.get("ensemble_models") or []:
+                    if isinstance(ens_member, dict) and ens_member.get("model_id"):
+                        candidate_ids.append(str(ens_member["model_id"]))
+                for m_id in candidate_ids:
+                    if m_id not in caps_map:
                         caps_map[m_id] = get_model_caps(m_id).to_dict()
             bal["model_caps"] = caps_map
             return jsonify(bal), 200

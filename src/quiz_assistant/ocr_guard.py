@@ -5,6 +5,7 @@ from __future__ import annotations
 import atexit
 import ctypes
 import ctypes.util
+from difflib import SequenceMatcher
 import hashlib
 import io
 import os
@@ -405,6 +406,115 @@ def extract_ocr_options(ocr_text: str) -> list[str]:
             seen.add(body.lower())
             options.append(body)
     return options
+
+
+RISK_KEYWORDS = (
+    "lirik",
+    "lyrics",
+    "lagu",
+    "song",
+    "penyanyi",
+    "singer",
+    "band",
+    "album",
+    "dipopulerkan",
+    "judul",
+    "film",
+    "sutradara",
+    "pencipta",
+    "kutipan",
+    "terjemahkan",
+    "sandi",
+    "kode",
+    "kbbi",
+    "kata baku",
+    "tidak baku",
+    "ejaan",
+    "peribahasa",
+    "idiom",
+    "sinonim",
+    "antonim",
+    "tradisional",
+    "nusantara",
+    "olimpiade",
+    "indonesia",
+    "ri",
+)
+
+_RISK_KW_RE = re.compile(
+    r"\b(?:"
+    + "|".join(r"\s+".join(re.escape(part) for part in k.split()) for k in RISK_KEYWORDS)
+    + r")\b",
+    re.I,
+)
+
+
+def classify_card_risk(ocr_text: str) -> tuple[bool, str]:
+    """Zero-leakage heuristic classifying a quiz card as high-risk (Deep concurrency) vs standard.
+
+    Triggers True ONLY on general structural cues:
+    1) Quoted substrings >= 10 chars,
+    2) General pop-culture / quote / cipher / Indonesian language-precision / local-trivia keywords, or
+    3) Near-miss option/line pairs (>= 12 chars, SequenceMatcher >= 0.78).
+    """
+    cleaned = _clean_ocr_lines(ocr_text)
+    if not cleaned:
+        return False, "standard"
+
+    if extract_quoted_spans(cleaned):
+        return True, "quoted-text"
+
+    flat_cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    m_kw = _RISK_KW_RE.search(flat_cleaned)
+    if m_kw:
+        kw_label = re.sub(r"\s+", " ", m_kw.group(0).lower()).strip()
+        return True, f"keyword:{kw_label}"
+
+    # Check near-miss similarity across extracted option texts and non-UI lines >= 12 chars
+    opt_bodies = [re.sub(r"\s+", " ", o).strip().lower() for o in extract_ocr_options(cleaned)]
+    raw_lines = [
+        re.sub(r"\s+", " ", ln).strip().lower()
+        for ln in cleaned.splitlines()
+        if not _UI_NOISE_LINE_RE.search(ln)
+    ]
+    for pool in (opt_bodies, raw_lines):
+        candidates = [c for c in pool if len(c) >= 12]
+        for i in range(len(candidates)):
+            for j in range(i + 1, len(candidates)):
+                if candidates[i] == candidates[j]:
+                    continue
+                ratio = SequenceMatcher(None, candidates[i], candidates[j]).ratio()
+                if ratio >= 0.78:
+                    return True, f"near-miss:{ratio:.2f}"
+
+    return False, "standard"
+
+
+def extract_ocr_question_and_options(ocr_text: str) -> tuple[str, dict[str, str]]:
+    """Extract question text and A-D option dictionary locally from OCR output."""
+    cleaned = _clean_ocr_lines(ocr_text)
+    if not cleaned:
+        return "", {}
+
+    options: dict[str, str] = {}
+    q_lines: list[str] = []
+    for ln in cleaned.splitlines():
+        if _UI_NOISE_LINE_RE.search(ln):
+            continue
+        m = re.match(r"^(?:([A-Da-d])[\.\)\:\-]|([A-D]{2}|[B-D]|[A](?=\s+[A-Z0-9])))\s+(.+)$", ln)
+        if m:
+            ltr_raw = m.group(1) or m.group(2) or ""
+            ltr = ltr_raw.upper()[:1]
+            body = m.group(3).strip(" \t\r\n.,;:")
+            if ltr in ("A", "B", "C", "D") and body and ltr not in options:
+                options[ltr] = body
+                continue
+        if len(ln) <= 2 or re.fullmatch(r"\d{1,2}", ln):
+            continue
+        q_lines.append(ln)
+
+    question = re.sub(r"\s+", " ", " ".join(q_lines)).strip()
+    return question, options
 
 
 def extract_presearch_queries(ocr_text: str) -> tuple[str, str]:

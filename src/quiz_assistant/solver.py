@@ -12,9 +12,11 @@ from typing import Any
 from .config import (
     BACKUP_MODEL,
     CACHE_TTL_SEC,
+    DEEP_CUTOFF_SEC,
     DEFAULT_PROFILE,
     DEFAULT_SEARCH_MODE,
     EMERGENCY_FAILOVER_FAST_LANE_SEC,
+    ENSEMBLE_CUTOFF_SEC,
     FAILOVER_MIN_REMAINING_SEC,
     HEDGE_RESCUE_MAX_TOKENS,
     HEDGE_TRIGGER_SEC,
@@ -29,11 +31,13 @@ from .config import (
     resolve_profile_key,
 )
 from .ocr_guard import (
+    classify_card_risk,
     compute_visual_cache_key,
     detect_lang_profile,
     detect_tts_lang,
     extract_high_contrast_text,
     extract_ocr_options,
+    extract_ocr_question_and_options,
     extract_presearch_queries,
     has_tesseract,
     normalize_vision_jpeg,
@@ -66,8 +70,10 @@ def compute_calibrated_confidence(
     json_fallback: bool = False,
     truncated_recovery: bool = False,
     rescue_model_short: str = "",
+    is_risky: bool = False,
+    domain: str = "",
 ) -> tuple[int, str]:
-    """Calibrate confidence percentage from tier, grounding, and failover/fallback flags."""
+    """Calibrate confidence percentage from tier, routing, risk, and fallback flags."""
     if decision == "LOW-CONF-FALLBACK":
         return 35, "LOW_GUESS | OCR-Last-Resort"
 
@@ -89,11 +95,45 @@ def compute_calibrated_confidence(
         tags.append("Truncated-Recovery")
 
     suffix = f" {rescue_model_short}" if rescue_model_short else ""
+    if decision == "TRI-CONSENSUS":
+        tags.append("Tri-Consensus")
+        conf_pct = max(40, min(99, int(round(99 - (6 if ocr_fallback else 0) - (8 if json_fallback else 0)))))
+        return conf_pct, " | ".join(tags)
+    if decision == "TRI-MAJORITY":
+        tags.append("Tri-Majority")
+        conf_pct = max(40, min(94, int(round(94 - (6 if ocr_fallback else 0) - (8 if json_fallback else 0)))))
+        return conf_pct, " | ".join(tags)
+    if decision == "TRI-WEIGHTED":
+        tags.append("Tri-Weighted")
+        conf_pct = max(40, min(72, int(round(min(adj, 72)))))
+        return conf_pct, " | ".join(tags)
+    if decision == "TRI-SINGLE":
+        tags.append("Tri-Single")
+        cap = 85 if tier_name == "VERIFIED_FACT" else 72
+        conf_pct = max(40, min(cap, int(round(min(adj, cap)))))
+        return conf_pct, " | ".join(tags)
+    if decision == "DUAL-CONSENSUS":
+        tags.append("Dual-Consensus")
+        conf_pct = max(40, min(99, int(round(99 - (6 if ocr_fallback else 0) - (8 if json_fallback else 0)))))
+        return conf_pct, " | ".join(tags)
+    if decision in ("PRIMARY-FAST", "PRIMARY-DEEP"):
+        label = "Primary-Fast" if decision == "PRIMARY-FAST" else "Primary-Deep"
+        tags.append(label)
+        cap = 94 if tier_name == "VERIFIED_FACT" else 98
+        conf_pct = max(40, min(cap, int(round(min(adj, 94 if tier_name == "VERIFIED_FACT" else adj)))))
+        return conf_pct, " | ".join(tags)
+    if decision == "STREAM-PARTIAL-DEEP":
+        tags.append("Stream-Partial-Deep")
+        raw_deep = 65 - (6 if ocr_fallback else 0) - (8 if json_fallback else 0)
+        return max(40, min(65, int(round(raw_deep)))), " | ".join(tags)
     if decision == "STREAM-PARTIAL":
         tags.append("Stream-Partial")
         conf_pct = max(35, min(55, int(round(min(adj, 55)))))
         return conf_pct, " | ".join(tags)
-    if "HEDGE-RESCUE" in decision:
+
+    if decision == "FAST-RESCUE":
+        tags.append(f"Fast-Rescue{suffix}")
+    elif "HEDGE-RESCUE" in decision:
         tags.append(f"Hedge-Rescue{suffix}")
     elif "HEDGE" in decision:
         tags.append(f"Hedge{suffix}")
@@ -101,9 +141,12 @@ def compute_calibrated_confidence(
         tags.append(f"Failover{suffix}")
 
     upper = 76 if truncated_recovery else 98
-    if "HEDGE-RESCUE" in decision:
-        upper = min(upper, 78)
-    conf_pct = max(35 if decision == "STREAM-PARTIAL" else 40, min(upper, int(round(adj))))
+    if decision == "FAST-RESCUE" or "HEDGE-RESCUE" in decision:
+        risk_cap = 58 if (is_risky or domain == "ARTS_POP_CULTURE") else 78
+        if is_risky or domain == "ARTS_POP_CULTURE":
+            tags.append("Risk-Capped<=58%")
+        upper = min(upper, risk_cap)
+    conf_pct = max(40, min(upper, int(round(adj))))
     return conf_pct, " | ".join(tags)
 
 
@@ -179,10 +222,18 @@ class QuizSolver:
         prof = get_profile(profile_key or DEFAULT_PROFILE)
         primary_m = prof["primary_model"]
         backup_m = prof.get("backup_model") or BACKUP_MODEL
-        return {
+        snap: dict[str, Any] = {
             "primary": get_model_state_snapshot(primary_m),
             "backup": get_model_state_snapshot(backup_m),
         }
+        ensemble_cfg = prof.get("ensemble_models")
+        if isinstance(ensemble_cfg, list) and ensemble_cfg:
+            snap["ensemble"] = [
+                get_model_state_snapshot(str(m.get("model_id", "")))
+                for m in ensemble_cfg
+                if m.get("model_id")
+            ]
+        return snap
 
     def _race_primary_with_backup(
         self,
@@ -370,6 +421,609 @@ class QuizSolver:
 
         return None, "PRIMARY", state["hedge_launched"]
 
+    def _finish_deep_hold_loop(
+        self,
+        *,
+        fast_m: str,
+        deep_m: str,
+        fast_fut: Future[dict[str, Any]] | None,
+        deep_fut: Future[dict[str, Any]] | None,
+        fast_res: dict[str, Any] | None,
+        fast_prog: CallProgress,
+        deep_prog: CallProgress,
+        deep_cutoff: float,
+        t_start: float,
+        hedge_launched: bool,
+        presearch_evidence: str | None,
+        errors: list[str],
+    ) -> tuple[dict[str, Any] | None, str, bool]:
+        """Hold fast_res while giving deep_m until deep_cutoff, enforcing Deep Priority Ladder."""
+        pending: dict[Future[dict[str, Any]], str] = {}
+        if fast_fut is not None and fast_res is None:
+            pending[fast_fut] = "fast"
+        if deep_fut is not None:
+            pending[deep_fut] = "deep"
+
+        deep_failed = deep_fut is None
+
+        while pending and time.time() < deep_cutoff:
+            now = time.time()
+            wait_slice = max(0.01, min(0.03, deep_cutoff - now))
+            done, _ = wait(list(pending), timeout=wait_slice, return_when=FIRST_COMPLETED)
+            if not done:
+                continue
+
+            # Process 'fast' before 'deep' so consensus check sees fast_res in the same batch.
+            ordered_done = sorted(done, key=lambda f: 0 if pending.get(f) == "fast" else 1)
+            for fut in ordered_done:
+                role = pending.pop(fut)
+                model_id = fast_m if role == "fast" else deep_m
+                try:
+                    res = fut.result()
+                except Exception as exc:
+                    status = extract_status_code(exc)
+                    errors.append(f"{model_id}({status or type(exc).__name__}): {str(exc)[:100]}")
+                    print(f"[ERR-{role.upper()}] {errors[-1]}", flush=True)
+                    if is_transient_error(exc):
+                        record_transient_error(model_id, status_code=status, error_msg=str(exc))
+                    if role == "deep":
+                        deep_failed = True
+                        if fast_res is not None:
+                            for other in pending:
+                                other.cancel()
+                            return fast_res, "FAST-RESCUE", hedge_launched
+                    continue
+
+                if res.get("letter") not in ("A", "B", "C", "D"):
+                    if role == "deep":
+                        deep_failed = True
+                    continue
+
+                if role == "fast":
+                    fast_res = res
+                    if "deep" in pending.values():
+                        print(
+                            f"[DUAL-HOLD] {fast_m}={res['letter']} siap di t={time.time() - t_start:.2f}s -> "
+                            f"menunggu {deep_m} hingga t={deep_cutoff - t_start:.2f}s...",
+                            flush=True,
+                        )
+                        continue
+                    if deep_failed:
+                        for other in pending:
+                            other.cancel()
+                        return fast_res, "FAST-RESCUE", hedge_launched
+                else:
+                    # role == "deep" succeeded before deep_cutoff!
+                    for other in pending:
+                        other.cancel()
+                    if fast_res is not None:
+                        if res["letter"] == fast_res["letter"]:
+                            res["paired_model"] = fast_m
+                            res["consensus"] = True
+                            return res, "DUAL-CONSENSUS", hedge_launched
+                        print(
+                            f"[DUAL-DISAGREE] {fast_m}={fast_res['letter']} vs {deep_m}={res['letter']} "
+                            f"-> pilih PRIMARY-DEEP ({res['letter']})",
+                            flush=True,
+                        )
+                    return res, "PRIMARY-DEEP", hedge_launched
+
+        for other in pending:
+            other.cancel()
+
+        # Priority 3: Prefer 3.8-flash partial answer if it already streamed a valid "letter"
+        snap_d = deep_prog.snapshot()
+        if snap_d["content_buf"] or snap_d["reasoning_buf"]:
+            partial_deep = extract_partial_stream_answer(snap_d["content_buf"], snap_d["reasoning_buf"])
+            if partial_deep is not None and partial_deep.get("letter") in ("A", "B", "C", "D"):
+                partial_deep["model"] = deep_m
+                partial_deep["thoughts"] = max(0, len(snap_d["reasoning_buf"]) // 4)
+                partial_deep["search_used"] = bool(presearch_evidence)
+                return partial_deep, "STREAM-PARTIAL-DEEP", hedge_launched
+
+        # Priority 4: Return held gpt-4.1-mini rescue result
+        if fast_res is not None:
+            return fast_res, "FAST-RESCUE", hedge_launched
+
+        # Zero-ERR fallback: check fast stream buffer
+        snap_f = fast_prog.snapshot()
+        if snap_f["content_buf"] or snap_f["reasoning_buf"]:
+            partial_fast = extract_partial_stream_answer(snap_f["content_buf"], snap_f["reasoning_buf"])
+            if partial_fast is not None and partial_fast.get("letter") in ("A", "B", "C", "D"):
+                partial_fast["model"] = fast_m
+                partial_fast["search_used"] = bool(presearch_evidence)
+                return partial_fast, "STREAM-PARTIAL", hedge_launched
+
+        return None, "PRIMARY", hedge_launched
+
+    def _solve_smart_dual(
+        self,
+        *,
+        img_bytes: bytes,
+        b64_img: str,
+        prof: dict[str, Any],
+        s_mode: str,
+        mime_type: str,
+        hard_deadline: float,
+        t_start: float,
+        is_risky: bool,
+        risk_reason: str,
+        presearch_evidence: str | None,
+        presearch_meta: dict[str, Any] | None,
+        errors: list[str],
+    ) -> tuple[dict[str, Any] | None, str, bool]:
+        """Execute Smart-Dual Path A (fast-first) or Path B (concurrent risky dual)."""
+        fast_m = prof["primary_model"]
+        deep_m = prof.get("deep_model") or "gemini/gemini-3.8-flash"
+        hedge_m = prof.get("fast_hedge_model") or "gemini/gemini-3.5-flash-lite"
+
+        deep_cutoff = min(
+            t_start + float(prof.get("deep_cutoff_sec", DEEP_CUTOFF_SEC)),
+            hard_deadline - float(prof.get("primary_hold_buffer_sec", PRIMARY_HOLD_BUFFER_SEC)),
+        )
+        fast_hedge_at = t_start + float(prof.get("fast_hedge_after_sec", 3.2))
+        escalate_min_rem = float(prof.get("escalate_min_remaining_sec", 4.0))
+
+        fast_prof = {
+            **prof,
+            "thinking_enabled": False,
+            "reasoning_effort": None,
+            "max_tokens": int(prof.get("fast_max_tokens", 256)),
+            "use_json_schema": False,
+            "stream": True,
+        }
+        deep_prof = {
+            **prof,
+            "thinking_enabled": bool(prof.get("deep_thinking_enabled", True)),
+            "reasoning_effort": prof.get("deep_reasoning_effort", "low"),
+            "max_tokens": int(prof.get("deep_max_tokens", 768)),
+            "stream": True,
+        }
+        lite_prof = {
+            **prof,
+            "thinking_enabled": False,
+            "reasoning_effort": "none",
+            "max_tokens": int(prof.get("fast_max_tokens", 256)),
+            "use_json_schema": False,
+            "stream": True,
+        }
+
+        fast_prog = CallProgress(model_id=fast_m)
+        deep_prog = CallProgress(model_id=deep_m)
+        lite_prog = CallProgress(model_id=hedge_m)
+
+        def _submit(model_id: str, p_dict: dict[str, Any], fresh: bool, prog: CallProgress) -> Future[dict[str, Any]]:
+            return self._executor.submit(
+                self.client.complete_quiz,
+                model_id=model_id,
+                img_bytes=img_bytes,
+                b64_img=b64_img,
+                profile=p_dict,
+                search_mode=s_mode,
+                hard_deadline=hard_deadline,
+                fresh_connection=fresh,
+                mime_type=mime_type,
+                progress=prog,
+                presearch_evidence=presearch_evidence,
+                presearch_meta=presearch_meta,
+            )
+
+        def _usable(mid: str) -> bool:
+            in_cd, _ = is_model_in_cooldown(mid)
+            return bool(mid) and not get_model_caps(mid).disabled and not in_cd
+
+        # Path B (is_risky == True): Launch fast + deep concurrently at t = 0.0s
+        if is_risky:
+            fast_fut = _submit(fast_m, fast_prof, False, fast_prog) if _usable(fast_m) else None
+            deep_fut = _submit(deep_m, deep_prof, True, deep_prog) if _usable(deep_m) else None
+            print(
+                f"[SMART-DUAL PATH-B | RISK={risk_reason}] Concurrent: {fast_m} + {deep_m} "
+                f"(cutoff={deep_cutoff - t_start:.2f}s)",
+                flush=True,
+            )
+            return self._finish_deep_hold_loop(
+                fast_m=fast_m,
+                deep_m=deep_m,
+                fast_fut=fast_fut,
+                deep_fut=deep_fut,
+                fast_res=None,
+                fast_prog=fast_prog,
+                deep_prog=deep_prog,
+                deep_cutoff=deep_cutoff,
+                t_start=t_start,
+                hedge_launched=False,
+                presearch_evidence=presearch_evidence,
+                errors=errors,
+            )
+
+        # Path A (is_risky == False): Launch fast_m alone at t = 0.0s
+        fast_fut = _submit(fast_m, fast_prof, False, fast_prog) if _usable(fast_m) else None
+        pending: dict[Future[dict[str, Any]], str] = {}
+        if fast_fut is not None:
+            pending[fast_fut] = "fast"
+
+        lite_res: dict[str, Any] | None = None
+        hedge_launched = False
+
+        if fast_fut is None and _usable(deep_m):
+            deep_fut = _submit(deep_m, deep_prof, True, deep_prog)
+            return self._finish_deep_hold_loop(
+                fast_m=fast_m,
+                deep_m=deep_m,
+                fast_fut=None,
+                deep_fut=deep_fut,
+                fast_res=None,
+                fast_prog=fast_prog,
+                deep_prog=deep_prog,
+                deep_cutoff=deep_cutoff,
+                t_start=t_start,
+                hedge_launched=False,
+                presearch_evidence=presearch_evidence,
+                errors=errors,
+            )
+
+        while pending and time.time() < deep_cutoff:
+            now = time.time()
+            if not hedge_launched and fast_fut in pending and now >= fast_hedge_at and _usable(hedge_m):
+                if (hard_deadline - now) >= 1.0:
+                    hedge_launched = True
+                    record_hedge(fast_m, hedge_m)
+                    print(
+                        f"[FAST-HEDGE] {fast_m} stall at t={now - t_start:.2f}s -> launching {hedge_m}",
+                        flush=True,
+                    )
+                    pending[_submit(hedge_m, lite_prof, True, lite_prog)] = "lite"
+
+            wait_slice = max(0.01, min(0.03, deep_cutoff - now))
+            done, _ = wait(list(pending), timeout=wait_slice, return_when=FIRST_COMPLETED)
+            for fut in done:
+                role = pending.pop(fut)
+                model_id = fast_m if role == "fast" else hedge_m
+                try:
+                    res = fut.result()
+                except Exception as exc:
+                    status = extract_status_code(exc)
+                    errors.append(f"{model_id}({status or type(exc).__name__}): {str(exc)[:100]}")
+                    print(f"[ERR-{role.upper()}] {errors[-1]}", flush=True)
+                    if is_transient_error(exc):
+                        record_transient_error(model_id, status_code=status, error_msg=str(exc))
+                    if role == "fast":
+                        if lite_res is not None:
+                            for other in pending:
+                                other.cancel()
+                            return lite_res, "HEDGE-RESCUE", hedge_launched
+                        if not hedge_launched and _usable(hedge_m) and (hard_deadline - time.time()) >= 1.2:
+                            hedge_launched = True
+                            record_hedge(fast_m, hedge_m)
+                            pending[_submit(hedge_m, lite_prof, True, lite_prog)] = "lite"
+                    continue
+
+                if res.get("letter") not in ("A", "B", "C", "D"):
+                    continue
+
+                if role == "lite":
+                    if fast_fut in pending and time.time() < deep_cutoff:
+                        lite_res = res
+                        continue
+                    for other in pending:
+                        other.cancel()
+                    return res, "HEDGE-RESCUE", hedge_launched
+
+                # role == "fast" succeeded cleanly!
+                for other in pending:
+                    other.cancel()
+                tier_f = res.get("confidence_tier") or "HIGH_LOGIC"
+                dom_f = res.get("domain") or ""
+                if tier_f in ("VERIFIED_FACT", "HIGH_LOGIC") and dom_f != "ARTS_POP_CULTURE":
+                    return res, "PRIMARY-FAST", hedge_launched
+
+                rem_budget = hard_deadline - time.time()
+                if rem_budget >= escalate_min_rem and _usable(deep_m):
+                    print(
+                        f"[SMART-DUAL ESCALATE] {fast_m}={res['letter']} ({tier_f}, {dom_f}, sisa {rem_budget:.2f}s) "
+                        f"-> {deep_m}",
+                        flush=True,
+                    )
+                    deep_fut = _submit(deep_m, deep_prof, True, deep_prog)
+                    return self._finish_deep_hold_loop(
+                        fast_m=fast_m,
+                        deep_m=deep_m,
+                        fast_fut=None,
+                        deep_fut=deep_fut,
+                        fast_res=res,
+                        fast_prog=fast_prog,
+                        deep_prog=deep_prog,
+                        deep_cutoff=deep_cutoff,
+                        t_start=t_start,
+                        hedge_launched=hedge_launched,
+                        presearch_evidence=presearch_evidence,
+                        errors=errors,
+                    )
+                return res, "PRIMARY-FAST", hedge_launched
+
+        for other in pending:
+            other.cancel()
+        if lite_res is not None:
+            return lite_res, "HEDGE-RESCUE", hedge_launched
+
+        for snap_src, mid in ((fast_prog.snapshot(), fast_m), (lite_prog.snapshot(), hedge_m)):
+            if snap_src["content_buf"] or snap_src["reasoning_buf"]:
+                partial = extract_partial_stream_answer(snap_src["content_buf"], snap_src["reasoning_buf"])
+                if partial is not None and partial.get("letter") in ("A", "B", "C", "D"):
+                    partial["model"] = mid
+                    partial["search_used"] = bool(presearch_evidence)
+                    return partial, "STREAM-PARTIAL", hedge_launched
+
+        return None, "PRIMARY", hedge_launched
+
+    def _solve_tri_ensemble(
+        self,
+        *,
+        img_bytes: bytes,
+        b64_img: str,
+        prof: dict[str, Any],
+        s_mode: str,
+        mime_type: str,
+        hard_deadline: float,
+        t_start: float,
+        presearch_evidence: str | None,
+        presearch_meta: dict[str, Any] | None,
+        errors: list[str],
+    ) -> tuple[dict[str, Any] | None, str, bool]:
+        """Run Cross-Provider Tri-Ensemble with 2-of-3 early lock and 3rd-model tie-breaker."""
+        raw_members = list(prof.get("ensemble_models") or [])
+        if not raw_members:
+            raw_members = [
+                {
+                    "model_id": prof.get("primary_model", "gemini/gemini-4-argon"),
+                    "label": "G4-Argon",
+                    "provider": "google",
+                    "code": "G4",
+                    "reasoning_effort": prof.get("reasoning_effort", "low"),
+                    "max_tokens": int(prof.get("max_tokens", 1024)),
+                    "priority": 1,
+                }
+            ]
+        provider_priority = list(prof.get("ensemble_provider_priority") or ["google", "openai", "anthropic"])
+        ensemble_cutoff = min(
+            t_start + float(prof.get("ensemble_cutoff_sec", ENSEMBLE_CUTOFF_SEC)),
+            hard_deadline - 0.15,
+        )
+
+        slots: list[dict[str, Any]] = []
+        for idx, member in enumerate(raw_members):
+            mid = str(member.get("model_id") or "")
+            if not mid:
+                continue
+            spec = get_model_spec(mid)
+            provider = str(member.get("provider") or spec.get("provider") or "openai").lower()
+            code = str(member.get("code") or spec.get("provider_code") or mid[0].upper())
+            label = str(member.get("label") or spec.get("short") or mid)
+            effort = member.get("reasoning_effort", spec.get("default_reasoning_effort"))
+            default_mtok = int(spec.get("default_max_tokens", 768 if (effort and str(effort).lower() != "none") else 320))
+            slots.append(
+                {
+                    "idx": idx,
+                    "model_id": mid,
+                    "label": label,
+                    "provider": provider,
+                    "code": code,
+                    "provider_rank": provider_priority.index(provider) if provider in provider_priority else 99,
+                    "priority": int(member.get("priority", idx + 1)),
+                    "effort": effort,
+                    "max_tokens": int(member.get("max_tokens", default_mtok)),
+                    "prog": CallProgress(model_id=mid),
+                    "cancel_event": threading.Event(),
+                }
+            )
+
+        if not slots:
+            return None, "PRIMARY", False
+
+        slots_by_idx = {s["idx"]: s for s in slots}
+        usable_slots = [
+            s
+            for s in slots
+            if not get_model_caps(s["model_id"]).disabled and not is_model_in_cooldown(s["model_id"])[0]
+        ]
+        if not usable_slots:
+            usable_slots = [s for s in slots if not get_model_caps(s["model_id"]).disabled]
+        if not usable_slots:
+            return None, "PRIMARY", False
+
+        pending: dict[Future[dict[str, Any]], int] = {}
+        completed: dict[int, dict[str, Any]] = {}
+        failed: dict[int, str] = {}
+
+        for s in usable_slots:
+            m_prof = {
+                **prof,
+                "thinking_enabled": bool(s["effort"] and str(s["effort"]).lower() != "none"),
+                "reasoning_effort": s["effort"],
+                "max_tokens": s["max_tokens"],
+                "stream": True,
+                "use_json_schema": False,
+            }
+            fut = self._executor.submit(
+                self.client.complete_quiz,
+                model_id=s["model_id"],
+                img_bytes=img_bytes,
+                b64_img=b64_img,
+                profile=m_prof,
+                search_mode=s_mode,
+                hard_deadline=hard_deadline,
+                fresh_connection=False,
+                mime_type=mime_type,
+                progress=s["prog"],
+                presearch_evidence=presearch_evidence,
+                presearch_meta=presearch_meta,
+                cancel_event=s["cancel_event"],
+            )
+            pending[fut] = s["idx"]
+
+        launch_desc = " + ".join(f"{s['code']}:{s['label']}" for s in usable_slots)
+        print(
+            f"[TRI-LAUNCH] {launch_desc} (cutoff={max(0.0, ensemble_cutoff - t_start):.2f}s)",
+            flush=True,
+        )
+
+        def _priority_key(slot_idx: int, res: dict[str, Any]) -> tuple[int, int, int, int]:
+            sl = slots_by_idx[slot_idx]
+            tier_score = TIER_SCORE_MAP.get(str(res.get("confidence_tier") or "HIGH_LOGIC"), 89)
+            return (sl["priority"], sl["provider_rank"], -tier_score, sl["idx"])
+
+        def _format_votes(extra_partial_votes: dict[int, str] | None = None) -> tuple[dict[str, str], str]:
+            v_dict: dict[str, str] = {}
+            parts: list[str] = []
+            for sl in slots:
+                si = sl["idx"]
+                if si in completed:
+                    val = str(completed[si]["letter"])
+                elif extra_partial_votes and si in extra_partial_votes:
+                    val = f"{extra_partial_votes[si]}~"
+                elif si in failed:
+                    val = "X"
+                else:
+                    val = "-"
+                v_dict[sl["code"]] = val
+                parts.append(f"{sl['code']}:{val}")
+            return v_dict, " ".join(parts)
+
+        def _cancel_pending() -> list[str]:
+            cancelled: list[str] = []
+            for f_rem, si in list(pending.items()):
+                sl = slots_by_idx[si]
+                sl["cancel_event"].set()
+                sl["prog"].abort_stream()
+                f_rem.cancel()
+                cancelled.append(sl["model_id"])
+            pending.clear()
+            return cancelled
+
+        def _find_majority() -> tuple[str | None, list[int]]:
+            buckets: dict[str, list[int]] = {}
+            for si, res in completed.items():
+                ltr = str(res.get("letter") or "")
+                if ltr in ("A", "B", "C", "D"):
+                    buckets.setdefault(ltr, []).append(si)
+            best_ltr: str | None = None
+            best_idxs: list[int] = []
+            for ltr, idxs in buckets.items():
+                if len(idxs) >= 2 and len(idxs) > len(best_idxs):
+                    best_ltr = ltr
+                    best_idxs = idxs
+            if best_ltr is None:
+                return None, []
+            ordered = sorted(best_idxs, key=lambda si: _priority_key(si, completed[si]))
+            return best_ltr, ordered
+
+        def _consume_done(done_futs: set[Future[dict[str, Any]]]) -> None:
+            ordered = sorted(
+                done_futs,
+                key=lambda f: (slots_by_idx[pending[f]]["priority"], slots_by_idx[pending[f]]["provider_rank"], slots_by_idx[pending[f]]["idx"]),
+            )
+            for fut in ordered:
+                si = pending.pop(fut)
+                sl = slots_by_idx[si]
+                mid = sl["model_id"]
+                try:
+                    res = fut.result()
+                except Exception as exc:
+                    status = extract_status_code(exc)
+                    msg = f"{mid}({status or type(exc).__name__}): {str(exc)[:100]}"
+                    errors.append(msg)
+                    failed[si] = msg
+                    print(f"[ERR-{sl['code']}] {msg}", flush=True)
+                    if is_transient_error(exc) and not sl["cancel_event"].is_set():
+                        record_transient_error(mid, status_code=status, error_msg=str(exc))
+                    continue
+
+                if res.get("letter") in ("A", "B", "C", "D"):
+                    completed[si] = res
+                    print(
+                        f"[TRI-VOTE {sl['code']}] {mid}={res['letter']} ({res.get('confidence_tier')}, "
+                        f"t={time.time() - t_start:.2f}s)",
+                        flush=True,
+                    )
+                else:
+                    failed[si] = f"{mid}: invalid answer letter"
+
+        def _finalize_result(
+            winner: dict[str, Any],
+            decision_name: str,
+            cancelled_models: list[str],
+            extra_partial_votes: dict[int, str] | None = None,
+        ) -> tuple[dict[str, Any], str, bool]:
+            v_dict, v_str = _format_votes(extra_partial_votes=extra_partial_votes)
+            out = dict(winner)
+            out["votes"] = v_dict
+            out["votes_str"] = v_str
+            out["cancelled_models"] = cancelled_models
+            return out, decision_name, False
+
+        # Phase 1: Collect completions up to ensemble_cutoff, locking immediately on 2-of-3 agreement
+        while pending and time.time() < ensemble_cutoff:
+            wait_slice = max(0.01, min(0.03, ensemble_cutoff - time.time()))
+            done, _ = wait(list(pending), timeout=wait_slice, return_when=FIRST_COMPLETED)
+            if not done:
+                continue
+            _consume_done(done)
+            maj_ltr, maj_idxs = _find_majority()
+            if maj_ltr is not None:
+                cancelled = _cancel_pending() if pending else []
+                win_idx = maj_idxs[0]
+                is_consensus = len(maj_idxs) == len(completed)
+                dec = "TRI-CONSENSUS" if is_consensus else "TRI-MAJORITY"
+                return _finalize_result(completed[win_idx], dec, cancelled)
+
+        # Phase 2: If 0 models completed by ensemble_cutoff and requests remain, wait until hard_deadline
+        hard_stop = hard_deadline - 0.15
+        while pending and len(completed) == 0 and time.time() < hard_stop:
+            wait_slice = max(0.01, min(0.03, hard_stop - time.time()))
+            done, _ = wait(list(pending), timeout=wait_slice, return_when=FIRST_COMPLETED)
+            if done:
+                _consume_done(done)
+
+        cancelled = _cancel_pending()
+
+        maj_ltr, maj_idxs = _find_majority()
+        if maj_ltr is not None:
+            win_idx = maj_idxs[0]
+            dec = "TRI-CONSENSUS" if len(maj_idxs) == len(completed) else "TRI-MAJORITY"
+            return _finalize_result(completed[win_idx], dec, cancelled)
+
+        if len(completed) >= 2:
+            win_idx = min(completed.keys(), key=lambda si: _priority_key(si, completed[si]))
+            return _finalize_result(completed[win_idx], "TRI-WEIGHTED", cancelled)
+
+        if len(completed) == 1:
+            win_idx = next(iter(completed.keys()))
+            return _finalize_result(completed[win_idx], "TRI-SINGLE", cancelled)
+
+        # Zero-ERR fallback: scan all ensemble stream buffers in priority order
+        partials: list[tuple[int, dict[str, Any]]] = []
+        partial_votes: dict[int, str] = {}
+        for sl in sorted(usable_slots, key=lambda x: (x["priority"], x["provider_rank"], x["idx"])):
+            snap = sl["prog"].snapshot()
+            if snap["content_buf"] or snap["reasoning_buf"]:
+                partial = extract_partial_stream_answer(snap["content_buf"], snap["reasoning_buf"])
+                if partial is not None and partial.get("letter") in ("A", "B", "C", "D"):
+                    partial["model"] = sl["model_id"]
+                    partial["thoughts"] = max(0, len(snap["reasoning_buf"]) // 4)
+                    partial["search_used"] = bool(presearch_evidence)
+                    partials.append((sl["idx"], partial))
+                    partial_votes[sl["idx"]] = str(partial["letter"])
+
+        if partials:
+            p_counts: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+            for si, p_res in partials:
+                p_counts.setdefault(str(p_res["letter"]), []).append((si, p_res))
+            best_p_group = max(p_counts.values(), key=len)
+            chosen_p = best_p_group[0][1] if len(best_p_group) >= 2 else partials[0][1]
+            return _finalize_result(chosen_p, "STREAM-PARTIAL", cancelled, extra_partial_votes=partial_votes)
+
+        return None, "PRIMARY", False
+
     def solve_card_image(
         self,
         img_bytes: bytes,
@@ -390,6 +1044,8 @@ class QuizSolver:
 
         t_start = time.time()
         guard_len, is_spectator, is_non_quiz, ocr_ms, ocr_text = run_local_ocr_guard(img_bytes)
+        is_risky, risk_reason = classify_card_risk(ocr_text)
+        ocr_question, ocr_options = extract_ocr_question_and_options(ocr_text)
 
         if source == "auto":
             if is_spectator and stop_on_spectator:
@@ -483,7 +1139,35 @@ class QuizSolver:
         errors: list[str] = []
         cooldown_progress = CallProgress(model_id=backup_m)
 
-        if in_cd and backup_m and not backup_caps.disabled and not backup_in_cd:
+        if prof.get("routing") == "tri_ensemble":
+            result, decision, hedge_launched = self._solve_tri_ensemble(
+                img_bytes=img_bytes,
+                b64_img=b64_img,
+                prof=prof,
+                s_mode=s_mode,
+                mime_type=mime_type,
+                hard_deadline=hard_deadline,
+                t_start=t_start,
+                presearch_evidence=presearch_evidence,
+                presearch_meta=presearch_meta,
+                errors=errors,
+            )
+        elif prof.get("routing") == "smart_dual":
+            result, decision, hedge_launched = self._solve_smart_dual(
+                img_bytes=img_bytes,
+                b64_img=b64_img,
+                prof=prof,
+                s_mode=s_mode,
+                mime_type=mime_type,
+                hard_deadline=hard_deadline,
+                t_start=t_start,
+                is_risky=is_risky,
+                risk_reason=risk_reason,
+                presearch_evidence=presearch_evidence,
+                presearch_meta=presearch_meta,
+                errors=errors,
+            )
+        elif in_cd and backup_m and not backup_caps.disabled and not backup_in_cd:
             print(
                 f"[CIRCUIT-BREAKER] {primary_m} cooldown ({cd_rem:.1f}s) -> langsung ke {backup_m}",
                 flush=True,
@@ -533,10 +1217,20 @@ class QuizSolver:
             result["model"] = primary_m
             decision = "LOW-CONF-FALLBACK"
 
-        failover_used = decision not in ("PRIMARY", "PRIMARY+WEB")
+        failover_used = decision not in (
+            "PRIMARY",
+            "PRIMARY+WEB",
+            "PRIMARY-FAST",
+            "PRIMARY-DEEP",
+            "DUAL-CONSENSUS",
+            "TRI-CONSENSUS",
+            "TRI-MAJORITY",
+            "TRI-WEIGHTED",
+            "TRI-SINGLE",
+        )
 
-        question = result.get("question") or ""
-        options = result.get("options") or {}
+        question = result.get("question") or ocr_question or ""
+        options = result.get("options") or ocr_options or {}
         domain = result.get("domain") or "-"
         reasoning = result.get("reasoning") or ""
         letter = result["letter"]
@@ -555,15 +1249,25 @@ class QuizSolver:
             json_fallback=bool(result.get("json_fallback")),
             truncated_recovery=bool(result.get("truncated_recovery")),
             rescue_model_short=rescue_short,
+            is_risky=is_risky,
+            domain=domain,
         )
-        if decision == "HEDGE-RESCUE":
+        if decision in ("STREAM-PARTIAL-DEEP", "STREAM-PARTIAL", "LOW-CONF-FALLBACK"):
+            needs_check = True
+        elif decision in ("FAST-RESCUE", "HEDGE-RESCUE"):
             needs_check = (
-                tier_name != "VERIFIED_FACT"
+                is_risky
+                or domain == "ARTS_POP_CULTURE"
+                or tier_name != "VERIFIED_FACT"
                 or conf_pct < 70
                 or bool(result.get("truncated_recovery"))
             )
-        elif decision in ("STREAM-PARTIAL", "LOW-CONF-FALLBACK"):
+        elif decision in ("DUAL-CONSENSUS", "TRI-CONSENSUS", "TRI-MAJORITY"):
+            needs_check = conf_pct < 70
+        elif decision == "TRI-WEIGHTED":
             needs_check = True
+        elif decision == "TRI-SINGLE":
+            needs_check = conf_pct < 80 or bool(result.get("truncated_recovery"))
         else:
             needs_check = (
                 conf_pct < 70
@@ -587,10 +1291,14 @@ class QuizSolver:
             "confidence_pct": conf_pct,
             "confidence_detail": conf_detail,
             "needs_check": needs_check,
+            "is_risky": is_risky,
+            "risk_reason": risk_reason,
             "lang": lang,
             "tts_lang": tts_lang,
             "model": result.get("model") or primary_m,
             "decision": decision,
+            "votes": result.get("votes") or {},
+            "votes_str": str(result.get("votes_str") or ""),
             "thoughts": int(result.get("thoughts", 0)),
             "search_used": bool(result.get("search_used")),
             "ocr_fallback": bool(result.get("ocr_fallback")),
@@ -605,7 +1313,7 @@ class QuizSolver:
             "total_sec": round(total_dt, 2),
         }
 
-        if decision not in ("STREAM-PARTIAL", "LOW-CONF-FALLBACK"):
+        if decision not in ("STREAM-PARTIAL-DEEP", "STREAM-PARTIAL", "LOW-CONF-FALLBACK"):
             with self._cache_lock:
                 self._cache[cache_key] = {
                     "answer": full_ans,
@@ -624,9 +1332,10 @@ class QuizSolver:
                 flush=True,
             )
         ocr_tag = " + OCR-Fallback" if result.get("ocr_fallback") else ""
+        votes_tag = f" | votes={payload_out['votes_str']}" if payload_out["votes_str"] else ""
         print(
             f"[{decision} | Conf {conf_pct}% ({conf_detail}) | {lang.upper()}->TTS:{tts_lang.upper()}] "
-            f"{result['model']} (total {total_dt:.2f}d | Guard {ocr_ms}ms + LLM {llm_ms}ms | think={payload_out['thoughts']}{web_tag}{ocr_tag})\n"
+            f"{result['model']} (total {total_dt:.2f}d | Guard {ocr_ms}ms + LLM {llm_ms}ms | think={payload_out['thoughts']}{web_tag}{ocr_tag}{votes_tag})\n"
             f"  Q ({domain}): {question or '(tidak terekstrak)'}\n"
             f"  Opsi: {format_options_line(options)}\n"
             f"  Alasan: {reasoning or '-'}\n"
