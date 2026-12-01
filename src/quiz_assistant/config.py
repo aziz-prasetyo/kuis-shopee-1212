@@ -19,7 +19,8 @@ ALL_KNOWN_MODELS = (PRIMARY_MODEL, BACKUP_MODEL)
 CONNECT_TIMEOUT_SEC = 1.2
 HARD_DEADLINE_SEC = float(os.getenv("QUIZ_HARD_DEADLINE_SEC", "7.6"))
 FAILOVER_MIN_REMAINING_SEC = 2.2
-EMERGENCY_FAILOVER_FAST_LANE_SEC = 2.5
+EMERGENCY_FAILOVER_FAST_LANE_SEC = 2.6
+HEDGE_TRIGGER_SEC = 4.2
 TOOL_LOOP_MIN_REMAINING_SEC = 2.2
 TRUNCATION_RETRY_MIN_REMAINING_SEC = 2.0
 WEB_SEARCH_TIMEOUT_SEC = 1.15
@@ -47,14 +48,14 @@ if DEFAULT_PROFILE in PROFILE_ALIASES:
 
 MODEL_PROFILES: dict[str, dict[str, Any]] = {
     "auto_low_search": {
-        "label": "Auto Two-Gear: v4.1-flash (T1: low+search -> T2: none)",
+        "label": "Auto Low-Effort: v4.1-flash (T1+T2: low, search on demand)",
         "primary_model": PRIMARY_MODEL,
         "backup_model": BACKUP_MODEL,
         "thinking_enabled": True,
         "reasoning_effort": "low",
         "max_tokens": 1536,
-        "turn2_thinking_enabled": False,
-        "turn2_reasoning_effort": "none",
+        "turn2_thinking_enabled": True,
+        "turn2_reasoning_effort": "low",
         "turn2_max_tokens": 512,
         "image_detail": "high",
         "use_json_schema": USE_JSON_SCHEMA,
@@ -68,8 +69,8 @@ MODEL_PROFILES: dict[str, dict[str, Any]] = {
         "thinking_enabled": True,
         "reasoning_effort": "high",
         "max_tokens": 2048,
-        "turn2_thinking_enabled": False,
-        "turn2_reasoning_effort": "none",
+        "turn2_thinking_enabled": True,
+        "turn2_reasoning_effort": "high",
         "turn2_max_tokens": 512,
         "force_search_mode": "off",
         "image_detail": "high",
@@ -93,14 +94,14 @@ MODEL_PROFILES: dict[str, dict[str, Any]] = {
         "read_timeout_sec": 6.4,
     },
     "deepseek_tencent": {
-        "label": "Backup Direct: v4.1-flash:tencent (Two-Gear low->none)",
+        "label": "Backup Direct: v4.1-flash:tencent (low effort both turns)",
         "primary_model": BACKUP_MODEL,
         "backup_model": PRIMARY_MODEL,
         "thinking_enabled": True,
         "reasoning_effort": "low",
         "max_tokens": 1536,
-        "turn2_thinking_enabled": False,
-        "turn2_reasoning_effort": "none",
+        "turn2_thinking_enabled": True,
+        "turn2_reasoning_effort": "low",
         "turn2_max_tokens": 512,
         "image_detail": "high",
         "use_json_schema": USE_JSON_SCHEMA,

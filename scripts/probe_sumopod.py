@@ -223,7 +223,7 @@ def _probe_thinking_stream(client: OpenAI, model_id: str) -> dict[str, Any]:
 
 def _format_source_diag(diag: dict[str, dict[str, Any]]) -> str:
     parts: list[str] = []
-    for name in ("wiki-id", "wiki-en", "web-ddgs", "ddg-ia", "lrclib", "wiktionary"):
+    for name in ("lrclib", "wiki-id", "wiki-en", "web-ddgs", "ddg-ia", "wiktionary"):
         info = diag.get(name)
         if not info:
             continue
@@ -235,7 +235,7 @@ def _format_source_diag(diag: dict[str, dict[str, Any]]) -> str:
 
 
 def _probe_function_tool_loop(client: OpenAI, model_id: str) -> dict[str, Any]:
-    """Probe Two-Gear OpenAI Function Calling (Turn 1: effort=low -> Search -> Turn 2: effort=none)."""
+    """Probe OpenAI Function Calling with consistent effort (Turn 1: low -> Search -> Turn 2: low, 512 tokens)."""
     t0 = time.time()
     messages: list[dict[str, Any]] = [
         {
@@ -284,7 +284,7 @@ def _probe_function_tool_loop(client: OpenAI, model_id: str) -> dict[str, Any]:
 
         tool_payload = (
             f"{sr['summary']}\n\n"
-            "Instruction: Output ONLY the final JSON object immediately without calling tools."
+            "Instruction: Think very briefly, then output ONLY the final JSON object without calling tools."
             if sr["ok"]
             else sr["summary"]
         )
@@ -303,8 +303,8 @@ def _probe_function_tool_loop(client: OpenAI, model_id: str) -> dict[str, Any]:
             model=model_id,
             messages=turn2_messages,
             response_format=RESPONSE_FORMAT_JSON_OBJECT,
-            reasoning_effort="none",
-            extra_body={"thinking": {"type": "disabled"}},
+            reasoning_effort="low",
+            extra_body={"thinking": {"type": "enabled"}},
             max_tokens=512,
             timeout=15.0,
         )
@@ -317,7 +317,7 @@ def _probe_function_tool_loop(client: OpenAI, model_id: str) -> dict[str, Any]:
             "ms": ms,
             "mode": f"{sr['provider']} {sr['elapsed_ms']}ms",
             "detail": (
-                f"Two-Gear OK (T1={t1_ms}ms, Search={sr['provider']} {sr['elapsed_ms']}ms, T2(none)={t2_ms}ms, "
+                f"Low-effort 2-turn OK (T1={t1_ms}ms, Search={sr['provider']} {sr['elapsed_ms']}ms, T2(low)={t2_ms}ms, "
                 f"quorum={sr.get('quorum_triggered')}, diag=[{diag_str}], total={ms}ms): {parts2['content'][:50]}"
             ),
         }

@@ -34,6 +34,7 @@ from quiz_assistant.sumopod_client import (
     SumoPodClient,
     extract_completion_parts,
     get_model_caps,
+    get_model_state_snapshot,
     is_model_in_cooldown,
     parse_quiz_response,
     parse_user_info_balance,
@@ -988,7 +989,7 @@ def test_truncation_recovery_lowers_calibrated_confidence() -> None:
         reset_model_caps()
 
 
-def test_two_gear_low_to_none_effort_switching(monkeypatch) -> None:
+def test_consistent_low_effort_across_turn1_and_turn2(monkeypatch) -> None:
     reset_model_caps()
     from quiz_assistant import sumopod_client as sc
 
@@ -1049,9 +1050,10 @@ def test_two_gear_low_to_none_effort_switching(monkeypatch) -> None:
         assert seen_calls[0]["max_tokens"] == 1536
         assert seen_calls[0]["extra_body"] == {"thinking": {"type": "enabled"}}
         assert "tools" in seen_calls[0]
-        # Turn 2: reasoning_effort="none", thinking disabled, max_tokens=512, no tools
-        assert seen_calls[1]["reasoning_effort"] == "none"
-        assert seen_calls[1]["extra_body"] == {"thinking": {"type": "disabled"}}
+        # Turn 2: same effort ("low") to keep the cached prefix, max_tokens=512, no tools
+        assert seen_calls[1]["reasoning_effort"] == "low"
+        assert seen_calls[1]["extra_body"] == {"thinking": {"type": "enabled"}}
+        assert seen_calls[1]["messages"][0] == seen_calls[0]["messages"][0]
         assert seen_calls[1]["max_tokens"] == 512
         assert "tools" not in seen_calls[1]
     finally:
@@ -1059,7 +1061,7 @@ def test_two_gear_low_to_none_effort_switching(monkeypatch) -> None:
         reset_model_caps()
 
 
-def test_emergency_failover_fast_lane_under_2_5s(monkeypatch) -> None:
+def test_emergency_failover_fast_lane_under_2_6s(monkeypatch) -> None:
     reset_model_caps()
     from quiz_assistant import config as cfg
 
@@ -1250,3 +1252,236 @@ def test_deep_no_search_profile_forces_search_off() -> None:
     finally:
         client.close()
         reset_model_caps()
+
+
+def _valid_quiz_json(letter: str = "B", text: str = "Venus") -> str:
+    return json.dumps(
+        {
+            "question": "Planet terpanas?",
+            "options": {"A": "Merkurius", "B": "Venus", "C": "Mars", "D": "Jupiter"},
+            "domain": "SCIENCE_TECH",
+            "reasoning": "Venus paling panas.",
+            "confidence_tier": "VERIFIED_FACT",
+            "letter": letter,
+            "text": text,
+        }
+    )
+
+
+def test_adaptive_hedge_to_tencent_on_primary_stall(monkeypatch) -> None:
+    reset_model_caps()
+    from quiz_assistant import config as cfg
+
+    fake_openai = MagicMock()
+    fresh_openai = MagicMock()
+
+    def _stalled_primary(**kwargs):
+        time.sleep(1.6)  # primary stalls well past the (test-shortened) hedge trigger
+        return _make_fake_response(_valid_quiz_json("A", "Merkurius"))
+
+    fake_openai.chat.completions.create.side_effect = _stalled_primary
+    fresh_openai.chat.completions.create.return_value = _make_fake_response(_valid_quiz_json("B", "Venus"))
+
+    client = SumoPodClient(api_key="sk-test", openai_client=fake_openai)
+    monkeypatch.setattr(client, "_build_fresh_openai", lambda read_timeout: (fresh_openai, MagicMock()))
+    solver = QuizSolver(client=client)
+
+    prof = cfg.MODEL_PROFILES["auto_low_search"]
+    prof["hedge_after_sec"] = 0.3
+    try:
+        t0 = time.time()
+        body, status = solver.solve_card_image(
+            img_bytes=_make_dummy_jpeg_bytes(),
+            source="manual",
+            profile_key="auto_low_search",
+            search_mode="auto",
+            bypass_cache=True,
+        )
+        elapsed = time.time() - t0
+        assert status == 200
+        assert body["decision"] == "HEDGE-TENCENT"
+        assert body["model"] == BACKUP_MODEL
+        assert body["hedge_launched"] is True
+        assert elapsed < 1.4  # did not wait for the stalled primary
+        kw = fresh_openai.chat.completions.create.call_args.kwargs
+        assert kw["reasoning_effort"] == "low"  # >= 2.6s remained
+        assert "tools" not in kw
+        assert get_model_state_snapshot(BACKUP_MODEL)["hedges_to"] == 1
+    finally:
+        prof.pop("hedge_after_sec", None)
+        client.close()
+        reset_model_caps()
+
+
+def test_adaptive_hedge_uses_effort_none_when_budget_below_2_6s(monkeypatch) -> None:
+    reset_model_caps()
+    from quiz_assistant import config as cfg
+
+    fake_openai = MagicMock()
+    fresh_openai = MagicMock()
+
+    def _stalled_primary(**kwargs):
+        time.sleep(1.4)
+        raise _make_status_error(503, "late")
+
+    fake_openai.chat.completions.create.side_effect = _stalled_primary
+    fresh_openai.chat.completions.create.return_value = _make_fake_response(_valid_quiz_json())
+
+    client = SumoPodClient(api_key="sk-test", openai_client=fake_openai)
+    monkeypatch.setattr(client, "_build_fresh_openai", lambda read_timeout: (fresh_openai, MagicMock()))
+    solver = QuizSolver(client=client)
+
+    prof = cfg.MODEL_PROFILES["auto_low_search"]
+    orig_deadline = prof["hard_deadline_sec"]
+    prof["hedge_after_sec"] = 0.5
+    prof["hard_deadline_sec"] = 2.9  # remaining at hedge time ~2.4s (>= 2.2, < 2.6)
+    try:
+        body, status = solver.solve_card_image(
+            img_bytes=_make_dummy_jpeg_bytes(),
+            source="manual",
+            profile_key="auto_low_search",
+            bypass_cache=True,
+        )
+        assert status == 200
+        assert body["decision"] == "HEDGE-TENCENT-FAST"
+        kw = fresh_openai.chat.completions.create.call_args.kwargs
+        assert kw["reasoning_effort"] == "none"
+        assert kw["extra_body"] == {"thinking": {"type": "disabled"}}
+        assert kw["max_tokens"] == 512
+    finally:
+        prof.pop("hedge_after_sec", None)
+        prof["hard_deadline_sec"] = orig_deadline
+        client.close()
+        reset_model_caps()
+
+
+def test_no_hedge_while_primary_is_in_web_search_or_turn2(monkeypatch) -> None:
+    reset_model_caps()
+    from quiz_assistant import config as cfg
+    from quiz_assistant import sumopod_client as sc
+
+    tool_calls = [
+        SimpleNamespace(
+            id="call_x",
+            type="function",
+            function=SimpleNamespace(name="web_search", arguments='{"query": "planet terpanas"}'),
+        )
+    ]
+    resp1 = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content="", reasoning_content="r", tool_calls=tool_calls), finish_reason="tool_calls")],
+        usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5, completion_tokens_details=None),
+    )
+    resp2 = _make_fake_response(_valid_quiz_json())
+    seq = {"n": 0}
+
+    def _create(**kwargs):
+        seq["n"] += 1
+        return resp1 if seq["n"] == 1 else resp2
+
+    fake_openai = MagicMock()
+    fake_openai.chat.completions.create.side_effect = _create
+    fresh_openai = MagicMock()
+
+    def _slow_search(**kw):
+        time.sleep(0.6)  # runs past the hedge trigger while phase == "search"
+        return {"ok": True, "provider": "wiki-id", "results": [], "summary": "1. [Wiki-ID] Venus", "elapsed_ms": 600}
+
+    monkeypatch.setattr(sc, "run_web_search", _slow_search)
+    client = SumoPodClient(api_key="sk-test", openai_client=fake_openai)
+    monkeypatch.setattr(client, "_build_fresh_openai", lambda read_timeout: (fresh_openai, MagicMock()))
+    solver = QuizSolver(client=client)
+
+    prof = cfg.MODEL_PROFILES["auto_low_search"]
+    prof["hedge_after_sec"] = 0.2
+    try:
+        body, status = solver.solve_card_image(
+            img_bytes=_make_dummy_jpeg_bytes(),
+            source="manual",
+            profile_key="auto_low_search",
+            bypass_cache=True,
+        )
+        assert status == 200
+        assert body["decision"] == "PRIMARY"
+        assert body["hedge_launched"] is False
+        assert fresh_openai.chat.completions.create.call_count == 0
+        assert body["search_used"] is True
+    finally:
+        prof.pop("hedge_after_sec", None)
+        client.close()
+        reset_model_caps()
+
+
+def test_lrclib_triggers_on_quotes_and_music_cues(monkeypatch) -> None:
+    from quiz_assistant import web_search as ws
+
+    assert ws._is_lyrics_or_music_query('"Kukira kita akan bersama"') is True
+    assert ws._is_lyrics_or_music_query("\u201cis this the real life\u201d") is True
+    for cue_query in ("lirik lagu apa ini", "song by singer", "album band terbaru", "penyanyi lagu"):
+        assert ws._is_lyrics_or_music_query(cue_query) is True
+    assert ws._is_lyrics_or_music_query("ibu kota negara australia") is False
+    assert ws.LRCLIB_TIMEOUT_SEC == 0.95
+
+    ws.reset_search_circuit_breakers()
+    seen: dict = {"calls": 0, "timeout": None}
+
+    def _lrclib(q, max_results=2, timeout=0.95):
+        seen["calls"] += 1
+        seen["timeout"] = timeout
+        return [{"title": "Judul - Artis", "snippet": "Album: X", "url": "https://lrclib.net", "source": "lrclib", "tag": "[LRCLIB]"}]
+
+    monkeypatch.setattr(ws, "_search_lrclib", _lrclib)
+    monkeypatch.setattr(ws, "_search_ddg_instant", lambda q, max_results=2, timeout=0.75: [])
+    monkeypatch.setattr(ws, "_search_ddgs_web", lambda q, max_results=3, timeout=1.0: [])
+    monkeypatch.setattr(ws, "_search_wiki_id", lambda q, max_results=2, timeout=0.85: [])
+    monkeypatch.setattr(ws, "_search_wiki_en", lambda q, max_results=2, timeout=0.85: [])
+
+    res = ws.web_search('"potongan lirik"', timeout=1.15)
+    assert seen["calls"] == 1
+    assert seen["timeout"] <= 0.95
+    assert "lrclib" in res["sources_ok"]
+    assert "lrclib:" in ws.format_source_diag(res["source_diag"])
+
+    seen["calls"] = 0
+    ws.web_search("ibu kota negara australia", timeout=1.15)
+    assert seen["calls"] == 0  # non-lyric query must not hit LRCLIB
+    ws.reset_search_circuit_breakers()
+
+
+def test_lyric_quorum_waits_for_web_source(monkeypatch) -> None:
+    from quiz_assistant import web_search as ws
+
+    ws.reset_search_circuit_breakers()
+
+    def _web(q, max_results=3, timeout=1.0):
+        time.sleep(0.45)  # slower than the wiki pair but within lyric grace
+        return [{"title": "Exact lyric page", "snippet": "kutipan lirik persis", "url": "https://x", "source": "web-ddgs", "tag": "[Web]"}]
+
+    monkeypatch.setattr(ws, "_search_ddgs_web", _web)
+    monkeypatch.setattr(ws, "_search_ddg_instant", lambda q, max_results=2, timeout=0.75: [])
+    monkeypatch.setattr(ws, "_search_lrclib", lambda q, max_results=2, timeout=0.95: [])
+    monkeypatch.setattr(
+        ws, "_search_wiki_id",
+        lambda q, max_results=2, timeout=0.85: [{"title": "Wiki", "snippet": "umum", "url": "u", "source": "wiki-id", "tag": "[Wiki-ID]"}],
+    )
+    monkeypatch.setattr(
+        ws, "_search_wiki_en",
+        lambda q, max_results=2, timeout=0.85: [{"title": "Wiki EN", "snippet": "general", "url": "u2", "source": "wiki-en", "tag": "[Wiki-EN]"}],
+    )
+    res = ws.web_search('lirik lagu "kutipan lirik persis"', timeout=1.15)
+    assert "web-ddgs" in res["sources_ok"]
+    ws.reset_search_circuit_breakers()
+
+
+def test_benchmark_summary_reports_hedge_counts(capsys) -> None:
+    from quiz_assistant.benchmark import print_benchmark_table
+
+    rows = [
+        {"no": "B01", "label": "x", "crop": "FULL", "exp": "B", "got": "B", "ok": True, "dec": "HEDGE-TENCENT", "conf": 90,
+         "think": 0, "search_used": False, "hedged": True, "sec": 5.1, "ans": "B. Venus", "ai_reason": "", "gt_reason": ""},
+        {"no": "B02", "label": "y", "crop": "FULL", "exp": "C", "got": "C", "ok": True, "dec": "PRIMARY", "conf": 90,
+         "think": 0, "search_used": False, "hedged": True, "sec": 5.0, "ans": "C. X", "ai_reason": "", "gt_reason": ""},
+    ]
+    summary = print_benchmark_table("TEST", rows)
+    out = capsys.readouterr().out
+    assert summary["hedges"] == 2 and summary["hedge_wins"] == 1 and summary["failovers"] == 0
+    assert "Hedge = 2 (menang 1)" in out

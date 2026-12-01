@@ -17,7 +17,8 @@ DEFAULT_SEARCH_TIMEOUT_SEC = 1.15
 QUORUM_GRACE_SEC = 0.30
 WEB_DDGS_TIMEOUT_SEC = 1.0
 WIKI_TIMEOUT_SEC = 0.85
-LRCLIB_TIMEOUT_SEC = 0.9
+LRCLIB_TIMEOUT_SEC = 0.95
+LYRICS_QUORUM_GRACE_SEC = 0.55
 WIKTIONARY_TIMEOUT_SEC = 0.85
 DDG_IA_TIMEOUT_SEC = 0.75
 DEFAULT_MAX_RESULTS = 3
@@ -99,7 +100,7 @@ def _clean_text(text: str) -> str:
 
 def _is_lyrics_or_music_query(query: str) -> bool:
     low = (query or "").lower()
-    if '"' in low:
+    if any(q in low for q in ('"', "\u201c", "\u201d")):
         return True
     return any(re.search(rf"\b{cue}\b", low) for cue in _LYRICS_CUES)
 
@@ -458,6 +459,20 @@ def format_compact_snippets(
     return "\n".join(lines)[:max_chars]
 
 
+def format_source_diag(diag: dict[str, dict[str, Any]]) -> str:
+    """Compact per-source timing/error summary, e.g. 'lrclib:210ms(2), web-ddgs:err=timeout'."""
+    parts: list[str] = []
+    for name in ("lrclib", "wiki-id", "wiki-en", "web-ddgs", "ddg-ia", "wiktionary"):
+        info = diag.get(name)
+        if not info:
+            continue
+        if info.get("error"):
+            parts.append(f"{name}:err={str(info['error'])[:40]}")
+        else:
+            parts.append(f"{name}:{info.get('ms', 0)}ms({info.get('count', 0)})")
+    return ", ".join(parts) or "none"
+
+
 def web_search(
     query: str,
     max_results: int = DEFAULT_MAX_RESULTS,
@@ -511,6 +526,7 @@ def web_search(
     if is_word:
         tasks.append(("wiktionary", _search_wiktionary, (clean_q, 2, min(WIKTIONARY_TIMEOUT_SEC, overall_timeout))))
 
+    active_names = {name for name, _fn, _args in tasks}
     pool = ThreadPoolExecutor(max_workers=len(tasks))
     fut_to_src: dict[Future[list[dict[str, str]]], str] = {
         pool.submit(fn, *args): name for name, fn, args in tasks
@@ -561,11 +577,16 @@ def web_search(
                 "wiki-id" in completed_sources
                 and "wiki-en" in completed_sources
                 and len(collected) > 0
+                # For lyric/quote queries wait for LRCLIB so exact-lyric sources are not cut off.
+                and (not is_lyrics or "lrclib" in completed_sources or "lrclib" not in active_names)
             )
             lyrics_quorum = is_lyrics and ("lrclib" in sources_found)
             if not quorum_triggered and (wiki_quorum or lyrics_quorum):
                 quorum_triggered = True
-                active_deadline = min(hard_deadline, time.time() + max(0.05, float(quorum_grace)))
+                grace = max(0.05, float(quorum_grace))
+                if is_lyrics:
+                    grace = max(grace, LYRICS_QUORUM_GRACE_SEC)
+                active_deadline = min(hard_deadline, time.time() + grace)
 
         cutoff_ms = int((time.time() - t0) * 1000)
         for fut in pending:

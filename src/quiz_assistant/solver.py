@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import threading
 import time
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from typing import Any
 
 from .config import (
@@ -13,6 +14,7 @@ from .config import (
     DEFAULT_PROFILE,
     EMERGENCY_FAILOVER_FAST_LANE_SEC,
     FAILOVER_MIN_REMAINING_SEC,
+    HEDGE_TRIGGER_SEC,
     PRIMARY_MODEL,
     VISION_MAX_LONG_EDGE,
     VISION_MIN_LONG_EDGE,
@@ -30,6 +32,7 @@ from .ocr_guard import (
 )
 from .prompts import TIER_SCORE_MAP
 from .sumopod_client import (
+    CallProgress,
     SumoPodClient,
     extract_status_code,
     get_model_caps,
@@ -37,6 +40,7 @@ from .sumopod_client import (
     is_model_in_cooldown,
     is_transient_error,
     record_failover,
+    record_hedge,
     record_transient_error,
 )
 
@@ -66,7 +70,9 @@ def compute_calibrated_confidence(
     if truncated_recovery:
         adj -= 12
         tags.append("Truncated-Recovery")
-    if "FAILOVER" in decision:
+    if "HEDGE" in decision:
+        tags.append("Hedge :tencent")
+    elif "FAILOVER" in decision:
         tags.append("Failover :tencent")
 
     upper = 76 if truncated_recovery else 98
@@ -88,6 +94,7 @@ class QuizSolver:
         self.client = client
         self._cache: dict[str, dict[str, Any]] = {}
         self._cache_lock = threading.Lock()
+        self._executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="quiz-llm")
 
     def clear_cache(self) -> None:
         with self._cache_lock:
@@ -101,6 +108,119 @@ class QuizSolver:
             "primary": get_model_state_snapshot(primary_m),
             "backup": get_model_state_snapshot(backup_m),
         }
+
+    def _race_primary_with_backup(
+        self,
+        *,
+        img_bytes: bytes,
+        b64_img: str,
+        prof: dict[str, Any],
+        s_mode: str,
+        mime_type: str,
+        primary_m: str,
+        backup_m: str,
+        hard_deadline: float,
+        t_start: float,
+        errors: list[str],
+    ) -> tuple[dict[str, Any] | None, str, bool]:
+        """Run primary; fail over on transient error or hedge to backup if Turn 1 stalls past t=4.2s.
+
+        Returns (result, decision, hedge_launched). First valid A-D answer wins.
+        """
+        progress = CallProgress()
+        hedge_at = t_start + float(prof.get("hedge_after_sec", HEDGE_TRIGGER_SEC))
+        suffix = "TENCENT" if ":tencent" in backup_m else "BACKUP"
+
+        def _submit(model_id: str, profile: dict[str, Any], mode: str, fresh: bool, prog: CallProgress | None):
+            return self._executor.submit(
+                self.client.complete_quiz,
+                model_id=model_id,
+                img_bytes=img_bytes,
+                b64_img=b64_img,
+                profile=profile,
+                search_mode=mode,
+                hard_deadline=hard_deadline,
+                fresh_connection=fresh,
+                mime_type=mime_type,
+                progress=prog,
+            )
+
+        primary_fut = _submit(primary_m, prof, s_mode, False, progress)
+        pending: dict[Future[dict[str, Any]], tuple[str, str]] = {primary_fut: ("primary", "PRIMARY")}
+        state = {"backup_launched": False, "hedge_launched": False}
+
+        def _launch_backup(reason: str) -> bool:
+            remaining = hard_deadline - time.time()
+            if (
+                state["backup_launched"]
+                or not backup_m
+                or backup_m == primary_m
+                or remaining < FAILOVER_MIN_REMAINING_SEC
+                or get_model_caps(backup_m).disabled
+            ):
+                return False
+            fast_lane = remaining < EMERGENCY_FAILOVER_FAST_LANE_SEC
+            b_prof = dict(prof)
+            b_mode = s_mode
+            if fast_lane:
+                # Emergency single-turn lane: no thinking, no search.
+                b_prof.update(thinking_enabled=False, reasoning_effort="none", max_tokens=512)
+                b_mode = "off"
+            elif reason == "hedge":
+                # Hedge stays single-turn (effort unchanged) to finish inside the remaining budget.
+                b_mode = "off"
+            dec = f"{'HEDGE' if reason == 'hedge' else 'FAILOVER'}-{suffix}{'-FAST' if fast_lane else ''}"
+            if reason == "hedge":
+                record_hedge(primary_m, backup_m)
+                state["hedge_launched"] = True
+            else:
+                record_failover(primary_m, backup_m)
+            state["backup_launched"] = True
+            print(
+                f"[{reason.upper()}] {primary_m} -> {backup_m} (fresh socket, "
+                f"{'effort=none fast-lane, ' if fast_lane else ''}t={time.time() - t_start:.2f}s, sisa {remaining:.2f}s)",
+                flush=True,
+            )
+            pending[_submit(backup_m, b_prof, b_mode, True, None)] = ("backup", dec)
+            return True
+
+        while pending and time.time() < hard_deadline + 0.05:
+            if (
+                not state["backup_launched"]
+                and primary_fut in pending
+                and time.time() >= hedge_at
+                and progress.phase == "turn1"
+            ):
+                _launch_backup("hedge")
+
+            done, _ = wait(list(pending), timeout=0.03, return_when=FIRST_COMPLETED)
+            for fut in done:
+                role, dec = pending.pop(fut)
+                model_id = primary_m if role == "primary" else backup_m
+                try:
+                    res = fut.result()
+                except Exception as exc:
+                    status = extract_status_code(exc)
+                    errors.append(f"{model_id}({status or type(exc).__name__}): {str(exc)[:100]}")
+                    print(f"[ERR-{role.upper()}] {errors[-1]}", flush=True)
+                    if is_transient_error(exc):
+                        tripped = record_transient_error(model_id, status_code=status, error_msg=str(exc))
+                        if tripped and role == "primary":
+                            print(
+                                f"[CIRCUIT-BREAKER] {primary_m} repeated transient errors -> 90s cooldown",
+                                flush=True,
+                            )
+                        if role == "primary":
+                            _launch_backup("failover")
+                    continue
+                if res.get("letter") in ("A", "B", "C", "D"):
+                    for other in pending:
+                        other.cancel()
+                    return res, dec, state["hedge_launched"]
+
+        if pending:
+            errors.append(f"hard deadline reached after {time.time() - t_start:.2f}s")
+        return None, "PRIMARY", state["hedge_launched"]
 
     def solve_card_image(
         self,
@@ -177,7 +297,7 @@ class QuizSolver:
 
         result: dict[str, Any] | None = None
         decision = "PRIMARY"
-        failover_used = False
+        hedge_launched = False
         errors: list[str] = []
 
         if in_cd and not backup_caps.disabled and not backup_in_cd:
@@ -186,7 +306,6 @@ class QuizSolver:
                 flush=True,
             )
             decision = "FAILOVER-COOLDOWN"
-            failover_used = True
             try:
                 result = self.client.complete_quiz(
                     model_id=backup_m,
@@ -201,76 +320,25 @@ class QuizSolver:
             except Exception as exc:
                 errors.append(f"{backup_m}: {str(exc)[:110]}")
         else:
-            try:
-                result = self.client.complete_quiz(
-                    model_id=primary_m,
-                    img_bytes=img_bytes,
-                    b64_img=b64_img,
-                    profile=prof,
-                    search_mode=s_mode,
-                    hard_deadline=hard_deadline,
-                    fresh_connection=False,
-                    mime_type=mime_type,
-                )
-                decision = "PRIMARY"
-            except Exception as exc:
-                status = extract_status_code(exc)
-                err_msg = f"{primary_m}({status or type(exc).__name__}): {str(exc)[:100]}"
-                errors.append(err_msg)
-                print(f"[ERR-PRIMARY] {err_msg}", flush=True)
-
-                if is_transient_error(exc):
-                    tripped = record_transient_error(primary_m, status_code=status, error_msg=str(exc))
-                    if tripped:
-                        print(
-                            f"[CIRCUIT-BREAKER] {primary_m} repeated transient errors -> 90s cooldown",
-                            flush=True,
-                        )
-                    remaining = hard_deadline - time.time()
-                    if (
-                        remaining >= FAILOVER_MIN_REMAINING_SEC
-                        and backup_m
-                        and backup_m != primary_m
-                        and not backup_caps.disabled
-                    ):
-                        record_failover(primary_m, backup_m)
-                        failover_used = True
-                        failover_prof = dict(prof)
-                        failover_search_mode = s_mode
-                        fast_lane = remaining < EMERGENCY_FAILOVER_FAST_LANE_SEC
-                        if fast_lane:
-                            failover_prof["thinking_enabled"] = False
-                            failover_prof["reasoning_effort"] = "none"
-                            failover_prof["max_tokens"] = 512
-                            failover_search_mode = "off"
-                            decision = "FAILOVER-TENCENT-FAST" if ":tencent" in backup_m else "FAILOVER-BACKUP-FAST"
-                        else:
-                            decision = "FAILOVER-TENCENT" if ":tencent" in backup_m else "FAILOVER-BACKUP"
-                        print(
-                            f"[FAILOVER] {primary_m} -> {backup_m} (fresh socket, "
-                            f"{'fast-lane effort=none, ' if fast_lane else ''}sisa {remaining:.2f}s)",
-                            flush=True,
-                        )
-                        try:
-                            result = self.client.complete_quiz(
-                                model_id=backup_m,
-                                img_bytes=img_bytes,
-                                b64_img=b64_img,
-                                profile=failover_prof,
-                                search_mode=failover_search_mode,
-                                hard_deadline=hard_deadline,
-                                fresh_connection=True,
-                                mime_type=mime_type,
-                            )
-                        except Exception as backup_exc:
-                            b_status = extract_status_code(backup_exc)
-                            if is_transient_error(backup_exc):
-                                record_transient_error(backup_m, status_code=b_status, error_msg=str(backup_exc))
-                            errors.append(f"{backup_m}({b_status or type(backup_exc).__name__}): {str(backup_exc)[:100]}")
+            result, decision, hedge_launched = self._race_primary_with_backup(
+                img_bytes=img_bytes,
+                b64_img=b64_img,
+                prof=prof,
+                s_mode=s_mode,
+                mime_type=mime_type,
+                primary_m=primary_m,
+                backup_m=backup_m,
+                hard_deadline=hard_deadline,
+                t_start=t_start,
+                errors=errors,
+            )
+        failover_used = decision != "PRIMARY"
 
         if result is None or result.get("letter") not in ("A", "B", "C", "D"):
             return {
                 "error": "Gagal menjawab dalam anggaran waktu. " + " | ".join(errors[-2:]),
+                "total_sec": round(time.time() - t_start, 2),
+                "hedge_launched": hedge_launched,
                 "stats": self.get_stats_snapshot(prof_key),
                 "balance": self.client.get_cached_balance(),
             }, 500
@@ -319,6 +387,9 @@ class QuizSolver:
             "ocr_fallback": bool(result.get("ocr_fallback")),
             "truncated_recovery": bool(result.get("truncated_recovery")),
             "failover_used": failover_used,
+            "hedge_launched": hedge_launched,
+            "search_query": result.get("search_query") or "",
+            "search_provider": result.get("search_provider") or "",
             "spectator": is_spectator,
             "ocr_ms": ocr_ms,
             "llm_ms": llm_ms,
@@ -335,6 +406,13 @@ class QuizSolver:
             }
 
         web_tag = " + WebSearch" if result.get("search_used") else ""
+        if result.get("search_used"):
+            print(
+                f"[SEARCH] q='{(result.get('search_query') or '')[:80]}' "
+                f"win={result.get('search_provider') or 'none'} {int(result.get('search_ms', 0))}ms "
+                f"diag=[{result.get('search_diag') or '-'}]",
+                flush=True,
+            )
         ocr_tag = " + OCR-Fallback" if result.get("ocr_fallback") else ""
         print(
             f"[{decision} | Conf {conf_pct}% ({conf_detail}) | {lang.upper()}->TTS:{tts_lang.upper()}] "

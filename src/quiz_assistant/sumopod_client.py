@@ -39,7 +39,7 @@ from .prompts import (
     build_ocr_fallback_user_prompt,
     build_system_prompt,
 )
-from .web_search import NO_RESULTS_JSON
+from .web_search import NO_RESULTS_JSON, format_source_diag
 from .web_search import web_search as run_web_search
 
 STATE_LOCK = threading.Lock()
@@ -73,6 +73,8 @@ class ModelRuntimeState:
     session_calls: int = 0
     failovers_from: int = 0
     failovers_to: int = 0
+    hedges_from: int = 0
+    hedges_to: int = 0
     last_error: str = ""
 
 
@@ -118,6 +120,8 @@ def get_model_state_snapshot(model_id: str) -> dict[str, Any]:
             "consecutive_503": st.consecutive_503,
             "failovers_from": st.failovers_from,
             "failovers_to": st.failovers_to,
+            "hedges_from": st.hedges_from,
+            "hedges_to": st.hedges_to,
             "caps": caps.to_dict(),
         }
 
@@ -180,6 +184,20 @@ def record_failover(from_model: str, to_model: str) -> None:
     with STATE_LOCK:
         MODEL_STATE.setdefault(from_model, ModelRuntimeState()).failovers_from += 1
         MODEL_STATE.setdefault(to_model, ModelRuntimeState()).failovers_to += 1
+
+
+def record_hedge(from_model: str, to_model: str) -> None:
+    """Track adaptive hedge launches (parallel backup call on primary stall)."""
+    with STATE_LOCK:
+        MODEL_STATE.setdefault(from_model, ModelRuntimeState()).hedges_from += 1
+        MODEL_STATE.setdefault(to_model, ModelRuntimeState()).hedges_to += 1
+
+
+class CallProgress:
+    """Thread-visible phase marker so the solver can hedge only while Turn 1 is stalled."""
+
+    def __init__(self) -> None:
+        self.phase = "turn1"  # "turn1" | "search" | "turn2"
 
 
 def degrade_model_caps_on_400(
@@ -797,6 +815,7 @@ class SumoPodClient:
         fresh_connection: bool = False,
         mime_type: str = "image/jpeg",
         b64_img: str | None = None,
+        progress: CallProgress | None = None,
     ) -> dict[str, Any]:
         """Invoke SumoPod chat completion with HTTP 400 isolation and max-1-round web_search loop."""
         if b64_img is None and img_bytes is not None:
@@ -810,6 +829,8 @@ class SumoPodClient:
             if caps.disabled:
                 raise RuntimeError(f"Model {model_id} disabled after repeated HTTP 400 rejections")
 
+            if progress is not None:
+                progress.phase = "turn1"
             remaining = deadline - time.time()
             if remaining <= 0.35:
                 raise TimeoutError(f"Hard deadline reached before calling {model_id}")
@@ -854,6 +875,8 @@ class SumoPodClient:
             search_sources = parts["search_sources"]
             search_query = ""
             search_ms = 0
+            search_provider = ""
+            search_diag = ""
             final_content = parts["content"]
             total_dt = dt_turn1
             turn2_messages_base: list[dict[str, Any]] | None = None
@@ -899,15 +922,21 @@ class SumoPodClient:
                 )
                 search_query = _parse_web_search_query(first_tc["function"]["arguments"])
                 search_budget = min(WEB_SEARCH_TIMEOUT_SEC, max(0.5, rem_after_t1 - 1.5))
+                if progress is not None:
+                    progress.phase = "search"
                 search_res = run_web_search(
                     query=search_query,
                     max_results=3,
                     timeout=search_budget,
                     max_chars=750,
                 )
+                if progress is not None:
+                    progress.phase = "turn2"
                 search_used = True
                 search_sources = search_res.get("results") or []
                 search_ms = int(search_res.get("elapsed_ms", 0))
+                search_provider = str(search_res.get("provider", "") or "")
+                search_diag = format_source_diag(search_res.get("source_diag") or {})
 
                 assistant_msg: dict[str, Any] = {
                     "role": "assistant",
@@ -922,9 +951,9 @@ class SumoPodClient:
                 if search_res.get("ok"):
                     tool_payload = (
                         f"{tool_summary}\n\n"
-                        "Instruction: Output ONLY the final valid quiz JSON object immediately "
-                        "(keys: question, options, domain, reasoning, confidence_tier, letter, text). "
-                        "Do not call any tools."
+                        "Instruction: Think very briefly (a few short sentences at most), then output ONLY the "
+                        "final valid quiz JSON object immediately (keys: question, options, domain, reasoning, "
+                        "confidence_tier, letter, text). Do not call any tools."
                     )
                 else:
                     tool_payload = tool_summary
@@ -949,8 +978,11 @@ class SumoPodClient:
                     raise TimeoutError(f"Hard deadline reached after web_search before Turn 2 on {model_id}")
                 t2_timeout = max(0.8, rem_for_t2 - 0.15)
                 t2_profile = dict(profile)
-                t2_profile["thinking_enabled"] = bool(profile.get("turn2_thinking_enabled", False))
-                t2_profile["reasoning_effort"] = profile.get("turn2_reasoning_effort", "none")
+                # Keep effort identical to Turn 1 so the cached prompt prefix (KV cache) stays valid.
+                t2_profile["thinking_enabled"] = bool(
+                    profile.get("turn2_thinking_enabled", profile.get("thinking_enabled", True))
+                )
+                t2_profile["reasoning_effort"] = profile.get("turn2_reasoning_effort", profile.get("reasoning_effort"))
                 t2_profile["max_tokens"] = int(profile.get("turn2_max_tokens", 512))
                 t2_kwargs, t2_features, _ = self._build_request_kwargs(
                     model_id=model_id,
@@ -992,6 +1024,8 @@ class SumoPodClient:
             )
 
             if needs_guard and parsed.get("letter") not in ("A", "B", "C", "D"):
+                if progress is not None:
+                    progress.phase = "turn2"
                 rem_retry = deadline - time.time()
                 if rem_retry >= TRUNCATION_RETRY_MIN_REMAINING_SEC:
                     retry_timeout = max(0.8, rem_retry - 0.15)
@@ -1065,6 +1099,8 @@ class SumoPodClient:
                     "search_sources": search_sources,
                     "search_query": search_query,
                     "search_ms": search_ms,
+                    "search_provider": search_provider,
+                    "search_diag": search_diag,
                     "ocr_fallback": ocr_fallback,
                     "json_fallback": not (used_features["json_schema"] or used_features["json_object"]),
                     "fresh_connection": fresh_connection,

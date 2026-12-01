@@ -423,11 +423,14 @@ def print_benchmark_table(title: str, rows: list[dict[str, Any]]) -> dict[str, A
     avg_c = sum(confs) / max(1, len(confs))
     under_b = sum(1 for s in secs if s <= HARD_DEADLINE_SEC)
     failover_cnt = sum(1 for r in rows if "FAILOVER" in r["dec"])
+    hedge_cnt = sum(1 for r in rows if r.get("hedged"))
+    hedge_wins = sum(1 for r in rows if "HEDGE" in r["dec"])
     web_cnt = sum(1 for r in rows if r.get("search_used"))
 
     print(
         f"RINGKASAN {title}: Akurasi = {n_pass}/{len(graded)} ({100 * n_pass / max(1, len(graded)):.0f}%) | "
         f"Rata-rata Conf = {avg_c:.0f}% | WebSearch = {web_cnt} | Failover = {failover_cnt} | "
+        f"Hedge = {hedge_cnt} (menang {hedge_wins}) | "
         f"Rata-rata Waktu = {avg_s:.2f}d | Maks = {max_s:.2f}d | Lolos <={HARD_DEADLINE_SEC:.1f}d = {under_b}/{len(secs)}"
     )
 
@@ -448,6 +451,8 @@ def print_benchmark_table(title: str, rows: list[dict[str, Any]]) -> dict[str, A
         "max_sec": round(max_s, 2),
         "under_deadline": under_b,
         "failovers": failover_cnt,
+        "hedges": hedge_cnt,
+        "hedge_wins": hedge_wins,
         "web_searches": web_cnt,
     }
 
@@ -484,6 +489,7 @@ def _evaluate_items(
                 "conf": res.get("confidence_pct", 0),
                 "think": res.get("thoughts", 0),
                 "search_used": bool(res.get("search_used")),
+                "hedged": bool(res.get("hedge_launched")),
                 "sec": res.get("total_sec", 0.0),
                 "ans": res.get("answer", res.get("error", "")),
                 "ai_reason": res.get("reasoning", ""),
