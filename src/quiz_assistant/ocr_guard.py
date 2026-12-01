@@ -541,7 +541,14 @@ _RISK_KW_RE = re.compile(
     re.I,
 )
 _RIDDLE_CUE_RE = re.compile(
-    r"\b(?:apa\s+yang\s+dikatakan|berapa\b[^?\n]{0,40}\btersisa|paling)\b",
+    r"\b(?:"
+    r"apa\s+yang\s+dikatakan"
+    r"|berapa\b[^?\n]{0,40}\btersisa"
+    r"|paling\s+(?:rendah\s+hati|sombong|sabar|setia|lucu|nakal|malas|jujur|baper|galau|takut|berani)"
+    r"|tebak(?:an)?"
+    r"|plesetan"
+    r"|teka[\s-]+teki"
+    r")\b",
     re.I,
 )
 

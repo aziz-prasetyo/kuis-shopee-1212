@@ -53,7 +53,7 @@ def build_standalone_notebook() -> dict:
         "from quiz_assistant.benchmark import run_dual_benchmark\n\n"
         "client = SumoPodClient(api_key=load_api_key())\n"
         "solver = QuizSolver(client=client)\n"
-        "run_dual_benchmark(solver, which='both', profile_key=DEFAULT_PROFILE, search_mode=DEFAULT_SEARCH_MODE)\n"
+        "run_dual_benchmark(solver, which='all', profile_key=DEFAULT_PROFILE, search_mode=DEFAULT_SEARCH_MODE)\n"
     )
 
     server_code = (

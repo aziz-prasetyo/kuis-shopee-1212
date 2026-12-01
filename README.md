@@ -2,14 +2,15 @@
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/aziz-prasetyo/kuis-shopee-1212/blob/main/notebooks/colab_runner.ipynb)
 
-Live quiz assistant for **Kuis Shopee 12.12**, powered by **SumoPod Multi-Model AI** (defaulting to **`smart_dual`**: `gpt-4.1-mini` fast-first + `gemini/gemini-3.8-flash` concurrent/escalated deep verification on risky cards, with selectable profiles for `gemini_pro`, `gpt41_mini_fast`, `gpt41_pro`, `gpt6_fast`, `haiku_balanced`, `gemini_lite`, and `deepseek_legacy`), engineered to run identically on both **local machines** and **Google Colab High-RAM** runtimes without manual code copy-paste.
+Live quiz assistant for **Kuis Shopee 12.12**, powered by **SumoPod Multi-Model AI** with strictly two validated quiz profiles — **`eco_smart`** (default: `gpt-5.6-luna` + `gemini/gemini-3.1-flash-lite`) and **`pay_to_win`** (D-Day flagship 3-model ensemble: `gemini/gemini-4-argon` + `gemini/gemini-3.5-flash` + `gpt-5.6-luna` with `gpt-4o` Vision fallback) — engineered to run identically on both **local machines** and **Google Colab** runtimes.
 
 ## Architecture Highlights
 
-- **Smart-Dual Risk-Aware Routing (`smart_dual`, Default):** Standard cards run `gpt-4.1-mini` (`max_tokens=256`, `stream=True`, 1 call, ~1.5–2.5s); high-risk cards (quoted lyrics/clues, pop-culture/cipher keywords, or `SequenceMatcher >= 0.78` near-miss options) launch `gpt-4.1-mini` + `gemini/gemini-3.8-flash` (`effort=low`) concurrently at `t=0`, resolving via `DUAL-CONSENSUS` (99%), `PRIMARY-DEEP` (94%), `STREAM-PARTIAL-DEEP` (<=65%), or risk-capped `FAST-RESCUE` (<=58% red warning).
-- **Compact Answer-First JSON & Anti-Vagueness Grounding:** Emits `letter` and `text` in the first ~10 tokens without repeating `question`/`options` (reusing local OCR text instead), preventing stream truncation and eliminating false `VERIFIED_FACT` guesses.
-- **Zero-`ERR` 4-Tier Fallback & Isolated Capabilities (`MODEL_CAPS`):** Provider-specific flags (`reasoning_effort`, DeepSeek `thinking` extra_body, `stream_options`, `response_format`) are filtered per model family and degraded independently per model on HTTP 400; `DEFAULT_SEARCH_MODE = "off"` with optional relevance-filtered web search (`auto`/`always`).
-- **Zero-Quota Guards & D-Day UI:** Visual dHash cache (ignoring top 24% timer area), `[544, 1280]` ViT resolution alignment, white-card auto-cropper, 500ms stabilization FSM, `WASPADA / PERLU CEK` confidence alerts + warning ding, auto ID/EN TTS, and live SumoPod `/v2/user/info` balance tracking.
+- **Strict 2-Profile Design (`eco_smart` | `pay_to_win`):**
+  - **`eco_smart` (Default — Murah, Cepat, & Tepat):** Text-First (`Soal + A-D`) with auto-Vision fallback when OCR is incomplete or graphics are detected, `2.6s` stall hedge (`0.5s` grace release), smart `3.6s` non-riddle early release, and `7.1s` zero-result cutoff guard.
+  - **`pay_to_win` (D-Day Flagship 3-Model):** Concurrent 3-provider Tri-Ensemble (`G4-Argon`, `G3.5-Flash`, `GPT-5.6-Luna` with automatic `gpt-4o` Vision fallback) with Text-First + Auto-Vision, 2-of-3 early lock, and `7.6s` zero-result cutoff guard.
+- **Epistemic Confidence Calibration & Zero-Leakage Reasoning:** Compact Reason-First JSON schema (`reasoning`, `letter`, `text`, `confidence_tier`, `domain`, `question_type`, `has_alt_interpretation`, `alt_letter`) with `temperature=0.0`, anti-irony confidence caps on riddles/puns (`<= 64%–72%`, `needs_check=True`), `alt_letter` surfacing, and `CONFIDENCE CALIBRATION AUDIT` scoreboard reporting.
+- **Zero-`ERR` Recovery & Isolated Capabilities (`MODEL_CAPS`):** 2-Block Structural Card OCR (`QUESTION_BOX` + `OPTION_BOXES[A..D]`), `min_max_tokens=1024` floor on default-thinking models, `STREAM-PARTIAL` reasoning extraction, and per-model HTTP 400 degradation.
 
 ## Environment Setup
 
@@ -28,16 +29,15 @@ Live quiz assistant for **Kuis Shopee 12.12**, powered by **SumoPod Multi-Model 
 
 ## Commands
 
-### 1. Multi-Model Shootout Probe (Recommended) & DeepSeek Legacy Probe
+### 1. Multi-Session Benchmark Suite (`eco_smart` & `pay_to_win`)
 ```bash
-python scripts/probe_models.py
-# Or legacy DeepSeek-only probe:
-python scripts/probe_sumopod.py
+python scripts/run_benchmark.py --set all --profile eco_smart --search-mode off
+python scripts/run_benchmark.py --set all --profile pay_to_win --search-mode off
 ```
 
-### 2. Dual Benchmark Suite (Set A + Set B)
+### 2. Low-Cost 15-Model Shootout Probe
 ```bash
-python scripts/run_benchmark.py --set both --profile smart_dual --search-mode off
+python scripts/probe_cheap_smart.py
 ```
 
 ### 3. Local D-Day Server
@@ -53,7 +53,6 @@ Open [`notebooks/colab_runner.ipynb`](notebooks/colab_runner.ipynb) (or click th
 ## Project Structure
 
 - `src/quiz_assistant/` — Modular package (`config.py`, `prompts.py`, `ocr_guard.py`, `sumopod_client.py`, `solver.py`, `benchmark.py`, `server.py`, `tunnel.py`, `templates/index.html`)
-- `scripts/` — CLI entrypoints (`probe_sumopod.py`, `run_local.py`, `run_benchmark.py`, `export_standalone_ipynb.py`)
+- `scripts/` — CLI entrypoints (`run_benchmark.py`, `probe_cheap_smart.py`, `run_local.py`, `export_standalone_ipynb.py`)
 - `notebooks/colab_runner.ipynb` — Thin 3-cell Google Colab runner synced from GitHub
-- `tests/test_core.py` — Unit tests for parsing, capability isolation, failover, calibration, zero-leakage, and white-card cropping
-- `Kuis_Final_Produksi_D_Day_v6_1.ipynb` / `kuis_final_produksi_d_day_v6_1.py` / `kuis_shopee_1212.ipynb` — Baseline reference files preserved
+- `tests/test_core.py` — Unit tests for parsing, capability isolation, epistemic calibration, Text-First/Vision routing, 2-block OCR, and 2-profile validation

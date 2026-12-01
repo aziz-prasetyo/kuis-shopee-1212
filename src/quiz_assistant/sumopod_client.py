@@ -20,6 +20,7 @@ from .config import (
     ALL_KNOWN_MODELS,
     CIRCUIT_BREAKER_COOLDOWN_SEC,
     CONNECT_TIMEOUT_SEC,
+    DEFAULT_THINKING_MIN_MAX_TOKENS,
     HARD_DEADLINE_SEC,
     KEEPALIVE_EXPIRY_SEC,
     RATE_LIMIT_COOLDOWN_SEC,
@@ -29,10 +30,11 @@ from .config import (
     TRUNCATION_RETRY_MIN_REMAINING_SEC,
     WEB_SEARCH_TIMEOUT_SEC,
     get_model_spec,
-    resolve_time_aware_model,
+    is_default_thinking_model,
 )
 from .ocr_guard import extract_high_contrast_text
 from .prompts import (
+    QUESTION_TYPE_ENUM,
     RESPONSE_FORMAT_JSON_OBJECT,
     RESPONSE_FORMAT_JSON_SCHEMA,
     TIER_SCORE_MAP,
@@ -56,6 +58,7 @@ class ModelCapabilities:
     json_object: bool = True
     vision: bool = True
     thinking: bool = True
+    temperature: bool = True
     reasoning_effort: bool = True
     search: bool = True
     tool_choice_forced: bool = True
@@ -75,6 +78,7 @@ def _default_caps_for_model(model_id: str) -> ModelCapabilities:
         json_object=bool(spec.get("supports_json_object", True)),
         vision=bool(spec.get("supports_vision", True)),
         thinking=bool(spec.get("supports_thinking_extra_body", False)),
+        temperature=bool(spec.get("supports_temperature", True)),
         reasoning_effort=bool(spec.get("supports_reasoning_effort", True)),
         default_max_tokens=int(spec.get("default_max_tokens", 1536)),
         min_max_tokens=int(spec.get("min_max_tokens", 0) or 0),
@@ -337,6 +341,7 @@ def degrade_model_caps_on_400(
         ("search", ("tools", "tool", "function", "web_search")),
         ("json_schema", ("json_schema", "schema", "strict")),
         ("json_object", ("json_object", "response_format", "response_mime_type")),
+        ("temperature", ("temperature", "only the default (1) value is supported", "unsupported_value")),
         ("reasoning_effort", ("reasoning_effort", "effort", "reasoning", "thinking_budget")),
         ("thinking", ("thinking", "extra_body")),
     ]
@@ -358,6 +363,7 @@ def degrade_model_caps_on_400(
             "search",
             "json_schema",
             "json_object",
+            "temperature",
             "reasoning_effort",
             "thinking",
             "vision",
@@ -531,36 +537,54 @@ def _recover_from_reasoning(reasoning_content: str) -> dict[str, Any] | None:
             candidate["truncated_recovery"] = True
             return candidate
 
-    # 2. Scan conclusion phrases near the end of reasoning_content
+    # 2. Scan conclusion phrases near the end of reasoning_content (prefer the latest conclusion)
     tail = text[-1200:]
     patterns = (
         r"(?:jawaban|answer|pilihan|opsi|option|conclusion|therefore|jadi)\s*"
-        r"(?:yang\s+benar\s*)?(?:adalah|is|:|=|->)?\s*\*?\*?([A-D])\b"
+        r"(?:(?:yang|is)\s+(?:benar|tepat|correct)\s*)?(?:adalah|is|:|=|->|=>)?\s*\*?\*?([A-D])\b(?!\s*[-\u2013]\s*[A-D]\b)"
         r"(?:\s*[\.\)\:\-]\s*([^\n\.\*]{1,80}))?",
-        r"(?:select|choose|pick|final\s+answer)\s*(?:is|adalah|:)?\s*\*?\*?([A-D])\b"
+        r"(?:select|choose|pick|final\s+answer)\s*(?:is|adalah|:)?\s*\*?\*?([A-D])\b(?!\s*[-\u2013]\s*[A-D]\b)"
         r"(?:\s*[\.\)\:\-]\s*([^\n\.\*]{1,80}))?",
         r"\*\*([A-D])(?:\.\s*([^\n\*]{1,60}))?\*\*",
+        r"(?:maka|berarti|sehingga|so|thus|hence|ketemu|jawabannya)\s*"
+        r"(?:(?:jawaban|opsi|pilihan|option|answer)\s*)?(?:yang\s+(?:benar|tepat|paling\s+tepat)\s*)?"
+        r"(?:adalah|is|:|=|->|=>)?\s*\*?\*?([A-D])\b(?!\s*[-\u2013]\s*[A-D]\b)"
+        r"(?:\s*[\.\)\:\-]\s*([^\n\.\*]{1,80}))?",
+        r"(?:->|=>)\s*\*?\*?([A-D])\b(?!\s*[-\u2013]\s*[A-D]\b)(?:\s*[\.\)\:\-]\s*([^\n\.\*]{1,60}))?",
+        r"\b([A-D])\b(?!\s*[-\u2013]\s*[A-D]\b)\s+(?:is\s+correct|adalah\s+(?:jawaban\s+)?(?:yang\s+)?(?:benar|tepat))()",
     )
+    best_match: tuple[int, int, str, str] | None = None
     for idx, pat in enumerate(patterns):
-        region = tail[-800:] if idx == 2 else tail
-        matches = re.findall(pat, region, flags=re.I)
-        if matches:
-            ltr_raw, body_raw = matches[-1]
-            letter = ltr_raw.upper()
-            body = (body_raw or "").strip()
-            full = f"{letter}. {body}" if body else letter
-            return {
-                "question": "",
-                "options": {},
-                "domain": "",
-                "reasoning": "Diekstrak dari penalaran (respons terpotong).",
-                "confidence_tier": "MODERATE_UNCERTAIN",
-                "self_confidence": TIER_SCORE_MAP["MODERATE_UNCERTAIN"],
-                "letter": letter,
-                "text": body,
-                "answer": full,
-                "truncated_recovery": True,
-            }
+        offset = max(0, len(tail) - 800) if idx == 2 else 0
+        region = tail[offset:]
+        for m in re.finditer(pat, region, flags=re.I):
+            end_pos = offset + m.end()
+            ltr_raw = m.group(1)
+            body_raw = m.group(2) if m.lastindex and m.lastindex >= 2 else ""
+            # Tie-break equal end positions by earlier (more explicit) pattern index
+            cand_key = (end_pos, -idx)
+            if best_match is None or cand_key > (best_match[0], best_match[1]):
+                best_match = (end_pos, -idx, ltr_raw, body_raw or "")
+    if best_match is not None:
+        _, _, ltr_raw, body_raw = best_match
+        letter = ltr_raw.upper()
+        body = body_raw.strip()
+        full = f"{letter}. {body}" if body else letter
+        return {
+            "question": "",
+            "options": {},
+            "domain": "",
+            "question_type": "",
+            "has_alt_interpretation": False,
+            "alt_letter": "",
+            "reasoning": "Diekstrak dari penalaran (respons terpotong).",
+            "confidence_tier": "MODERATE_UNCERTAIN",
+            "self_confidence": TIER_SCORE_MAP["MODERATE_UNCERTAIN"],
+            "letter": letter,
+            "text": body,
+            "answer": full,
+            "truncated_recovery": True,
+        }
     return None
 
 
@@ -632,6 +656,9 @@ def extract_partial_stream_answer(content_buf: str, reasoning_buf: str) -> dict[
     candidate["self_confidence"] = TIER_SCORE_MAP["LOW_GUESS"]
     candidate["reasoning"] = "Waktu hampir habis — ragu, wajib cek layar!"
     candidate["partial_stream"] = True
+    candidate.setdefault("question_type", "")
+    candidate.setdefault("has_alt_interpretation", False)
+    candidate.setdefault("alt_letter", "")
     return candidate
 
 
@@ -737,6 +764,28 @@ def _extract_balanced_json_object(raw_text: str) -> dict[str, Any] | None:
     return candidates[0] if candidates else None
 
 
+def _parse_bool_flag(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        return val.strip().lower() in ("true", "1", "yes")
+    if isinstance(val, (int, float)):
+        return bool(val)
+    return False
+
+
+def _normalize_question_type(raw_qt: Any) -> str:
+    qt = str(raw_qt or "").strip().upper()
+    return qt if qt in QUESTION_TYPE_ENUM else ""
+
+
+def _normalize_alt_letter(raw_alt: Any, main_letter: str) -> str:
+    alt = str(raw_alt or "").strip().upper()[:1]
+    if alt in ("A", "B", "C", "D") and alt != (main_letter or "").strip().upper():
+        return alt
+    return ""
+
+
 def parse_quiz_response(raw_text: str) -> dict[str, Any]:
     """Resiliently parse JSON or plain-text model output into standardized fields."""
     raw = _strip_markdown_fences(raw_text)
@@ -749,6 +798,9 @@ def parse_quiz_response(raw_text: str) -> dict[str, Any]:
     self_conf = TIER_SCORE_MAP["HIGH_LOGIC"]
     letter = ""
     body = ""
+    question_type = ""
+    has_alt_interpretation = False
+    alt_letter_raw: Any = ""
 
     parsed_obj = _extract_balanced_json_object(raw)
 
@@ -767,6 +819,9 @@ def parse_quiz_response(raw_text: str) -> dict[str, Any]:
         if ltr in ("A", "B", "C", "D"):
             letter = ltr
         body = str(parsed_obj.get("text", "") or "").strip()
+        question_type = _normalize_question_type(parsed_obj.get("question_type"))
+        has_alt_interpretation = _parse_bool_flag(parsed_obj.get("has_alt_interpretation", False))
+        alt_letter_raw = parsed_obj.get("alt_letter", "")
     else:
         m_ltr = re.search(r'"letter"\s*:\s*"([A-Da-d])"', raw)
         if m_ltr:
@@ -785,10 +840,20 @@ def parse_quiz_response(raw_text: str) -> dict[str, Any]:
             m_t = re.search(r'"confidence_tier"\s*:\s*"([A-Z_]+)"', raw)
             if m_t:
                 tier_name, self_conf = _tier_to_score(m_t.group(1), default="MODERATE_UNCERTAIN")
+            m_qt = re.search(r'"question_type"\s*:\s*"([A-Z_]+)"', raw)
+            if m_qt:
+                question_type = _normalize_question_type(m_qt.group(1))
+            m_ha = re.search(r'"has_alt_interpretation"\s*:\s*(true|false|"true"|"false")', raw, flags=re.I)
+            if m_ha:
+                has_alt_interpretation = _parse_bool_flag(m_ha.group(1).strip('"'))
+            m_alt = re.search(r'"alt_letter"\s*:\s*"([A-Da-d])"', raw)
+            if m_alt:
+                alt_letter_raw = m_alt.group(1)
         else:
             letter, body, _ = parse_answer_text(raw)
             tier_name, self_conf = "MODERATE_UNCERTAIN", TIER_SCORE_MAP["MODERATE_UNCERTAIN"]
 
+    alt_letter = _normalize_alt_letter(alt_letter_raw, letter)
     if letter in options and not body:
         body = options[letter]
     full = f"{letter}. {body}" if (letter and body) else (letter or body or "Tidak terbaca")
@@ -796,6 +861,9 @@ def parse_quiz_response(raw_text: str) -> dict[str, Any]:
         "question": question,
         "options": options,
         "domain": domain,
+        "question_type": question_type,
+        "has_alt_interpretation": has_alt_interpretation,
+        "alt_letter": alt_letter,
         "reasoning": reasoning,
         "confidence_tier": tier_name,
         "self_confidence": self_conf,
@@ -987,8 +1055,12 @@ class SumoPodClient:
             ]
 
         req_max_tokens = int(profile.get("max_tokens", caps.default_max_tokens))
-        if caps.min_max_tokens > 0 and req_max_tokens < caps.min_max_tokens:
-            req_max_tokens = caps.min_max_tokens
+        min_floor = max(
+            caps.min_max_tokens,
+            DEFAULT_THINKING_MIN_MAX_TOKENS if is_default_thinking_model(model_id) else 0,
+        )
+        if min_floor > 0 and req_max_tokens < min_floor:
+            req_max_tokens = min_floor
 
         kwargs: dict[str, Any] = {
             "model": model_id,
@@ -1002,11 +1074,18 @@ class SumoPodClient:
             "json_schema": False,
             "json_object": False,
             "thinking": False,
+            "temperature": False,
             "reasoning_effort": False,
             "search": False,
             "tool_choice_forced": False,
             "stream_options": False,
         }
+
+        if caps.temperature:
+            temp_val = profile.get("temperature", 0.0)
+            if temp_val is not None:
+                kwargs["temperature"] = float(temp_val)
+                used_features["temperature"] = True
 
         if want_json_schema:
             kwargs["response_format"] = RESPONSE_FORMAT_JSON_SCHEMA
@@ -1260,9 +1339,9 @@ class SumoPodClient:
         presearch_meta: dict[str, Any] | None = None,
         cancel_event: threading.Event | None = None,
         text_prompt: str | None = None,
+        fail_on_vision_400: bool = False,
     ) -> dict[str, Any]:
         """Invoke SumoPod streaming chat completion with 400 isolation and max-1-round search."""
-        model_id = resolve_time_aware_model(model_id)
         clean_text_prompt = (text_prompt or "").strip()
         if (not clean_text_prompt) and b64_img is None and img_bytes is not None:
             b64_img = base64.b64encode(img_bytes).decode("ascii")
@@ -1324,6 +1403,8 @@ class SumoPodClient:
                         f"[400-DEGRADE] {model_id} disabled '{degraded}' (can_retry={can_retry}): {str(exc)[:120]}",
                         flush=True,
                     )
+                    if fail_on_vision_400 and degraded == "vision":
+                        raise
                     if can_retry and (deadline - time.time()) > 0.9:
                         continue
                 raise
@@ -1535,15 +1616,26 @@ class SumoPodClient:
                         ocr_fallback_override=ocr_fallback,
                         stream=stream_enabled,
                     )
-                    parts_r = self._invoke_and_collect(
-                        kwargs=retry_kwargs,
-                        model_id=model_id,
-                        fresh_connection=fresh_connection,
-                        read_timeout=retry_timeout,
-                        deadline=deadline,
-                        progress=progress,
-                        cancel_event=cancel_event,
-                    )
+                    try:
+                        parts_r = self._invoke_and_collect(
+                            kwargs=retry_kwargs,
+                            model_id=model_id,
+                            fresh_connection=fresh_connection,
+                            read_timeout=retry_timeout,
+                            deadline=deadline,
+                            progress=progress,
+                            cancel_event=cancel_event,
+                        )
+                    except Exception:
+                        if not reasoning_acc:
+                            raise
+                        parts_r = {
+                            "in_tok": 0,
+                            "out_tok": 0,
+                            "thoughts": 0,
+                            "reasoning_content": "",
+                            "content": "",
+                        }
                     total_dt = time.time() - t0
                     total_in += parts_r["in_tok"]
                     total_out += parts_r["out_tok"]
@@ -1561,8 +1653,14 @@ class SumoPodClient:
                     used_features["json_object"] = retry_features["json_object"]
 
                 if parsed.get("letter") not in ("A", "B", "C", "D") and reasoning_acc:
-                    recovered = _recover_from_reasoning(reasoning_acc)
+                    recovered = extract_partial_stream_answer(final_content, reasoning_acc)
                     if recovered is not None:
+                        recovered["truncated_recovery"] = True
+                        recovered["partial_stream"] = True
+                        recovered["confidence_tier"] = "LOW_GUESS"
+                        recovered["self_confidence"] = TIER_SCORE_MAP["LOW_GUESS"]
+                        recovered["needs_check"] = True
+                        recovered["decision_hint"] = "STREAM-PARTIAL"
                         parsed = recovered
                         truncated_recovery = True
 

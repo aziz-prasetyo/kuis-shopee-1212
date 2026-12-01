@@ -298,7 +298,7 @@
         <label><input type="checkbox" id="stopSpecToggle" checked> Stop jika Penonton</label>
       </div>
       <div class="controls-grid">
-        <select id="profileSelect" style="flex:1.5;" title="Profil Model SumoPod / Fast-Rescue">
+        <select id="profileSelect" style="flex:1.5;" title="Profil Model SumoPod (Eco-Smart / Pay-to-Win)">
           {% for key, prof in profiles.items() %}
           <option value="{{ key }}"{% if key == default_profile %} selected{% endif %}>{{ prof.label }}</option>
           {% endfor %}
@@ -332,8 +332,8 @@
 
       <div class="quota-bar" id="quotaBar">
         <span><strong>Soal: 0/10</strong></span>
-        <span>Primary: 0</span>
-        <span>Ensemble: 0</span>
+        <span>Luna: 0</span>
+        <span>G3.1L: 0</span>
         <span>Sesi: --</span>
       </div>
     </div>
@@ -1125,9 +1125,11 @@
         answerText.textContent = letter ? text : data.answer;
 
         confRow.style.display = "flex";
+        const altTag = data.alt_letter ? ` | Alt: ${data.alt_letter}` : "";
+        const typeTag = data.question_type ? ` [${data.question_type}]` : "";
         if (needsCheck) {
           confBadge.className = "conf-pill conf-low";
-          confBadge.textContent = `WASPADA / PERLU CEK: Keyakinan ${confPct}%`;
+          confBadge.textContent = `WASPADA / PERLU CEK: Keyakinan ${confPct}%${altTag}${typeTag}`;
         } else if (confPct >= 85) {
           confBadge.className = "conf-pill conf-high";
           confBadge.textContent = `Keyakinan: ${confPct}% (Sangat Kuat)`;

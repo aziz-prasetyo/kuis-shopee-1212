@@ -4,45 +4,50 @@ from __future__ import annotations
 
 import os
 import sys
-from datetime import datetime
 from getpass import getpass
 from typing import Any
-from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
 
-WIB_TZ = ZoneInfo("Asia/Jakarta")
+DEFAULT_THINKING_MIN_MAX_TOKENS = 1024
+_DEFAULT_THINKING_EXACT_MODELS = frozenset(
+    {
+        "hy4",
+        "hy4-flash",
+        "glm-5.3-flash",
+        "minimax-m3.1-flash",
+        "qwen3.8-flash",
+        "qwen4-max",
+        "deepseek-v4-pro",
+        "mimo-v2.6-pro",
+    }
+)
 
 
-def is_sumopod_night_window(now: datetime | None = None) -> bool:
-    """Return True strictly inside 20:05-07:55 WIB (5-min safety margin for SumoPod off-peak/night)."""
-    if now is None:
-        dt = datetime.now(WIB_TZ)
-    elif now.tzinfo is None:
-        dt = now.replace(tzinfo=WIB_TZ)
-    else:
-        dt = now.astimezone(WIB_TZ)
-    mins = dt.hour * 60 + dt.minute
-    return mins >= (20 * 60 + 5) or mins <= (7 * 60 + 55)
+def is_default_thinking_model(model_id: str) -> bool:
+    """Return True when model_id thinks by default and needs >=1024 max_tokens."""
+    low = (model_id or "").strip().lower()
+    if not low:
+        return False
+    tail = low.split("/")[-1]
+    for cand in (low, tail):
+        if cand in _DEFAULT_THINKING_EXACT_MODELS:
+            return True
+        if cand.startswith("deepseek-v4.1-flash") or cand.startswith("claude-"):
+            return True
+    return False
 
-
-def resolve_time_aware_model(model_id: str, now: datetime | None = None) -> str:
-    """Resolve ':auto' SumoPod model aliases cleanly according to current WIB time window."""
-    if model_id == "deepseek-v4.1-flash:auto":
-        return "deepseek-v4.1-flash:night" if is_sumopod_night_window(now) else "deepseek-v4.1-flash-1017"
-    if model_id == "deepseek-v4-pro:auto":
-        return "deepseek-v4-pro" if is_sumopod_night_window(now) else "hy4"
-    return model_id
 
 SUMOPOD_BASE_URL = os.getenv("SUMOPOD_BASE_URL", "https://ai.sumopod.com/v1").rstrip("/")
 SUMOPOD_USER_INFO_URL = os.getenv("SUMOPOD_USER_INFO_URL", "https://ai.sumopod.com/v2/user/info")
 
-PRIMARY_MODEL = "gemini/gemini-3.8-flash"
-BACKUP_MODEL = "gpt-4.1-mini"
+PRIMARY_MODEL = "gpt-5.6-luna"
+BACKUP_MODEL = "gemini/gemini-3.1-flash-lite"
 
 MODEL_SPECS: dict[str, dict[str, Any]] = {
     "gemini/gemini-3-flash-preview": {
         "short": "gemini-3-flash",
+        "vote_label": "G3-Flash",
         "provider": "google",
         "provider_code": "G",
         "supports_vision": True,
@@ -56,6 +61,7 @@ MODEL_SPECS: dict[str, dict[str, Any]] = {
     },
     "gemini/gemini-3.1-flash-lite": {
         "short": "g3.1-flash-lite",
+        "vote_label": "G3.1L",
         "provider": "google",
         "provider_code": "G",
         "supports_vision": True,
@@ -144,6 +150,8 @@ MODEL_SPECS: dict[str, dict[str, Any]] = {
         "supports_reasoning_effort": False,
         "supports_thinking_extra_body": False,
         "default_reasoning_effort": None,
+        "default_max_tokens": 1024,
+        "min_max_tokens": 1024,
         "est_in_per_1m": 0.80,
         "est_out_per_1m": 4.00,
     },
@@ -157,6 +165,8 @@ MODEL_SPECS: dict[str, dict[str, Any]] = {
         "supports_reasoning_effort": False,
         "supports_thinking_extra_body": False,
         "default_reasoning_effort": None,
+        "default_max_tokens": 1024,
+        "min_max_tokens": 1024,
         "est_in_per_1m": 0.10,
         "est_out_per_1m": 0.50,
     },
@@ -188,6 +198,7 @@ MODEL_SPECS: dict[str, dict[str, Any]] = {
     },
     "gpt-5.6-luna": {
         "short": "gpt-5.6-luna",
+        "vote_label": "Luna",
         "provider": "openai",
         "provider_code": "O",
         "supports_vision": True,
@@ -195,7 +206,8 @@ MODEL_SPECS: dict[str, dict[str, Any]] = {
         "supports_json_schema": True,
         "supports_reasoning_effort": True,
         "supports_thinking_extra_body": False,
-        "default_reasoning_effort": "low",
+        "default_reasoning_effort": None,
+        "default_max_tokens": 768,
         "est_in_per_1m": 0.20,
         "est_out_per_1m": 1.20,
     },
@@ -261,8 +273,8 @@ MODEL_SPECS: dict[str, dict[str, Any]] = {
         "supports_reasoning_effort": False,
         "supports_thinking_extra_body": False,
         "default_reasoning_effort": None,
-        "default_max_tokens": 512,
-        "min_max_tokens": 0,
+        "default_max_tokens": 1024,
+        "min_max_tokens": 1024,
         "est_in_per_1m": 0.417,
         "est_out_per_1m": 1.25,
     },
@@ -276,8 +288,8 @@ MODEL_SPECS: dict[str, dict[str, Any]] = {
         "supports_reasoning_effort": False,
         "supports_thinking_extra_body": False,
         "default_reasoning_effort": None,
-        "default_max_tokens": 384,
-        "min_max_tokens": 0,
+        "default_max_tokens": 1024,
+        "min_max_tokens": 1024,
         "est_in_per_1m": 0.035,
         "est_out_per_1m": 0.14,
     },
@@ -291,6 +303,8 @@ MODEL_SPECS: dict[str, dict[str, Any]] = {
         "supports_reasoning_effort": True,
         "supports_thinking_extra_body": True,
         "default_reasoning_effort": "low",
+        "default_max_tokens": 1024,
+        "min_max_tokens": 1024,
         "est_in_per_1m": 0.15,
         "est_out_per_1m": 0.60,
     },
@@ -304,6 +318,8 @@ MODEL_SPECS: dict[str, dict[str, Any]] = {
         "supports_reasoning_effort": True,
         "supports_thinking_extra_body": True,
         "default_reasoning_effort": "low",
+        "default_max_tokens": 1024,
+        "min_max_tokens": 1024,
         "est_in_per_1m": 0.15,
         "est_out_per_1m": 0.60,
     },
@@ -317,6 +333,8 @@ MODEL_SPECS: dict[str, dict[str, Any]] = {
         "supports_reasoning_effort": True,
         "supports_thinking_extra_body": True,
         "default_reasoning_effort": "low",
+        "default_max_tokens": 1024,
+        "min_max_tokens": 1024,
         "est_in_per_1m": 0.15,
         "est_out_per_1m": 0.60,
     },
@@ -330,8 +348,8 @@ MODEL_SPECS: dict[str, dict[str, Any]] = {
         "supports_reasoning_effort": False,
         "supports_thinking_extra_body": False,
         "default_reasoning_effort": None,
-        "default_max_tokens": 512,
-        "min_max_tokens": 0,
+        "default_max_tokens": 1024,
+        "min_max_tokens": 1024,
         "est_in_per_1m": 0.66,
         "est_out_per_1m": 1.98,
     },
@@ -345,8 +363,8 @@ MODEL_SPECS: dict[str, dict[str, Any]] = {
         "supports_reasoning_effort": True,
         "supports_thinking_extra_body": False,
         "default_reasoning_effort": None,
-        "default_max_tokens": 768,
-        "min_max_tokens": 0,
+        "default_max_tokens": 1024,
+        "min_max_tokens": 1024,
         "est_in_per_1m": 0.75,
         "est_out_per_1m": 2.25,
     },
@@ -375,8 +393,8 @@ MODEL_SPECS: dict[str, dict[str, Any]] = {
         "supports_reasoning_effort": False,
         "supports_thinking_extra_body": False,
         "default_reasoning_effort": None,
-        "default_max_tokens": 384,
-        "min_max_tokens": 0,
+        "default_max_tokens": 1024,
+        "min_max_tokens": 1024,
         "est_in_per_1m": 0.15,
         "est_out_per_1m": 0.47,
     },
@@ -405,8 +423,8 @@ MODEL_SPECS: dict[str, dict[str, Any]] = {
         "supports_reasoning_effort": False,
         "supports_thinking_extra_body": False,
         "default_reasoning_effort": None,
-        "default_max_tokens": 512,
-        "min_max_tokens": 0,
+        "default_max_tokens": 1024,
+        "min_max_tokens": 1024,
         "est_in_per_1m": 0.435,
         "est_out_per_1m": 0.87,
     },
@@ -420,8 +438,8 @@ MODEL_SPECS: dict[str, dict[str, Any]] = {
         "supports_reasoning_effort": False,
         "supports_thinking_extra_body": False,
         "default_reasoning_effort": None,
-        "default_max_tokens": 384,
-        "min_max_tokens": 0,
+        "default_max_tokens": 1024,
+        "min_max_tokens": 1024,
         "est_in_per_1m": 0.15,
         "est_out_per_1m": 0.60,
     },
@@ -435,8 +453,8 @@ MODEL_SPECS: dict[str, dict[str, Any]] = {
         "supports_reasoning_effort": False,
         "supports_thinking_extra_body": False,
         "default_reasoning_effort": None,
-        "default_max_tokens": 384,
-        "min_max_tokens": 0,
+        "default_max_tokens": 1024,
+        "min_max_tokens": 1024,
         "est_in_per_1m": 0.015,
         "est_out_per_1m": 0.25,
     },
@@ -459,13 +477,11 @@ MODEL_SPECS: dict[str, dict[str, Any]] = {
 
 
 def get_model_spec(model_id: str) -> dict[str, Any]:
-    """Return capability & pricing metadata for model_id, resolving :auto aliases and safe heuristics."""
-    resolved = resolve_time_aware_model(model_id)
+    """Return capability & pricing metadata for model_id with safe provider heuristics."""
+    resolved = (model_id or "").strip()
     if resolved in MODEL_SPECS:
         return dict(MODEL_SPECS[resolved])
-    if model_id in MODEL_SPECS:
-        return dict(MODEL_SPECS[model_id])
-    low = (resolved or "").lower()
+    low = resolved.lower()
     is_anthropic = ("claude" in low) or ("anthropic" in low)
     is_deepseek = "deepseek" in low
     is_gemini = "gemini" in low
@@ -526,9 +542,9 @@ def get_model_spec(model_id: str) -> dict[str, Any]:
     else:
         default_effort = "low"
     short = resolved.split("/")[-1] if resolved else "model"
-    is_claude_sonnet = is_anthropic and ("sonnet" in low)
-    default_max_tok = 1024 if (is_claude_sonnet or is_moonshot) else (768 if supports_effort else 384)
-    min_max_tok = 1024 if is_claude_sonnet else 0
+    is_thinking_floor = is_default_thinking_model(resolved) or is_anthropic
+    default_max_tok = 1024 if (is_thinking_floor or is_moonshot) else (768 if supports_effort else 384)
+    min_max_tok = DEFAULT_THINKING_MIN_MAX_TOKENS if is_thinking_floor else 0
     return {
         "short": short[:24],
         "provider": provider,
@@ -549,15 +565,10 @@ def get_model_spec(model_id: str) -> dict[str, Any]:
 ALL_KNOWN_MODELS = tuple(MODEL_SPECS.keys())
 
 CONNECT_TIMEOUT_SEC = 1.2
-HARD_DEADLINE_SEC = float(os.getenv("QUIZ_HARD_DEADLINE_SEC", "7.4"))
+HARD_DEADLINE_SEC = float(os.getenv("QUIZ_HARD_DEADLINE_SEC", "7.2"))
 PAY_TO_WIN_HARD_DEADLINE_SEC = float(os.getenv("QUIZ_PAY_TO_WIN_HARD_DEADLINE_SEC", "7.7"))
 ENSEMBLE_CUTOFF_SEC = float(os.getenv("QUIZ_ENSEMBLE_CUTOFF_SEC", "6.8"))
-DEEP_CUTOFF_SEC = float(os.getenv("QUIZ_DEEP_CUTOFF_SEC", "6.5"))
-FAILOVER_MIN_REMAINING_SEC = 2.2
-EMERGENCY_FAILOVER_FAST_LANE_SEC = 2.6
-HEDGE_TRIGGER_SEC = 3.5
 PRIMARY_HOLD_BUFFER_SEC = 0.35
-HEDGE_RESCUE_MAX_TOKENS = 512
 TOOL_LOOP_MIN_REMAINING_SEC = 2.2
 TRUNCATION_RETRY_MIN_REMAINING_SEC = 2.0
 WEB_SEARCH_TIMEOUT_SEC = 1.25
@@ -575,52 +586,53 @@ DEFAULT_SEARCH_MODE = os.getenv("QUIZ_SEARCH_MODE", "off").strip().lower()
 if DEFAULT_SEARCH_MODE not in SEARCH_MODES:
     DEFAULT_SEARCH_MODE = "off"
 
-PROFILE_ALIASES: dict[str, str] = {
-    "auto_low_search": "smart_dual",
-    "deepseek_primary": "deepseek_legacy",
-    "deep_no_search": "deepseek_legacy",
-    "deepseek_deep": "deepseek_legacy",
-    "deepseek_fast": "gemini_lite",
-    "deepseek_tencent": "deepseek_legacy",
-}
-
-DEFAULT_PROFILE = os.getenv("QUIZ_DEFAULT_PROFILE", "eco_smart")
-if DEFAULT_PROFILE in PROFILE_ALIASES:
-    DEFAULT_PROFILE = PROFILE_ALIASES[DEFAULT_PROFILE]
+VALID_PROFILES = ("eco_smart", "pay_to_win")
+DEFAULT_PROFILE = os.getenv("QUIZ_DEFAULT_PROFILE", "eco_smart").strip() or "eco_smart"
+if DEFAULT_PROFILE not in VALID_PROFILES:
+    DEFAULT_PROFILE = "eco_smart"
 
 MODEL_PROFILES: dict[str, dict[str, Any]] = {
     "eco_smart": {
-        "label": "Eco-Smart (Murah, Cepat & Tepat — G3-Flash + HY4 + DeepSeek)",
+        "label": "Eco-Smart (Murah, Cepat, & Tepat)",
         "routing": "eco_smart",
         "payload_preference": "text_first",
-        "primary_model": "gemini/gemini-3-flash-preview",
-        "verifier_model": "hy4",
-        "fast_hedge_model": "deepseek-v4.1-flash:auto",
-        "vision_fallback_model": "gemini/gemini-3-flash-preview",
+        "primary_model": "gpt-5.6-luna",
+        "verifier_model": "gemini/gemini-3.1-flash-lite",
+        "fast_hedge_model": "gemini/gemini-3.1-flash-lite",
+        "vision_fallback_model": "gemini/gemini-3.1-flash-lite",
+        "vision_secondary_fallback_model": "gemini/gemini-3-flash-preview",
         "verifier_vision_fallback": "gemini/gemini-3.1-flash-lite",
         "hedge_vision_fallback": "gemini/gemini-3.1-flash-lite",
-        "backup_model": "deepseek-v4.1-flash:auto",
+        "backup_model": "gemini/gemini-3.1-flash-lite",
         "authority_priority": ["primary", "verifier"],
-        "primary_reasoning_effort": "low",
-        "primary_max_tokens": 512,
-        "verifier_reasoning_effort": None,
-        "verifier_max_tokens": 512,
-        "hedge_reasoning_effort": None,
-        "hedge_max_tokens": 320,
-        "hedge_trigger_sec": 2.8,
+        "primary_reasoning_effort": None,
+        "primary_max_tokens": 768,
+        "verifier_reasoning_effort": "low",
+        "verifier_max_tokens": 768,
+        "hedge_reasoning_effort": "low",
+        "hedge_max_tokens": 768,
+        "vision_fallback_reasoning_effort": "low",
+        "vision_fallback_max_tokens": 768,
+        "hedge_trigger_sec": 2.6,
+        "hedge_grace_sec": 0.5,
+        "non_riddle_primary_fast_sec": 2.2,
+        "non_riddle_early_release_sec": 3.6,
         "verify_min_remaining_sec": 3.0,
-        "dual_cutoff_sec": 5.8,
+        "dual_cutoff_sec": 5.6,
+        "zero_result_deadline_sec": 7.1,
         "hard_deadline_sec": 7.2,
         "read_timeout_sec": 6.8,
+        "temperature": 0.0,
         "use_json_schema": USE_JSON_SCHEMA,
         "stream": True,
         "image_detail": "high",
     },
     "pay_to_win": {
-        "label": "Pay-to-Win Tri-Ensemble (Gemini 4 Argon + 3.5 Flash + GPT-4o)",
+        "label": "Pay-to-Win (D-Day Flagship 3-Model)",
         "routing": "tri_ensemble",
+        "payload_preference": "text_first",
         "primary_model": "gemini/gemini-4-argon",
-        "backup_model": "gpt-4o",
+        "backup_model": "gpt-5.6-luna",
         "ensemble_models": [
             {
                 "model_id": "gemini/gemini-4-argon",
@@ -641,169 +653,34 @@ MODEL_PROFILES: dict[str, dict[str, Any]] = {
                 "priority": 2,
             },
             {
-                "model_id": "gpt-4o",
-                "label": "GPT-4o",
+                "model_id": "gpt-5.6-luna",
+                "label": "GPT-5.6-Luna",
                 "provider": "openai",
-                "code": "4o",
+                "code": "Luna",
                 "reasoning_effort": None,
-                "max_tokens": 320,
+                "max_tokens": 768,
+                "vision_fallback_model": "gpt-4o",
+                "vision_fallback_label": "GPT-4o",
+                "vision_fallback_code": "4o",
+                "vision_fallback_max_tokens": 320,
                 "priority": 3,
             },
         ],
         "ensemble_provider_priority": ["google", "openai", "anthropic"],
         "ensemble_cutoff_sec": ENSEMBLE_CUTOFF_SEC,
+        "zero_result_deadline_sec": 7.6,
         "thinking_enabled": True,
         "reasoning_effort": "low",
         "max_tokens": 1024,
+        "temperature": 0.0,
         "stream": True,
         "image_detail": "high",
         "use_json_schema": USE_JSON_SCHEMA,
         "hard_deadline_sec": PAY_TO_WIN_HARD_DEADLINE_SEC,
         "read_timeout_sec": 7.5,
     },
-    "smart_dual": {
-        "label": "Smart-Dual (GPT-4.1-mini Fast + Gemini 3.8 Deep)",
-        "routing": "smart_dual",
-        "primary_model": "gpt-4.1-mini",
-        "deep_model": "gemini/gemini-3.8-flash",
-        "fast_hedge_model": "gemini/gemini-3.5-flash-lite",
-        "backup_model": "gemini/gemini-3.8-flash",
-        "thinking_enabled": False,
-        "reasoning_effort": None,
-        "max_tokens": 256,
-        "fast_max_tokens": 256,
-        "deep_max_tokens": 768,
-        "deep_thinking_enabled": True,
-        "deep_reasoning_effort": "low",
-        "turn2_thinking_enabled": False,
-        "turn2_reasoning_effort": None,
-        "turn2_max_tokens": 256,
-        "fast_hedge_after_sec": 3.2,
-        "escalate_min_remaining_sec": 4.0,
-        "deep_cutoff_sec": DEEP_CUTOFF_SEC,
-        "primary_hold_buffer_sec": PRIMARY_HOLD_BUFFER_SEC,
-        "stream": True,
-        "image_detail": "high",
-        "use_json_schema": USE_JSON_SCHEMA,
-        "hard_deadline_sec": HARD_DEADLINE_SEC,
-        "read_timeout_sec": 7.0,
-    },
-    "gemini_pro": {
-        "label": "Gemini 3.8 Flash (Primary + GPT-4.1-mini Rescue)",
-        "primary_model": "gemini/gemini-3.8-flash",
-        "backup_model": BACKUP_MODEL,
-        "thinking_enabled": True,
-        "reasoning_effort": "low",
-        "max_tokens": 1536,
-        "turn2_thinking_enabled": True,
-        "turn2_reasoning_effort": "low",
-        "turn2_max_tokens": 512,
-        "stream": True,
-        "image_detail": "high",
-        "use_json_schema": USE_JSON_SCHEMA,
-        "hard_deadline_sec": HARD_DEADLINE_SEC,
-        "read_timeout_sec": 7.0,
-    },
-    "gpt41_mini_fast": {
-        "label": "GPT-4.1-mini (Ultra-Fast + Gemini Flash-Lite Rescue)",
-        "primary_model": "gpt-4.1-mini",
-        "backup_model": "gemini/gemini-3.5-flash-lite",
-        "thinking_enabled": False,
-        "reasoning_effort": None,
-        "max_tokens": 512,
-        "turn2_thinking_enabled": False,
-        "turn2_reasoning_effort": None,
-        "turn2_max_tokens": 384,
-        "stream": True,
-        "image_detail": "high",
-        "use_json_schema": USE_JSON_SCHEMA,
-        "hard_deadline_sec": HARD_DEADLINE_SEC,
-        "read_timeout_sec": 7.0,
-    },
-    "gpt41_pro": {
-        "label": "GPT-4.1 Flagship (Non-Reasoning + GPT-4.1-mini Rescue)",
-        "primary_model": "gpt-4.1",
-        "backup_model": BACKUP_MODEL,
-        "thinking_enabled": False,
-        "reasoning_effort": None,
-        "max_tokens": 512,
-        "turn2_thinking_enabled": False,
-        "turn2_reasoning_effort": None,
-        "turn2_max_tokens": 384,
-        "stream": True,
-        "image_detail": "high",
-        "use_json_schema": USE_JSON_SCHEMA,
-        "hard_deadline_sec": HARD_DEADLINE_SEC,
-        "read_timeout_sec": 7.0,
-    },
-    "gpt6_fast": {
-        "label": "GPT-6 Luna (Fast Primary + GPT-4.1-mini Rescue)",
-        "primary_model": "gpt-6-luna",
-        "backup_model": BACKUP_MODEL,
-        "thinking_enabled": True,
-        "reasoning_effort": "low",
-        "max_tokens": 1536,
-        "turn2_thinking_enabled": True,
-        "turn2_reasoning_effort": "low",
-        "turn2_max_tokens": 512,
-        "stream": True,
-        "image_detail": "high",
-        "use_json_schema": USE_JSON_SCHEMA,
-        "hard_deadline_sec": HARD_DEADLINE_SEC,
-        "read_timeout_sec": 7.0,
-    },
-    "haiku_balanced": {
-        "label": "Claude Haiku 5.5 (Balanced + GPT-4.1-mini Rescue)",
-        "primary_model": "claude-haiku-5-5",
-        "backup_model": BACKUP_MODEL,
-        "thinking_enabled": True,
-        "reasoning_effort": "low",
-        "max_tokens": 1536,
-        "turn2_thinking_enabled": True,
-        "turn2_reasoning_effort": "low",
-        "turn2_max_tokens": 512,
-        "stream": True,
-        "image_detail": "high",
-        "use_json_schema": USE_JSON_SCHEMA,
-        "hard_deadline_sec": HARD_DEADLINE_SEC,
-        "read_timeout_sec": 7.0,
-    },
-    "gemini_lite": {
-        "label": "Gemini 3.5 Flash-Lite (Ultra-Fast + GPT-4.1-mini Rescue)",
-        "primary_model": "gemini/gemini-3.5-flash-lite",
-        "backup_model": BACKUP_MODEL,
-        "thinking_enabled": True,
-        "reasoning_effort": "low",
-        "max_tokens": 1024,
-        "turn2_thinking_enabled": True,
-        "turn2_reasoning_effort": "low",
-        "turn2_max_tokens": 512,
-        "stream": True,
-        "image_detail": "high",
-        "use_json_schema": USE_JSON_SCHEMA,
-        "hard_deadline_sec": HARD_DEADLINE_SEC,
-        "read_timeout_sec": 7.0,
-    },
-    "deepseek_legacy": {
-        "label": "DeepSeek V4.1 Flash (Legacy + GPT-4.1-mini Rescue)",
-        "primary_model": "deepseek-v4.1-flash-1017",
-        "backup_model": BACKUP_MODEL,
-        "thinking_enabled": True,
-        "reasoning_effort": "low",
-        "max_tokens": 1536,
-        "turn2_thinking_enabled": True,
-        "turn2_reasoning_effort": "low",
-        "turn2_max_tokens": 512,
-        "stream": True,
-        "image_detail": "high",
-        "use_json_schema": USE_JSON_SCHEMA,
-        "hard_deadline_sec": HARD_DEADLINE_SEC,
-        "read_timeout_sec": 7.0,
-    },
 }
-
-if DEFAULT_PROFILE not in MODEL_PROFILES:
-    DEFAULT_PROFILE = "eco_smart"
+PROFILES = MODEL_PROFILES
 
 
 def is_colab() -> bool:
@@ -812,15 +689,18 @@ def is_colab() -> bool:
 
 
 def resolve_profile_key(profile_key: str | None = None) -> str:
-    """Resolve profile keys and legacy aliases into a valid MODEL_PROFILES key."""
-    if not profile_key:
+    """Validate and resolve a quiz profile key into strictly one of MODEL_PROFILES."""
+    if profile_key is None or str(profile_key).strip() == "":
         return DEFAULT_PROFILE
-    mapped = PROFILE_ALIASES.get(profile_key, profile_key)
-    return mapped if mapped in MODEL_PROFILES else DEFAULT_PROFILE
+    key = str(profile_key).strip()
+    if key not in MODEL_PROFILES:
+        valid = ", ".join(MODEL_PROFILES.keys())
+        raise ValueError(f"Profil kuis tidak valid: {profile_key!r}. Pilihan valid hanya: {valid}")
+    return key
 
 
 def get_profile(profile_key: str | None = None) -> dict[str, Any]:
-    """Return a profile dictionary, resolving aliases and falling back to DEFAULT_PROFILE."""
+    """Return a validated profile dictionary (eco_smart or pay_to_win)."""
     return MODEL_PROFILES[resolve_profile_key(profile_key)]
 
 

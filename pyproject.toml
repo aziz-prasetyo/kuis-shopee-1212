@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "quiz-assistant"
-version = "7.0.0"
-description = "Kuis Shopee 12.12 Live Quiz Assistant powered by DeepSeek V4.1 Flash via SumoPod AI"
+version = "8.0.0"
+description = "Kuis Shopee 12.12 Live Quiz Assistant powered by SumoPod Multi-Model AI (eco_smart & pay_to_win)"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [

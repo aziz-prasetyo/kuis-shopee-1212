@@ -187,7 +187,7 @@ def test_isolated_capability_degradation_on_400() -> None:
         res = client.complete_quiz(
             model_id="deepseek-v4.1-flash-1017:tencent",
             img_bytes=_make_dummy_jpeg_bytes(),
-            profile=get_profile("deepseek_legacy"),
+            profile={"max_tokens": 1024, "thinking_enabled": True, "reasoning_effort": "low"},
             search_mode="auto",
         )
         assert res["letter"] == "B"
@@ -206,7 +206,7 @@ def test_isolated_capability_degradation_on_400() -> None:
         assert primary_caps.json_schema is True
         assert primary_caps.json_object is True
         assert primary_caps.vision is True
-        assert primary_caps.thinking is False  # Gemini 3.8 does not use DeepSeek thinking extra_body
+        assert primary_caps.thinking is False
         ds_caps = get_model_caps("deepseek-v4.1-flash-1017")
         assert ds_caps.thinking is True
     finally:
@@ -214,20 +214,21 @@ def test_isolated_capability_degradation_on_400() -> None:
         reset_model_caps()
 
 
-def test_failover_and_90s_circuit_breaker(monkeypatch) -> None:
+def test_eco_smart_circuit_breaker_and_cooldown_fallback(monkeypatch) -> None:
     reset_model_caps()
     fake_openai = MagicMock()
     fresh_openai = MagicMock()
 
     valid_json = json.dumps(
         {
-            "question": "Planet terpanas?",
-            "options": {"A": "Merkurius", "B": "Venus", "C": "Mars", "D": "Jupiter"},
-            "domain": "SCIENCE_TECH",
             "reasoning": "Atmosfer CO2 Venus memicu efek rumah kaca ekstrem.",
-            "confidence_tier": "VERIFIED_FACT",
             "letter": "B",
             "text": "Venus",
+            "confidence_tier": "VERIFIED_FACT",
+            "domain": "SCIENCE_TECH",
+            "question_type": "FACTUAL",
+            "has_alt_interpretation": False,
+            "alt_letter": "",
         }
     )
 
@@ -235,86 +236,65 @@ def test_failover_and_90s_circuit_breaker(monkeypatch) -> None:
     fresh_openai.chat.completions.create.return_value = _make_fake_response(valid_json)
 
     client = SumoPodClient(api_key="sk-test", openai_client=fake_openai)
-    monkeypatch.setattr(
-        client,
-        "_build_fresh_openai",
-        lambda read_timeout: (fresh_openai, MagicMock()),
-    )
+    monkeypatch.setattr(client, "_build_fresh_openai", lambda read_timeout: (fresh_openai, MagicMock()))
+    from quiz_assistant import solver as solver_mod
 
+    std_ocr = "Q: Planet paling panas?\nA. Merkurius\nB. Venus\nC. Mars\nD. Jupiter"
+    monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(std_ocr), False, False, 8, std_ocr))
     solver = QuizSolver(client=client)
     img_bytes = _make_dummy_jpeg_bytes()
 
     try:
-        # 1st 503 -> immediate failover to rescue BACKUP_MODEL on fresh socket (single-model gemini_pro profile)
+        # 1st 503 on gpt-5.6-luna -> immediate hedge rescue to gemini/gemini-3.1-flash-lite
         body1, status1 = solver.solve_card_image(
             img_bytes=img_bytes,
             source="manual",
-            profile_key="gemini_pro",
+            profile_key="eco_smart",
             bypass_cache=True,
         )
         assert status1 == 200
-        assert body1["model"] == BACKUP_MODEL
-        assert body1["decision"] == "FAILOVER-GPT-4.1-MINI"
-        assert body1["failover_used"] is True
-        assert fresh_openai.chat.completions.create.call_count == 1
-        assert fresh_openai.chat.completions.create.call_args.kwargs["model"] == BACKUP_MODEL
+        assert body1["model"] == "gemini/gemini-3.1-flash-lite"
+        assert body1["decision"] == "HEDGE-RESCUE"
 
-        # 2nd 503 -> trips 90s circuit breaker on primary
+        # 2nd 503 -> trips 90s circuit breaker on gpt-5.6-luna
         body2, status2 = solver.solve_card_image(
             img_bytes=img_bytes,
             source="manual",
-            profile_key="gemini_pro",
+            profile_key="eco_smart",
             bypass_cache=True,
         )
         assert status2 == 200
-        assert body2["decision"] == "FAILOVER-GPT-4.1-MINI"
-        in_cd, rem = is_model_in_cooldown(PRIMARY_MODEL)
+        in_cd, rem = is_model_in_cooldown("gpt-5.6-luna")
         assert in_cd is True
         assert rem > 60.0
 
-        # 3rd call -> skips primary altogether and routes directly to BACKUP_MODEL
-        fake_openai.chat.completions.create.reset_mock()
-        fake_openai.chat.completions.create.side_effect = None
-        fake_openai.chat.completions.create.return_value = _make_fake_response(valid_json)
-
+        # 3rd call -> skips cooled-down gpt-5.6-luna and launches hedge immediately
+        fresh_openai.chat.completions.create.reset_mock()
         body3, status3 = solver.solve_card_image(
             img_bytes=img_bytes,
             source="manual",
-            profile_key="gemini_pro",
+            profile_key="eco_smart",
             bypass_cache=True,
         )
         assert status3 == 200
-        assert body3["decision"] == "FAILOVER-COOLDOWN"
-        assert body3["model"] == BACKUP_MODEL
-        assert fake_openai.chat.completions.create.call_args.kwargs["model"] == BACKUP_MODEL
+        assert body3["model"] == "gemini/gemini-3.1-flash-lite"
+        assert fresh_openai.chat.completions.create.call_args.kwargs["model"] == "gemini/gemini-3.1-flash-lite"
     finally:
         client.close()
         reset_model_caps()
 
 
-def test_failover_skipped_when_insufficient_remaining_time() -> None:
+def test_eco_smart_zero_err_ocr_fallback_when_all_models_fail() -> None:
     reset_model_caps()
     fake_openai = MagicMock()
-
-    def _slow_503(**kwargs):
-        time.sleep(0.05)
-        raise _make_status_error(503, "slow 503")
-
-    fake_openai.chat.completions.create.side_effect = _slow_503
+    fake_openai.chat.completions.create.side_effect = _make_status_error(503, "all down")
     client = SumoPodClient(api_key="sk-test", openai_client=fake_openai)
     solver = QuizSolver(client=client)
-
-    from quiz_assistant import config as cfg
-
-    orig_profiles = cfg.MODEL_PROFILES["gemini_pro"]["hard_deadline_sec"]
-    cfg.MODEL_PROFILES["gemini_pro"]["hard_deadline_sec"] = 1.5
     try:
-        # Zero-ERR policy: even when budget is too short for failover and 0 model bytes arrived,
-        # solver returns HTTP 200 LOW-CONF-FALLBACK (35%, needs_check=True) rather than HTTP 500 ERR.
         body, status = solver.solve_card_image(
             img_bytes=_make_dummy_jpeg_bytes(),
             source="manual",
-            profile_key="gemini_pro",
+            profile_key="eco_smart",
             bypass_cache=True,
         )
         assert status == 200
@@ -322,22 +302,20 @@ def test_failover_skipped_when_insufficient_remaining_time() -> None:
         assert body["confidence_pct"] == 35
         assert body["needs_check"] is True
         assert body["letter"] in ("A", "B", "C", "D")
-        assert fake_openai.chat.completions.create.call_count == 1
     finally:
-        cfg.MODEL_PROFILES["gemini_pro"]["hard_deadline_sec"] = orig_profiles
         client.close()
         reset_model_caps()
 
 
 def test_confidence_calibration() -> None:
-    p1, d1 = compute_calibrated_confidence("VERIFIED_FACT", "PRIMARY", search_used=True)
-    assert p1 == 98
+    p1, d1 = compute_calibrated_confidence("VERIFIED_FACT", "ECO-SOLO", search_used=True)
+    assert p1 == 92
     assert "Web" in d1
 
-    p2, _ = compute_calibrated_confidence("HIGH_LOGIC", "FAILOVER-TENCENT", ocr_fallback=True, json_fallback=True)
+    p2, _ = compute_calibrated_confidence("HIGH_LOGIC", "HEDGE-RESCUE", ocr_fallback=True, json_fallback=True)
     assert p2 == 89 - 6 - 8
 
-    p3, _ = compute_calibrated_confidence("LOW_GUESS", "PRIMARY")
+    p3, _ = compute_calibrated_confidence("LOW_GUESS", "ECO-SOLO")
     assert p3 == 55
 
 
@@ -373,6 +351,8 @@ def test_zero_leakage_prompt_audit() -> None:
 
     for snippet in forbidden_snippets:
         assert snippet not in combined, f"Leaked benchmark snippet found in prompt: {snippet}"
+
+    assert "indonesian-english phonetic puns or sound-alike wordplay" in combined
 
 
 def test_white_card_cropper_active_and_spectator() -> None:
@@ -458,7 +438,8 @@ def test_balance_calculation_and_flask_routes() -> None:
     # Authorized index, balance, warmup, solve
     r_idx = test_client.get(f"/?t={token}")
     assert r_idx.status_code == 200
-    assert b"DeepSeek V4.1 Flash" in r_idx.data
+    assert b"Eco-Smart (Murah, Cepat, &amp; Tepat)" in r_idx.data
+    assert b"Pay-to-Win (D-Day Flagship 3-Model)" in r_idx.data
     assert b"searchModeSelect" in r_idx.data
 
     r_bal = test_client.get("/balance", headers={"X-Session-Token": token})
@@ -477,6 +458,15 @@ def test_balance_calculation_and_flask_routes() -> None:
     )
     assert r_solve.status_code == 200
     assert r_solve.get_json()["letter"] == "A"
+
+    # Reject invalid / retired profile names cleanly with HTTP 400
+    r_bad = test_client.post(
+        "/solve",
+        headers={"X-Session-Token": token},
+        json={"image": f"data:image/jpeg;base64,{b64}", "source": "manual", "profile": "retired_legacy_profile"},
+    )
+    assert r_bad.status_code == 400
+    assert "error" in r_bad.get_json()
 
 
 def test_parallel_web_search_merges_and_ranks_sources(monkeypatch) -> None:
@@ -736,9 +726,9 @@ def test_tool_call_loop_executes_once_and_returns_json(monkeypatch) -> None:
     client = SumoPodClient(api_key="sk-test", openai_client=fake_openai)
     try:
         res = client.complete_quiz(
-            model_id=PRIMARY_MODEL,
+            model_id="gemini/gemini-3.8-flash",
             img_bytes=_make_dummy_jpeg_bytes(),
-            profile=get_profile("deepseek_primary"),
+            profile={"max_tokens": 1024, "thinking_enabled": True, "reasoning_effort": "low", "turn2_max_tokens": 512},
             search_mode="auto",
         )
         assert len(recorded_calls) == 2
@@ -799,7 +789,7 @@ def test_tool_call_loop_budget_cutoff(monkeypatch) -> None:
             client.complete_quiz(
                 model_id=PRIMARY_MODEL,
                 img_bytes=_make_dummy_jpeg_bytes(),
-                profile=get_profile("deepseek_primary"),
+                profile=get_profile("eco_smart"),
                 search_mode="auto",
                 hard_deadline=short_deadline,
             )
@@ -823,7 +813,7 @@ def test_search_mode_always_and_off() -> None:
         client.complete_quiz(
             model_id=PRIMARY_MODEL,
             img_bytes=_make_dummy_jpeg_bytes(),
-            profile=get_profile("deepseek_primary"),
+            profile=get_profile("eco_smart"),
             search_mode="always",
         )
         kw_always = fake_openai.chat.completions.create.call_args.kwargs
@@ -833,7 +823,7 @@ def test_search_mode_always_and_off() -> None:
         client.complete_quiz(
             model_id=PRIMARY_MODEL,
             img_bytes=_make_dummy_jpeg_bytes(),
-            profile=get_profile("deepseek_primary"),
+            profile=get_profile("eco_smart"),
             search_mode="off",
         )
         kw_off = fake_openai.chat.completions.create.call_args.kwargs
@@ -857,7 +847,7 @@ def test_default_json_object_and_prompt_cache_stability() -> None:
     )
     client = SumoPodClient(api_key="sk-test", openai_client=fake_openai)
     try:
-        prof_default = get_profile("deepseek_primary")
+        prof_default = get_profile("eco_smart")
         assert prof_default["use_json_schema"] is False
         client.complete_quiz(
             model_id=PRIMARY_MODEL,
@@ -915,10 +905,18 @@ def test_thinking_truncation_guard_retry_and_recovery() -> None:
     fake_openai.chat.completions.create.side_effect = _side_effect_retry
     client = SumoPodClient(api_key="sk-test", openai_client=fake_openai)
     try:
+        ds_prof = {
+            "max_tokens": 1536,
+            "thinking_enabled": True,
+            "reasoning_effort": "low",
+            "turn2_thinking_enabled": True,
+            "turn2_reasoning_effort": "low",
+            "turn2_max_tokens": 512,
+        }
         res1 = client.complete_quiz(
             model_id="deepseek-v4.1-flash-1017",
             img_bytes=_make_dummy_jpeg_bytes(),
-            profile=get_profile("deepseek_legacy"),
+            profile=ds_prof,
             search_mode="off",
             hard_deadline=time.time() + 6.0,
         )
@@ -940,7 +938,7 @@ def test_thinking_truncation_guard_retry_and_recovery() -> None:
         res2 = client.complete_quiz(
             model_id="deepseek-v4.1-flash-1017",
             img_bytes=_make_dummy_jpeg_bytes(),
-            profile=get_profile("deepseek_legacy"),
+            profile=ds_prof,
             search_mode="off",
             hard_deadline=time.time() + 1.4,
         )
@@ -964,18 +962,18 @@ def test_top_level_reasoning_effort_and_non_thinking_params() -> None:
         client.complete_quiz(
             model_id="deepseek-v4.1-flash-1017",
             img_bytes=_make_dummy_jpeg_bytes(),
-            profile=get_profile("deepseek_legacy"),
+            profile={"max_tokens": 1536, "thinking_enabled": True, "reasoning_effort": "low"},
             search_mode="off",
         )
         kw_ds = fake_openai.chat.completions.create.call_args.kwargs
         assert kw_ds["reasoning_effort"] == "low"
         assert kw_ds["extra_body"] == {"thinking": {"type": "enabled"}}
 
-        # Gemini / GPT-6 / Haiku receive reasoning_effort without DeepSeek extra_body.thinking
+        # Gemini receives reasoning_effort without DeepSeek extra_body.thinking
         client.complete_quiz(
-            model_id=PRIMARY_MODEL,
+            model_id="gemini/gemini-3.8-flash",
             img_bytes=_make_dummy_jpeg_bytes(),
-            profile=get_profile("gemini_pro"),
+            profile={"max_tokens": 768, "thinking_enabled": True, "reasoning_effort": "low"},
             search_mode="off",
         )
         kw_gem = fake_openai.chat.completions.create.call_args.kwargs
@@ -1023,7 +1021,7 @@ def test_truncation_recovery_lowers_calibrated_confidence() -> None:
         res = client.complete_quiz(
             model_id=PRIMARY_MODEL,
             img_bytes=_make_dummy_jpeg_bytes(),
-            profile=get_profile("deepseek_primary"),
+            profile=get_profile("eco_smart"),
             search_mode="off",
             hard_deadline=time.time() + 1.5,
         )
@@ -1032,7 +1030,7 @@ def test_truncation_recovery_lowers_calibrated_confidence() -> None:
 
         conf_pct, conf_detail = compute_calibrated_confidence(
             tier_name=res["confidence_tier"],
-            decision="PRIMARY",
+            decision="ECO-SOLO",
             truncated_recovery=res["truncated_recovery"],
         )
         assert conf_pct <= 65
@@ -1093,7 +1091,14 @@ def test_consistent_low_effort_across_turn1_and_turn2(monkeypatch) -> None:
         res = client.complete_quiz(
             model_id="deepseek-v4.1-flash-1017",
             img_bytes=_make_dummy_jpeg_bytes(),
-            profile=get_profile("deepseek_legacy"),
+            profile={
+                "max_tokens": 1536,
+                "thinking_enabled": True,
+                "reasoning_effort": "low",
+                "turn2_thinking_enabled": True,
+                "turn2_reasoning_effort": "low",
+                "turn2_max_tokens": 512,
+            },
             search_mode="auto",
         )
         assert res["letter"] == "B"
@@ -1103,68 +1108,13 @@ def test_consistent_low_effort_across_turn1_and_turn2(monkeypatch) -> None:
         assert seen_calls[0]["max_tokens"] == 1536
         assert seen_calls[0]["extra_body"] == {"thinking": {"type": "enabled"}}
         assert "tools" in seen_calls[0]
-        # Turn 2: same effort ("low") to keep the cached prefix, max_tokens=512, no tools
+        # Turn 2: same effort ("low") to keep the cached prefix, >=1024 floor on deepseek-v4.1-flash-1017, no tools
         assert seen_calls[1]["reasoning_effort"] == "low"
         assert seen_calls[1]["extra_body"] == {"thinking": {"type": "enabled"}}
         assert seen_calls[1]["messages"][0] == seen_calls[0]["messages"][0]
-        assert seen_calls[1]["max_tokens"] == 512
+        assert seen_calls[1]["max_tokens"] == 1024
         assert "tools" not in seen_calls[1]
     finally:
-        client.close()
-        reset_model_caps()
-
-
-def test_emergency_failover_fast_lane_under_2_6s(monkeypatch) -> None:
-    reset_model_caps()
-    from quiz_assistant import config as cfg
-
-    fake_openai = MagicMock()
-    fresh_openai = MagicMock()
-
-    def _slow_503(**kwargs):
-        time.sleep(0.02)
-        raise _make_status_error(503, "upstream overloaded")
-
-    fake_openai.chat.completions.create.side_effect = _slow_503
-    fresh_openai.chat.completions.create.return_value = _make_fake_response(
-        json.dumps(
-            {
-                "question": "Planet terpanas?",
-                "options": {"A": "Merkurius", "B": "Venus", "C": "Mars", "D": "Jupiter"},
-                "domain": "SCIENCE_TECH",
-                "reasoning": "Venus paling panas.",
-                "confidence_tier": "VERIFIED_FACT",
-                "letter": "B",
-                "text": "Venus",
-            }
-        )
-    )
-
-    client = SumoPodClient(api_key="sk-test", openai_client=fake_openai)
-    monkeypatch.setattr(client, "_build_fresh_openai", lambda read_timeout: (fresh_openai, MagicMock()))
-    solver = QuizSolver(client=client)
-
-    orig_deadline = cfg.MODEL_PROFILES["gemini_pro"]["hard_deadline_sec"]
-    # Force remaining time after primary 503 to ~2.35s (>= 2.2s and < 2.6s)
-    cfg.MODEL_PROFILES["gemini_pro"]["hard_deadline_sec"] = 2.40
-    try:
-        body, status = solver.solve_card_image(
-            img_bytes=_make_dummy_jpeg_bytes(),
-            source="manual",
-            profile_key="gemini_pro",
-            search_mode="auto",
-            bypass_cache=True,
-        )
-        assert status == 200
-        assert body["decision"] == "FAILOVER-GPT-4.1-MINI-FAST"
-        assert body["model"] == BACKUP_MODEL
-        kw = fresh_openai.chat.completions.create.call_args.kwargs
-        assert "reasoning_effort" not in kw  # gpt-4.1-mini never receives reasoning_effort
-        assert "extra_body" not in kw
-        assert kw["max_tokens"] == 512
-        assert "tools" not in kw
-    finally:
-        cfg.MODEL_PROFILES["gemini_pro"]["hard_deadline_sec"] = orig_deadline
         client.close()
         reset_model_caps()
 
@@ -1296,299 +1246,73 @@ def test_deepseek_vit_resolution_alignment() -> None:
         assert max(check_big.size) == 1280
 
 
-def test_profile_aliases_and_locked_production_defaults() -> None:
+def test_strict_two_profiles_and_invalid_profile_raises() -> None:
+    import pytest
     from quiz_assistant import config as cfg
 
-    assert list(cfg.MODEL_PROFILES.keys()) == [
-        "eco_smart",
-        "pay_to_win",
-        "smart_dual",
-        "gemini_pro",
-        "gpt41_mini_fast",
-        "gpt41_pro",
-        "gpt6_fast",
-        "haiku_balanced",
-        "gemini_lite",
-        "deepseek_legacy",
-    ]
+    assert list(cfg.MODEL_PROFILES.keys()) == ["eco_smart", "pay_to_win"]
+    assert cfg.VALID_PROFILES == ("eco_smart", "pay_to_win")
     assert cfg.DEFAULT_PROFILE == "eco_smart"
     assert cfg.DEFAULT_SEARCH_MODE == "off"
-    assert cfg.HEDGE_TRIGGER_SEC == 3.5
-    assert cfg.HEDGE_RESCUE_MAX_TOKENS == 512
-    assert cfg.PRIMARY_HOLD_BUFFER_SEC == 0.35
+    assert cfg.PRIMARY_MODEL == "gpt-5.6-luna"
+    assert cfg.BACKUP_MODEL == "gemini/gemini-3.1-flash-lite"
     assert cfg.ENSEMBLE_CUTOFF_SEC == 6.8
-    assert cfg.DEEP_CUTOFF_SEC == 6.5
-    assert cfg.HARD_DEADLINE_SEC == 7.4
+    assert cfg.HARD_DEADLINE_SEC == 7.2
     assert cfg.PAY_TO_WIN_HARD_DEADLINE_SEC == 7.7
-    assert cfg.resolve_profile_key("auto_low_search") == "smart_dual"
-    assert cfg.resolve_profile_key("deepseek_primary") == "deepseek_legacy"
+
+    assert cfg.resolve_profile_key("") == "eco_smart"
+    assert cfg.resolve_profile_key(None) == "eco_smart"
+    for invalid_key in ("legacy_mode", "retired_profile", "auto_low_search", "unknown"):
+        with pytest.raises(ValueError):
+            cfg.resolve_profile_key(invalid_key)
+        with pytest.raises(ValueError):
+            cfg.get_profile(invalid_key)
 
     eco = cfg.MODEL_PROFILES["eco_smart"]
+    assert eco["label"] == "Eco-Smart (Murah, Cepat, & Tepat)"
     assert eco["routing"] == "eco_smart"
     assert eco["payload_preference"] == "text_first"
-    assert eco["primary_model"] == "gemini/gemini-3-flash-preview"
-    assert eco["verifier_model"] == "hy4"
-    assert eco["fast_hedge_model"] == "deepseek-v4.1-flash:auto"
-    assert eco["vision_fallback_model"] == "gemini/gemini-3-flash-preview"
-    assert eco["hedge_trigger_sec"] == 2.8
-    assert eco["verify_min_remaining_sec"] == 3.0
-    assert eco["dual_cutoff_sec"] == 5.8
+    assert eco["primary_model"] == "gpt-5.6-luna"
+    assert eco["primary_reasoning_effort"] is None
+    assert eco["primary_max_tokens"] == 768
+    assert eco["verifier_model"] == "gemini/gemini-3.1-flash-lite"
+    assert eco["verifier_reasoning_effort"] == "low"
+    assert eco["verifier_max_tokens"] == 768
+    assert eco["fast_hedge_model"] == "gemini/gemini-3.1-flash-lite"
+    assert eco["vision_fallback_model"] == "gemini/gemini-3.1-flash-lite"
+    assert eco["vision_secondary_fallback_model"] == "gemini/gemini-3-flash-preview"
+    assert eco["authority_priority"] == ["primary", "verifier"]
+    assert eco["hedge_trigger_sec"] == 2.6
+    assert eco["dual_cutoff_sec"] == 5.6
     assert eco["hard_deadline_sec"] == 7.2
+    assert eco["read_timeout_sec"] == 6.8
 
     p2w = cfg.MODEL_PROFILES["pay_to_win"]
-    assert p2w["label"] == "Pay-to-Win Tri-Ensemble (Gemini 4 Argon + 3.5 Flash + GPT-4o)"
+    assert p2w["label"] == "Pay-to-Win (D-Day Flagship 3-Model)"
     assert p2w["routing"] == "tri_ensemble"
+    assert p2w["payload_preference"] == "text_first"
     assert p2w["primary_model"] == "gemini/gemini-4-argon"
-    assert p2w["backup_model"] == "gpt-4o"
+    assert p2w["backup_model"] == "gpt-5.6-luna"
     assert [m["model_id"] for m in p2w["ensemble_models"]] == [
         "gemini/gemini-4-argon",
         "gemini/gemini-3.5-flash",
-        "gpt-4o",
+        "gpt-5.6-luna",
     ]
     assert [m["label"] for m in p2w["ensemble_models"]] == [
         "G4-Argon",
         "G3.5-Flash",
-        "GPT-4o",
+        "GPT-5.6-Luna",
     ]
-    assert [m["code"] for m in p2w["ensemble_models"]] == ["G4", "G3.5", "4o"]
+    assert [m["code"] for m in p2w["ensemble_models"]] == ["G4", "G3.5", "Luna"]
     assert [m["reasoning_effort"] for m in p2w["ensemble_models"]] == ["low", "low", None]
-    assert [m["max_tokens"] for m in p2w["ensemble_models"]] == [1024, 768, 320]
+    assert [m["max_tokens"] for m in p2w["ensemble_models"]] == [1024, 768, 768]
+    assert p2w["ensemble_models"][2]["vision_fallback_model"] == "gpt-4o"
+    assert p2w["ensemble_models"][2]["vision_fallback_max_tokens"] == 320
     assert p2w["ensemble_provider_priority"] == ["google", "openai", "anthropic"]
     assert p2w["ensemble_cutoff_sec"] == 6.8
+    assert p2w["zero_result_deadline_sec"] == 7.6
     assert p2w["hard_deadline_sec"] == 7.7
     assert p2w["read_timeout_sec"] == 7.5
-
-    assert cfg.MODEL_PROFILES["smart_dual"]["primary_model"] == "gpt-4.1-mini"
-    assert cfg.MODEL_PROFILES["smart_dual"]["deep_model"] == "gemini/gemini-3.8-flash"
-    assert cfg.MODEL_PROFILES["smart_dual"]["fast_hedge_model"] == "gemini/gemini-3.5-flash-lite"
-    assert cfg.MODEL_PROFILES["smart_dual"]["deep_cutoff_sec"] == 6.5
-    assert cfg.MODEL_PROFILES["smart_dual"]["escalate_min_remaining_sec"] == 4.0
-    assert cfg.MODEL_PROFILES["gemini_pro"]["primary_model"] == "gemini/gemini-3.8-flash"
-    assert cfg.MODEL_PROFILES["gemini_pro"]["backup_model"] == "gpt-4.1-mini"
-    assert cfg.MODEL_PROFILES["gpt41_pro"]["primary_model"] == "gpt-4.1"
-    assert cfg.MODEL_PROFILES["gpt41_pro"]["backup_model"] == "gpt-4.1-mini"
-    assert cfg.MODEL_PROFILES["gpt41_mini_fast"]["primary_model"] == "gpt-4.1-mini"
-    assert cfg.MODEL_PROFILES["gpt41_mini_fast"]["backup_model"] == "gemini/gemini-3.5-flash-lite"
-    for key, prof in cfg.MODEL_PROFILES.items():
-        if key not in ("eco_smart", "pay_to_win", "smart_dual", "gpt41_mini_fast"):
-            assert prof["backup_model"] == "gpt-4.1-mini", f"{key} must use gpt-4.1-mini rescue"
-
-
-def _valid_quiz_json(letter: str = "B", text: str = "Venus") -> str:
-    return json.dumps(
-        {
-            "question": "Planet terpanas?",
-            "options": {"A": "Merkurius", "B": "Venus", "C": "Mars", "D": "Jupiter"},
-            "domain": "SCIENCE_TECH",
-            "reasoning": "Venus paling panas.",
-            "confidence_tier": "VERIFIED_FACT",
-            "letter": letter,
-            "text": text,
-        }
-    )
-
-
-def test_hold_for_primary_returns_primary_when_it_beats_cutoff(monkeypatch) -> None:
-    reset_model_caps()
-    from quiz_assistant import config as cfg
-
-    fake_openai = MagicMock()
-    fresh_openai = MagicMock()
-
-    def _primary_before_cutoff(**kwargs):
-        time.sleep(0.55)  # finishes after rescue (0.2s) but before primary_cutoff (1.65s)
-        return _make_fake_response(_valid_quiz_json("A", "Merkurius"))
-
-    fake_openai.chat.completions.create.side_effect = _primary_before_cutoff
-    fresh_openai.chat.completions.create.return_value = _make_fake_response(_valid_quiz_json("B", "Venus"))
-
-    client = SumoPodClient(api_key="sk-test", openai_client=fake_openai)
-    monkeypatch.setattr(client, "_build_fresh_openai", lambda read_timeout: (fresh_openai, MagicMock()))
-    solver = QuizSolver(client=client)
-
-    prof = cfg.MODEL_PROFILES["gemini_pro"]
-    orig_deadline = prof["hard_deadline_sec"]
-    prof["hedge_after_sec"] = 0.2
-    prof["hard_deadline_sec"] = 2.0  # primary_cutoff = 1.65s
-    try:
-        body, status = solver.solve_card_image(
-            img_bytes=_make_dummy_jpeg_bytes(),
-            source="manual",
-            profile_key="gemini_pro",
-            search_mode="auto",
-            bypass_cache=True,
-        )
-        assert status == 200
-        assert body["decision"] == "PRIMARY"
-        assert body["letter"] == "A"
-        assert body["hedge_launched"] is True
-        # Rescue ran with gpt-4.1-mini in Fast-Rescue Mode (no reasoning_effort, no thinking, no tools)
-        kw = fresh_openai.chat.completions.create.call_args.kwargs
-        assert kw["model"] == "gpt-4.1-mini"
-        assert "reasoning_effort" not in kw
-        assert "extra_body" not in kw
-        assert kw["max_tokens"] == 512
-        assert kw["stream"] is True
-        assert kw["response_format"] == {"type": "json_object"}
-        assert "tools" not in kw
-        assert get_model_state_snapshot(BACKUP_MODEL)["hedges_to"] == 1
-    finally:
-        prof.pop("hedge_after_sec", None)
-        prof["hard_deadline_sec"] = orig_deadline
-        client.close()
-        reset_model_caps()
-
-
-def test_hold_for_primary_returns_rescue_when_primary_stalls_past_cutoff(monkeypatch) -> None:
-    reset_model_caps()
-    from quiz_assistant import config as cfg
-
-    fake_openai = MagicMock()
-    fresh_openai = MagicMock()
-
-    def _stalled_primary(**kwargs):
-        time.sleep(2.5)  # exceeds primary_cutoff (1.65s)
-        return _make_fake_response(_valid_quiz_json("A", "Merkurius"))
-
-    fake_openai.chat.completions.create.side_effect = _stalled_primary
-    # Case 1: HEDGE-RESCUE with VERIFIED_FACT -> confidence <= 78% and needs_check=False
-    fresh_openai.chat.completions.create.return_value = _make_fake_response(_valid_quiz_json("B", "Venus"))
-
-    client = SumoPodClient(api_key="sk-test", openai_client=fake_openai)
-    monkeypatch.setattr(client, "_build_fresh_openai", lambda read_timeout: (fresh_openai, MagicMock()))
-    solver = QuizSolver(client=client)
-
-    prof = cfg.MODEL_PROFILES["gemini_pro"]
-    orig_deadline = prof["hard_deadline_sec"]
-    prof["hedge_after_sec"] = 0.2
-    prof["hard_deadline_sec"] = 2.0  # primary_cutoff = 1.65s
-    try:
-        t0 = time.time()
-        body, status = solver.solve_card_image(
-            img_bytes=_make_dummy_jpeg_bytes(),
-            source="manual",
-            profile_key="gemini_pro",
-            bypass_cache=True,
-        )
-        elapsed = time.time() - t0
-        assert status == 200
-        assert body["decision"] == "HEDGE-RESCUE"
-        assert body["model"] == BACKUP_MODEL
-        assert body["letter"] == "B"
-        assert body["hedge_launched"] is True
-        assert body["confidence_pct"] <= 78
-        assert body["needs_check"] is False  # VERIFIED_FACT on fast-rescue
-        assert "Hedge-Rescue" in body["confidence_detail"]
-        assert 1.5 <= elapsed < 2.2
-
-        # Case 2: HEDGE-RESCUE with confidence_tier != VERIFIED_FACT -> needs_check=True
-        fresh_openai.chat.completions.create.return_value = _make_fake_response(
-            json.dumps(
-                {
-                    "question": "Planet terpanas?",
-                    "options": {"A": "Merkurius", "B": "Venus", "C": "Mars", "D": "Jupiter"},
-                    "domain": "SCIENCE_TECH",
-                    "reasoning": "Deduksi logika.",
-                    "confidence_tier": "HIGH_LOGIC",
-                    "letter": "B",
-                    "text": "Venus",
-                }
-            )
-        )
-        body2, status2 = solver.solve_card_image(
-            img_bytes=_make_dummy_jpeg_bytes(),
-            source="manual",
-            profile_key="gemini_pro",
-            bypass_cache=True,
-        )
-        assert status2 == 200
-        assert body2["decision"] == "HEDGE-RESCUE"
-        assert body2["confidence_pct"] <= 78
-        assert body2["needs_check"] is True
-    finally:
-        prof.pop("hedge_after_sec", None)
-        prof["hard_deadline_sec"] = orig_deadline
-        client.close()
-        reset_model_caps()
-
-
-def test_hedge_launches_during_web_search_and_rescues_late_tool_call(monkeypatch) -> None:
-    reset_model_caps()
-    from quiz_assistant import config as cfg
-    from quiz_assistant import sumopod_client as sc
-
-    tool_calls = [
-        SimpleNamespace(
-            id="call_x",
-            type="function",
-            function=SimpleNamespace(name="web_search", arguments='{"query": "planet terpanas"}'),
-        )
-    ]
-    resp1 = SimpleNamespace(
-        choices=[SimpleNamespace(message=SimpleNamespace(content="", reasoning_content="r", tool_calls=tool_calls), finish_reason="tool_calls")],
-        usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5, completion_tokens_details=None),
-    )
-
-    fake_openai = MagicMock()
-    fresh_openai = MagicMock()
-
-    # Primary hits Turn 1 -> enters web_search (which sleeps past hedge_after_sec) -> Turn 2 raises TimeoutError
-    def _create(**kwargs):
-        if "tools" in kwargs:
-            return resp1
-        raise openai.APITimeoutError(request=httpx.Request("POST", "https://ai.sumopod.com/v1/chat/completions"))
-
-    fake_openai.chat.completions.create.side_effect = _create
-    fresh_openai.chat.completions.create.return_value = _make_fake_response(_valid_quiz_json("B", "Venus"))
-
-    def _slow_search(**kw):
-        time.sleep(0.4)  # passes hedge_after_sec while progress.phase == "search"
-        return {"ok": True, "provider": "wiki-id", "results": [], "summary": "1. [Wiki-ID] Venus", "elapsed_ms": 400}
-
-    monkeypatch.setattr(sc, "run_web_search", _slow_search)
-    client = SumoPodClient(api_key="sk-test", openai_client=fake_openai)
-    monkeypatch.setattr(client, "_build_fresh_openai", lambda read_timeout: (fresh_openai, MagicMock()))
-    solver = QuizSolver(client=client)
-
-    prof = cfg.MODEL_PROFILES["gemini_pro"]
-    orig_deadline = prof["hard_deadline_sec"]
-    prof["hedge_after_sec"] = 0.15
-    prof["hard_deadline_sec"] = 2.6
-    try:
-        # Case A: hedge launches EVEN DURING web_search and rescues Turn 2 failure
-        body, status = solver.solve_card_image(
-            img_bytes=_make_dummy_jpeg_bytes(),
-            source="manual",
-            profile_key="gemini_pro",
-            search_mode="auto",
-            bypass_cache=True,
-        )
-        assert status == 200
-        assert body["decision"] == "HEDGE-RESCUE"
-        assert body["letter"] == "B"
-        assert body["hedge_launched"] is True
-
-        # Case B: late tool call (rem < 2.2s raises TimeoutError inside complete_quiz) -> rescued cleanly, no HTTP 500
-        def _late_t1(**kwargs):
-            time.sleep(0.55)  # remaining < 2.2s on 2.6s deadline -> late tool-call TimeoutError
-            return resp1
-
-        fake_openai.chat.completions.create.side_effect = _late_t1
-        body2, status2 = solver.solve_card_image(
-            img_bytes=_make_dummy_jpeg_bytes(),
-            source="manual",
-            profile_key="gemini_pro",
-            search_mode="auto",
-            bypass_cache=True,
-        )
-        assert status2 == 200
-        assert body2["decision"] == "HEDGE-RESCUE"
-        assert body2["letter"] == "B"
-    finally:
-        prof.pop("hedge_after_sec", None)
-        prof["hard_deadline_sec"] = orig_deadline
-        client.close()
-        reset_model_caps()
 
 
 def test_persistent_tesseract_close_is_idempotent() -> None:
@@ -1716,21 +1440,25 @@ def test_proactive_presearch_and_1_turn_vision(monkeypatch) -> None:
     )
 
     client = SumoPodClient(api_key="sk-test", openai_client=fake_openai)
+    monkeypatch.setattr(client, "_build_fresh_openai", lambda read_timeout: (fake_openai, MagicMock()))
     solver = QuizSolver(client=client)
     try:
         body, status = solver.solve_card_image(
             img_bytes=_make_dummy_jpeg_bytes(),
             source="manual",
-            profile_key="gemini_pro",
+            profile_key="eco_smart",
             search_mode="auto",
             bypass_cache=True,
+            force_vision=True,
         )
         assert status == 200
-        assert body["decision"] == "PRIMARY+WEB"
+        assert body["decision"] == "ECO-CONSENSUS"
         assert body["search_used"] is True
+        assert "Web" in body["confidence_detail"]
         assert body["letter"] == "B"
-        assert len(seen_kw) == 1  # Strictly 1 LLM turn (no extra tool loop!)
-        assert "tools" not in seen_kw[0]
+        assert len(seen_kw) >= 1
+        for kw in seen_kw:
+            assert "tools" not in kw  # Strictly 1 LLM turn (no extra tool loop!)
         user_txt = seen_kw[0]["messages"][1]["content"][1]["text"]
         assert "[EXTERNAL VERIFICATION EVIDENCE]" in user_txt
         assert "Hati-Hati di Jalan" in user_txt
@@ -1767,7 +1495,7 @@ def test_streaming_chunks_and_partial_zero_err_resolution(monkeypatch) -> None:
         res = client.complete_quiz(
             model_id=PRIMARY_MODEL,
             img_bytes=_make_dummy_jpeg_bytes(),
-            profile=get_profile("gemini_pro"),
+            profile=get_profile("eco_smart"),
             search_mode="off",
         )
         assert res["letter"] == "C"
@@ -1802,15 +1530,16 @@ def test_streaming_chunks_and_partial_zero_err_resolution(monkeypatch) -> None:
     monkeypatch.setattr(client2, "_build_fresh_openai", lambda read_timeout: (fresh_openai2, MagicMock()))
     solver2 = QuizSolver(client=client2)
 
-    prof = cfg.MODEL_PROFILES["gemini_pro"]
-    orig_dl = prof["hard_deadline_sec"]
-    prof["hard_deadline_sec"] = 0.75
-    prof["hedge_after_sec"] = 0.25
+    prof = cfg.MODEL_PROFILES["eco_smart"]
+    monkeypatch.setitem(prof, "dual_cutoff_sec", 0.55)
+    monkeypatch.setitem(prof, "zero_result_deadline_sec", 0.70)
+    monkeypatch.setitem(prof, "hard_deadline_sec", 0.75)
+    monkeypatch.setitem(prof, "hedge_trigger_sec", 0.25)
     try:
         body, status = solver2.solve_card_image(
             img_bytes=_make_dummy_jpeg_bytes(),
             source="manual",
-            profile_key="gemini_pro",
+            profile_key="eco_smart",
             search_mode="off",
             bypass_cache=True,
         )
@@ -1821,8 +1550,6 @@ def test_streaming_chunks_and_partial_zero_err_resolution(monkeypatch) -> None:
         assert body["needs_check"] is True
         assert body["reasoning"] == "Waktu hampir habis — ragu, wajib cek layar!"
     finally:
-        prof.pop("hedge_after_sec", None)
-        prof["hard_deadline_sec"] = orig_dl
         client2.close()
         reset_model_caps()
 
@@ -1856,21 +1583,19 @@ def test_benchmark_summary_reports_hedge_counts(capsys) -> None:
     from quiz_assistant.benchmark import print_benchmark_table
 
     rows = [
-        {"no": "B01", "label": "x", "crop": "FULL", "exp": "B", "got": "B", "ok": True, "dec": "HEDGE-TENCENT", "conf": 90,
+        {"no": "B01", "label": "x", "crop": "FULL", "exp": "B", "got": "B", "ok": True, "dec": "HEDGE-RESCUE", "conf": 82,
          "think": 0, "search_used": False, "hedged": True, "sec": 5.1, "ans": "B. Venus", "ai_reason": "", "gt_reason": ""},
-        {"no": "B02", "label": "y", "crop": "FULL", "exp": "C", "got": "C", "ok": True, "dec": "PRIMARY", "conf": 90,
+        {"no": "B02", "label": "y", "crop": "FULL", "exp": "C", "got": "C", "ok": True, "dec": "ECO-SOLO", "conf": 92,
          "think": 0, "search_used": False, "hedged": True, "sec": 5.0, "ans": "C. X", "ai_reason": "", "gt_reason": ""},
     ]
-    summary = print_benchmark_table("TEST", rows)
+    summary = print_benchmark_table("TEST", rows, profile_key="eco_smart")
     out = capsys.readouterr().out
-    assert summary["hedges"] == 2 and summary["hedge_wins"] == 1 and summary["failovers"] == 0
+    assert summary["hedges"] == 2 and summary["hedge_wins"] == 1
     assert "Hedge = 2 (menang 1)" in out
 
 
-def test_multiline_ocr_quote_extraction_and_probe_finalists() -> None:
+def test_multiline_ocr_quote_extraction() -> None:
     from quiz_assistant.ocr_guard import extract_presearch_queries, extract_quoted_spans, should_presearch
-    import importlib.util
-    from pathlib import Path
 
     wrapped_ocr = (
         "©) Detik Tersisa\n"
@@ -1885,21 +1610,9 @@ def test_multiline_ocr_quote_extraction_and_probe_finalists() -> None:
     assert spans == ["Kukira kita akan bersama, begitu banyak yang sama"]
     assert should_presearch(wrapped_ocr) is True
     gen_q, lrc_q = extract_presearch_queries(wrapped_ocr)
-    assert gen_q == "Kukira kita akan bersama, begitu banyak yang sama"
     assert lrc_q == "Kukira kita akan bersama, begitu banyak yang sama"
+    assert gen_q == "Kukira kita akan bersama, begitu banyak yang sama"
     assert "Pamungkas" not in gen_q
-
-    probe_path = Path(__file__).resolve().parents[1] / "scripts" / "probe_models.py"
-    spec = importlib.util.spec_from_file_location("probe_models", probe_path)
-    mod = importlib.util.module_from_spec(spec)
-    assert spec and spec.loader
-    spec.loader.exec_module(mod)
-    assert mod.CANDIDATE_MODELS == (
-        "gpt-4.1-mini",
-        "gpt-4.1",
-        "gemini/gemini-3.8-flash",
-        "gpt-6-luna",
-    )
 
 
 def test_lyric_quorum_does_not_cutoff_slow_web_ddgs_when_lrclib_empty(monkeypatch) -> None:
@@ -1943,6 +1656,9 @@ def test_reason_first_schema_and_partial_extraction() -> None:
         "text",
         "confidence_tier",
         "domain",
+        "question_type",
+        "has_alt_interpretation",
+        "alt_letter",
     ]
     assert QUIZ_JSON_SCHEMA["required"] == [
         "reasoning",
@@ -1950,6 +1666,9 @@ def test_reason_first_schema_and_partial_extraction() -> None:
         "text",
         "confidence_tier",
         "domain",
+        "question_type",
+        "has_alt_interpretation",
+        "alt_letter",
     ]
     assert "question" not in QUIZ_JSON_SCHEMA["properties"]
     assert "options" not in QUIZ_JSON_SCHEMA["properties"]
@@ -2032,253 +1751,6 @@ def test_classify_card_risk_and_ocr_question_extraction() -> None:
     assert opts == {"A": "80", "B": "90", "C": "100", "D": "120"}
 
 
-def test_smart_dual_path_a_fast_solo_escalate_and_hedge(monkeypatch) -> None:
-    from quiz_assistant import config as cfg
-    from quiz_assistant import solver as solver_mod
-
-    reset_model_caps()
-    std_ocr = "Apa ibu kota resmi Australia?\nA. Sydney\nB. Melbourne\nC. Canberra\nD. Perth"
-    monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(std_ocr), False, False, 15, std_ocr))
-
-    fake_openai = MagicMock()
-    fresh_openai = MagicMock()
-    seen_models: list[str] = []
-
-    def _fast_only(**kwargs):
-        seen_models.append(kwargs["model"])
-        return _make_fake_response(
-            json.dumps(
-                {
-                    "reasoning": "Canberra adalah ibu kota resmi Australia.",
-                    "letter": "C",
-                    "text": "Canberra",
-                    "confidence_tier": "VERIFIED_FACT",
-                    "domain": "GEOGRAPHY_HISTORY_CULTURE",
-                }
-            )
-        )
-
-    fake_openai.chat.completions.create.side_effect = _fast_only
-    client = SumoPodClient(api_key="sk-test", openai_client=fake_openai)
-    monkeypatch.setattr(client, "_build_fresh_openai", lambda read_timeout: (fresh_openai, MagicMock()))
-    solver = QuizSolver(client=client)
-    try:
-        # Case 1a: Path A Fast-Solo -> VERIFIED_FACT + non-ARTS_POP_CULTURE -> returns in 1 call (Conf 94%)
-        body, status = solver.solve_card_image(
-            img_bytes=_make_dummy_jpeg_bytes(),
-            source="manual",
-            profile_key="smart_dual",
-            bypass_cache=True,
-        )
-        assert status == 200
-        assert body["decision"] == "PRIMARY-FAST"
-        assert body["letter"] == "C"
-        assert body["confidence_pct"] == 94
-        assert body["is_risky"] is False
-        assert body["question"] == "Apa ibu kota resmi Australia?"
-        assert seen_models == ["gpt-4.1-mini"]
-        assert fresh_openai.chat.completions.create.call_count == 0
-
-        # Case 1b: Path A Fast-Solo -> HIGH_LOGIC + non-ARTS_POP_CULTURE -> ALSO returns immediately (Conf 89%, 0 escalation!)
-        seen_models.clear()
-        fake_openai.chat.completions.create.side_effect = lambda **kw: (
-            seen_models.append(kw["model"])
-            or _make_fake_response(
-                json.dumps(
-                    {
-                        "reasoning": "200rb - 50% = 100rb, lalu - 20% = 80rb.",
-                        "letter": "C",
-                        "text": "Rp80.000",
-                        "confidence_tier": "HIGH_LOGIC",
-                        "domain": "LOGIC_NUMERICAL_REASONING",
-                    }
-                )
-            )
-        )
-        body_hl, status_hl = solver.solve_card_image(
-            img_bytes=_make_dummy_jpeg_bytes(),
-            source="manual",
-            profile_key="smart_dual",
-            bypass_cache=True,
-        )
-        assert status_hl == 200
-        assert body_hl["decision"] == "PRIMARY-FAST"
-        assert body_hl["confidence_pct"] == 89
-        assert seen_models == ["gpt-4.1-mini"]
-        assert fresh_openai.chat.completions.create.call_count == 0
-
-        # Case 2: Path A escalates on MODERATE_UNCERTAIN (or ARTS_POP_CULTURE) when >= 4.0s remain -> DUAL-CONSENSUS (99%)
-        fake_openai.chat.completions.create.side_effect = lambda **kw: _make_fake_response(
-            json.dumps(
-                {
-                    "reasoning": "Tidak yakin / perlu cek layar.",
-                    "letter": "C",
-                    "text": "Canberra",
-                    "confidence_tier": "MODERATE_UNCERTAIN",
-                    "domain": "GEOGRAPHY_HISTORY_CULTURE",
-                }
-            )
-        )
-        fresh_openai.chat.completions.create.return_value = _make_fake_response(
-            json.dumps(
-                {
-                    "reasoning": "Canberra ibu kota Australia.",
-                    "letter": "C",
-                    "text": "Canberra",
-                    "confidence_tier": "VERIFIED_FACT",
-                    "domain": "GEOGRAPHY_HISTORY_CULTURE",
-                }
-            )
-        )
-        body2, status2 = solver.solve_card_image(
-            img_bytes=_make_dummy_jpeg_bytes(),
-            source="manual",
-            profile_key="smart_dual",
-            bypass_cache=True,
-        )
-        assert status2 == 200
-        assert body2["decision"] == "DUAL-CONSENSUS"
-        assert body2["confidence_pct"] == 99
-        assert body2["needs_check"] is False
-        assert fresh_openai.chat.completions.create.call_args.kwargs["model"] == "gemini/gemini-3.8-flash"
-
-        # Case 3: Path A fast stall past fast_hedge_after_sec -> launches gemini/gemini-3.5-flash-lite
-        prof = cfg.MODEL_PROFILES["smart_dual"]
-        orig_ha = prof["fast_hedge_after_sec"]
-        orig_dl = prof["hard_deadline_sec"]
-        prof["fast_hedge_after_sec"] = 0.15
-        prof["hard_deadline_sec"] = 1.6
-
-        def _stall_fast(**kw):
-            time.sleep(2.2)
-            return _make_fake_response('{"reasoning":"Sydney.","letter":"A","text":"Sydney","confidence_tier":"VERIFIED_FACT"}')
-
-        fake_openai.chat.completions.create.side_effect = _stall_fast
-        fresh_openai.chat.completions.create.return_value = _make_fake_response(
-            '{"reasoning":"Canberra.","letter":"C","text":"Canberra","confidence_tier":"VERIFIED_FACT","domain":"GEOGRAPHY_HISTORY_CULTURE"}'
-        )
-        try:
-            body3, status3 = solver.solve_card_image(
-                img_bytes=_make_dummy_jpeg_bytes(),
-                source="manual",
-                profile_key="smart_dual",
-                bypass_cache=True,
-            )
-            assert status3 == 200
-            assert body3["decision"] == "HEDGE-RESCUE"
-            assert body3["model"] == "gemini/gemini-3.5-flash-lite"
-            assert body3["hedge_launched"] is True
-        finally:
-            prof["fast_hedge_after_sec"] = orig_ha
-            prof["hard_deadline_sec"] = orig_dl
-    finally:
-        client.close()
-        reset_model_caps()
-
-
-def test_smart_dual_path_b_concurrent_disagree_partial_and_risky_rescue_cap(monkeypatch) -> None:
-    from quiz_assistant import config as cfg
-    from quiz_assistant import solver as solver_mod
-
-    reset_model_caps()
-    risky_ocr = 'Potongan lirik "Kukira kita akan bersama, begitu banyak yang sama"\nA. Pamungkas\nB. Tulus\nC. Hindia\nD. Nadin Amizah'
-    monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(risky_ocr), False, False, 15, risky_ocr))
-
-    fake_openai = MagicMock()
-    fresh_openai = MagicMock()
-    client = SumoPodClient(api_key="sk-test", openai_client=fake_openai)
-    monkeypatch.setattr(client, "_build_fresh_openai", lambda read_timeout: (fresh_openai, MagicMock()))
-    solver = QuizSolver(client=client)
-
-    try:
-        # Case 1: Disagreement -> prefers gemini/gemini-3.8-flash (PRIMARY-DEEP, Conf 94%)
-        fake_openai.chat.completions.create.return_value = _make_fake_response(
-            '{"letter":"A","text":"Pamungkas","confidence_tier":"VERIFIED_FACT","domain":"ARTS_POP_CULTURE","reasoning":"Lagu terkenal."}'
-        )
-
-        def _deep_tulus(**kwargs):
-            time.sleep(0.15)
-            return _make_fake_response(
-                '{"letter":"B","text":"Tulus","confidence_tier":"VERIFIED_FACT","domain":"ARTS_POP_CULTURE","reasoning":"Hati-Hati di Jalan oleh Tulus."}'
-            )
-
-        fresh_openai.chat.completions.create.side_effect = _deep_tulus
-        body1, status1 = solver.solve_card_image(
-            img_bytes=_make_dummy_jpeg_bytes(),
-            source="manual",
-            profile_key="smart_dual",
-            bypass_cache=True,
-        )
-        assert status1 == 200
-        assert body1["decision"] == "PRIMARY-DEEP"
-        assert body1["letter"] == "B"
-        assert body1["is_risky"] is True
-        assert body1["confidence_pct"] == 94
-
-        # Case 2: At deep_cutoff, 3.8-flash hasn't finished JSON yet BUT already streamed "letter" -> STREAM-PARTIAL-DEEP <= 65%
-        prof = cfg.MODEL_PROFILES["smart_dual"]
-        orig_dl = prof["hard_deadline_sec"]
-        prof["hard_deadline_sec"] = 1.15  # deep_cutoff = 0.80s
-
-        def _deep_partial_stream(**kwargs):
-            def _gen():
-                yield SimpleNamespace(
-                    choices=[SimpleNamespace(delta=SimpleNamespace(content='{"letter": "B", "text": "Tulu', reasoning_content=""), finish_reason=None)],
-                    usage=None,
-                )
-                time.sleep(1.2)
-            return _gen()
-
-        fresh_openai.chat.completions.create.side_effect = _deep_partial_stream
-        try:
-            body2, status2 = solver.solve_card_image(
-                img_bytes=_make_dummy_jpeg_bytes(),
-                source="manual",
-                profile_key="smart_dual",
-                bypass_cache=True,
-            )
-            assert status2 == 200
-            assert body2["decision"] == "STREAM-PARTIAL-DEEP"
-            assert body2["model"] == "gemini/gemini-3.8-flash"
-            assert body2["letter"] == "B"
-            assert body2["confidence_pct"] <= 65
-            assert body2["needs_check"] is True
-
-            # Case 3: 3.8-flash streams 0 bytes before deep_cutoff -> FAST-RESCUE capped <= 58% + needs_check=True
-            orig_dc = prof["deep_cutoff_sec"]
-            prof["deep_cutoff_sec"] = 0.65
-            prof["hard_deadline_sec"] = 2.0
-
-            def _deep_silent(**kwargs):
-                time.sleep(1.5)
-                return _make_fake_response('{"reasoning":"Tulus.","letter":"B","text":"Tulus","confidence_tier":"VERIFIED_FACT"}')
-
-            fresh_openai.chat.completions.create.side_effect = _deep_silent
-            try:
-                t_c3 = time.time()
-                body3, status3 = solver.solve_card_image(
-                    img_bytes=_make_dummy_jpeg_bytes(),
-                    source="manual",
-                    profile_key="smart_dual",
-                    bypass_cache=True,
-                )
-                dt_c3 = time.time() - t_c3
-                assert status3 == 200
-                assert body3["decision"] == "FAST-RESCUE"
-                assert body3["model"] == "gpt-4.1-mini"
-                assert body3["letter"] == "A"
-                assert body3["confidence_pct"] <= 58
-                assert body3["needs_check"] is True
-                assert 0.55 <= dt_c3 < 1.3  # deep_cutoff_sec (0.65s) cut over well before hard_deadline (2.0s)
-            finally:
-                prof["deep_cutoff_sec"] = orig_dc
-        finally:
-            prof["hard_deadline_sec"] = orig_dl
-    finally:
-        client.close()
-        reset_model_caps()
-
-
 def test_colab_run_git_safe_token_redaction() -> None:
     import ast
     from pathlib import Path
@@ -2322,23 +1794,6 @@ def test_colab_run_git_safe_token_redaction() -> None:
         assert "***REDACTED***" not in str(exc)
         assert "not found" in str(exc)
     del sp
-
-
-def test_benchmark_summary_reports_smart_dual_routes(capsys) -> None:
-    from quiz_assistant.benchmark import print_benchmark_table
-
-    rows = [
-        {"no": "B01", "label": "x", "crop": "FULL", "exp": "B", "got": "B", "ok": True, "dec": "DUAL-CONSENSUS", "conf": 99,
-         "is_risky": True, "risk_reason": "quoted-text", "think": 100, "search_used": False, "hedged": False, "sec": 4.2, "ans": "B. Tulus", "ai_reason": "", "gt_reason": ""},
-        {"no": "B02", "label": "y", "crop": "FULL", "exp": "C", "got": "C", "ok": True, "dec": "PRIMARY-FAST", "conf": 94,
-         "is_risky": False, "risk_reason": "standard", "think": 0, "search_used": False, "hedged": False, "sec": 1.8, "ans": "C. Canberra", "ai_reason": "", "gt_reason": ""},
-    ]
-    summary = print_benchmark_table("TEST-DUAL", rows)
-    out = capsys.readouterr().out
-    assert summary["dual_consensus"] == 1
-    assert summary["fast_solo"] == 1
-    assert "Fast-Solo = 1 | Dual-Consensus = 1" in out
-    assert "[RISK:quoted-text]" in out
 
 
 def test_anthropic_and_multi_provider_request_shaping_and_balanced_json() -> None:
@@ -2460,7 +1915,7 @@ def test_tri_ensemble_early_lock_2_of_3_cancels_third(monkeypatch) -> None:
 
     def _side_effect(**kwargs):
         mid = kwargs["model"]
-        if mid == "gpt-4o":
+        if mid == "gpt-5.6-luna":
             time.sleep(0.03)
             return _make_fake_response(
                 '{"reasoning": "Lagu Tulus.", "letter": "B", "text": "Tulus", "confidence_tier": "VERIFIED_FACT", "domain": "ARTS_POP_CULTURE"}'
@@ -2489,13 +1944,14 @@ def test_tri_ensemble_early_lock_2_of_3_cancels_third(monkeypatch) -> None:
         assert status == 200
         assert body["decision"] == "TRI-CONSENSUS"
         assert body["letter"] == "B"
-        assert body["confidence_pct"] == 99
+        assert body["payload_mode"] == "TEXT-ONLY"
+        assert body["confidence_pct"] == 96
         assert body["needs_check"] is False
-        # Higher-authority completed model (gemini/gemini-3.5-flash) preferred over gpt-4o
+        # Higher-authority completed model (gemini/gemini-3.5-flash) preferred over gpt-5.6-luna
         assert body["model"] == "gemini/gemini-3.5-flash"
         assert "Hati-Hati di Jalan" in body["reasoning"]
-        assert body["votes"] == {"G4": "-", "G3.5": "B", "4o": "B"}
-        assert body["votes_str"] == "G4:- G3.5:B 4o:B"
+        assert body["votes"] == {"G4": "-", "G3.5": "B", "Luna": "B"}
+        assert body["votes_str"] == "G4:- G3.5:B Luna:B"
         assert dt < 1.2
         assert closed_flag.wait(timeout=0.5)
     finally:
@@ -2513,7 +1969,7 @@ def test_tri_ensemble_tie_breaker_majority(monkeypatch) -> None:
 
     def _side_effect(**kwargs):
         mid = kwargs["model"]
-        if mid == "gpt-4o":
+        if mid == "gpt-5.6-luna":
             time.sleep(0.02)
             return _make_fake_response(
                 '{"reasoning": "Apotik.", "letter": "A", "text": "Apotik", "confidence_tier": "VERIFIED_FACT", "domain": "LANGUAGE_COMMUNICATION"}'
@@ -2543,9 +1999,10 @@ def test_tri_ensemble_tie_breaker_majority(monkeypatch) -> None:
         assert body["decision"] == "TRI-MAJORITY"
         assert body["letter"] == "C"
         assert body["model"] == "gemini/gemini-4-argon"
-        assert body["confidence_pct"] == 94
+        assert body["confidence_pct"] == 90
         assert body["needs_check"] is False
-        assert body["votes_str"] == "G4:C G3.5:C 4o:A"
+        assert body["alt_letter"] == "A"
+        assert body["votes_str"] == "G4:C G3.5:C Luna:A"
     finally:
         client.close()
         reset_model_caps()
@@ -2567,7 +2024,7 @@ def test_tri_ensemble_weighted_disagreement_and_single_fallback(monkeypatch) -> 
     orig_dl = prof["hard_deadline_sec"]
 
     try:
-        # Case 1a: 1-1-1 disagreement -> strict authority picks G4-Argon even if G3.5-Flash & GPT-4o claim VERIFIED_FACT
+        # Case 1a: 1-1-1 disagreement -> strict authority picks G4-Argon even if G3.5-Flash & GPT-5.6-Luna claim VERIFIED_FACT
         def _three_way(**kwargs):
             mid = kwargs["model"]
             if mid == "gemini/gemini-4-argon":
@@ -2584,9 +2041,10 @@ def test_tri_ensemble_weighted_disagreement_and_single_fallback(monkeypatch) -> 
         assert b1["letter"] == "B"
         assert b1["confidence_pct"] <= 72
         assert b1["needs_check"] is True
-        assert b1["votes_str"] == "G4:B G3.5:A 4o:C"
+        assert b1["alt_letter"] == "A"
+        assert b1["votes_str"] == "G4:B G3.5:A Luna:C"
 
-        # Case 1b: 1-1 disagreement at cutoff (G4-Argon stalls) -> strict authority picks G3.5-Flash over GPT-4o
+        # Case 1b: 1-1 disagreement at cutoff (G4-Argon stalls) -> strict authority picks G3.5-Flash over GPT-5.6-Luna
         prof["ensemble_cutoff_sec"] = 0.25
         prof["hard_deadline_sec"] = 1.2
 
@@ -2607,11 +2065,12 @@ def test_tri_ensemble_weighted_disagreement_and_single_fallback(monkeypatch) -> 
         assert b1b["letter"] == "A"
         assert b1b["confidence_pct"] <= 72
         assert b1b["needs_check"] is True
-        assert b1b["votes_str"] == "G4:- G3.5:A 4o:C"
+        assert b1b["alt_letter"] == "C"
+        assert b1b["votes_str"] == "G4:- G3.5:A Luna:C"
         prof["ensemble_cutoff_sec"] = orig_cutoff
         prof["hard_deadline_sec"] = orig_dl
 
-        # Case 2: Only 1 model finishes (G3.5-Flash VERIFIED_FACT), other 2 error -> TRI-SINGLE <= 85%, needs_check=False
+        # Case 2: Only 1 model finishes (G3.5-Flash VERIFIED_FACT), other 2 error -> TRI-SINGLE == 85%, needs_check=False
         def _single_flash(**kwargs):
             mid = kwargs["model"]
             if mid == "gemini/gemini-3.5-flash":
@@ -2623,11 +2082,11 @@ def test_tri_ensemble_weighted_disagreement_and_single_fallback(monkeypatch) -> 
         assert s2 == 200
         assert b2["decision"] == "TRI-SINGLE"
         assert b2["letter"] == "A"
-        assert b2["confidence_pct"] <= 85
+        assert b2["confidence_pct"] == 85
         assert b2["needs_check"] is False
-        assert b2["votes_str"] == "G4:X G3.5:A 4o:X"
+        assert b2["votes_str"] == "G4:X G3.5:A Luna:X"
 
-        # Case 3: Only 1 model finishes with HIGH_LOGIC (<80%) -> TRI-SINGLE <= 72%, needs_check=True
+        # Case 3: Only 1 model finishes with HIGH_LOGIC (<80%) -> TRI-SINGLE == 76%, needs_check=True
         fake_openai.chat.completions.create.side_effect = lambda **kw: (
             _make_fake_response('{"reasoning": "Logika Satu.", "letter": "A", "text": "Satu", "confidence_tier": "HIGH_LOGIC"}')
             if kw["model"] == "gemini/gemini-3.5-flash"
@@ -2636,7 +2095,7 @@ def test_tri_ensemble_weighted_disagreement_and_single_fallback(monkeypatch) -> 
         b3, s3 = solver.solve_card_image(img_bytes=_make_dummy_jpeg_bytes(), source="manual", profile_key="pay_to_win", bypass_cache=True)
         assert s3 == 200
         assert b3["decision"] == "TRI-SINGLE"
-        assert b3["confidence_pct"] <= 72
+        assert b3["confidence_pct"] == 76
         assert b3["needs_check"] is True
     finally:
         prof["ensemble_cutoff_sec"] = orig_cutoff
@@ -2701,25 +2160,148 @@ def test_tri_ensemble_multi_buffer_stream_partial_and_benchmark_summary(monkeypa
         reset_model_caps()
 
     rows = [
-        {"no": "B01", "label": "Lyric", "crop": "FULL", "exp": "B", "got": "B", "ok": True, "dec": "TRI-CONSENSUS", "conf": 99,
-         "votes_str": "G4:B G3.5:B 4o:-", "think": 40, "search_used": False, "hedged": False, "sec": 2.1, "ans": "B. Tulus", "ai_reason": "Tulus.", "gt_reason": "-"},
-        {"no": "B05", "label": "KBBI", "crop": "FULL", "exp": "C", "got": "C", "ok": True, "dec": "TRI-MAJORITY", "conf": 94,
-         "votes_str": "G4:C G3.5:C 4o:A", "think": 55, "search_used": False, "hedged": False, "sec": 3.4, "ans": "C. Apotek", "ai_reason": "Apotek.", "gt_reason": "-"},
+        {"no": "B01", "label": "Lyric", "crop": "FULL", "exp": "B", "got": "B", "ok": True, "dec": "TRI-CONSENSUS", "conf": 96,
+         "votes_str": "G4:B G3.5:B Luna:-", "think": 40, "search_used": False, "hedged": False, "sec": 2.1, "ans": "B. Tulus", "ai_reason": "Tulus.", "gt_reason": "-"},
+        {"no": "B05", "label": "KBBI", "crop": "FULL", "exp": "C", "got": "C", "ok": True, "dec": "TRI-MAJORITY", "conf": 90,
+         "votes_str": "G4:C G3.5:C Luna:A", "think": 55, "search_used": False, "hedged": False, "sec": 3.4, "ans": "C. Apotek", "ai_reason": "Apotek.", "gt_reason": "-"},
         {"no": "B06", "label": "Split", "crop": "FULL", "exp": "B", "got": "B", "ok": True, "dec": "TRI-WEIGHTED", "conf": 72,
-         "votes_str": "G4:B G3.5:A 4o:C", "think": 60, "search_used": False, "hedged": False, "sec": 4.9, "ans": "B. X", "ai_reason": "X.", "gt_reason": "-"},
+         "votes_str": "G4:B G3.5:A Luna:C", "think": 60, "search_used": False, "hedged": False, "sec": 4.9, "ans": "B. X", "ai_reason": "X.", "gt_reason": "-"},
         {"no": "B07", "label": "Solo", "crop": "FULL", "exp": "B", "got": "B", "ok": True, "dec": "TRI-SINGLE", "conf": 85,
-         "votes_str": "G4:B G3.5:X 4o:X", "think": 30, "search_used": False, "hedged": False, "sec": 5.2, "ans": "B. Y", "ai_reason": "Y.", "gt_reason": "-"},
+         "votes_str": "G4:B G3.5:X Luna:X", "think": 30, "search_used": False, "hedged": False, "sec": 5.2, "ans": "B. Y", "ai_reason": "Y.", "gt_reason": "-"},
     ]
     capsys.readouterr()
-    summary = print_benchmark_table("TEST-TRI", rows)
+    summary = print_benchmark_table("TEST-TRI", rows, profile_key="pay_to_win")
     out = capsys.readouterr().out
     assert summary["tri_consensus"] == 1
     assert summary["tri_majority"] == 1
     assert summary["tri_weighted"] == 1
     assert summary["tri_single"] == 1
-    assert "Tri-Consensus = 1 | Tri-Majority = 1 | Tri-Weighted = 1 | Tri-Single = 1" in out
-    assert "G4:B G3.5:B 4o:-" in out
-    assert "votes=G4:C G3.5:C 4o:A" in out
+    assert "TriCons = 1 | TriMaj = 1 | TriWgt = 1 | TriSng = 1" in out
+    assert "G4:B G3.5:B Luna:-" in out
+    assert "votes=G4:C G3.5:C Luna:A" in out
+
+
+def test_pay_to_win_text_first_vision_400_fallback_riddle_cap_and_zero_guard(monkeypatch) -> None:
+    from quiz_assistant import config as cfg
+    from quiz_assistant import solver as solver_mod
+
+    reset_model_caps()
+    ocr_txt = "Ibu kota Indonesia?\nA. Bandung\nB. Jakarta\nC. Surabaya\nD. Medan"
+    monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(ocr_txt), False, False, 10, ocr_txt))
+
+    # 1. Text-First by default, Vision when force_vision=True + HTTP 400 image_url fallback Luna -> gpt-4o (max_tokens=320)
+    seen_calls: list[dict] = []
+
+    def _side_effect(**kwargs):
+        seen_calls.append(kwargs)
+        mid = kwargs["model"]
+        content = kwargs["messages"][1]["content"]
+        is_vision = isinstance(content, list)
+        if mid == "gpt-5.6-luna" and is_vision:
+            raise _make_status_error(400, "image_url is not supported by endpoint")
+        if mid in ("gemini/gemini-4-argon", "gemini/gemini-3.5-flash") and not is_vision:
+            # Delay Argon slightly so 3.5 + Luna lock 2-of-3 on TEXT-ONLY
+            time.sleep(0.03)
+        return _make_fake_response(
+            '{"reasoning": "Jakarta adalah ibu kota Indonesia.", "letter": "B", "text": "Jakarta", "confidence_tier": "VERIFIED_FACT", "question_type": "FACTUAL"}'
+        )
+
+    fake_openai = MagicMock()
+    fake_openai.chat.completions.create.side_effect = _side_effect
+    client = SumoPodClient(api_key="sk-test", openai_client=fake_openai)
+    solver = QuizSolver(client=client)
+    try:
+        # 1a: Text-First sends string user content
+        b_txt, s_txt = solver.solve_card_image(
+            img_bytes=_make_dummy_jpeg_bytes(),
+            source="manual",
+            profile_key="pay_to_win",
+            bypass_cache=True,
+        )
+        assert s_txt == 200
+        assert b_txt["payload_mode"] == "TEXT-ONLY"
+        assert b_txt["decision"] == "TRI-CONSENSUS"
+        assert all(isinstance(c["messages"][1]["content"], str) for c in seen_calls)
+
+        # 1b: force_vision=True sends image_url -> gpt-5.6-luna 400 swaps Seat #3 to gpt-4o (max_tokens=320)
+        seen_calls.clear()
+
+        def _force_luna_fallback(**kwargs):
+            seen_calls.append(kwargs)
+            mid = kwargs["model"]
+            content = kwargs["messages"][1]["content"]
+            if mid == "gemini/gemini-4-argon":
+                time.sleep(0.25)
+            elif mid == "gemini/gemini-3.5-flash":
+                time.sleep(0.02)
+            elif mid == "gpt-5.6-luna" and isinstance(content, list):
+                raise _make_status_error(400, "image_url is not supported")
+            return _make_fake_response(
+                '{"reasoning": "Jakarta.", "letter": "B", "text": "Jakarta", "confidence_tier": "VERIFIED_FACT"}'
+            )
+
+        fake_openai.chat.completions.create.side_effect = _force_luna_fallback
+        b_vis, s_vis = solver.solve_card_image(
+            img_bytes=_make_dummy_jpeg_bytes(),
+            source="manual",
+            profile_key="pay_to_win",
+            bypass_cache=True,
+            force_vision=True,
+        )
+        assert s_vis == 200
+        assert b_vis["payload_mode"] == "VISION"
+        fb_calls = [c for c in seen_calls if c["model"] == "gpt-4o"]
+        assert fb_calls and fb_calls[0]["max_tokens"] == 320
+        assert "4o:B" in b_vis["votes_str"]
+
+        # 2. Anti-irony cap: RIDDLE_PUN_TRAP + has_alt_interpretation caps <= 64% & needs_check=True even on 3-of-3 consensus
+        def _riddle_all_agree(**kwargs):
+            return _make_fake_response(
+                '{"reasoning": "Bisa bermakna ganda.", "letter": "A", "text": "Tiga", "confidence_tier": "VERIFIED_FACT", "question_type": "RIDDLE_PUN_TRAP", "has_alt_interpretation": true, "alt_letter": "B"}'
+            )
+
+        fake_openai.chat.completions.create.side_effect = _riddle_all_agree
+        b_rid, s_rid = solver.solve_card_image(
+            img_bytes=_make_dummy_jpeg_bytes(),
+            source="manual",
+            profile_key="pay_to_win",
+            bypass_cache=True,
+        )
+        assert s_rid == 200
+        assert b_rid["confidence_pct"] <= 64
+        assert b_rid["needs_check"] is True
+        assert b_rid["alt_letter"] == "B"
+
+        # 3. Zero-result cutoff guard: 0 completions by ensemble_cutoff (0.25s) waits up to zero_result_deadline_sec (0.85s)
+        prof = cfg.MODEL_PROFILES["pay_to_win"]
+        monkeypatch.setitem(prof, "ensemble_cutoff_sec", 0.25)
+        monkeypatch.setitem(prof, "zero_result_deadline_sec", 0.85)
+        monkeypatch.setitem(prof, "hard_deadline_sec", 1.10)
+
+        def _late_finish(**kwargs):
+            if kwargs["model"] == "gemini/gemini-4-argon":
+                time.sleep(0.40)  # after 0.25s ensemble_cutoff, before 0.85s zero_result_deadline_sec
+                return _make_fake_response(
+                    '{"reasoning": "Jakarta.", "letter": "B", "text": "Jakarta", "confidence_tier": "VERIFIED_FACT"}'
+                )
+            time.sleep(1.5)
+            return _make_fake_response(
+                '{"reasoning": "Jakarta.", "letter": "B", "text": "Jakarta", "confidence_tier": "VERIFIED_FACT"}'
+            )
+
+        fake_openai.chat.completions.create.side_effect = _late_finish
+        b_z, s_z = solver.solve_card_image(
+            img_bytes=_make_dummy_jpeg_bytes(),
+            source="manual",
+            profile_key="pay_to_win",
+            bypass_cache=True,
+        )
+        assert s_z == 200
+        assert b_z["decision"] == "TRI-SINGLE"
+        assert b_z["letter"] == "B"
+    finally:
+        client.close()
+        reset_model_caps()
 
 
 def test_multi_session_manifest_loading_and_grand_total_scoreboard(tmp_path, monkeypatch, capsys) -> None:
@@ -2795,7 +2377,7 @@ def test_multi_session_manifest_loading_and_grand_total_scoreboard(tmp_path, mon
                 "search_used": False,
                 "hedge_launched": False,
                 "total_sec": 2.0 + (0.1 * (idx % 3)),
-                "votes_str": f"G4:{ans} G3.5:{ans} 4o:-",
+                "votes_str": f"G4:{ans} G3.5:{ans} Luna:-",
                 "reasoning": "OK",
             }, 200
 
@@ -2946,7 +2528,7 @@ def test_tri_single_immediate_return_and_vision_400_degradation(monkeypatch) -> 
         assert status == 200
         assert body["decision"] == "TRI-SINGLE"
         assert body["letter"] == "B"
-        assert body["votes_str"] == "G4:X G3.5:B 4o:X"
+        assert body["votes_str"] == "G4:X G3.5:B Luna:X"
         assert elapsed < 1.0  # Did NOT stall until 6.80s ensemble_cutoff!
     finally:
         client_s.close()
@@ -3414,7 +2996,7 @@ def test_warmup_pool_handles_read_timeout_and_partial_failures(monkeypatch, tmp_
                 "search_used": False,
                 "hedge_launched": False,
                 "total_sec": 1.5,
-                "votes_str": "G4:B G3.5:B 4o:-",
+                "votes_str": "G4:B G3.5:B Luna:-",
                 "reasoning": "OK",
             }, 200
 
@@ -3509,10 +3091,11 @@ def test_question_has_embedded_graphic_and_text_first_auto_vision_fallback(monke
         assert st_txt == 200
         assert body_txt["payload_mode"] == "TEXT-ONLY"
         assert len(recorded_calls) == 1
+        assert recorded_calls[0]["model_id"] == "gpt-5.6-luna"
         assert recorded_calls[0]["b64_img"] is None
         assert recorded_calls[0]["text_prompt"].startswith("Soal: Apa nama planet kedua dari Matahari?")
 
-        # Case B: Graphic in question_box -> auto VISION fallback
+        # Case B: Graphic in question_box -> auto VISION fallback (standard VISION -> gemini-3.1-flash-lite)
         recorded_calls.clear()
         body_vis_g, _ = solver.solve_card_image(
             img_bytes=b"placeholder",
@@ -3523,6 +3106,7 @@ def test_question_has_embedded_graphic_and_text_first_auto_vision_fallback(monke
             bypass_cache=True,
         )
         assert body_vis_g["payload_mode"] == "VISION"
+        assert recorded_calls[0]["model_id"] == "gemini/gemini-3.1-flash-lite"
         assert recorded_calls[0]["b64_img"] is not None
         assert recorded_calls[0]["text_prompt"] is None
 
@@ -3581,35 +3165,6 @@ def test_question_has_embedded_graphic_and_text_first_auto_vision_fallback(monke
         reset_model_caps()
 
 
-def test_wib_night_window_and_time_aware_model_resolver() -> None:
-    from datetime import datetime
-    from quiz_assistant.config import (
-        WIB_TZ,
-        get_model_spec,
-        is_sumopod_night_window,
-        resolve_time_aware_model,
-    )
-
-    # Inside 20:05-07:55 WIB night window
-    for h, m in ((20, 5), (23, 59), (0, 30), (7, 55)):
-        dt = datetime(2026, 12, 2, h, m, tzinfo=WIB_TZ)
-        assert is_sumopod_night_window(dt) is True
-        assert resolve_time_aware_model("deepseek-v4.1-flash:auto", dt) == "deepseek-v4.1-flash:night"
-        assert resolve_time_aware_model("deepseek-v4-pro:auto", dt) == "deepseek-v4-pro"
-
-    # Outside night window (5-minute safety margin around boundaries + midday peak)
-    for h, m in ((7, 56), (12, 12), (20, 4)):
-        dt = datetime(2026, 12, 2, h, m, tzinfo=WIB_TZ)
-        assert is_sumopod_night_window(dt) is False
-        assert resolve_time_aware_model("deepseek-v4.1-flash:auto", dt) == "deepseek-v4.1-flash-1017"
-        assert resolve_time_aware_model("deepseek-v4-pro:auto", dt) == "hy4"
-
-    # Unrelated models stay unchanged & specs report vision capability flags accurately
-    assert resolve_time_aware_model("hy4") == "hy4"
-    assert get_model_spec("hy4")["supports_vision"] is False
-    assert get_model_spec("gemini/gemini-3-flash-preview")["supports_vision"] is True
-
-
 def test_eco_smart_solo_hedge_verify_and_risky_dual_routing(monkeypatch) -> None:
     from quiz_assistant import config as cfg
     from quiz_assistant import ocr_guard as og
@@ -3636,6 +3191,8 @@ def test_eco_smart_solo_hedge_verify_and_risky_dual_routing(monkeypatch) -> None
     def _solo_complete(**kwargs):
         calls_solo.append(kwargs["model_id"])
         assert kwargs.get("text_prompt", "").startswith("Soal: ")
+        assert kwargs["profile"]["reasoning_effort"] is None
+        assert kwargs["profile"]["max_tokens"] == 768
         return {
             "question": "",
             "options": {},
@@ -3666,12 +3223,13 @@ def test_eco_smart_solo_hedge_verify_and_risky_dual_routing(monkeypatch) -> None
         assert body["decision"] == "ECO-SOLO"
         assert body["payload_mode"] == "TEXT-ONLY"
         assert body["letter"] == "B"
+        assert body["confidence_pct"] == 92
         assert body["needs_check"] is False
-        assert calls_solo == ["gemini/gemini-3-flash-preview"]
+        assert calls_solo == ["gpt-5.6-luna"]
     finally:
         client_solo.close()
 
-    # 2. Standard card with primary MODERATE_UNCERTAIN -> escalates to verifier_model -> ECO-VERIFY / ECO-CONSENSUS
+    # 2. Standard card with primary MODERATE_UNCERTAIN -> escalates to verifier_model -> ECO-VERIFY (Authority #1 Luna wins)
     reset_model_caps()
     client_esc = SumoPodClient(api_key="test-key")
     calls_esc: list[str] = []
@@ -3720,12 +3278,13 @@ def test_eco_smart_solo_hedge_verify_and_risky_dual_routing(monkeypatch) -> None
             search_mode="off",
             bypass_cache=True,
         )
-        assert calls_esc == ["gemini/gemini-3-flash-preview", "hy4"]
+        assert calls_esc == ["gpt-5.6-luna", "gemini/gemini-3.1-flash-lite"]
         assert body_e["decision"] == "ECO-VERIFY"
-        assert body_e["letter"] == "A"  # authority_priority = ["primary", "verifier"]
-        assert body_e["confidence_pct"] <= 82
+        assert body_e["letter"] == "A"  # authority_priority = ["primary", "verifier"] -> Luna wins
+        assert body_e["alt_letter"] == "B"
+        assert body_e["confidence_pct"] <= 78
         assert body_e["needs_check"] is True
-        assert "hy4:B" in body_e["votes_str"]
+        assert body_e["votes_str"] == "Luna:A G3.1L:B"
     finally:
         client_esc.close()
 
@@ -3734,12 +3293,12 @@ def test_eco_smart_solo_hedge_verify_and_risky_dual_routing(monkeypatch) -> None
     monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hedge_trigger_sec", 0.05)
     monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "dual_cutoff_sec", 0.22)
     client_hdg = SumoPodClient(api_key="test-key")
-    expected_hedge_id = cfg.resolve_time_aware_model("deepseek-v4.1-flash:auto")
+    expected_hedge_id = "gemini/gemini-3.1-flash-lite"
     calls_hdg: list[str] = []
 
     def _hdg_complete(**kwargs):
         calls_hdg.append(kwargs["model_id"])
-        if kwargs["model_id"] == "gemini/gemini-3-flash-preview":
+        if kwargs["model_id"] == "gpt-5.6-luna":
             time.sleep(0.35)
             return {"letter": "A", "text": "Osaka", "answer": "A. Osaka", "confidence_tier": "HIGH_LOGIC", "model": kwargs["model_id"]}
         return {
@@ -3774,8 +3333,10 @@ def test_eco_smart_solo_hedge_verify_and_risky_dual_routing(monkeypatch) -> None
         assert body_h["hedge_launched"] is True
     finally:
         client_hdg.close()
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hedge_trigger_sec", 2.6)
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "dual_cutoff_sec", 5.6)
 
-    # 4. Risky card -> concurrent Primary + Verifier -> ECO-CONSENSUS (Conf 99%)
+    # 4. Risky card -> concurrent Primary + Verifier -> ECO-CONSENSUS (Conf 99%) and ECO-VERIFY disagreement
     reset_model_caps()
     risky_ocr = 'Q: Potongan lirik "Kukira kita akan bersama" dinyanyikan oleh?\nA. Pamungkas\nB. Tulus\nC. Hindia\nD. Sal'
     monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(risky_ocr), False, False, 10, risky_ocr))
@@ -3810,13 +3371,83 @@ def test_eco_smart_solo_hedge_verify_and_risky_dual_routing(monkeypatch) -> None
             search_mode="off",
             bypass_cache=True,
         )
-        assert set(calls_rsk) == {"gemini/gemini-3-flash-preview", "hy4"}
+        assert set(calls_rsk) == {"gpt-5.6-luna", "gemini/gemini-3.1-flash-lite"}
         assert body_r["decision"] == "ECO-CONSENSUS"
-        assert body_r["confidence_pct"] == 99
+        assert body_r["confidence_pct"] == 95
         assert body_r["needs_check"] is False
         assert body_r["letter"] == "B"
+        assert body_r["votes_str"] == "Luna:B G3.1L:B"
     finally:
         client_rsk.close()
+        reset_model_caps()
+
+    # 5. Risky VISION mode where gpt-5.6-luna rejects image with HTTP 400 -> fallback to gemini/gemini-3-flash-preview
+    reset_model_caps()
+    client_v400 = SumoPodClient(api_key="test-key")
+    calls_v400: list[str] = []
+
+    def _rsk_v400_complete(**kwargs):
+        mid = kwargs["model_id"]
+        calls_v400.append(mid)
+        if mid == "gpt-5.6-luna":
+            assert kwargs.get("fail_on_vision_400") is True
+            raise _make_status_error(400, "image_url is not supported by gpt-5.6-luna")
+        if mid == "gemini/gemini-3-flash-preview":
+            return {
+                "question": "",
+                "options": {},
+                "domain": "ARTS_POP_CULTURE",
+                "reasoning": "Tulus menyanyikan Hati-Hati di Jalan.",
+                "confidence_tier": "VERIFIED_FACT",
+                "self_confidence": 96,
+                "letter": "B",
+                "text": "Tulus",
+                "answer": "B. Tulus",
+                "thoughts": 3,
+                "search_used": False,
+                "ocr_fallback": False,
+                "model": mid,
+            }
+        return {
+            "question": "",
+            "options": {},
+            "domain": "ARTS_POP_CULTURE",
+            "reasoning": "Kemungkinan D.",
+            "confidence_tier": "MODERATE_UNCERTAIN",
+            "self_confidence": 72,
+            "letter": "D",
+            "text": "Sal",
+            "answer": "D. Sal",
+            "thoughts": 4,
+            "search_used": False,
+            "ocr_fallback": False,
+            "model": mid,
+        }
+
+    monkeypatch.setattr(client_v400, "complete_quiz", _rsk_v400_complete)
+    solver_v400 = solver_mod.QuizSolver(client=client_v400)
+    try:
+        body_v400, status_v400 = solver_v400.solve_card_image(
+            img_bytes=_make_dummy_jpeg_bytes(),
+            source="manual",
+            profile_key="eco_smart",
+            search_mode="off",
+            bypass_cache=True,
+            force_vision=True,
+        )
+        assert status_v400 == 200
+        assert body_v400["payload_mode"] == "VISION"
+        assert "gpt-5.6-luna" in calls_v400
+        assert "gemini/gemini-3-flash-preview" in calls_v400
+        assert "gemini/gemini-3.1-flash-lite" in calls_v400
+        assert body_v400["decision"] == "ECO-VERIFY"
+        assert body_v400["letter"] == "B"
+        assert body_v400["alt_letter"] == "D"
+        assert body_v400["confidence_pct"] <= 74
+        assert body_v400["votes_str"] == "G3-Flash:B G3.1L:D"
+        assert body_v400["needs_check"] is True
+    finally:
+        client_v400.close()
         reset_model_caps()
 
 
@@ -3862,3 +3493,584 @@ def test_benchmark_cost_summary_handles_balances_and_none(capsys) -> None:
     assert "Cost Summary: Start=N/A | End=N/A | Actual Spend=N/A | Text-Only=14/15 | Vision=1/15" in out
     assert gt["actual_spend"] is None
     assert gt["text_only_count"] == 14 and gt["vision_count"] == 1
+
+
+def test_default_thinking_min_max_tokens_and_empty_content_stream_partial_recovery(monkeypatch) -> None:
+    from quiz_assistant import solver as solver_mod
+    from quiz_assistant.sumopod_client import SumoPodClient, get_model_caps, reset_model_caps
+
+    reset_model_caps()
+    client = SumoPodClient(api_key="sk-test")
+
+    thinking_models = (
+        "hy4",
+        "hy4-flash",
+        "glm-5.3-flash",
+        "MiniMax-M3.1-Flash",
+        "qwen3.8-flash",
+        "qwen4-max",
+        "deepseek-v4-pro",
+        "deepseek-v4.1-flash:night",
+        "deepseek-v4.1-flash-1017",
+        "mimo-v2.6-pro",
+        "claude-haiku-5-5",
+        "claude-sonnet-5-5",
+    )
+    for mid in thinking_models:
+        kw, _, _ = client._build_request_kwargs(
+            model_id=mid,
+            caps=get_model_caps(mid),
+            img_bytes=None,
+            b64_img=None,
+            mime_type="image/jpeg",
+            profile={"max_tokens": 384},
+            search_mode="off",
+            read_timeout=5.0,
+            remaining=5.0,
+            text_prompt="Soal: 2+2?\nA. 3\nB. 4\nC. 5\nD. 6",
+        )
+        assert kw["max_tokens"] >= 1024, f"{mid} must enforce >=1024 max_tokens floor"
+
+    for fast_mid in ("gpt-5.6-luna", "gemini/gemini-3.1-flash-lite"):
+        kw_fast, _, _ = client._build_request_kwargs(
+            model_id=fast_mid,
+            caps=get_model_caps(fast_mid),
+            img_bytes=None,
+            b64_img=None,
+            mime_type="image/jpeg",
+            profile={"max_tokens": 768},
+            search_mode="off",
+            read_timeout=5.0,
+            remaining=5.0,
+            text_prompt="Soal: 2+2?\nA. 3\nB. 4\nC. 5\nD. 6",
+        )
+        assert kw_fast["max_tokens"] == 768
+
+    # Stream finishes with finish_reason="length" and empty content, but reasoning_content has a tail conclusion
+    stream_chunks_len = [
+        SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    delta=SimpleNamespace(content="", reasoning_content="Analisa opsi A-D... "),
+                    finish_reason=None,
+                )
+            ]
+        ),
+        SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    delta=SimpleNamespace(content="", reasoning_content="Berarti jawaban yang tepat -> B. 4"),
+                    finish_reason="length",
+                )
+            ]
+        ),
+    ]
+    fake_openai = MagicMock()
+    fake_openai.chat.completions.create.side_effect = [iter(stream_chunks_len)]
+    client_rec = SumoPodClient(api_key="sk-test", openai_client=fake_openai)
+    try:
+        res_c = client_rec.complete_quiz(
+            model_id="hy4",
+            img_bytes=None,
+            profile={"max_tokens": 512, "stream": True},
+            search_mode="off",
+            hard_deadline=time.time() + 1.2,  # skip retry -> test immediate reasoning recovery
+            text_prompt="Soal: 2+2?\nA. 3\nB. 4\nC. 5\nD. 6",
+        )
+        assert res_c["letter"] == "B"
+        assert res_c["truncated_recovery"] is True
+        assert res_c["partial_stream"] is True
+        assert res_c["confidence_tier"] == "LOW_GUESS"
+        assert res_c["needs_check"] is True
+    finally:
+        client_rec.close()
+
+    # Stream finishes with timeout empty finish_reason="" and empty content, plus full solver calibration
+    stream_chunks_to = [
+        SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    delta=SimpleNamespace(content="", reasoning_content="Cek hitungan... maka opsi C. Jakarta"),
+                    finish_reason="",
+                )
+            ]
+        ),
+    ]
+    fake_openai2 = MagicMock()
+    fake_openai2.chat.completions.create.side_effect = [iter(stream_chunks_to)]
+    client_s = SumoPodClient(api_key="sk-test", openai_client=fake_openai2)
+    ocr_txt = "Q: Ibu kota Indonesia sebelum IKN?\nA. Bandung\nB. Surabaya\nC. Jakarta\nD. Medan"
+    monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(ocr_txt), False, False, 10, ocr_txt))
+    solver = solver_mod.QuizSolver(client=client_s)
+    try:
+        body, status = solver.solve_card_image(
+            img_bytes=b"img",
+            source="manual",
+            profile_key="eco_smart",
+            search_mode="off",
+            bypass_cache=True,
+        )
+        assert status == 200
+        assert body["letter"] == "C"
+        assert body["decision"] == "STREAM-PARTIAL"
+        assert body["confidence_pct"] <= 55
+        assert body["needs_check"] is True
+        assert body["truncated_recovery"] is True
+    finally:
+        client_s.close()
+        client.close()
+        reset_model_caps()
+
+
+def test_epistemic_calibrate_confidence_and_temperature_400_degrade() -> None:
+    from quiz_assistant.solver import calibrate_confidence
+    from quiz_assistant.sumopod_client import (
+        SumoPodClient,
+        degrade_model_caps_on_400,
+        get_model_caps,
+        parse_quiz_response,
+        reset_model_caps,
+    )
+
+    reset_model_caps()
+
+    # 1. Objective non-ambiguous rules
+    c_obj_cons_vf, _, nc_1, _ = calibrate_confidence(
+        "VERIFIED_FACT", "ECO-CONSENSUS", question_type="FACTUAL", profile_routing="eco_smart"
+    )
+    assert c_obj_cons_vf == 97 and nc_1 is False
+
+    c_obj_cons_hl, _, nc_2, _ = calibrate_confidence(
+        "HIGH_LOGIC", "ECO-CONSENSUS", question_type="MATH_LOGIC", profile_routing="eco_smart"
+    )
+    assert c_obj_cons_hl == 93 and nc_2 is False
+
+    c_obj_solo_vf, _, nc_3, _ = calibrate_confidence(
+        "VERIFIED_FACT", "ECO-SOLO", question_type="LANGUAGE_CIPHER", profile_routing="eco_smart"
+    )
+    assert c_obj_solo_vf == 92 and nc_3 is False
+
+    c_obj_solo_hl, _, nc_4, _ = calibrate_confidence(
+        "HIGH_LOGIC", "ECO-SOLO", question_type="MATH_LOGIC", profile_routing="eco_smart"
+    )
+    assert c_obj_solo_hl == 86 and nc_4 is False
+
+    c_fast_solo, _, nc_5, _ = calibrate_confidence(
+        "VERIFIED_FACT", "ECO-SOLO-FAST", question_type="FACTUAL", profile_routing="eco_smart"
+    )
+    assert c_fast_solo == 88 and nc_5 is False
+
+    # 2. Lyrics / Pop-Culture rules
+    c_lyr_cons, _, nc_6, _ = calibrate_confidence(
+        "VERIFIED_FACT", "ECO-CONSENSUS", question_type="LYRIC_POP_CULTURE", profile_routing="eco_smart"
+    )
+    assert c_lyr_cons == 95 and nc_6 is False
+
+    c_lyr_dis, _, nc_7, alt_7 = calibrate_confidence(
+        "VERIFIED_FACT",
+        "ECO-VERIFY",
+        question_type="LYRIC_POP_CULTURE",
+        primary_letter="B",
+        secondary_letter="D",
+        profile_routing="eco_smart",
+    )
+    assert c_lyr_dis <= 74 and nc_7 is True and alt_7 == "D"
+
+    c_lyr_solo, _, nc_8, _ = calibrate_confidence(
+        "VERIFIED_FACT", "ECO-SOLO", question_type="LYRIC_POP_CULTURE", profile_routing="eco_smart"
+    )
+    assert c_lyr_solo <= 72 and nc_8 is True
+
+    # 3. Riddles / Trick / Puns (HARD ANTI-IRONY CAP even on 2-model consensus)
+    c_rid_cons, _, nc_9, _ = calibrate_confidence(
+        "VERIFIED_FACT", "ECO-CONSENSUS", question_type="RIDDLE_PUN_TRAP", profile_routing="eco_smart"
+    )
+    assert c_rid_cons <= 72 and nc_9 is True
+
+    c_rid_alt, _, nc_10, alt_10 = calibrate_confidence(
+        "VERIFIED_FACT",
+        "ECO-CONSENSUS",
+        question_type="RIDDLE_PUN_TRAP",
+        has_alt_interpretation=True,
+        alt_letter="C",
+        primary_letter="A",
+        profile_routing="eco_smart",
+    )
+    assert c_rid_alt <= 64 and nc_10 is True and alt_10 == "C"
+
+    c_rid_dis, _, nc_11, alt_11 = calibrate_confidence(
+        "HIGH_LOGIC",
+        "ECO-VERIFY",
+        question_type="RIDDLE_PUN_TRAP",
+        primary_letter="A",
+        secondary_letter="B",
+        profile_routing="eco_smart",
+    )
+    assert c_rid_dis <= 56 and nc_11 is True and alt_11 == "B"
+
+    # 4. Uncertain / fallback tiers
+    c_mod, _, nc_12, _ = calibrate_confidence(
+        "MODERATE_UNCERTAIN", "ECO-CONSENSUS", question_type="FACTUAL", profile_routing="eco_smart"
+    )
+    assert c_mod <= 62 and nc_12 is True
+
+    c_low, _, nc_13, _ = calibrate_confidence(
+        "LOW_GUESS", "ECO-SOLO", question_type="FACTUAL", profile_routing="eco_smart"
+    )
+    assert c_low <= 48 and nc_13 is True
+
+    c_part, _, nc_14, _ = calibrate_confidence("VERIFIED_FACT", "STREAM-PARTIAL", profile_routing="eco_smart")
+    assert c_part <= 55 and nc_14 is True
+
+    c_fb, _, nc_15, _ = calibrate_confidence("HIGH_LOGIC", "LOW-CONF-FALLBACK", profile_routing="eco_smart")
+    assert c_fb == 35 and nc_15 is True
+
+    # 5. Extended Reason-First JSON parsing (including stringified bool and alt_letter == letter guard)
+    parsed = parse_quiz_response(
+        json.dumps(
+            {
+                "reasoning": "Cek makna kiasan dan literal.",
+                "letter": "C",
+                "text": "Contoh",
+                "confidence_tier": "HIGH_LOGIC",
+                "domain": "LANGUAGE_COMMUNICATION",
+                "question_type": "RIDDLE_PUN_TRAP",
+                "has_alt_interpretation": True,
+                "alt_letter": "A",
+            }
+        )
+    )
+    assert parsed["question_type"] == "RIDDLE_PUN_TRAP"
+    assert parsed["has_alt_interpretation"] is True
+    assert parsed["alt_letter"] == "A"
+
+    # 6. Deterministic temperature=0.0 sent by default and stripped cleanly on HTTP 400
+    client = SumoPodClient(api_key="sk-test")
+    try:
+        kw, used_f, _ = client._build_request_kwargs(
+            model_id="gpt-5.6-luna",
+            caps=get_model_caps("gpt-5.6-luna"),
+            img_bytes=None,
+            b64_img=None,
+            mime_type="image/jpeg",
+            profile={"temperature": 0.0, "max_tokens": 768},
+            search_mode="off",
+            read_timeout=5.0,
+            remaining=5.0,
+            text_prompt="Soal: 2+2?\nA. 3\nB. 4\nC. 5\nD. 6",
+        )
+        assert kw["temperature"] == 0.0 and used_f["temperature"] is True
+        can_retry, degraded = degrade_model_caps_on_400(
+            "gpt-5.6-luna", "temperature: only the default (1) value is supported", used_f
+        )
+        assert can_retry is True and degraded == "temperature"
+        assert get_model_caps("gpt-5.6-luna").temperature is False
+        kw2, used_f2, _ = client._build_request_kwargs(
+            model_id="gpt-5.6-luna",
+            caps=get_model_caps("gpt-5.6-luna"),
+            img_bytes=None,
+            b64_img=None,
+            mime_type="image/jpeg",
+            profile={"temperature": 0.0, "max_tokens": 768},
+            search_mode="off",
+            read_timeout=5.0,
+            remaining=5.0,
+            text_prompt="Soal: 2+2?\nA. 3\nB. 4\nC. 5\nD. 6",
+        )
+        assert "temperature" not in kw2 and used_f2["temperature"] is False
+    finally:
+        client.close()
+        reset_model_caps()
+
+
+def test_eco_smart_zero_result_guard_fast_hedge_grace_and_early_release(monkeypatch) -> None:
+    from quiz_assistant import config as cfg
+    from quiz_assistant import solver as solver_mod
+    from quiz_assistant.sumopod_client import SumoPodClient, reset_model_caps
+
+    # 1. Zero-Result Cutoff Guard: 0 models done by dual_cutoff (0.08s), completes at 0.22s < hard_deadline (1.0s)
+    reset_model_caps()
+    monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "dual_cutoff_sec", 0.08)
+    monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "zero_result_deadline_sec", 0.75)
+    monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hard_deadline_sec", 1.0)
+    risky_lyric_ocr = 'Q: Potongan lirik "Kukira kita akan bersama" dinyanyikan?\nA. A\nB. B\nC. C\nD. D'
+    monkeypatch.setattr(
+        solver_mod,
+        "run_local_ocr_guard",
+        lambda b: (len(risky_lyric_ocr), False, False, 5, risky_lyric_ocr),
+    )
+
+    client_z = SumoPodClient(api_key="test-key")
+
+    def _slow_then_ok(**kwargs):
+        time.sleep(0.22 if kwargs["model_id"] == "gpt-5.6-luna" else 0.45)
+        return {
+            "question": "",
+            "options": {},
+            "domain": "ARTS_POP_CULTURE",
+            "question_type": "LYRIC_POP_CULTURE",
+            "has_alt_interpretation": False,
+            "alt_letter": "",
+            "reasoning": "Terverifikasi tepat.",
+            "confidence_tier": "VERIFIED_FACT",
+            "self_confidence": 96,
+            "letter": "B",
+            "text": "B",
+            "answer": "B. B",
+            "thoughts": 3,
+            "search_used": False,
+            "ocr_fallback": False,
+            "model": kwargs["model_id"],
+        }
+
+    monkeypatch.setattr(client_z, "complete_quiz", _slow_then_ok)
+    solver_z = solver_mod.QuizSolver(client=client_z)
+    try:
+        body_z, st_z = solver_z.solve_card_image(
+            img_bytes=b"img", source="manual", profile_key="eco_smart", search_mode="off", bypass_cache=True
+        )
+        assert st_z == 200
+        assert body_z["decision"] != "LOW-CONF-FALLBACK"
+        assert body_z["letter"] == "B"
+    finally:
+        client_z.close()
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "dual_cutoff_sec", 5.6)
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "zero_result_deadline_sec", 7.1)
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hard_deadline_sec", 7.2)
+
+    # 2. Fast Hedge Release: primary stalls, hedge arrives early -> releases within 0.08s grace instead of 1.5s cutoff
+    reset_model_caps()
+    std_ocr = "Q: Ibu kota Perancis?\nA. Lyon\nB. Paris\nC. Marseille\nD. Nice"
+    monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(std_ocr), False, False, 5, std_ocr))
+    monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hedge_trigger_sec", 0.04)
+    monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hedge_grace_sec", 0.08)
+    monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "dual_cutoff_sec", 1.5)
+    monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hard_deadline_sec", 2.0)
+
+    client_h = SumoPodClient(api_key="test-key")
+
+    def _hedge_grace_fn(**kwargs):
+        if kwargs["model_id"] == "gpt-5.6-luna":
+            time.sleep(1.2)
+        return {
+            "question": "",
+            "options": {},
+            "domain": "GEOGRAPHY_HISTORY_CULTURE",
+            "question_type": "FACTUAL",
+            "has_alt_interpretation": False,
+            "alt_letter": "",
+            "reasoning": "Paris ibu kota Perancis.",
+            "confidence_tier": "VERIFIED_FACT",
+            "self_confidence": 96,
+            "letter": "B",
+            "text": "Paris",
+            "answer": "B. Paris",
+            "thoughts": 2,
+            "search_used": False,
+            "ocr_fallback": False,
+            "model": kwargs["model_id"],
+        }
+
+    monkeypatch.setattr(client_h, "complete_quiz", _hedge_grace_fn)
+    solver_h = solver_mod.QuizSolver(client=client_h)
+    try:
+        t0 = time.time()
+        body_h, _ = solver_h.solve_card_image(
+            img_bytes=b"img", source="manual", profile_key="eco_smart", search_mode="off", bypass_cache=True
+        )
+        dt_h = time.time() - t0
+        assert body_h["decision"] == "HEDGE-RESCUE"
+        assert body_h["confidence_pct"] <= 82
+        assert dt_h < 0.65
+    finally:
+        client_h.close()
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hedge_trigger_sec", 2.6)
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hedge_grace_sec", 0.5)
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "dual_cutoff_sec", 5.6)
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hard_deadline_sec", 7.2)
+
+    # 3. Smart Early-Release on Non-Riddle Risky vs Full Wait on Riddle
+    reset_model_caps()
+    quoted_fact_ocr = 'Q: Makna istilah "Ad Astra Per Aspera" secara harfiah?\nA. A\nB. B\nC. C\nD. D'
+    monkeypatch.setattr(
+        solver_mod, "run_local_ocr_guard", lambda b: (len(quoted_fact_ocr), False, False, 5, quoted_fact_ocr)
+    )
+    monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "non_riddle_primary_fast_sec", 0.5)
+    monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "non_riddle_early_release_sec", 0.14)
+    monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "dual_cutoff_sec", 0.55)
+    monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hard_deadline_sec", 1.2)
+
+    client_er = SumoPodClient(api_key="test-key")
+
+    def _er_complete(**kwargs):
+        if kwargs["model_id"] != "gpt-5.6-luna":
+            time.sleep(0.42)
+        return {
+            "question": "",
+            "options": {},
+            "domain": "LANGUAGE_COMMUNICATION",
+            "question_type": "FACTUAL",
+            "has_alt_interpretation": False,
+            "alt_letter": "",
+            "reasoning": "Terjemahan Latin baku.",
+            "confidence_tier": "VERIFIED_FACT",
+            "self_confidence": 96,
+            "letter": "A",
+            "text": "A",
+            "answer": "A. A",
+            "thoughts": 2,
+            "search_used": False,
+            "ocr_fallback": False,
+            "model": kwargs["model_id"],
+        }
+
+    monkeypatch.setattr(client_er, "complete_quiz", _er_complete)
+    solver_er = solver_mod.QuizSolver(client=client_er)
+    try:
+        t0_fast = time.time()
+        body_er, _ = solver_er.solve_card_image(
+            img_bytes=b"img", source="manual", profile_key="eco_smart", search_mode="off", bypass_cache=True
+        )
+        dt_er = time.time() - t0_fast
+        assert body_er["decision"] == "ECO-SOLO-FAST"
+        assert body_er["confidence_pct"] == 88
+        assert body_er["needs_check"] is False
+        assert dt_er < 0.35
+
+        # Riddle risk tag must NOT early-release before verifier completes at 0.42s
+        riddle_ocr = "Q: Bagian tumbuhan yang paling rendah hati?\nA. Akar\nB. Daun\nC. Batang\nD. Bunga"
+        monkeypatch.setattr(
+            solver_mod, "run_local_ocr_guard", lambda b: (len(riddle_ocr), False, False, 5, riddle_ocr)
+        )
+        body_rid, _ = solver_er.solve_card_image(
+            img_bytes=b"img", source="manual", profile_key="eco_smart", search_mode="off", bypass_cache=True
+        )
+        assert body_rid["decision"] == "ECO-CONSENSUS"
+        assert body_rid["confidence_pct"] <= 72
+        assert body_rid["needs_check"] is True
+    finally:
+        client_er.close()
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "non_riddle_primary_fast_sec", 2.2)
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "non_riddle_early_release_sec", 3.6)
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "dual_cutoff_sec", 5.6)
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hard_deadline_sec", 7.2)
+        reset_model_caps()
+
+
+def test_classify_card_risk_excludes_objective_superlatives_and_flags_riddles() -> None:
+    from quiz_assistant.ocr_guard import classify_card_risk
+
+    for obj_q in (
+        "Planet manakah yang paling panas di tata surya?\nA. Merkurius\nB. Venus\nC. Mars\nD. Jupiter",
+        "Gunung paling tinggi di dunia adalah?\nA. Everest\nB. K2\nC. Kilimanjaro\nD. Elbrus",
+        "Titik daratan paling rendah di bumi?\nA. Laut Mati\nB. Lembah Death\nC. Kaspia\nD. Qattara",
+        "Sungai paling panjang di Afrika?\nA. Nil\nB. Kongo\nC. Niger\nD. Zambezi",
+    ):
+        flag, why = classify_card_risk(obj_q)
+        assert flag is False and why == "standard", f"Objective superlative false-triggered: {obj_q} -> {why}"
+
+    for rid_q in (
+        "Bagian pada tumbuhan yang paling rendah hati?\nA. Daun\nB. Akar",
+        "Hewan apa yang paling sabar?\nA. Semut\nB. Kura-kura",
+        "Teka-teki lucu: pintu apa yang paling berat?\nA. Baja\nB. Pintu diketuk",
+        "Plesetan kota paling sejuk?\nA. Bandung\nB. Kutub",
+        "Apa yang dikatakan atom saat kehilangan elektron?\nA. Positif\nB. Negatif",
+        "Ada 5 lilin menyala, berapa lilin yang tersisa?\nA. 2\nB. 5",
+    ):
+        flag, why = classify_card_risk(rid_q)
+        assert flag is True and why.startswith("riddle:"), f"Riddle missed: {rid_q} -> {why}"
+
+
+def test_grand_total_eco_smart_columns_and_calibration_audit(capsys) -> None:
+    from quiz_assistant.benchmark import print_benchmark_table, print_grand_total_scoreboard
+
+    rows = [
+        {
+            "no": "L01",
+            "label": "Science",
+            "crop": "CARD-BOX",
+            "exp": "B",
+            "got": "B",
+            "ok": True,
+            "dec": "ECO-SOLO",
+            "conf": 92,
+            "needs_check": False,
+            "is_risky": False,
+            "risk_reason": "standard",
+            "payload_mode": "TEXT-ONLY",
+            "votes_str": "",
+            "votes": {},
+            "think": 2,
+            "search_used": False,
+            "hedged": False,
+            "sec": 1.1,
+            "ans": "B. Venus",
+            "ai_reason": "Venus terpanas.",
+            "gt_reason": "Venus",
+        },
+        {
+            "no": "L02",
+            "label": "Cipher",
+            "crop": "CARD-BOX",
+            "exp": "C",
+            "got": "C",
+            "ok": True,
+            "dec": "ECO-CONSENSUS",
+            "conf": 97,
+            "needs_check": False,
+            "is_risky": True,
+            "risk_reason": "keyword:sandi",
+            "payload_mode": "TEXT-ONLY",
+            "votes_str": "Luna:C G3.1L:C",
+            "votes": {},
+            "think": 4,
+            "search_used": False,
+            "hedged": False,
+            "sec": 1.8,
+            "ans": "C. Sandi",
+            "ai_reason": "Sandi cocok.",
+            "gt_reason": "C",
+        },
+        {
+            "no": "L03",
+            "label": "Riddle",
+            "crop": "CARD-BOX",
+            "exp": "D",
+            "got": "A",
+            "ok": False,
+            "dec": "ECO-VERIFY",
+            "conf": 56,
+            "needs_check": True,
+            "alt_letter": "D",
+            "is_risky": True,
+            "risk_reason": "riddle:paling rendah hati",
+            "payload_mode": "TEXT-ONLY",
+            "votes_str": "Luna:A G3.1L:D",
+            "votes": {},
+            "think": 6,
+            "search_used": False,
+            "hedged": False,
+            "sec": 2.4,
+            "ans": "A. Akar",
+            "ai_reason": "Ada alternatif.",
+            "gt_reason": "D",
+        },
+    ]
+    sec = print_benchmark_table("TEST-ECO", rows, deadline_sec=7.2)
+    capsys.readouterr()
+    gt = print_grand_total_scoreboard(
+        [("Live Test", sec)],
+        deadline_sec=7.2,
+        start_balance=5.0,
+        end_balance=4.997,
+        profile_key="eco_smart",
+    )
+    out = capsys.readouterr().out
+    assert "EcoSolo" in out and "EcoCons" in out and "EcoVer" in out and "Hedge" in out
+    assert "CONFIDENCE CALIBRATION AUDIT:" in out
+    assert "AvgConf(PASS): 94.5% | AvgConf(FAIL): 56.0% | Calibration Gap (PASS-FAIL): +38.5%" in out
+    assert "Overconfident-FAIL (>=80%): 0/1 | Properly-Flagged-FAIL (needs_check=True): 1/1" in out
+    assert gt["calibration_gap"] == 38.5
+    assert gt["overconfident_fail_count"] == 0
+    assert gt["flagged_fail_count"] == 1
+

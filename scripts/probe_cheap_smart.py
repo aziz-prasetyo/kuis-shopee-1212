@@ -27,9 +27,7 @@ from quiz_assistant.config import (
     SUMOPOD_BASE_URL,
     SUMOPOD_USER_INFO_URL,
     get_model_spec,
-    is_sumopod_night_window,
     load_api_key,
-    resolve_time_aware_model,
 )
 from quiz_assistant.ocr_guard import extract_structured_card_ocr
 from quiz_assistant.prompts import build_text_quiz_user_prompt
@@ -62,7 +60,7 @@ CHEAP_SMART_CANDIDATES: tuple[dict[str, Any], ...] = (
     {"tier": "B", "model_id": "claude-haiku-5-5", "effort": None, "max_tokens": 512, "in_1m": 0.10, "out_1m": 0.50},
     {
         "tier": "B",
-        "model_id": "deepseek-v4.1-flash:auto",
+        "model_id": "deepseek-v4.1-flash-1017",
         "effort": "low",
         "max_tokens": 512,
         "in_1m": 0.15,
@@ -111,8 +109,8 @@ def resolve_live_model_id(
     live_ids: list[str],
     models_endpoint_ok: bool,
 ) -> str | None:
-    """Resolve time-aware candidate ID against live /v1/models."""
-    resolved = resolve_time_aware_model(candidate)
+    """Resolve candidate model ID against live /v1/models."""
+    resolved = candidate
     if not models_endpoint_ok:
         return resolved
     if resolved in live_ids:
@@ -205,11 +203,9 @@ def run_probe_cheap_smart(
         raise RuntimeError("No target cards loaded for probe_cheap_smart.")
 
     api_key = load_api_key(allow_interactive=allow_interactive)
-    night_flag = is_sumopod_night_window()
     models_ok, live_ids, models_err = fetch_live_model_ids(api_key)
     print(
-        f"[CATALOG] GET /v1/models: {'OK (' + str(len(live_ids)) + ' models)' if models_ok else 'FAIL (' + models_err + ')'} "
-        f"| WIB Night Window (20:05-07:55): {night_flag}",
+        f"[CATALOG] GET /v1/models: {'OK (' + str(len(live_ids)) + ' models)' if models_ok else 'FAIL (' + models_err + ')'}",
         flush=True,
     )
 

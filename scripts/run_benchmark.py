@@ -17,7 +17,6 @@ from quiz_assistant.config import (
     DEFAULT_PROFILE,
     DEFAULT_SEARCH_MODE,
     MODEL_PROFILES,
-    PROFILE_ALIASES,
     SEARCH_MODES,
     load_api_key,
     resolve_profile_key,
@@ -49,7 +48,8 @@ def main() -> None:
     parser.add_argument(
         "--profile",
         default=DEFAULT_PROFILE,
-        choices=list(MODEL_PROFILES.keys()) + list(PROFILE_ALIASES.keys()),
+        choices=list(MODEL_PROFILES.keys()),
+        help="Quiz profile (valid: eco_smart | pay_to_win)",
     )
     parser.add_argument(
         "--search-mode",

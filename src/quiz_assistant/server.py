@@ -17,6 +17,7 @@ from .config import (
     MODEL_PROFILES,
     PRIMARY_MODEL,
     load_api_key,
+    resolve_profile_key,
 )
 from .solver import QuizSolver
 from .sumopod_client import SumoPodClient, get_model_caps
@@ -32,6 +33,7 @@ def create_app(
     default_search_mode: str = DEFAULT_SEARCH_MODE,
 ) -> tuple[Flask, str, QuizSolver]:
     """Create and configure the Flask app, session token, and QuizSolver."""
+    default_profile = resolve_profile_key(default_profile)
     if solver is None:
         api_key = load_api_key(allow_interactive=True)
         client = SumoPodClient(api_key=api_key)
@@ -96,15 +98,20 @@ def create_app(
                     m_id
                     for m_id in (
                         prof.get("primary_model"),
-                        prof.get("deep_model"),
+                        prof.get("verifier_model"),
                         prof.get("fast_hedge_model"),
+                        prof.get("vision_fallback_model"),
+                        prof.get("vision_secondary_fallback_model"),
                         prof.get("backup_model"),
                     )
                     if m_id
                 ]
                 for ens_member in prof.get("ensemble_models") or []:
-                    if isinstance(ens_member, dict) and ens_member.get("model_id"):
-                        candidate_ids.append(str(ens_member["model_id"]))
+                    if isinstance(ens_member, dict):
+                        if ens_member.get("model_id"):
+                            candidate_ids.append(str(ens_member["model_id"]))
+                        if ens_member.get("vision_fallback_model"):
+                            candidate_ids.append(str(ens_member["vision_fallback_model"]))
                 for m_id in candidate_ids:
                     if m_id not in caps_map:
                         caps_map[m_id] = get_model_caps(m_id).to_dict()
@@ -125,15 +132,18 @@ def create_app(
         b64_img = raw_image.split(",", 1)[1] if "," in raw_image else raw_image
         img_bytes = base64.b64decode(b64_img)
 
-        body, status = solver.solve_card_image(
-            img_bytes=img_bytes,
-            source=payload.get("source", "manual"),
-            profile_key=payload.get("profile", default_profile),
-            search_mode=payload.get("search_mode", default_search_mode),
-            stop_on_spectator=bool(payload.get("stop_on_spectator", True)),
-            bypass_cache=(payload.get("source", "manual") != "auto"),
-            force_vision=bool(payload.get("force_vision", False)),
-        )
+        try:
+            body, status = solver.solve_card_image(
+                img_bytes=img_bytes,
+                source=payload.get("source", "manual"),
+                profile_key=payload.get("profile", default_profile),
+                search_mode=payload.get("search_mode", default_search_mode),
+                stop_on_spectator=bool(payload.get("stop_on_spectator", True)),
+                bypass_cache=(payload.get("source", "manual") != "auto"),
+                force_vision=bool(payload.get("force_vision", False)),
+            )
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
         return jsonify(body), status
 
     return app, token, solver

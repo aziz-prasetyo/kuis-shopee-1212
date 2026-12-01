@@ -618,6 +618,7 @@ def print_benchmark_table(
     title: str,
     rows: list[dict[str, Any]],
     deadline_sec: float = HARD_DEADLINE_SEC,
+    profile_key: str | None = None,
 ) -> dict[str, Any]:
     """Print formatted benchmark summary table and side-by-side explanation audit."""
     has_votes = any(bool(r.get("votes_str")) for r in rows)
@@ -654,29 +655,45 @@ def print_benchmark_table(
     tri_maj_cnt = sum(1 for r in rows if r["dec"] == "TRI-MAJORITY")
     tri_weight_cnt = sum(1 for r in rows if r["dec"] == "TRI-WEIGHTED")
     tri_single_cnt = sum(1 for r in rows if r["dec"] == "TRI-SINGLE")
-    failover_cnt = sum(1 for r in rows if "FAILOVER" in r["dec"])
+    eco_solo_cnt = sum(1 for r in rows if r["dec"] in ("ECO-SOLO", "ECO-SOLO-FAST"))
+    eco_cons_cnt = sum(1 for r in rows if r["dec"] == "ECO-CONSENSUS")
+    eco_ver_cnt = sum(1 for r in rows if r["dec"] == "ECO-VERIFY")
     hedge_cnt = sum(1 for r in rows if r.get("hedged"))
     hedge_wins = sum(1 for r in rows if "HEDGE" in r["dec"])
-    fast_solo_cnt = sum(1 for r in rows if r["dec"] == "PRIMARY-FAST")
-    dual_cons_cnt = sum(1 for r in rows if r["dec"] == "DUAL-CONSENSUS")
-    primary_deep_cnt = sum(1 for r in rows if r["dec"] == "PRIMARY-DEEP")
-    fast_rescue_cnt = sum(1 for r in rows if r["dec"] == "FAST-RESCUE")
-    partial_cnt = sum(1 for r in rows if r["dec"] in ("STREAM-PARTIAL", "STREAM-PARTIAL-DEEP"))
+    partial_cnt = sum(1 for r in rows if r["dec"] == "STREAM-PARTIAL")
     fallback_cnt = sum(1 for r in rows if r["dec"] == "LOW-CONF-FALLBACK")
     err_cnt = sum(1 for r in rows if r["got"] == "ERR")
     web_cnt = sum(1 for r in rows if r.get("search_used"))
     text_only_cnt = sum(1 for r in rows if str(r.get("payload_mode") or "").upper() == "TEXT-ONLY")
     vision_cnt = sum(1 for r in rows if str(r.get("payload_mode") or "").upper() != "TEXT-ONLY")
 
+    pass_confs = [float(r["conf"]) for r in graded if r["ok"]]
+    fail_rows = [r for r in graded if not r["ok"]]
+    fail_confs = [float(r["conf"]) for r in fail_rows]
+    overconf_fail_cnt = sum(1 for r in fail_rows if float(r.get("conf", 0)) >= 80.0)
+    flagged_fail_cnt = sum(1 for r in fail_rows if bool(r.get("needs_check")) or float(r.get("conf", 0)) < 70.0)
+
+    is_eco_summary = (profile_key == "eco_smart") or (
+        profile_key != "pay_to_win"
+        and (eco_solo_cnt + eco_cons_cnt + eco_ver_cnt) > 0
+        and (tri_cons_cnt + tri_maj_cnt + tri_weight_cnt + tri_single_cnt) == 0
+    )
+    if is_eco_summary:
+        route_summary = (
+            f"EcoSolo = {eco_solo_cnt} | EcoCons = {eco_cons_cnt} | EcoVer = {eco_ver_cnt} | "
+            f"Hedge = {hedge_cnt} (menang {hedge_wins})"
+        )
+    else:
+        route_summary = (
+            f"TriCons = {tri_cons_cnt} | TriMaj = {tri_maj_cnt} | "
+            f"TriWgt = {tri_weight_cnt} | TriSng = {tri_single_cnt}"
+        )
+
     print(
         f"RINGKASAN {title}: Akurasi = {n_pass}/{len(graded)} ({100 * n_pass / max(1, len(graded)):.0f}%) | "
-        f"Rata-rata Conf = {avg_c:.0f}% | Tri-Consensus = {tri_cons_cnt} | Tri-Majority = {tri_maj_cnt} | "
-        f"Tri-Weighted = {tri_weight_cnt} | Tri-Single = {tri_single_cnt} | "
-        f"Fast-Solo = {fast_solo_cnt} | Dual-Consensus = {dual_cons_cnt} | "
-        f"Primary-Deep = {primary_deep_cnt} | Fast-Rescue = {fast_rescue_cnt} | "
+        f"Rata-rata Conf = {avg_c:.0f}% | {route_summary} | "
         f"WebSearch = {web_cnt} | TextOnly = {text_only_cnt} | Vision = {vision_cnt} | "
-        f"Failover = {failover_cnt} | Hedge = {hedge_cnt} (menang {hedge_wins}) | "
-        f"Partial = {partial_cnt} | Fallback = {fallback_cnt} | ERR = {err_cnt} | "
+        f"Part = {partial_cnt} | FB = {fallback_cnt} | ERR = {err_cnt} | "
         f"Rata-rata Waktu = {avg_s:.2f}d | Maks = {max_s:.2f}d | Lolos <={deadline_sec:.1f}d = {under_b}/{len(secs)}"
     )
 
@@ -684,7 +701,9 @@ def print_benchmark_table(
     for r in rows:
         risk_tag = f" [RISK:{r.get('risk_reason', 'yes')}]" if r.get("is_risky") else ""
         votes_tag = f" | votes={r['votes_str']}" if r.get("votes_str") else ""
-        flag = " [PERLU CEK]" if (not r["ok"] or r["conf"] < 85 or r.get("needs_check")) else ""
+        alt_tag = f" | Alt: {r['alt_letter']}" if r.get("alt_letter") else ""
+        is_flagged = (not r["ok"]) or (r["conf"] < 85) or bool(r.get("needs_check"))
+        flag = f" [PERLU CEK{alt_tag}]" if is_flagged else ""
         print(
             f"• {r['no']} ({r['label']}) | Kunci={r['exp']} vs AI={r['got']} "
             f"({r['dec']}, Conf {r['conf']}%{votes_tag}){risk_tag}{flag}"
@@ -705,17 +724,21 @@ def print_benchmark_table(
         "avg_conf": round(avg_c, 1),
         "sum_conf": sum(confs),
         "conf_count": len(confs),
+        "pass_conf_sum": sum(pass_confs),
+        "pass_conf_count": len(pass_confs),
+        "fail_conf_sum": sum(fail_confs),
+        "fail_conf_count": len(fail_confs),
+        "overconf_fail_count": overconf_fail_cnt,
+        "flagged_fail_count": flagged_fail_cnt,
         "deadline_sec": deadline_sec,
         "under_deadline": under_b,
         "tri_consensus": tri_cons_cnt,
         "tri_majority": tri_maj_cnt,
         "tri_weighted": tri_weight_cnt,
         "tri_single": tri_single_cnt,
-        "fast_solo": fast_solo_cnt,
-        "dual_consensus": dual_cons_cnt,
-        "primary_deep": primary_deep_cnt,
-        "fast_rescue": fast_rescue_cnt,
-        "failovers": failover_cnt,
+        "eco_solo": eco_solo_cnt,
+        "eco_consensus": eco_cons_cnt,
+        "eco_verify": eco_ver_cnt,
         "hedges": hedge_cnt,
         "hedge_wins": hedge_wins,
         "partials": partial_cnt,
@@ -844,6 +867,8 @@ def _evaluate_items(
                 "is_risky": bool(res.get("is_risky", False)),
                 "risk_reason": str(res.get("risk_reason") or "standard"),
                 "payload_mode": str(res.get("payload_mode") or "VISION"),
+                "question_type": str(res.get("question_type") or ""),
+                "alt_letter": str(res.get("alt_letter") or ""),
                 "votes_str": str(res.get("votes_str") or ""),
                 "votes": dict(res.get("votes") or {}),
                 "think": res.get("thoughts", 0),
@@ -993,7 +1018,7 @@ def run_set_a(
     if dry_run_crops:
         return _summarize_dry_run_rows(rows)
     deadline_sec = float(get_profile(profile_key).get("hard_deadline_sec", HARD_DEADLINE_SEC))
-    return print_benchmark_table("SET A — 2026-11-30 (10 SOAL LIVE)", rows, deadline_sec=deadline_sec)
+    return print_benchmark_table("SET A — 2026-11-30 (10 SOAL LIVE)", rows, deadline_sec=deadline_sec, profile_key=profile_key)
 
 
 def default_benchmark_dir() -> str:
@@ -1222,6 +1247,7 @@ def run_live_session(
         f"LIVE SESSION — {s_dir.name} ({len(items)} SOAL)",
         rows,
         deadline_sec=deadline_sec,
+        profile_key=profile_key,
     )
 
 
@@ -1287,23 +1313,53 @@ def format_cost_summary_line(
     )
 
 
+def format_calibration_audit_lines(
+    pass_conf_sum: float,
+    pass_conf_count: int,
+    fail_conf_sum: float,
+    fail_conf_count: int,
+    overconf_fail_count: int,
+    flagged_fail_count: int,
+) -> tuple[str, str]:
+    """Format two-line epistemic confidence calibration audit for GRAND TOTAL SCOREBOARD."""
+    if pass_conf_count > 0:
+        avg_pass: float | None = pass_conf_sum / float(pass_conf_count)
+        pass_s = f"{avg_pass:.1f}%"
+    else:
+        avg_pass = None
+        pass_s = "N/A"
+
+    if fail_conf_count > 0:
+        avg_fail: float | None = fail_conf_sum / float(fail_conf_count)
+        fail_s = f"{avg_fail:.1f}%"
+    else:
+        avg_fail = None
+        fail_s = "N/A"
+
+    if avg_pass is not None and avg_fail is not None:
+        gap = avg_pass - avg_fail
+        gap_s = f"{gap:+.1f}%"
+    else:
+        gap_s = "N/A"
+
+    line1 = f"AvgConf(PASS): {pass_s} | AvgConf(FAIL): {fail_s} | Calibration Gap (PASS-FAIL): {gap_s}"
+    line2 = (
+        f"Overconfident-FAIL (>=80%): {int(overconf_fail_count)}/{int(fail_conf_count)} "
+        f"| Properly-Flagged-FAIL (needs_check=True): {int(flagged_fail_count)}/{int(fail_conf_count)}"
+    )
+    return line1, line2
+
+
 def print_grand_total_scoreboard(
     section_summaries: list[tuple[str, dict[str, Any]]],
     deadline_sec: float = HARD_DEADLINE_SEC,
     start_balance: float | None = None,
     end_balance: float | None = None,
+    profile_key: str | None = None,
 ) -> dict[str, Any]:
     """Print aggregate Grand Total Regression Scoreboard across all tested sessions."""
     valid_sections = [(name, sec) for name, sec in section_summaries if isinstance(sec, dict) and sec.get("total")]
     width = 132
-    print("\n" + "#" * width)
-    print("GRAND TOTAL REGRESSION SCOREBOARD")
-    print("-" * width)
-    print(
-        f"{'Session / Suite':<34} {'Pass/Graded':<12} {'Acc%':<7} {'AvgSec':<8} {'MaxSec':<8} "
-        f"{f'<= {deadline_sec:.1f}d':<11} {'TriCons':<8} {'TriMaj':<7} {'TriWgt':<7} {'TriSng':<7} {'Part':<5} {'FB':<4} {'ERR'}"
-    )
-    print("-" * width)
 
     tot_graded = 0
     tot_passed = 0
@@ -1312,74 +1368,147 @@ def print_grand_total_scoreboard(
     tot_max_sec = 0.0
     tot_sum_conf = 0.0
     tot_conf_cnt = 0
+    tot_pass_conf_sum = 0.0
+    tot_pass_conf_cnt = 0
+    tot_fail_conf_sum = 0.0
+    tot_fail_conf_cnt = 0
+    tot_overconf_fail = 0
+    tot_flagged_fail = 0
     tot_under = 0
     tot_tc = 0
     tot_tm = 0
     tot_tw = 0
     tot_ts = 0
+    tot_es = 0
+    tot_ec = 0
+    tot_ev = 0
+    tot_hdg = 0
     tot_part = 0
     tot_fb = 0
     tot_err = 0
     tot_text_only = 0
     tot_vision = 0
 
+    for _sec_name, s in valid_sections:
+        tot_graded += int(s.get("graded", 0))
+        tot_passed += int(s.get("passed", 0))
+        timed = int(s.get("timed_count", s.get("total", 0)))
+        tot_timed += timed
+        tot_sum_sec += float(s.get("sum_sec", s.get("avg_sec", 0.0) * timed))
+        tot_max_sec = max(tot_max_sec, float(s.get("max_sec", 0.0)))
+        conf_cnt = int(s.get("conf_count", s.get("total", 0)))
+        tot_conf_cnt += conf_cnt
+        tot_sum_conf += float(s.get("sum_conf", s.get("avg_conf", 0.0) * conf_cnt))
+        tot_pass_conf_sum += float(s.get("pass_conf_sum", 0.0))
+        tot_pass_conf_cnt += int(s.get("pass_conf_count", 0))
+        tot_fail_conf_sum += float(s.get("fail_conf_sum", 0.0))
+        tot_fail_conf_cnt += int(s.get("fail_conf_count", 0))
+        tot_overconf_fail += int(s.get("overconf_fail_count", 0))
+        tot_flagged_fail += int(s.get("flagged_fail_count", 0))
+        tot_under += int(s.get("under_deadline", 0))
+        tot_tc += int(s.get("tri_consensus", 0))
+        tot_tm += int(s.get("tri_majority", 0))
+        tot_tw += int(s.get("tri_weighted", 0))
+        tot_ts += int(s.get("tri_single", 0))
+        tot_es += int(s.get("eco_solo", 0))
+        tot_ec += int(s.get("eco_consensus", 0))
+        tot_ev += int(s.get("eco_verify", 0))
+        tot_hdg += int(s.get("hedge_wins", s.get("hedges", 0)))
+        tot_part += int(s.get("partials", 0))
+        tot_fb += int(s.get("fallbacks", 0))
+        tot_err += int(s.get("errs", 0))
+        sec_text_only = int(s.get("text_only_count", 0))
+        tot_text_only += sec_text_only
+        tot_vision += int(s.get("vision_count", max(0, int(s.get("total", 0)) - sec_text_only)))
+
+    use_eco_cols = (profile_key == "eco_smart") or (
+        (tot_es + tot_ec + tot_ev) > 0 and (tot_tc + tot_tm + tot_tw + tot_ts) == 0
+    )
+
+    print("\n" + "#" * width)
+    print("GRAND TOTAL REGRESSION SCOREBOARD")
+    print("-" * width)
+    if use_eco_cols:
+        print(
+            f"{'Session / Suite':<34} {'Pass/Graded':<12} {'Acc%':<7} {'AvgSec':<8} {'MaxSec':<8} "
+            f"{f'<= {deadline_sec:.1f}d':<11} {'EcoSolo':<8} {'EcoCons':<8} {'EcoVer':<7} {'Hedge':<6} {'Part':<5} {'FB':<4} {'ERR'}"
+        )
+    else:
+        print(
+            f"{'Session / Suite':<34} {'Pass/Graded':<12} {'Acc%':<7} {'AvgSec':<8} {'MaxSec':<8} "
+            f"{f'<= {deadline_sec:.1f}d':<11} {'TriCons':<8} {'TriMaj':<7} {'TriWgt':<7} {'TriSng':<7} {'Part':<5} {'FB':<4} {'ERR'}"
+        )
+    print("-" * width)
+
     for sec_name, s in valid_sections:
         graded = int(s.get("graded", 0))
         passed = int(s.get("passed", 0))
         timed = int(s.get("timed_count", s.get("total", 0)))
-        sum_sec = float(s.get("sum_sec", s.get("avg_sec", 0.0) * timed))
         max_sec = float(s.get("max_sec", 0.0))
-        conf_cnt = int(s.get("conf_count", s.get("total", 0)))
-        sum_conf = float(s.get("sum_conf", s.get("avg_conf", 0.0) * conf_cnt))
         under = int(s.get("under_deadline", 0))
-        tc = int(s.get("tri_consensus", 0))
-        tm = int(s.get("tri_majority", 0))
-        tw = int(s.get("tri_weighted", 0))
-        ts = int(s.get("tri_single", 0))
         part = int(s.get("partials", 0))
         fb = int(s.get("fallbacks", 0))
         err = int(s.get("errs", 0))
-        sec_text_only = int(s.get("text_only_count", 0))
-        sec_vision = int(s.get("vision_count", max(0, int(s.get("total", 0)) - sec_text_only)))
-
-        tot_graded += graded
-        tot_passed += passed
-        tot_timed += timed
-        tot_sum_sec += sum_sec
-        tot_max_sec = max(tot_max_sec, max_sec)
-        tot_sum_conf += sum_conf
-        tot_conf_cnt += conf_cnt
-        tot_under += under
-        tot_tc += tc
-        tot_tm += tm
-        tot_tw += tw
-        tot_ts += ts
-        tot_part += part
-        tot_fb += fb
-        tot_err += err
-        tot_text_only += sec_text_only
-        tot_vision += sec_vision
-
         sec_acc = float(s.get("accuracy_pct", 0.0))
         sec_avg = float(s.get("avg_sec", 0.0))
-        print(
-            f"{sec_name[:33]:<34} {f'{passed}/{graded}':<12} {f'{sec_acc:.1f}%':<7} "
-            f"{f'{sec_avg:.2f}d':<8} {f'{max_sec:.2f}d':<8} {f'{under}/{timed}':<11} "
-            f"{tc:<8} {tm:<7} {tw:<7} {ts:<7} {part:<5} {fb:<4} {err}"
-        )
+        if use_eco_cols:
+            es = int(s.get("eco_solo", 0))
+            ec = int(s.get("eco_consensus", 0))
+            ev = int(s.get("eco_verify", 0))
+            hdg = int(s.get("hedge_wins", s.get("hedges", 0)))
+            print(
+                f"{sec_name[:33]:<34} {f'{passed}/{graded}':<12} {f'{sec_acc:.1f}%':<7} "
+                f"{f'{sec_avg:.2f}d':<8} {f'{max_sec:.2f}d':<8} {f'{under}/{timed}':<11} "
+                f"{es:<8} {ec:<8} {ev:<7} {hdg:<6} {part:<5} {fb:<4} {err}"
+            )
+        else:
+            tc = int(s.get("tri_consensus", 0))
+            tm = int(s.get("tri_majority", 0))
+            tw = int(s.get("tri_weighted", 0))
+            ts = int(s.get("tri_single", 0))
+            print(
+                f"{sec_name[:33]:<34} {f'{passed}/{graded}':<12} {f'{sec_acc:.1f}%':<7} "
+                f"{f'{sec_avg:.2f}d':<8} {f'{max_sec:.2f}d':<8} {f'{under}/{timed}':<11} "
+                f"{tc:<8} {tm:<7} {tw:<7} {ts:<7} {part:<5} {fb:<4} {err}"
+            )
 
     tot_acc = round(100.0 * tot_passed / max(1, tot_graded), 1)
     tot_avg_sec = round(tot_sum_sec / max(1, tot_timed), 2)
     tot_avg_conf = round(tot_sum_conf / max(1, tot_conf_cnt), 1)
     print("-" * width)
-    print(
-        f"{'GRAND TOTAL':<34} {f'{tot_passed}/{tot_graded}':<12} {f'{tot_acc:.1f}%':<7} "
-        f"{f'{tot_avg_sec:.2f}d':<8} {f'{tot_max_sec:.2f}d':<8} {f'{tot_under}/{tot_timed}':<11} "
-        f"{tot_tc:<8} {tot_tm:<7} {tot_tw:<7} {tot_ts:<7} {tot_part:<5} {tot_fb:<4} {tot_err}"
-    )
+    if use_eco_cols:
+        print(
+            f"{'GRAND TOTAL':<34} {f'{tot_passed}/{tot_graded}':<12} {f'{tot_acc:.1f}%':<7} "
+            f"{f'{tot_avg_sec:.2f}d':<8} {f'{tot_max_sec:.2f}d':<8} {f'{tot_under}/{tot_timed}':<11} "
+            f"{tot_es:<8} {tot_ec:<8} {tot_ev:<7} {tot_hdg:<6} {tot_part:<5} {tot_fb:<4} {tot_err}"
+        )
+    else:
+        print(
+            f"{'GRAND TOTAL':<34} {f'{tot_passed}/{tot_graded}':<12} {f'{tot_acc:.1f}%':<7} "
+            f"{f'{tot_avg_sec:.2f}d':<8} {f'{tot_max_sec:.2f}d':<8} {f'{tot_under}/{tot_timed}':<11} "
+            f"{tot_tc:<8} {tot_tm:<7} {tot_tw:<7} {tot_ts:<7} {tot_part:<5} {tot_fb:<4} {tot_err}"
+        )
     print(format_cost_summary_line(start_balance, end_balance, tot_text_only, tot_vision))
+    cal_l1, cal_l2 = format_calibration_audit_lines(
+        tot_pass_conf_sum,
+        tot_pass_conf_cnt,
+        tot_fail_conf_sum,
+        tot_fail_conf_cnt,
+        tot_overconf_fail,
+        tot_flagged_fail,
+    )
+    print("CONFIDENCE CALIBRATION AUDIT:")
+    print(f"  {cal_l1}")
+    print(f"  {cal_l2}")
     print("#" * width + "\n", flush=True)
 
+    pass_conf_avg = round(tot_pass_conf_sum / tot_pass_conf_cnt, 1) if tot_pass_conf_cnt > 0 else None
+    fail_conf_avg = round(tot_fail_conf_sum / tot_fail_conf_cnt, 1) if tot_fail_conf_cnt > 0 else None
+    cal_gap = (
+        round(pass_conf_avg - fail_conf_avg, 1)
+        if (pass_conf_avg is not None and fail_conf_avg is not None)
+        else None
+    )
     actual_spend = (
         round(max(0.0, float(start_balance) - float(end_balance)), 4)
         if (start_balance is not None and end_balance is not None)
@@ -1393,12 +1522,22 @@ def print_grand_total_scoreboard(
         "avg_sec": tot_avg_sec,
         "max_sec": round(tot_max_sec, 2),
         "avg_conf": tot_avg_conf,
+        "pass_conf_avg": pass_conf_avg,
+        "fail_conf_avg": fail_conf_avg,
+        "calibration_gap": cal_gap,
+        "overconfident_fail_count": tot_overconf_fail,
+        "flagged_fail_count": tot_flagged_fail,
+        "fail_count": tot_fail_conf_cnt,
         "under_deadline": tot_under,
         "timed_count": tot_timed,
         "tri_consensus": tot_tc,
         "tri_majority": tot_tm,
         "tri_weighted": tot_tw,
         "tri_single": tot_ts,
+        "eco_solo": tot_es,
+        "eco_consensus": tot_ec,
+        "eco_verify": tot_ev,
+        "hedge_wins": tot_hdg,
         "partials": tot_part,
         "fallbacks": tot_fb,
         "errs": tot_err,
@@ -1446,7 +1585,12 @@ def run_set_b(
     if dry_run_crops:
         return _summarize_dry_run_rows(rows)
     deadline_sec = float(get_profile(profile_key).get("hard_deadline_sec", HARD_DEADLINE_SEC))
-    return print_benchmark_table("SET B — 15 SOAL BARU SINTETIS (UNSEEN 5 PILAR)", rows, deadline_sec=deadline_sec)
+    return print_benchmark_table(
+        "SET B — 15 SOAL BARU SINTETIS (UNSEEN 5 PILAR)",
+        rows,
+        deadline_sec=deadline_sec,
+        profile_key=profile_key,
+    )
 
 
 def run_dual_benchmark(
@@ -1620,5 +1764,6 @@ def run_dual_benchmark(
             deadline_sec=deadline_sec,
             start_balance=start_balance,
             end_balance=end_balance,
+            profile_key=profile_key,
         )
     return summary

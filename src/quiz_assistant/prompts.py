@@ -27,6 +27,14 @@ DOMAIN_ENUM = [
     "LOGIC_NUMERICAL_REASONING",
 ]
 
+QUESTION_TYPE_ENUM = [
+    "FACTUAL",
+    "MATH_LOGIC",
+    "LANGUAGE_CIPHER",
+    "RIDDLE_PUN_TRAP",
+    "LYRIC_POP_CULTURE",
+]
+
 QUIZ_JSON_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -35,6 +43,9 @@ QUIZ_JSON_SCHEMA: dict[str, Any] = {
         "text": {"type": "string"},
         "confidence_tier": {"type": "string", "enum": CONFIDENCE_TIERS},
         "domain": {"type": "string", "enum": DOMAIN_ENUM},
+        "question_type": {"type": "string", "enum": QUESTION_TYPE_ENUM},
+        "has_alt_interpretation": {"type": "boolean"},
+        "alt_letter": {"type": "string", "enum": ["", "A", "B", "C", "D"]},
     },
     "required": [
         "reasoning",
@@ -42,6 +53,9 @@ QUIZ_JSON_SCHEMA: dict[str, Any] = {
         "text",
         "confidence_tier",
         "domain",
+        "question_type",
+        "has_alt_interpretation",
+        "alt_letter",
     ],
     "additionalProperties": False,
 }
@@ -81,9 +95,10 @@ WEB_SEARCH_TOOL: dict[str, Any] = {
 }
 
 USER_VISION_PROMPT = (
-    "Baca soal serta opsi A-D secara teliti, verifikasi hitungan/aturan di 'reasoning' lebih dulu (maks 15 kata), "
+    "Baca soal serta opsi A-D secara teliti, verifikasi hitungan/aturan di 'reasoning' lebih dulu (maks 18 kata), "
     "lalu pastikan 'letter' dan 'text' persis sama dengan kesimpulan Anda dalam JSON Reason-First "
-    "(reasoning, letter, text, confidence_tier, domain) tanpa menyalin ulang soal/opsi."
+    "(reasoning, letter, text, confidence_tier, domain, question_type, has_alt_interpretation, alt_letter) "
+    "tanpa menyalin ulang soal/opsi."
 )
 
 _SEARCH_POLICY_RULES: dict[str, str] = {
@@ -154,9 +169,10 @@ def build_ocr_fallback_user_prompt(ocr_text: str, evidence_text: str = "") -> st
     return (
         "Teks hasil OCR dari kartu soal kuis:\n"
         f"```\n{clean_text}\n```\n\n"
-        "Baca soal serta opsi A-D dari teks OCR tersebut, verifikasi hitungan/aturan di 'reasoning' lebih dulu (maks 15 kata), "
+        "Baca soal serta opsi A-D dari teks OCR tersebut, verifikasi hitungan/aturan di 'reasoning' lebih dulu (maks 18 kata), "
         "lalu pastikan 'letter' dan 'text' persis sama dengan kesimpulan tersebut dalam JSON ringkas urutan Reason-First "
-        f"(reasoning, letter, text, confidence_tier, domain) tanpa menyalin ulang soal atau daftar opsi.{ev_block}"
+        f"(reasoning, letter, text, confidence_tier, domain, question_type, has_alt_interpretation, alt_letter) "
+        f"tanpa menyalin ulang soal atau daftar opsi.{ev_block}"
     )
 
 
@@ -179,9 +195,10 @@ def build_system_prompt(
     output_rule = (
         "5. REASON-FIRST COMPACT JSON (NO QUESTION/OPTIONS TRANSCRIPTION): Derive your conclusion inside 'reasoning' FIRST, "
         "then set 'letter' and 'text' to match THAT EXACT conclusion without contradiction. Emit keys in this EXACT Reason-First order: "
-        '{"reasoning": "<ONE crisp sentence MAX 15 words in the question language verifying calculation/rule first>", '
-        '"letter": "A|B|C|D", "text": "<exact option wording matching the reasoning conclusion without translating>", '
-        f'"confidence_tier": "{"|".join(CONFIDENCE_TIERS)}", "domain": "{"|".join(DOMAIN_ENUM)}"}}. '
+        '{"reasoning": "<1 crisp sentence MAX 18 words in the question language verifying the rule/calc/pun first>", '
+        '"letter": "A|B|C|D", "text": "<exact option text matching the reasoning conclusion without translating>", '
+        f'"confidence_tier": "{"|".join(CONFIDENCE_TIERS)}", "domain": "{"|".join(DOMAIN_ENUM)}", '
+        f'"question_type": "{"|".join(QUESTION_TYPE_ENUM)}", "has_alt_interpretation": false, "alt_letter": ""}}. '
         "Return ONLY the valid JSON object (no markdown fences) and do NOT include 'question' or 'options' fields."
         if json_mode
         else "5. COMPACT OUTPUT: Output STRICTLY one line: LETTER. EXACT OPTION TEXT."
@@ -196,19 +213,25 @@ def build_system_prompt(
         "'Hanya pemain aktif yang bisa menjawab', player/coin counts, and chat—never treat the timer number or lock banner "
         "as part of the question. Verify the exact letter (A, B, C, or D) on the same horizontal row as your chosen answer value, "
         "especially for short or single-digit options.\n"
-        "2. CHARACTER-EXACT READING & PREMISE ANALYSIS: Read every digit, thousands separator, currency symbol, unit/math/degree symbol, "
-        "negations/exclusions ('BUKAN', 'KECUALI', 'TIDAK', 'NOT', 'EXCEPT'), superlatives, and boundary/inclusion conditions "
-        "with 100% precision before computing or selecting a letter. For literal physical-state riddles "
-        "without a stated future time window, evaluate the immediate present state.\n"
+        "2. CHARACTER-EXACT READING, RIDDLES & WORDPLAY ANALYSIS: Read every digit, thousands separator, currency symbol, "
+        "unit/math/degree symbol, negations/exclusions ('BUKAN', 'KECUALI', 'TIDAK', 'NOT', 'EXCEPT'), superlatives, and "
+        "boundary/inclusion conditions with 100% precision. "
+        "For State-Change / Trick Riddles: when a physical-state riddle asks how many items remain without specifying future elapsed time, "
+        "check the immediate literal physical state vs. any assumed future-depletion reading; if both readings map to different options A-D, "
+        "set question_type='RIDDLE_PUN_TRAP', has_alt_interpretation=true, and put the competing option letter in alt_letter. "
+        "For Humor / Personification Puns: whenever a question attributes a human personality trait, emotion, or speech to a non-human object, "
+        "organism, or scientific concept, actively test every option A-D aloud for Indonesian-English phonetic puns or sound-alike wordplay "
+        "(homophones or idiom puns) BEFORE settling on a literal spatial/physical analogy; always set question_type='RIDDLE_PUN_TRAP', "
+        "and if both a pun and a literal metaphor exist among options, prefer the clever phonetic/idiom pun when clearly valid AND set "
+        "has_alt_interpretation=true with the runner-up in alt_letter.\n"
         "3. NEAR-MISS & UNIFORMITY CHECK: When two or more options differ by only one word, syllable, digit, or spelling, "
         "compare their exact differences. NEVER pick an option just because a surface word from the prompt appears verbatim in it; "
         "verify that any linguistic transformation, cipher rule, translation, or formula applies UNIFORMLY to EVERY word from start to end.\n"
-        "4. ANTI-HALLUCINATION & ANTI-VAGUENESS: Keep internal reasoning brief (under ~250 tokens). NEVER invent song titles, "
-        "artist names, or facts, and NEVER write vague circular excuses (e.g., claiming something is a 'famous song by Artist X' "
-        "without knowing the exact real title). When `[EXTERNAL VERIFICATION EVIDENCE]` is present in the user message, ground "
-        "facts strictly in it. For songs, lyrics, quotes, films, or trivia attribution, select 'VERIFIED_FACT' ONLY if you are "
-        "100% certain of the exact real title/attribution; if uncertain, you MUST set confidence_tier to 'LOW_GUESS' or "
-        "'MODERATE_UNCERTAIN' and state 'Tidak yakin / perlu cek layar'. Reserve 'HIGH_LOGIC' for solid multi-step deductions.\n"
+        "4. ANTI-HALLUCINATION & LYRIC/POP-CULTURE GROUNDING: Keep internal reasoning brief (under ~250 tokens). NEVER invent song titles, "
+        "artist names, or facts, and NEVER write vague circular excuses. When `[EXTERNAL VERIFICATION EVIDENCE]` is present in the user message, "
+        "ground facts strictly in it. For songs, lyrics, quotes, films, or pop-culture trivia, set question_type='LYRIC_POP_CULTURE' and select "
+        "'VERIFIED_FACT' ONLY if 100% certain of the exact real title/creator; if uncertain, set confidence_tier to 'MODERATE_UNCERTAIN' or "
+        "'LOW_GUESS', set has_alt_interpretation=true, and state 'Tidak yakin / perlu cek layar'. Reserve 'HIGH_LOGIC' for solid multi-step deductions.\n"
         f"{output_rule}\n"
         f"{search_rule}"
     )
