@@ -589,7 +589,8 @@ def calibrate_confidence(
         if decision == "ECO-VERIFY":
             base_d = 76 if tier_override else 68
         else:
-            base_d = 72
+            is_lyric_risk = str(risk_reason or "").strip().lower().startswith("lyric_pop:")
+            base_d = 72 if (is_cipher_card or is_primary_authority or is_lyric_risk) else 68
         cap = 62 if tier == "MODERATE_UNCERTAIN" else (48 if tier == "LOW_GUESS" else base_d)
         conf_pct = max(35, min(cap, cap - penalty))
         return conf_pct, " | ".join(tags), True, final_alt
@@ -806,10 +807,21 @@ class QuizSolver:
         risk_reason: str = "standard",
         ocr_options: dict[str, str] | None = None,
     ) -> tuple[dict[str, Any] | None, str, bool]:
-        """Run Cross-Provider Tri-Ensemble with Text-First, 2-of-3 early lock, and Vision 400 fallback."""
-        is_deep_risk = (
-            str(riddle_mode or "").strip().lower() in ("pun", "true", "riddle_pun")
-        ) or str(risk_reason or "").strip().lower().startswith(("cipher_decode:", "lyric_pop:"))
+        """Run Cross-Provider Tri-Ensemble with Smart Arbiter Escalation, Domain-Aware Tie-Break, and Google-Stall Backup."""
+        riddle_norm = str(riddle_mode or "").strip().lower()
+        risk_lower = str(risk_reason or "").strip().lower()
+        is_riddle_pun = (riddle_norm in ("pun", "true", "riddle_pun")) or risk_lower.startswith("riddle_pun:")
+        is_riddle_state = (riddle_norm in ("state", "riddle_state")) or risk_lower.startswith("riddle_state:")
+        is_riddle_risk = is_riddle_pun or is_riddle_state
+        is_deep_risk = is_riddle_pun or risk_lower.startswith(("cipher_decode:", "lyric_pop:"))
+        arbiter_prefixes = tuple(
+            str(p).strip().lower()
+            for p in (
+                prof.get("arbiter_immediate_risk_prefixes")
+                or ("lyric_pop:", "cipher_decode:", "riddle_pun:", "riddle_state:")
+            )
+        )
+        is_high_complexity_risk = is_riddle_risk or risk_lower.startswith(arbiter_prefixes)
         raw_members = list(prof.get("ensemble_models") or [])
         if not raw_members:
             raw_members = [
@@ -819,7 +831,7 @@ class QuizSolver:
                     "provider": "google",
                     "code": "G4",
                     "reasoning_effort": prof.get("reasoning_effort", "low"),
-                    "max_tokens": int(prof.get("max_tokens", 1024)),
+                    "max_tokens": int(prof.get("max_tokens", 768)),
                     "priority": 1,
                 }
             ]
@@ -895,9 +907,24 @@ class QuizSolver:
         if not usable_slots:
             return None, "PRIMARY", False
 
+        arbiter_slot = (
+            next((s for s in usable_slots if s["priority"] == 1), None)
+            if len(usable_slots) >= 3
+            else None
+        )
+        arbiter_idx = arbiter_slot["idx"] if arbiter_slot is not None else -1
+        core_slots = [s for s in usable_slots if s is not arbiter_slot]
+        luna_slot_idx = next((s["idx"] for s in usable_slots if s["model_id"] == "gpt-5.6-luna"), None)
+
         pending: dict[Future[dict[str, Any]], int] = {}
         completed: dict[int, dict[str, Any]] = {}
         failed: dict[int, str] = {}
+        launched_idxs: set[int] = set()
+        arbiter_launched = False
+        google_backup_launched = False
+        luna_finish_elapsed: float | None = None
+        pun_auto_computed = False
+        pun_auto_cached: dict[str, dict[str, Any]] = {}
 
         def _submit_slot(sl: dict[str, Any]) -> Future[dict[str, Any]]:
             m_prof = {
@@ -915,7 +942,7 @@ class QuizSolver:
                 "profile": m_prof,
                 "search_mode": s_mode,
                 "hard_deadline": hard_deadline,
-                "fresh_connection": (sl["idx"] > 0),
+                "fresh_connection": True,
                 "mime_type": mime_type,
                 "progress": sl["prog"],
                 "presearch_evidence": presearch_evidence,
@@ -928,14 +955,121 @@ class QuizSolver:
                 submit_kw["fail_on_vision_400"] = True
             return self._executor.submit(self.client.complete_quiz, **submit_kw)
 
-        for s in usable_slots:
-            pending[_submit_slot(s)] = s["idx"]
+        def _launch_slot(sl: dict[str, Any]) -> None:
+            pending[_submit_slot(sl)] = sl["idx"]
+            launched_idxs.add(sl["idx"])
 
-        launch_desc = " + ".join(f"{s['code']}:{s['label']}" for s in usable_slots)
-        print(
-            f"[TRI-LAUNCH | {payload_mode}] {launch_desc} (cutoff={max(0.0, ensemble_cutoff - t_start):.2f}s)",
-            flush=True,
+        if arbiter_slot is not None and not is_high_complexity_risk:
+            for s in core_slots:
+                _launch_slot(s)
+            launch_desc = " + ".join(f"{s['code']}:{s['label']}" for s in core_slots)
+            print(
+                f"[TRI-LAUNCH | {payload_mode}] {launch_desc} [Arbiter {arbiter_slot['code']} on-demand] "
+                f"(cutoff={max(0.0, ensemble_cutoff - t_start):.2f}s)",
+                flush=True,
+            )
+        else:
+            for s in usable_slots:
+                _launch_slot(s)
+            arbiter_launched = arbiter_slot is not None
+            launch_desc = " + ".join(f"{s['code']}:{s['label']}" for s in usable_slots)
+            print(
+                f"[TRI-LAUNCH | {payload_mode}] {launch_desc} (cutoff={max(0.0, ensemble_cutoff - t_start):.2f}s)",
+                flush=True,
+            )
+
+        cutoff_span = max(0.05, ensemble_cutoff - t_start)
+        effective_stall_trigger = min(
+            float(prof.get("arbiter_stall_trigger_sec", 3.0)),
+            max(0.05, cutoff_span * 0.45),
         )
+        luna_fast_limit = float(prof.get("google_stall_luna_fast_sec", 3.0))
+        google_backup_trigger = float(prof.get("google_stall_backup_sec", 3.4))
+        luna_single_release_sec = float(prof.get("luna_single_release_sec", 5.4))
+
+        def _maybe_launch_arbiter(reason: str) -> bool:
+            nonlocal arbiter_launched
+            if arbiter_slot is None or arbiter_launched:
+                return False
+            now_a = time.time()
+            if now_a >= ensemble_cutoff - 0.02:
+                return False
+            arbiter_launched = True
+            _launch_slot(arbiter_slot)
+            print(
+                f"[TRI-ARBITER-ESCALATE] Launching {arbiter_slot['code']}:{arbiter_slot['label']} "
+                f"(reason={reason}, t={now_a - t_start:.2f}s)",
+                flush=True,
+            )
+            return True
+
+        def _active_google_stalled_at_zero() -> bool:
+            launched_google = [
+                slots_by_idx[si]
+                for si in launched_idxs
+                if slots_by_idx[si]["provider"] == "google"
+            ]
+            if not launched_google:
+                return False
+            return all(
+                (sl["idx"] in failed) or (sl["prog"].snapshot()["bytes_received"] == 0)
+                for sl in launched_google
+            )
+
+        def _maybe_launch_google_backup(elapsed_t: float) -> bool:
+            nonlocal google_backup_launched
+            if google_backup_launched:
+                return False
+            b_mid = str(prof.get("google_backup_model") or "gemini/gemini-3.1-flash-lite")
+            if get_model_caps(b_mid).disabled:
+                return False
+            if time.time() >= ensemble_cutoff - 0.15:
+                return False
+            b_spec = get_model_spec(b_mid)
+            b_code = str(prof.get("google_backup_code") or "G3.1L")
+            b_label = str(prof.get("google_backup_label") or b_spec.get("short") or b_mid)
+            b_effort = prof.get("google_backup_reasoning_effort", "low")
+            b_max_tok = int(prof.get("google_backup_max_tokens", 512))
+            b_idx = max(slots_by_idx.keys(), default=-1) + 1
+            b_slot: dict[str, Any] = {
+                "idx": b_idx,
+                "model_id": b_mid,
+                "label": b_label,
+                "provider": "google",
+                "code": b_code,
+                "provider_rank": provider_priority.index("google") if "google" in provider_priority else 99,
+                "priority": 4,
+                "effort": b_effort,
+                "max_tokens": b_max_tok,
+                "vision_fallback_model": "",
+                "vision_fallback_label": "GPT-4o",
+                "vision_fallback_code": "4o",
+                "vision_fallback_max_tokens": 320,
+                "vision_fallback_reasoning_effort": None,
+                "vis_fb_attempted": True,
+                "prog": CallProgress(model_id=b_mid),
+                "cancel_event": threading.Event(),
+            }
+            slots.append(b_slot)
+            usable_slots.append(b_slot)
+            slots_by_idx[b_idx] = b_slot
+            google_backup_launched = True
+            print(
+                f"[TRI-BACKUP-GOOGLE] Google seats 0-bytes at t={elapsed_t:.2f}s -> launching fresh {b_code} backup",
+                flush=True,
+            )
+            _launch_slot(b_slot)
+            return True
+
+        def _get_pun_auto(
+            results_list: list[dict[str, Any]],
+            card_opts_in: dict[str, str],
+        ) -> dict[str, dict[str, Any]]:
+            nonlocal pun_auto_computed, pun_auto_cached
+            if not pun_auto_computed:
+                pun_auto_cached = _compute_auto_phonetic_pun(results_list, card_opts_in)
+                pun_auto_computed = True
+            return pun_auto_cached
 
         def _priority_key(slot_idx: int, res: dict[str, Any]) -> tuple[int, int, int, int]:
             sl = slots_by_idx[slot_idx]
@@ -1011,11 +1145,12 @@ class QuizSolver:
             return best_ltr, ordered
 
         def _select_weighted_winner() -> int:
-            if str(riddle_mode or "").strip().lower() in ("pun", "true", "riddle_pun"):
+            arbiter_present = arbiter_idx in completed
+            if is_riddle_pun:
                 card_opts_w = dict(ocr_options or {})
                 for r in completed.values():
                     card_opts_w.update(r.get("options") or {})
-                auto_w = _compute_auto_phonetic_pun(list(completed.values()), card_opts_w)
+                auto_w = _get_pun_auto(list(completed.values()), card_opts_w)
                 scan_hits = [
                     si
                     for si, r in completed.items()
@@ -1024,6 +1159,22 @@ class QuizSolver:
                 ]
                 if scan_hits:
                     return min(scan_hits, key=lambda si: _priority_key(si, completed[si]))
+                if not arbiter_present and len(completed) >= 2:
+                    tier_ranks = {
+                        si: _EPISTEMIC_TIER_RANK.get(
+                            str(r.get("confidence_tier") or "HIGH_LOGIC").strip().upper(),
+                            3,
+                        )
+                        for si, r in completed.items()
+                    }
+                    max_rank = max(tier_ranks.values())
+                    min_rank = min(tier_ranks.values())
+                    top_idxs = [si for si, rk in tier_ranks.items() if rk == max_rank]
+                    if len(top_idxs) == 1:
+                        w_si = top_idxs[0]
+                        if max_rank >= 4 and min_rank <= 2:
+                            completed[w_si]["tier_override"] = True
+                        return w_si
                 reason_hits = [
                     si
                     for si, r in completed.items()
@@ -1031,9 +1182,41 @@ class QuizSolver:
                 ]
                 if reason_hits:
                     return min(reason_hits, key=lambda si: _priority_key(si, completed[si]))
-            return min(completed.keys(), key=lambda si: _priority_key(si, completed[si]))
+                return min(completed.keys(), key=lambda si: _priority_key(si, completed[si]))
+
+            if arbiter_present:
+                return min(completed.keys(), key=lambda si: _priority_key(si, completed[si]))
+
+            tier_ranks = {
+                si: _EPISTEMIC_TIER_RANK.get(
+                    str(r.get("confidence_tier") or "HIGH_LOGIC").strip().upper(),
+                    3,
+                )
+                for si, r in completed.items()
+            }
+            max_rank = max(tier_ranks.values())
+            min_rank = min(tier_ranks.values())
+            top_idxs = [si for si, rk in tier_ranks.items() if rk == max_rank]
+            if len(top_idxs) == 1:
+                w_si = top_idxs[0]
+                if max_rank >= 4 and min_rank <= 2:
+                    completed[w_si]["tier_override"] = True
+                return w_si
+
+            if is_riddle_state:
+                return min(
+                    top_idxs,
+                    key=lambda si: (
+                        0
+                        if slots_by_idx[si]["model_id"] == "gpt-5.6-luna"
+                        else (1 if slots_by_idx[si]["provider"] == "openai" else 2),
+                        _priority_key(si, completed[si]),
+                    ),
+                )
+            return min(top_idxs, key=lambda si: _priority_key(si, completed[si]))
 
         def _consume_done(done_futs: set[Future[dict[str, Any]]]) -> None:
+            nonlocal luna_finish_elapsed
             ordered = sorted(
                 done_futs,
                 key=lambda f: (slots_by_idx[pending[f]]["priority"], slots_by_idx[pending[f]]["provider_rank"], slots_by_idx[pending[f]]["idx"]),
@@ -1073,7 +1256,7 @@ class QuizSolver:
                             f"[TRI-VISION-400-FB] Seat #{si + 1} {mid} rejected VISION -> swapping to {vis_fb_mid}",
                             flush=True,
                         )
-                        pending[_submit_slot(sl)] = si
+                        _launch_slot(sl)
                         continue
                     failed[si] = msg
                     if is_transient_error(exc) and not sl["cancel_event"].is_set():
@@ -1082,11 +1265,14 @@ class QuizSolver:
 
                 if res.get("letter") in ("A", "B", "C", "D"):
                     completed[si] = res
-                    if str(riddle_mode or "").strip().lower() in ("pun", "true", "riddle_pun"):
+                    now_done = time.time() - t_start
+                    if luna_slot_idx is not None and si == luna_slot_idx and luna_finish_elapsed is None:
+                        luna_finish_elapsed = now_done
+                    if is_riddle_pun:
                         _log_pun_scan(sl["code"], res)
                     print(
                         f"[TRI-VOTE {sl['code']}] {mid}={res['letter']} ({res.get('confidence_tier')}, "
-                        f"t={time.time() - t_start:.2f}s)",
+                        f"t={now_done:.2f}s)",
                         flush=True,
                     )
                 else:
@@ -1110,7 +1296,19 @@ class QuizSolver:
 
             raw_qts = {str(r.get("question_type") or "").strip().upper() for r in all_res if r.get("question_type")}
             qts = {"PUN_JOKE_AMBIGUOUS" if qt == "RIDDLE_PUN_TRAP" else qt for qt in raw_qts}
-            if "PUN_JOKE_AMBIGUOUS" in qts:
+            objective_agree_qtypes: list[str] = []
+            if decision_name == "TRI-CONSENSUS" and len(completed) >= 2 and (not is_riddle_risk):
+                objective_agree_qtypes = [
+                    r_qt
+                    for si in sorted(completed.keys(), key=lambda i: _priority_key(i, completed[i]))
+                    for r_qt in (str(completed[si].get("question_type") or "").strip().upper(),)
+                    if r_qt in ("FACTUAL", "MATH_LOGIC", "DEDUCTIVE_LOGIC")
+                    and not bool(completed[si].get("has_alt_interpretation"))
+                ]
+
+            if objective_agree_qtypes:
+                out["question_type"] = objective_agree_qtypes[0]
+            elif "PUN_JOKE_AMBIGUOUS" in qts:
                 out["question_type"] = "PUN_JOKE_AMBIGUOUS"
             elif "LYRIC_POP_CULTURE" in qts:
                 out["question_type"] = "LYRIC_POP_CULTURE"
@@ -1118,7 +1316,7 @@ class QuizSolver:
                 raw_o = str(out.get("question_type") or "").strip().upper()
                 out["question_type"] = "PUN_JOKE_AMBIGUOUS" if raw_o == "RIDDLE_PUN_TRAP" else raw_o
 
-            has_alt = any(bool(r.get("has_alt_interpretation")) for r in all_res)
+            has_alt = False if objective_agree_qtypes else any(bool(r.get("has_alt_interpretation")) for r in all_res)
             dissenters = [
                 si
                 for si, r in sorted(
@@ -1132,6 +1330,8 @@ class QuizSolver:
             if sec_letter:
                 out["secondary_letter"] = sec_letter
                 out["alt_letter"] = sec_letter
+            elif objective_agree_qtypes:
+                out["alt_letter"] = ""
             else:
                 alts = [
                     str(r.get("alt_letter") or "").strip().upper()[:1]
@@ -1155,14 +1355,14 @@ class QuizSolver:
             out["votes_str"] = v_str
             out["cancelled_models"] = cancelled_models
             if (
-                str(riddle_mode or "").strip().lower() in ("pun", "true", "riddle_pun")
+                is_riddle_pun
                 and len(all_res) >= 2
                 and decision_name in ("TRI-CONSENSUS", "TRI-MAJORITY", "TRI-WEIGHTED")
             ):
                 card_opts_t = dict(ocr_options or {})
                 for r in all_res:
                     card_opts_t.update(r.get("options") or {})
-                auto_t = _compute_auto_phonetic_pun(all_res, card_opts_t)
+                auto_t = _get_pun_auto(all_res, card_opts_t)
                 override_t = _maybe_apply_phonetic_pun_override(all_res, auto_t, card_opts_t, out)
                 if override_t is not None:
                     override_t["votes"] = v_dict
@@ -1171,9 +1371,84 @@ class QuizSolver:
                     return override_t, "TRI-PUN-OVERRIDE", False
             return out, decision_name, False
 
-        # Phase 1: Collect completions up to ensemble_cutoff, locking immediately on 2-of-3 agreement
-        # or immediately on TRI-SINGLE when all other models have already errored/failed.
-        while pending and time.time() < ensemble_cutoff:
+        # Phase 1: Collect completions up to ensemble_cutoff, locking immediately on 2-of-3 agreement,
+        # escalating G4-Argon / fresh G3.1L backup on demand, or resolving immediately once all launched seats settle.
+        while time.time() < ensemble_cutoff:
+            now_t = time.time()
+            elapsed_t = now_t - t_start
+
+            if arbiter_slot is not None and not arbiter_launched:
+                distinct_letters = {
+                    str(r.get("letter") or "")
+                    for r in completed.values()
+                    if str(r.get("letter") or "") in ("A", "B", "C", "D")
+                }
+                has_uncertain = any(
+                    str(r.get("confidence_tier") or "HIGH_LOGIC").strip().upper()
+                    in ("MODERATE_UNCERTAIN", "LOW_GUESS")
+                    for r in completed.values()
+                )
+                if len(distinct_letters) >= 2:
+                    _maybe_launch_arbiter("disagreement")
+                elif has_uncertain:
+                    _maybe_launch_arbiter("uncertain_tier")
+                elif failed:
+                    _maybe_launch_arbiter("early_error")
+                elif elapsed_t >= effective_stall_trigger and len(completed) < 2:
+                    _maybe_launch_arbiter(f"stall_{effective_stall_trigger:.1f}s")
+
+            if (
+                not google_backup_launched
+                and len(completed) == 1
+                and luna_slot_idx is not None
+                and luna_slot_idx in completed
+                and luna_finish_elapsed is not None
+                and luna_finish_elapsed <= luna_fast_limit
+                and str(completed[luna_slot_idx].get("confidence_tier") or "HIGH_LOGIC").strip().upper()
+                in ("VERIFIED_FACT", "HIGH_LOGIC")
+                and elapsed_t >= google_backup_trigger
+                and _active_google_stalled_at_zero()
+            ):
+                _maybe_launch_google_backup(elapsed_t)
+
+            if (
+                len(completed) == 1
+                and luna_slot_idx is not None
+                and luna_slot_idx in completed
+                and (not is_high_complexity_risk)
+                and str(completed[luna_slot_idx].get("confidence_tier") or "HIGH_LOGIC").strip().upper() == "VERIFIED_FACT"
+                and elapsed_t >= luna_single_release_sec
+            ):
+                cancelled = _cancel_pending("Timeout: Luna early single release", allow_salvage=True) if pending else []
+                maj_ltr, maj_idxs = _find_majority()
+                if maj_ltr is not None:
+                    win_idx = maj_idxs[0]
+                    is_consensus = len(maj_idxs) == len(completed)
+                    dec = "TRI-CONSENSUS" if is_consensus else "TRI-MAJORITY"
+                    return _finalize_result(
+                        completed[win_idx],
+                        dec,
+                        cancelled,
+                        consensus_cnt=len(maj_idxs) if is_consensus else 0,
+                    )
+                if len(completed) >= 2:
+                    win_idx = _select_weighted_winner()
+                    return _finalize_result(completed[win_idx], "TRI-WEIGHTED", cancelled)
+                print(
+                    f"[TRI-SINGLE] Luna VERIFIED_FACT sole survivor at t={elapsed_t:.2f}s -> early release",
+                    flush=True,
+                )
+                return _finalize_result(completed[luna_slot_idx], "TRI-SINGLE", cancelled)
+
+            if not pending:
+                if len(completed) >= 2:
+                    win_idx = _select_weighted_winner()
+                    return _finalize_result(completed[win_idx], "TRI-WEIGHTED", [])
+                if len(completed) == 1:
+                    win_idx = next(iter(completed.keys()))
+                    return _finalize_result(completed[win_idx], "TRI-SINGLE", [])
+                break
+
             wait_slice = max(0.01, min(0.03, ensemble_cutoff - time.time()))
             done, _ = wait(list(pending), timeout=wait_slice, return_when=FIRST_COMPLETED)
             if not done:
@@ -1191,13 +1466,6 @@ class QuizSolver:
                     cancelled,
                     consensus_cnt=len(maj_idxs) if is_consensus else 0,
                 )
-            if len(completed) == 1 and (not pending or len(failed) >= max(1, len(usable_slots) - 1)):
-                cancelled = _cancel_pending("Early single resolve", allow_salvage=False) if pending else []
-                win_idx = next(iter(completed.keys()))
-                return _finalize_result(completed[win_idx], "TRI-SINGLE", cancelled)
-            if len(completed) >= 2 and not pending:
-                win_idx = _select_weighted_winner()
-                return _finalize_result(completed[win_idx], "TRI-WEIGHTED", [])
 
         # Phase 2 (Zero-Result Cutoff Guard): if 0 models completed by ensemble_cutoff, wait up to zero_result_stop
         while pending and len(completed) == 0 and time.time() < zero_result_stop:

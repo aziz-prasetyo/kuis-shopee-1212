@@ -1365,12 +1365,17 @@ def test_strict_two_profiles_and_invalid_profile_raises() -> None:
     ]
     assert [m["code"] for m in p2w["ensemble_models"]] == ["G4", "G3.5", "Luna"]
     assert [m["reasoning_effort"] for m in p2w["ensemble_models"]] == ["low", "low", None]
-    assert [m["max_tokens"] for m in p2w["ensemble_models"]] == [1024, 768, 768]
+    assert [m["max_tokens"] for m in p2w["ensemble_models"]] == [768, 768, 768]
     assert p2w["ensemble_models"][2]["vision_fallback_model"] == "gpt-4o"
     assert p2w["ensemble_models"][2]["vision_fallback_max_tokens"] == 320
     assert p2w["ensemble_provider_priority"] == ["google", "openai", "anthropic"]
     assert p2w["ensemble_cutoff_sec"] == 7.4
     assert p2w["zero_result_deadline_sec"] == 8.0
+    assert p2w["arbiter_stall_trigger_sec"] == 3.0
+    assert p2w["google_stall_backup_sec"] == 3.4
+    assert p2w["luna_single_release_sec"] == 5.4
+    assert p2w["google_backup_model"] == "gemini/gemini-3.1-flash-lite"
+    assert p2w["google_backup_max_tokens"] == 512
     assert p2w["hard_deadline_sec"] == 8.2
     assert p2w["read_timeout_sec"] == 8.0
 
@@ -2108,7 +2113,7 @@ def test_tri_ensemble_weighted_disagreement_and_single_fallback(monkeypatch) -> 
         assert b1["alt_letter"] == "A"
         assert b1["votes_str"] == "G4:B G3.5:A Luna:C"
 
-        # Case 1b: 1-1 disagreement at cutoff (G4-Argon stalls) -> strict authority picks G3.5-Flash over GPT-5.6-Luna
+        # Case 1b: 1-1 disagreement at cutoff (G4-Argon stalls) -> Tier-First overrides Seat #2 (VERIFIED_FACT Luna beats HIGH_LOGIC G3.5)
         prof["ensemble_cutoff_sec"] = 0.25
         prof["hard_deadline_sec"] = 1.2
 
@@ -2125,12 +2130,33 @@ def test_tri_ensemble_weighted_disagreement_and_single_fallback(monkeypatch) -> 
         b1b, s1b = solver.solve_card_image(img_bytes=_make_dummy_jpeg_bytes(), source="manual", profile_key="pay_to_win", bypass_cache=True)
         assert s1b == 200
         assert b1b["decision"] == "TRI-WEIGHTED"
-        assert b1b["model"] == "gemini/gemini-3.5-flash"
-        assert b1b["letter"] == "A"
-        assert b1b["confidence_pct"] <= 72
+        assert b1b["model"] == "gpt-5.6-luna"
+        assert b1b["letter"] == "C"
+        assert b1b["confidence_pct"] <= 68
         assert b1b["needs_check"] is True
-        assert b1b["alt_letter"] == "C"
+        assert b1b["alt_letter"] == "A"
         assert b1b["votes_str"] == "G4:- G3.5:A Luna:C"
+
+        # Case 1c: Equal-tier 1-1 disagreement at cutoff on standard card (G4 stalls) -> prefers G3.5-Flash over Luna
+        def _two_way_equal_tier(**kwargs):
+            mid = kwargs["model"]
+            if mid == "gemini/gemini-4-argon":
+                time.sleep(1.5)
+                return _make_fake_response('{"reasoning": "Dua.", "letter": "B", "text": "Dua", "confidence_tier": "HIGH_LOGIC"}')
+            if mid == "gemini/gemini-3.5-flash":
+                return _make_fake_response('{"reasoning": "Satu.", "letter": "A", "text": "Satu", "confidence_tier": "HIGH_LOGIC"}')
+            return _make_fake_response('{"reasoning": "Tiga.", "letter": "C", "text": "Tiga", "confidence_tier": "HIGH_LOGIC"}')
+
+        fake_openai.chat.completions.create.side_effect = _two_way_equal_tier
+        b1c, s1c = solver.solve_card_image(img_bytes=_make_dummy_jpeg_bytes(), source="manual", profile_key="pay_to_win", bypass_cache=True)
+        assert s1c == 200
+        assert b1c["decision"] == "TRI-WEIGHTED"
+        assert b1c["model"] == "gemini/gemini-3.5-flash"
+        assert b1c["letter"] == "A"
+        assert b1c["confidence_pct"] <= 68
+        assert b1c["needs_check"] is True
+        assert b1c["alt_letter"] == "C"
+        assert b1c["votes_str"] == "G4:- G3.5:A Luna:C"
         prof["ensemble_cutoff_sec"] = orig_cutoff
         prof["hard_deadline_sec"] = orig_dl
 
@@ -5603,5 +5629,665 @@ def test_transport_hardening_branch_b_emergency_rescue_buffer_salvage_and_pool_r
         cfg.MODEL_PROFILES["eco_smart"]["risky_emergency_rescue_sec"] = 5.4
         cfg.MODEL_PROFILES["eco_smart"]["dual_cutoff_sec"] = 6.6
         cfg.MODEL_PROFILES["eco_smart"]["hard_deadline_sec"] = 7.8
+        reset_model_caps()
+
+
+def test_pay_to_win_smart_arbiter_domain_tiebreak_google_backup_and_consensus_calibration(monkeypatch, capsys) -> None:
+    from quiz_assistant import config as cfg
+    from quiz_assistant import solver as solver_mod
+    from quiz_assistant.ocr_guard import classify_card_risk
+    from quiz_assistant.sumopod_client import SumoPodClient, reset_model_caps
+
+    # 1. Smart Arbiter Escalation:
+    #    1a: Standard card where G3.5 + Luna agree fast -> G4-Argon NEVER called
+    reset_model_caps()
+    std_ocr = "Apa ibu kota negara tersebut?\nA. Alpha\nB. Beta\nC. Gamma\nD. Delta"
+    monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(std_ocr), False, False, 10, std_ocr))
+    called_1a: list[str] = []
+    client_1a = SumoPodClient(api_key="sk-test")
+
+    def _fast_core_agree(**kwargs):
+        called_1a.append(kwargs["model_id"])
+        assert kwargs.get("fresh_connection") is True
+        return {
+            "letter": "B",
+            "text": "Beta",
+            "answer": "B. Beta",
+            "domain": "GENERAL_KNOWLEDGE",
+            "question_type": "FACTUAL",
+            "has_alt_interpretation": False,
+            "alt_letter": "",
+            "reasoning": "Beta jawaban yang benar.",
+            "confidence_tier": "VERIFIED_FACT",
+            "model": kwargs["model_id"],
+        }
+
+    monkeypatch.setattr(client_1a, "complete_quiz", _fast_core_agree)
+    solver_1a = solver_mod.QuizSolver(client=client_1a)
+    try:
+        b1a, s1a = solver_1a.solve_card_image(
+            img_bytes=_make_dummy_jpeg_bytes(),
+            source="manual",
+            profile_key="pay_to_win",
+            search_mode="off",
+            bypass_cache=True,
+        )
+        assert s1a == 200
+        assert b1a["decision"] == "TRI-CONSENSUS"
+        assert b1a["votes_str"] == "G4:- G3.5:B Luna:B"
+        assert "gemini/gemini-4-argon" not in called_1a
+        assert set(called_1a) == {"gemini/gemini-3.5-flash", "gpt-5.6-luna"}
+    finally:
+        client_1a.close()
+        reset_model_caps()
+
+    #    1b: High-complexity risk tags (lyric_pop:, cipher_decode:, riddle_pun:, riddle_state:) launch G4 immediately
+    high_risk_samples = [
+        ("lyric_pop:", 'Siapa penyanyi potongan lirik "Awan Senja"?\nA. Satu\nB. Dua\nC. Tiga\nD. Empat', 1024),
+        ("cipher_decode:", "Jika sandi huruf digeser menjadi KLM, apa artinya?\nA. Satu\nB. Dua\nC. Tiga\nD. Empat", 1024),
+        ("riddle_pun:", "Benda apa yang paling sabar menunggu?\nA. Batu\nB. Kursi\nC. Jam\nD. Pintu", 1024),
+        ("riddle_state:", "Ada 5 balon di kamar lalu 2 balon pecah, berapa yang masih tersisa?\nA. Dua\nB. Tiga\nC. Lima\nD. Tujuh", 768),
+    ]
+    for prefix, ocr_sample, exp_g4_tok in high_risk_samples:
+        is_r, reason_s = classify_card_risk(ocr_sample, None)
+        assert is_r and reason_s.startswith(prefix), f"Expected {prefix}, got {reason_s!r}"
+        reset_model_caps()
+        monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b, txt=ocr_sample: (len(txt), False, False, 10, txt))
+        seen_immediate: list[tuple[str, int, bool]] = []
+        client_hr = SumoPodClient(api_key="sk-test")
+
+        def _hr_complete(**kwargs):
+            seen_immediate.append(
+                (kwargs["model_id"], int(kwargs["profile"]["max_tokens"]), bool(kwargs.get("fresh_connection")))
+            )
+            if kwargs["model_id"] == "gemini/gemini-4-argon":
+                time.sleep(0.01)
+            else:
+                time.sleep(0.08)
+            return {
+                "letter": "C",
+                "text": "Tiga",
+                "answer": "C. Tiga",
+                "domain": "GENERAL_KNOWLEDGE",
+                "question_type": "FACTUAL",
+                "has_alt_interpretation": False,
+                "alt_letter": "",
+                "reasoning": "Terverifikasi.",
+                "confidence_tier": "VERIFIED_FACT",
+                "model": kwargs["model_id"],
+            }
+
+        monkeypatch.setattr(client_hr, "complete_quiz", _hr_complete)
+        solver_hr = solver_mod.QuizSolver(client=client_hr)
+        try:
+            b_hr, s_hr = solver_hr.solve_card_image(
+                img_bytes=_make_dummy_jpeg_bytes(),
+                source="manual",
+                profile_key="pay_to_win",
+                search_mode="off",
+                bypass_cache=True,
+            )
+            assert s_hr == 200
+            g4_calls = [c for c in seen_immediate if c[0] == "gemini/gemini-4-argon"]
+            assert g4_calls, f"G4-Argon must launch immediately on {prefix}"
+            assert g4_calls[0][1] == exp_g4_tok
+            assert g4_calls[0][2] is True
+        finally:
+            client_hr.close()
+            reset_model_caps()
+
+    #    1c: Standard disagreement triggers on-demand G4-Argon (768 tokens), and G4 error resolves TRI-WEIGHTED immediately
+    reset_model_caps()
+    monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(std_ocr), False, False, 10, std_ocr))
+    client_od = SumoPodClient(api_key="sk-test")
+    od_calls: list[tuple[str, int, bool]] = []
+
+    def _on_demand_majority(**kwargs):
+        mid = kwargs["model_id"]
+        od_calls.append((mid, int(kwargs["profile"]["max_tokens"]), bool(kwargs.get("fresh_connection"))))
+        if mid == "gemini/gemini-3.5-flash":
+            return {
+                "letter": "A",
+                "text": "Alpha",
+                "answer": "A. Alpha",
+                "domain": "GENERAL_KNOWLEDGE",
+                "question_type": "FACTUAL",
+                "has_alt_interpretation": False,
+                "alt_letter": "",
+                "reasoning": "Alpha.",
+                "confidence_tier": "VERIFIED_FACT",
+                "model": mid,
+            }
+        if mid == "gpt-5.6-luna":
+            return {
+                "letter": "C",
+                "text": "Gamma",
+                "answer": "C. Gamma",
+                "domain": "GENERAL_KNOWLEDGE",
+                "question_type": "FACTUAL",
+                "has_alt_interpretation": False,
+                "alt_letter": "",
+                "reasoning": "Gamma.",
+                "confidence_tier": "VERIFIED_FACT",
+                "model": mid,
+            }
+        return {
+            "letter": "C",
+            "text": "Gamma",
+            "answer": "C. Gamma",
+            "domain": "GENERAL_KNOWLEDGE",
+            "question_type": "FACTUAL",
+            "has_alt_interpretation": False,
+            "alt_letter": "",
+            "reasoning": "Arbiter memilih Gamma.",
+            "confidence_tier": "VERIFIED_FACT",
+            "model": mid,
+        }
+
+    monkeypatch.setattr(client_od, "complete_quiz", _on_demand_majority)
+    solver_od = solver_mod.QuizSolver(client=client_od)
+    try:
+        capsys.readouterr()
+        b_od, s_od = solver_od.solve_card_image(
+            img_bytes=_make_dummy_jpeg_bytes(),
+            source="manual",
+            profile_key="pay_to_win",
+            search_mode="off",
+            bypass_cache=True,
+        )
+        out_od = capsys.readouterr().out
+        assert s_od == 200
+        assert "[TRI-ARBITER-ESCALATE]" in out_od
+        assert b_od["decision"] == "TRI-MAJORITY"
+        assert b_od["letter"] == "C"
+        assert ("gemini/gemini-4-argon", 768, True) in od_calls
+
+        # When G4-Argon errors on disagreement, resolve TRI-WEIGHTED immediately (<< 7.40s cutoff)
+        def _arbiter_errors_after_split(**kwargs):
+            mid = kwargs["model_id"]
+            if mid == "gemini/gemini-4-argon":
+                raise TimeoutError("G4 transient drop")
+            if mid == "gemini/gemini-3.5-flash":
+                return {
+                    "letter": "A",
+                    "text": "Alpha",
+                    "answer": "A. Alpha",
+                    "domain": "GENERAL_KNOWLEDGE",
+                    "question_type": "FACTUAL",
+                    "has_alt_interpretation": False,
+                    "alt_letter": "",
+                    "reasoning": "Alpha.",
+                    "confidence_tier": "HIGH_LOGIC",
+                    "model": mid,
+                }
+            return {
+                "letter": "C",
+                "text": "Gamma",
+                "answer": "C. Gamma",
+                "domain": "GENERAL_KNOWLEDGE",
+                "question_type": "FACTUAL",
+                "has_alt_interpretation": False,
+                "alt_letter": "",
+                "reasoning": "Gamma.",
+                "confidence_tier": "HIGH_LOGIC",
+                "model": mid,
+            }
+
+        monkeypatch.setattr(client_od, "complete_quiz", _arbiter_errors_after_split)
+        t0_fast = time.time()
+        b_fast, s_fast = solver_od.solve_card_image(
+            img_bytes=_make_dummy_jpeg_bytes(),
+            source="manual",
+            profile_key="pay_to_win",
+            search_mode="off",
+            bypass_cache=True,
+        )
+        assert s_fast == 200
+        assert time.time() - t0_fast < 1.0
+        assert b_fast["decision"] == "TRI-WEIGHTED"
+        assert b_fast["letter"] == "A"
+        assert b_fast["confidence_pct"] <= 68
+        assert b_fast["needs_check"] is True
+        assert b_fast["alt_letter"] == "C"
+    finally:
+        client_od.close()
+        reset_model_caps()
+
+    # 2. Domain-Aware TRI-WEIGHTED tie-break when G4 is absent:
+    #    2a: riddle_state: favors Luna (<=58%, needs_check=True, alt_letter=G3.5)
+    reset_model_caps()
+    state_ocr = "Ada 5 balon di kamar lalu 2 balon pecah, berapa yang masih tersisa?\nA. Dua\nB. Tiga\nC. Lima\nD. Tujuh"
+    monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(state_ocr), False, False, 10, state_ocr))
+    client_dw = SumoPodClient(api_key="sk-test")
+
+    def _state_split(**kwargs):
+        mid = kwargs["model_id"]
+        if mid == "gemini/gemini-4-argon":
+            raise TimeoutError("G4 drop")
+        if mid == "gemini/gemini-3.5-flash":
+            return {
+                "letter": "A",
+                "text": "Dua",
+                "answer": "A. Dua",
+                "domain": "LOGIC_NUMERICAL_REASONING",
+                "question_type": "PUN_JOKE_AMBIGUOUS",
+                "has_alt_interpretation": False,
+                "alt_letter": "",
+                "reasoning": "Anggapan dua keluar.",
+                "confidence_tier": "HIGH_LOGIC",
+                "model": mid,
+            }
+        return {
+            "letter": "C",
+            "text": "Lima",
+            "answer": "C. Lima",
+            "domain": "LOGIC_NUMERICAL_REASONING",
+            "question_type": "DEDUCTIVE_LOGIC",
+            "has_alt_interpretation": False,
+            "alt_letter": "",
+            "reasoning": "Semuanya masih di kamar.",
+            "confidence_tier": "HIGH_LOGIC",
+            "model": mid,
+        }
+
+    monkeypatch.setattr(client_dw, "complete_quiz", _state_split)
+    solver_dw = solver_mod.QuizSolver(client=client_dw)
+    try:
+        b_st, s_st = solver_dw.solve_card_image(
+            img_bytes=_make_dummy_jpeg_bytes(),
+            source="manual",
+            profile_key="pay_to_win",
+            search_mode="off",
+            bypass_cache=True,
+        )
+        assert s_st == 200
+        assert b_st["decision"] == "TRI-WEIGHTED"
+        assert b_st["model"] == "gpt-5.6-luna"
+        assert b_st["letter"] == "C"
+        assert b_st["confidence_pct"] <= 58
+        assert b_st["needs_check"] is True
+        assert b_st["alt_letter"] == "A"
+
+        # 2b: lyric_pop: favors G3.5 (<=72%, needs_check=True, alt_letter=Luna)
+        lyric_ocr = 'Siapa penyanyi potongan lirik "Awan Senja"?\nA. Satu\nB. Dua\nC. Tiga\nD. Empat'
+        monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(lyric_ocr), False, False, 10, lyric_ocr))
+
+        def _lyric_split(**kwargs):
+            mid = kwargs["model_id"]
+            if mid == "gemini/gemini-4-argon":
+                raise TimeoutError("G4 drop")
+            if mid == "gemini/gemini-3.5-flash":
+                return {
+                    "letter": "B",
+                    "text": "Dua",
+                    "answer": "B. Dua",
+                    "domain": "ARTS_POP_CULTURE",
+                    "question_type": "LYRIC_POP_CULTURE",
+                    "has_alt_interpretation": False,
+                    "alt_letter": "",
+                    "reasoning": 'Lagu berjudul "Awan Senja" karya Dua.',
+                    "confidence_tier": "HIGH_LOGIC",
+                    "model": mid,
+                }
+            return {
+                "letter": "D",
+                "text": "Empat",
+                "answer": "D. Empat",
+                "domain": "ARTS_POP_CULTURE",
+                "question_type": "LYRIC_POP_CULTURE",
+                "has_alt_interpretation": False,
+                "alt_letter": "",
+                "reasoning": "Kemungkinan Empat.",
+                "confidence_tier": "HIGH_LOGIC",
+                "model": mid,
+            }
+
+        monkeypatch.setattr(client_dw, "complete_quiz", _lyric_split)
+        b_ly, s_ly = solver_dw.solve_card_image(
+            img_bytes=_make_dummy_jpeg_bytes(),
+            source="manual",
+            profile_key="pay_to_win",
+            search_mode="off",
+            bypass_cache=True,
+        )
+        assert s_ly == 200
+        assert b_ly["decision"] == "TRI-WEIGHTED"
+        assert b_ly["model"] == "gemini/gemini-3.5-flash"
+        assert b_ly["letter"] == "B"
+        assert b_ly["confidence_pct"] <= 72
+        assert b_ly["needs_check"] is True
+        assert b_ly["alt_letter"] == "D"
+
+        # 2c: Tier-First Override: VERIFIED_FACT > LOW_GUESS regardless of domain or seat
+        monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(state_ocr), False, False, 10, state_ocr))
+
+        def _tier_override_split(**kwargs):
+            mid = kwargs["model_id"]
+            if mid == "gemini/gemini-4-argon":
+                raise TimeoutError("G4 drop")
+            if mid == "gemini/gemini-3.5-flash":
+                return {
+                    "letter": "A",
+                    "text": "Dua",
+                    "answer": "A. Dua",
+                    "domain": "GENERAL_KNOWLEDGE",
+                    "question_type": "DEDUCTIVE_LOGIC",
+                    "has_alt_interpretation": False,
+                    "alt_letter": "",
+                    "reasoning": "Terverifikasi Dua.",
+                    "confidence_tier": "VERIFIED_FACT",
+                    "model": mid,
+                }
+            return {
+                "letter": "C",
+                "text": "Lima",
+                "answer": "C. Lima",
+                "domain": "GENERAL_KNOWLEDGE",
+                "question_type": "DEDUCTIVE_LOGIC",
+                "has_alt_interpretation": False,
+                "alt_letter": "",
+                "reasoning": "Tebakan saja.",
+                "confidence_tier": "LOW_GUESS",
+                "model": mid,
+            }
+
+        monkeypatch.setattr(client_dw, "complete_quiz", _tier_override_split)
+        b_tf, s_tf = solver_dw.solve_card_image(
+            img_bytes=_make_dummy_jpeg_bytes(),
+            source="manual",
+            profile_key="pay_to_win",
+            search_mode="off",
+            bypass_cache=True,
+        )
+        assert s_tf == 200
+        assert b_tf["decision"] == "TRI-WEIGHTED"
+        assert b_tf["model"] == "gemini/gemini-3.5-flash"
+        assert b_tf["letter"] == "A"
+    finally:
+        client_dw.close()
+        reset_model_caps()
+
+    # 3. [TRI-BACKUP-GOOGLE] at t=3.4s (scaled fast in test) + 5.4s early Luna TRI-SINGLE release
+    reset_model_caps()
+    monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(std_ocr), False, False, 10, std_ocr))
+    p2w_prof = cfg.MODEL_PROFILES["pay_to_win"]
+    monkeypatch.setitem(p2w_prof, "arbiter_stall_trigger_sec", 0.08)
+    monkeypatch.setitem(p2w_prof, "google_stall_luna_fast_sec", 0.50)
+    monkeypatch.setitem(p2w_prof, "google_stall_backup_sec", 0.14)
+    monkeypatch.setitem(p2w_prof, "luna_single_release_sec", 0.40)
+    monkeypatch.setitem(p2w_prof, "ensemble_cutoff_sec", 2.0)
+    monkeypatch.setitem(p2w_prof, "hard_deadline_sec", 2.5)
+    client_gb = SumoPodClient(api_key="sk-test")
+    backup_calls: list[dict] = []
+
+    def _google_zero_bytes_backup_agree(**kwargs):
+        mid = kwargs["model_id"]
+        if mid == "gpt-5.6-luna":
+            time.sleep(0.01)
+            return {
+                "letter": "B",
+                "text": "Beta",
+                "answer": "B. Beta",
+                "domain": "GENERAL_KNOWLEDGE",
+                "question_type": "FACTUAL",
+                "has_alt_interpretation": False,
+                "alt_letter": "",
+                "reasoning": "Beta jelas.",
+                "confidence_tier": "VERIFIED_FACT",
+                "model": mid,
+            }
+        if mid == "gemini/gemini-3.1-flash-lite":
+            backup_calls.append(kwargs)
+            time.sleep(0.02)
+            return {
+                "letter": "B",
+                "text": "Beta",
+                "answer": "B. Beta",
+                "domain": "GENERAL_KNOWLEDGE",
+                "question_type": "FACTUAL",
+                "has_alt_interpretation": False,
+                "alt_letter": "",
+                "reasoning": "Beta terkonfirmasi.",
+                "confidence_tier": "VERIFIED_FACT",
+                "model": mid,
+            }
+        time.sleep(1.8)
+        raise TimeoutError("0B Google hang")
+
+    monkeypatch.setattr(client_gb, "complete_quiz", _google_zero_bytes_backup_agree)
+    solver_gb = solver_mod.QuizSolver(client=client_gb)
+    try:
+        capsys.readouterr()
+        t0_gb = time.time()
+        b_gb, s_gb = solver_gb.solve_card_image(
+            img_bytes=_make_dummy_jpeg_bytes(),
+            source="manual",
+            profile_key="pay_to_win",
+            search_mode="off",
+            bypass_cache=True,
+        )
+        out_gb = capsys.readouterr().out
+        assert s_gb == 200
+        assert time.time() - t0_gb < 1.0
+        assert "[TRI-BACKUP-GOOGLE]" in out_gb
+        assert backup_calls
+        assert int(backup_calls[0]["profile"]["max_tokens"]) == 512
+        assert backup_calls[0].get("fresh_connection") is True
+        assert b_gb["decision"] == "TRI-CONSENSUS"
+        assert b_gb["letter"] == "B"
+        assert "G3.1L:B" in b_gb["votes_str"]
+
+        # 3b: Backup also stalls -> Luna VERIFIED_FACT releases TRI-SINGLE cleanly at luna_single_release_sec (<< cutoff)
+        def _all_google_stall_even_backup(**kwargs):
+            mid = kwargs["model_id"]
+            if mid == "gpt-5.6-luna":
+                time.sleep(0.01)
+                return {
+                    "letter": "B",
+                    "text": "Beta",
+                    "answer": "B. Beta",
+                    "domain": "GENERAL_KNOWLEDGE",
+                    "question_type": "FACTUAL",
+                    "has_alt_interpretation": False,
+                    "alt_letter": "",
+                    "reasoning": "Beta jelas.",
+                    "confidence_tier": "VERIFIED_FACT",
+                    "model": mid,
+                }
+            time.sleep(1.8)
+            raise TimeoutError("all google stalled")
+
+        monkeypatch.setattr(client_gb, "complete_quiz", _all_google_stall_even_backup)
+        capsys.readouterr()
+        t0_ls = time.time()
+        b_ls, s_ls = solver_gb.solve_card_image(
+            img_bytes=_make_dummy_jpeg_bytes(),
+            source="manual",
+            profile_key="pay_to_win",
+            search_mode="off",
+            bypass_cache=True,
+        )
+        out_ls = capsys.readouterr().out
+        assert s_ls == 200
+        assert time.time() - t0_ls < 1.0
+        assert "[TRI-BACKUP-GOOGLE]" in out_ls
+        assert "[TRI-SINGLE]" in out_ls
+        assert b_ls["decision"] == "TRI-SINGLE"
+        assert b_ls["confidence_pct"] == 85
+        assert b_ls["needs_check"] is False
+
+        # 3c: Risky non-complex card (keyword:) releases Luna VERIFIED_FACT at 72% [PERLU CEK]
+        kw_ocr = "Apa kata baku yang benar?\nA. Alpha\nB. Beta\nC. Gamma\nD. Delta"
+        monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(kw_ocr), False, False, 10, kw_ocr))
+        b_lsk, s_lsk = solver_gb.solve_card_image(
+            img_bytes=_make_dummy_jpeg_bytes(),
+            source="manual",
+            profile_key="pay_to_win",
+            search_mode="off",
+            bypass_cache=True,
+        )
+        assert s_lsk == 200
+        assert b_lsk["decision"] == "TRI-SINGLE"
+        assert b_lsk["confidence_pct"] == 72
+        assert b_lsk["needs_check"] is True
+    finally:
+        client_gb.close()
+        reset_model_caps()
+
+    # 4. [PUN-PHONETIC-AUTO] logs only once per card on riddle_pun: TRI-WEIGHTED / TRI-PUN-OVERRIDE
+    reset_model_caps()
+    pun_auto_ocr2 = "Apa yang dikatakan benda paling keren itu?\nA. Batu\nB. Braun\nC. Kayu\nD. Meja"
+    monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(pun_auto_ocr2), False, False, 10, pun_auto_ocr2))
+    client_pa2 = SumoPodClient(api_key="sk-test")
+
+    def _pun_split_once(**kwargs):
+        mid = kwargs["model_id"]
+        if mid == "gemini/gemini-4-argon":
+            return {
+                "letter": "A",
+                "text": "Batu",
+                "answer": "A. Batu",
+                "domain": "LANGUAGE_COMMUNICATION",
+                "question_type": "PUN_JOKE_AMBIGUOUS",
+                "has_alt_interpretation": False,
+                "alt_letter": "",
+                "en_idioms": ["brown town style", "keep it calm", "stay cool"],
+                "phonetic_hits": {"A": "none", "B": "none", "C": "none", "D": "none"},
+                "reasoning": "Batu.",
+                "confidence_tier": "HIGH_LOGIC",
+                "model": mid,
+            }
+        return {
+            "letter": "C",
+            "text": "Kayu",
+            "answer": "C. Kayu",
+            "domain": "LANGUAGE_COMMUNICATION",
+            "question_type": "PUN_JOKE_AMBIGUOUS",
+            "has_alt_interpretation": False,
+            "alt_letter": "",
+            "en_idioms": ["brown town style", "stay chill", "go slow"],
+            "phonetic_hits": {"A": "none", "B": "none", "C": "none", "D": "none"},
+            "reasoning": "Kayu.",
+            "confidence_tier": "HIGH_LOGIC",
+            "model": mid,
+        }
+
+    monkeypatch.setattr(client_pa2, "complete_quiz", _pun_split_once)
+    solver_pa2 = solver_mod.QuizSolver(client=client_pa2)
+    try:
+        capsys.readouterr()
+        b_once, s_once = solver_pa2.solve_card_image(
+            img_bytes=_make_dummy_jpeg_bytes(),
+            source="manual",
+            profile_key="pay_to_win",
+            search_mode="off",
+            bypass_cache=True,
+        )
+        out_once = capsys.readouterr().out
+        assert s_once == 200
+        assert out_once.count("[PUN-PHONETIC-AUTO]") == 1
+        assert b_once["decision"] == "TRI-PUN-OVERRIDE"
+        assert b_once["letter"] == "B"
+    finally:
+        client_pa2.close()
+        reset_model_caps()
+
+    # 5. Unanimous objective TRI-CONSENSUS without riddle_ risk tag is NOT downgraded to 62% by 1 seat's PUN_JOKE_AMBIGUOUS
+    reset_model_caps()
+    monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(std_ocr), False, False, 10, std_ocr))
+    client_obj = SumoPodClient(api_key="sk-test")
+
+    def _mixed_objective_consensus(**kwargs):
+        mid = kwargs["model_id"]
+        if mid == "gemini/gemini-3.5-flash":
+            return {
+                "letter": "D",
+                "text": "Delta",
+                "answer": "D. Delta",
+                "domain": "GENERAL_KNOWLEDGE",
+                "question_type": "FACTUAL",
+                "has_alt_interpretation": False,
+                "alt_letter": "",
+                "reasoning": "Delta adalah fakta pasti.",
+                "confidence_tier": "VERIFIED_FACT",
+                "model": mid,
+            }
+        return {
+            "letter": "D",
+            "text": "Delta",
+            "answer": "D. Delta",
+            "domain": "GENERAL_KNOWLEDGE",
+            "question_type": "PUN_JOKE_AMBIGUOUS",
+            "has_alt_interpretation": True,
+            "alt_letter": "A",
+            "reasoning": "Mungkin bermakna ganda.",
+            "confidence_tier": "VERIFIED_FACT",
+            "model": mid,
+        }
+
+    monkeypatch.setattr(client_obj, "complete_quiz", _mixed_objective_consensus)
+    solver_obj = solver_mod.QuizSolver(client=client_obj)
+    try:
+        b_obj, s_obj = solver_obj.solve_card_image(
+            img_bytes=_make_dummy_jpeg_bytes(),
+            source="manual",
+            profile_key="pay_to_win",
+            search_mode="off",
+            bypass_cache=True,
+        )
+        assert s_obj == 200
+        assert b_obj["decision"] == "TRI-CONSENSUS"
+        assert b_obj["letter"] == "D"
+        assert b_obj["question_type"] == "FACTUAL"
+        assert b_obj["has_alt_interpretation"] is False
+        assert b_obj["alt_letter"] == ""
+        assert b_obj["confidence_pct"] >= 96
+        assert b_obj["needs_check"] is False
+
+        # 5b: Strict anti-irony cap STILL applies when ALL seats say PUN_JOKE_AMBIGUOUS
+        def _all_pun_consensus(**kwargs):
+            return {
+                "letter": "D",
+                "text": "Delta",
+                "answer": "D. Delta",
+                "domain": "GENERAL_KNOWLEDGE",
+                "question_type": "PUN_JOKE_AMBIGUOUS",
+                "has_alt_interpretation": True,
+                "alt_letter": "A",
+                "reasoning": "Semua menganggap bermakna ganda.",
+                "confidence_tier": "VERIFIED_FACT",
+                "model": kwargs["model_id"],
+            }
+
+        monkeypatch.setattr(client_obj, "complete_quiz", _all_pun_consensus)
+        b_pun_c, s_pun_c = solver_obj.solve_card_image(
+            img_bytes=_make_dummy_jpeg_bytes(),
+            source="manual",
+            profile_key="pay_to_win",
+            search_mode="off",
+            bypass_cache=True,
+        )
+        assert s_pun_c == 200
+        assert b_pun_c["decision"] == "TRI-CONSENSUS"
+        assert b_pun_c["question_type"] == "PUN_JOKE_AMBIGUOUS"
+        assert b_pun_c["confidence_pct"] <= 62
+        assert b_pun_c["needs_check"] is True
+
+        # 5c: Strict anti-irony cap STILL applies when risk_reason is riddle_state: even if one seat says DEDUCTIVE_LOGIC
+        monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(state_ocr), False, False, 10, state_ocr))
+        monkeypatch.setattr(client_obj, "complete_quiz", _mixed_objective_consensus)
+        b_st_c, s_st_c = solver_obj.solve_card_image(
+            img_bytes=_make_dummy_jpeg_bytes(),
+            source="manual",
+            profile_key="pay_to_win",
+            search_mode="off",
+            bypass_cache=True,
+        )
+        assert s_st_c == 200
+        assert b_st_c["decision"] == "TRI-CONSENSUS"
+        assert b_st_c["confidence_pct"] <= 68
+        assert b_st_c["needs_check"] is True
+    finally:
+        client_obj.close()
         reset_model_caps()
 
