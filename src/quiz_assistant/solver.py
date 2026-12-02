@@ -540,7 +540,8 @@ def calibrate_confidence(
             conf_pct = max(35, min(cap, cap - penalty))
             return conf_pct, " | ".join(tags), True, final_alt
         tags.append(decision)
-        cap = 62 if tier == "MODERATE_UNCERTAIN" else (48 if tier == "LOW_GUESS" else 72)
+        base_ly = 76 if (is_tri_single and is_primary_authority and tier == "VERIFIED_FACT") else 72
+        cap = 62 if tier == "MODERATE_UNCERTAIN" else (48 if tier == "LOW_GUESS" else base_ly)
         conf_pct = max(35, min(cap, cap - penalty))
         return conf_pct, " | ".join(tags), True, final_alt
 
@@ -590,7 +591,8 @@ def calibrate_confidence(
             base_d = 76 if tier_override else 68
         else:
             is_lyric_risk = str(risk_reason or "").strip().lower().startswith("lyric_pop:")
-            base_d = 72 if (is_cipher_card or is_primary_authority or is_lyric_risk) else 68
+            is_arbiter_win = str(winning_model or "").strip().lower() == "qwen4-max"
+            base_d = 72 if (is_cipher_card or is_arbiter_win or is_lyric_risk) else 68
         cap = 62 if tier == "MODERATE_UNCERTAIN" else (48 if tier == "LOW_GUESS" else base_d)
         conf_pct = max(35, min(cap, cap - penalty))
         return conf_pct, " | ".join(tags), True, final_alt
@@ -603,9 +605,13 @@ def calibrate_confidence(
             cap = 62 if tier == "MODERATE_UNCERTAIN" else (48 if tier == "LOW_GUESS" else base_cap)
             conf_pct = max(35, min(cap, cap - penalty))
             return conf_pct, " | ".join(tags), True, final_alt
-        if is_risky and not is_primary_authority:
-            tags.append("Secondary-Single")
-            base_cap = 76 if (is_flash35_survivor and qtype in ("", "FACTUAL")) else 72
+        if is_risky:
+            if not is_primary_authority:
+                tags.append("Secondary-Single")
+                base_cap = 76 if (is_flash35_survivor and qtype in ("", "FACTUAL")) else 72
+            else:
+                tags.append("Risky-Single")
+                base_cap = 76 if tier == "VERIFIED_FACT" else 72
             cap = 62 if tier == "MODERATE_UNCERTAIN" else (48 if tier == "LOW_GUESS" else base_cap)
             conf_pct = max(35, min(cap, cap - penalty))
             return conf_pct, " | ".join(tags), True, final_alt
@@ -826,16 +832,16 @@ class QuizSolver:
         if not raw_members:
             raw_members = [
                 {
-                    "model_id": prof.get("primary_model", "gemini/gemini-4-argon"),
-                    "label": "G4-Argon",
-                    "provider": "google",
-                    "code": "G4",
-                    "reasoning_effort": prof.get("reasoning_effort", "low"),
-                    "max_tokens": int(prof.get("max_tokens", 768)),
+                    "model_id": prof.get("primary_model", "qwen4-max"),
+                    "label": "Qwen4-Max",
+                    "provider": "alibaba",
+                    "code": "Q4",
+                    "reasoning_effort": prof.get("reasoning_effort"),
+                    "max_tokens": int(prof.get("max_tokens", 1024)),
                     "priority": 1,
                 }
             ]
-        provider_priority = list(prof.get("ensemble_provider_priority") or ["google", "openai", "anthropic"])
+        provider_priority = list(prof.get("ensemble_provider_priority") or ["alibaba", "google", "openai"])
         ensemble_cutoff = min(
             t_start + float(prof.get("ensemble_cutoff_sec", ENSEMBLE_CUTOFF_SEC)),
             hard_deadline - 0.15,
@@ -914,15 +920,14 @@ class QuizSolver:
         )
         arbiter_idx = arbiter_slot["idx"] if arbiter_slot is not None else -1
         core_slots = [s for s in usable_slots if s is not arbiter_slot]
-        luna_slot_idx = next((s["idx"] for s in usable_slots if s["model_id"] == "gpt-5.6-luna"), None)
 
         pending: dict[Future[dict[str, Any]], int] = {}
         completed: dict[int, dict[str, Any]] = {}
         failed: dict[int, str] = {}
         launched_idxs: set[int] = set()
         arbiter_launched = False
-        google_backup_launched = False
-        luna_finish_elapsed: float | None = None
+        fast_backup_launched = False
+        split_detected_at: float | None = None
         pun_auto_computed = False
         pun_auto_cached: dict[str, dict[str, Any]] = {}
 
@@ -980,12 +985,14 @@ class QuizSolver:
 
         cutoff_span = max(0.05, ensemble_cutoff - t_start)
         effective_stall_trigger = min(
-            float(prof.get("arbiter_stall_trigger_sec", 3.0)),
+            float(prof.get("arbiter_stall_trigger_sec", 2.6)),
             max(0.05, cutoff_span * 0.45),
         )
-        luna_fast_limit = float(prof.get("google_stall_luna_fast_sec", 3.0))
-        google_backup_trigger = float(prof.get("google_stall_backup_sec", 3.4))
-        luna_single_release_sec = float(prof.get("luna_single_release_sec", 5.4))
+        symmetric_backup_trigger = float(prof.get("symmetric_stall_backup_sec", 3.6))
+        split_zero_byte_grace_sec = float(prof.get("split_zero_byte_grace_sec", 2.2))
+        split_zero_byte_cap_sec = float(prof.get("split_zero_byte_cap_sec", 5.8))
+        single_zero_byte_release_sec = float(prof.get("single_zero_byte_release_sec", 5.4))
+        complex_single_zero_byte_release_sec = float(prof.get("complex_single_zero_byte_release_sec", 6.2))
 
         def _maybe_launch_arbiter(reason: str) -> bool:
             nonlocal arbiter_launched
@@ -1003,33 +1010,29 @@ class QuizSolver:
             )
             return True
 
-        def _active_google_stalled_at_zero() -> bool:
-            launched_google = [
-                slots_by_idx[si]
-                for si in launched_idxs
-                if slots_by_idx[si]["provider"] == "google"
-            ]
-            if not launched_google:
+        def _remaining_active_stalled_at_zero(sole_idx: int) -> bool:
+            other_launched = [slots_by_idx[si] for si in launched_idxs if si != sole_idx]
+            if not other_launched:
                 return False
             return all(
                 (sl["idx"] in failed) or (sl["prog"].snapshot()["bytes_received"] == 0)
-                for sl in launched_google
+                for sl in other_launched
             )
 
-        def _maybe_launch_google_backup(elapsed_t: float) -> bool:
-            nonlocal google_backup_launched
-            if google_backup_launched:
+        def _maybe_launch_fast_backup(elapsed_t: float) -> bool:
+            nonlocal fast_backup_launched
+            if fast_backup_launched:
                 return False
-            b_mid = str(prof.get("google_backup_model") or "gemini/gemini-3.1-flash-lite")
-            if get_model_caps(b_mid).disabled:
+            b_mid = str(prof.get("fast_backup_model") or "gemini/gemini-3.1-flash-lite")
+            if get_model_caps(b_mid).disabled or any(s["model_id"] == b_mid for s in slots):
                 return False
             if time.time() >= ensemble_cutoff - 0.15:
                 return False
             b_spec = get_model_spec(b_mid)
-            b_code = str(prof.get("google_backup_code") or "G3.1L")
-            b_label = str(prof.get("google_backup_label") or b_spec.get("short") or b_mid)
-            b_effort = prof.get("google_backup_reasoning_effort", "low")
-            b_max_tok = int(prof.get("google_backup_max_tokens", 512))
+            b_code = str(prof.get("fast_backup_code") or "G3.1L")
+            b_label = str(prof.get("fast_backup_label") or b_spec.get("short") or b_mid)
+            b_effort = prof.get("fast_backup_reasoning_effort", "low")
+            b_max_tok = int(prof.get("fast_backup_max_tokens", 512))
             b_idx = max(slots_by_idx.keys(), default=-1) + 1
             b_slot: dict[str, Any] = {
                 "idx": b_idx,
@@ -1053,9 +1056,9 @@ class QuizSolver:
             slots.append(b_slot)
             usable_slots.append(b_slot)
             slots_by_idx[b_idx] = b_slot
-            google_backup_launched = True
+            fast_backup_launched = True
             print(
-                f"[TRI-BACKUP-GOOGLE] Google seats 0-bytes at t={elapsed_t:.2f}s -> launching fresh {b_code} backup",
+                f"[TRI-BACKUP-FAST] Remaining seats 0-bytes at t={elapsed_t:.2f}s -> launching fresh {b_code} backup",
                 flush=True,
             )
             _launch_slot(b_slot)
@@ -1216,7 +1219,6 @@ class QuizSolver:
             return min(top_idxs, key=lambda si: _priority_key(si, completed[si]))
 
         def _consume_done(done_futs: set[Future[dict[str, Any]]]) -> None:
-            nonlocal luna_finish_elapsed
             ordered = sorted(
                 done_futs,
                 key=lambda f: (slots_by_idx[pending[f]]["priority"], slots_by_idx[pending[f]]["provider_rank"], slots_by_idx[pending[f]]["idx"]),
@@ -1266,8 +1268,6 @@ class QuizSolver:
                 if res.get("letter") in ("A", "B", "C", "D"):
                     completed[si] = res
                     now_done = time.time() - t_start
-                    if luna_slot_idx is not None and si == luna_slot_idx and luna_finish_elapsed is None:
-                        luna_finish_elapsed = now_done
                     if is_riddle_pun:
                         _log_pun_scan(sl["code"], res)
                     print(
@@ -1372,17 +1372,20 @@ class QuizSolver:
             return out, decision_name, False
 
         # Phase 1: Collect completions up to ensemble_cutoff, locking immediately on 2-of-3 agreement,
-        # escalating G4-Argon / fresh G3.1L backup on demand, or resolving immediately once all launched seats settle.
+        # escalating Qwen4-Max / fresh G3.1L backup symmetrically on 0B stalls, and cutting off 0B dead-waits.
         while time.time() < ensemble_cutoff:
             now_t = time.time()
             elapsed_t = now_t - t_start
 
+            distinct_letters = {
+                str(r.get("letter") or "")
+                for r in completed.values()
+                if str(r.get("letter") or "") in ("A", "B", "C", "D")
+            }
+            if len(completed) >= 2 and len(distinct_letters) >= 2 and split_detected_at is None:
+                split_detected_at = now_t
+
             if arbiter_slot is not None and not arbiter_launched:
-                distinct_letters = {
-                    str(r.get("letter") or "")
-                    for r in completed.values()
-                    if str(r.get("letter") or "") in ("A", "B", "C", "D")
-                }
                 has_uncertain = any(
                     str(r.get("confidence_tier") or "HIGH_LOGIC").strip().upper()
                     in ("MODERATE_UNCERTAIN", "LOW_GUESS")
@@ -1398,47 +1401,86 @@ class QuizSolver:
                     _maybe_launch_arbiter(f"stall_{effective_stall_trigger:.1f}s")
 
             if (
-                not google_backup_launched
+                not fast_backup_launched
                 and len(completed) == 1
-                and luna_slot_idx is not None
-                and luna_slot_idx in completed
-                and luna_finish_elapsed is not None
-                and luna_finish_elapsed <= luna_fast_limit
-                and str(completed[luna_slot_idx].get("confidence_tier") or "HIGH_LOGIC").strip().upper()
-                in ("VERIFIED_FACT", "HIGH_LOGIC")
-                and elapsed_t >= google_backup_trigger
-                and _active_google_stalled_at_zero()
+                and elapsed_t >= symmetric_backup_trigger
             ):
-                _maybe_launch_google_backup(elapsed_t)
+                sole_idx = next(iter(completed.keys()))
+                sole_sl = slots_by_idx[sole_idx]
+                sole_tier = str(completed[sole_idx].get("confidence_tier") or "HIGH_LOGIC").strip().upper()
+                skip_deep_flash = (sole_sl["model_id"] == "gemini/gemini-3.5-flash") and is_deep_risk
+                if (
+                    sole_sl["model_id"] in ("gemini/gemini-3.5-flash", "gpt-5.6-luna")
+                    and sole_tier in ("VERIFIED_FACT", "HIGH_LOGIC")
+                    and not skip_deep_flash
+                    and _remaining_active_stalled_at_zero(sole_idx)
+                ):
+                    _maybe_launch_fast_backup(elapsed_t)
 
-            if (
-                len(completed) == 1
-                and luna_slot_idx is not None
-                and luna_slot_idx in completed
-                and (not is_high_complexity_risk)
-                and str(completed[luna_slot_idx].get("confidence_tier") or "HIGH_LOGIC").strip().upper() == "VERIFIED_FACT"
-                and elapsed_t >= luna_single_release_sec
-            ):
-                cancelled = _cancel_pending("Timeout: Luna early single release", allow_salvage=True) if pending else []
-                maj_ltr, maj_idxs = _find_majority()
-                if maj_ltr is not None:
-                    win_idx = maj_idxs[0]
-                    is_consensus = len(maj_idxs) == len(completed)
-                    dec = "TRI-CONSENSUS" if is_consensus else "TRI-MAJORITY"
-                    return _finalize_result(
-                        completed[win_idx],
-                        dec,
-                        cancelled,
-                        consensus_cnt=len(maj_idxs) if is_consensus else 0,
+            if len(completed) >= 2 and split_detected_at is not None and pending:
+                split_zero_dl = min(
+                    split_detected_at + split_zero_byte_grace_sec,
+                    t_start + split_zero_byte_cap_sec,
+                )
+                pending_all_zero = all(
+                    slots_by_idx[si]["prog"].snapshot()["bytes_received"] == 0
+                    for si in pending.values()
+                )
+                if now_t >= split_zero_dl and pending_all_zero:
+                    print(
+                        f"[TRI-SPLIT-CUTOFF] Pending seat(s) 0-bytes at t={elapsed_t:.2f}s "
+                        f"(split+{now_t - split_detected_at:.2f}s) -> resolving TRI-WEIGHTED",
+                        flush=True,
                     )
-                if len(completed) >= 2:
+                    cancelled = _cancel_pending("Timeout: split 0-byte cutoff", allow_salvage=True)
+                    maj_ltr, maj_idxs = _find_majority()
+                    if maj_ltr is not None:
+                        win_idx = maj_idxs[0]
+                        is_consensus = len(maj_idxs) == len(completed)
+                        dec = "TRI-CONSENSUS" if is_consensus else "TRI-MAJORITY"
+                        return _finalize_result(
+                            completed[win_idx],
+                            dec,
+                            cancelled,
+                            consensus_cnt=len(maj_idxs) if is_consensus else 0,
+                        )
                     win_idx = _select_weighted_winner()
                     return _finalize_result(completed[win_idx], "TRI-WEIGHTED", cancelled)
-                print(
-                    f"[TRI-SINGLE] Luna VERIFIED_FACT sole survivor at t={elapsed_t:.2f}s -> early release",
-                    flush=True,
+
+            if len(completed) == 1 and pending:
+                sole_idx = next(iter(completed.keys()))
+                sole_tier = str(completed[sole_idx].get("confidence_tier") or "HIGH_LOGIC").strip().upper()
+                single_release_sec = (
+                    complex_single_zero_byte_release_sec
+                    if is_high_complexity_risk
+                    else single_zero_byte_release_sec
                 )
-                return _finalize_result(completed[luna_slot_idx], "TRI-SINGLE", cancelled)
+                pending_all_zero = all(
+                    slots_by_idx[si]["prog"].snapshot()["bytes_received"] == 0
+                    for si in pending.values()
+                )
+                if sole_tier == "VERIFIED_FACT" and elapsed_t >= single_release_sec and pending_all_zero:
+                    cancelled = _cancel_pending("Timeout: single 0-byte early release", allow_salvage=True)
+                    maj_ltr, maj_idxs = _find_majority()
+                    if maj_ltr is not None:
+                        win_idx = maj_idxs[0]
+                        is_consensus = len(maj_idxs) == len(completed)
+                        dec = "TRI-CONSENSUS" if is_consensus else "TRI-MAJORITY"
+                        return _finalize_result(
+                            completed[win_idx],
+                            dec,
+                            cancelled,
+                            consensus_cnt=len(maj_idxs) if is_consensus else 0,
+                        )
+                    if len(completed) >= 2:
+                        win_idx = _select_weighted_winner()
+                        return _finalize_result(completed[win_idx], "TRI-WEIGHTED", cancelled)
+                    print(
+                        f"[TRI-SINGLE] {slots_by_idx[sole_idx]['code']} VERIFIED_FACT sole survivor "
+                        f"(remaining 0B) at t={elapsed_t:.2f}s -> early release",
+                        flush=True,
+                    )
+                    return _finalize_result(completed[sole_idx], "TRI-SINGLE", cancelled)
 
             if not pending:
                 if len(completed) >= 2:
@@ -2654,6 +2696,10 @@ class QuizSolver:
         tier_name = result.get("confidence_tier") or "HIGH_LOGIC"
         winning_model = str(result.get("model") or primary_m)
         rescue_short = get_model_spec(result.get("model") or backup_m)["short"]
+        flagship_models = set(prof.get("flagship_models") or (primary_m,))
+        is_primary_auth = (winning_model == primary_m) or (
+            routing == "tri_ensemble" and winning_model in flagship_models
+        )
         conf_pct, conf_detail, needs_check, final_alt = calibrate_confidence(
             tier_name=tier_name,
             decision=decision,
@@ -2673,7 +2719,7 @@ class QuizSolver:
             profile_routing=str(prof.get("routing") or ""),
             consensus_count=int(result.get("consensus_count", 0)),
             reasoning=reasoning,
-            is_primary_authority=(winning_model == primary_m),
+            is_primary_authority=is_primary_auth,
             winning_model=winning_model,
             tier_override=bool(result.get("tier_override", False)),
             pun_match_win=bool(result.get("pun_match_win", False)),
