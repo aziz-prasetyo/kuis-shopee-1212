@@ -6621,3 +6621,125 @@ def test_pay_to_win_smart_arbiter_domain_tiebreak_google_backup_and_consensus_ca
         client_obj.close()
         reset_model_caps()
 
+
+def test_transition_settle_ms_clamping_server_config_and_masked_frame_stability(monkeypatch, capsys) -> None:
+    import base64
+    from PIL import Image, ImageDraw
+    from quiz_assistant import config as cfg
+    from quiz_assistant import solver as solver_mod
+    from quiz_assistant.frame_stability import MaskedFrameStabilityTracker, analyze_masked_card_frame
+
+    # 1. Default 220ms settle window & clamping into [150, 500] ms
+    monkeypatch.delenv("QUIZ_TRANSITION_SETTLE_MS", raising=False)
+    assert cfg.DEFAULT_TRANSITION_SETTLE_MS == 220
+    assert cfg.CAPTURE_POLL_MS == 110
+    assert cfg.STABLE_CONSECUTIVE_FRAMES == 2
+    assert cfg.resolve_transition_settle_ms() == 220
+    assert cfg.resolve_transition_settle_ms("") == 220
+    assert cfg.resolve_transition_settle_ms("invalid") == 220
+    assert cfg.resolve_transition_settle_ms(50) == 150
+    assert cfg.resolve_transition_settle_ms(149) == 150
+    assert cfg.resolve_transition_settle_ms(501) == 500
+    assert cfg.resolve_transition_settle_ms(1200) == 500
+    assert cfg.resolve_transition_settle_ms("260") == 260
+    monkeypatch.setenv("QUIZ_TRANSITION_SETTLE_MS", "999")
+    assert cfg.resolve_transition_settle_ms() == 500
+    monkeypatch.setenv("QUIZ_TRANSITION_SETTLE_MS", "90")
+    assert cfg.resolve_transition_settle_ms() == 150
+    monkeypatch.delenv("QUIZ_TRANSITION_SETTLE_MS", raising=False)
+
+    # 2. Server /health, HTML template (zero 500ms refs), and /solve lock_ms log
+    fake_openai = MagicMock()
+    fake_openai.chat.completions.create.return_value = _make_fake_response(
+        '{"reasoning": "Jawaban A.", "letter": "A", "text": "Alfa", "confidence_tier": "VERIFIED_FACT"}'
+    )
+    client = SumoPodClient(api_key="sk-test", openai_client=fake_openai)
+    solver = QuizSolver(client=client)
+    monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (36, False, False, 5, "Soal?\nA. Alfa\nB. Beta\nC. Gamma\nD. Delta"))
+    try:
+        app, token, _ = create_app(solver=solver, session_token="tok220")
+        tc = app.test_client()
+        r_health = tc.get("/health")
+        assert r_health.status_code == 200
+        h_json = r_health.get_json()
+        assert h_json["transition_settle_ms"] == 220
+        assert h_json["capture_poll_ms"] == 110
+        assert h_json["effective_poll_ms"] == 110
+        assert h_json["stable_consecutive_frames"] == 2
+
+        r_idx = tc.get(f"/?t={token}")
+        assert r_idx.status_code == 200
+        html_txt = r_idx.data.decode("utf-8")
+        assert "500ms" not in html_txt
+        assert "AUTO PENUH (stabilisasi 220ms)" in html_txt
+        assert "const TRANSITION_SETTLE_MS = 220;" in html_txt
+        assert "const EFFECTIVE_POLL_MS = 110;" in html_txt
+        assert "const REQUIRED_STABLE_FRAMES = 2;" in html_txt
+
+        # Verify clamping flows through create_app when QUIZ_TRANSITION_SETTLE_MS is out of bounds
+        app_hi, _, _ = create_app(solver=solver, session_token="tokhi", transition_settle_ms=900)
+        assert app_hi.test_client().get("/health").get_json()["transition_settle_ms"] == 500
+
+        capsys.readouterr()
+        b64 = base64.b64encode(_make_dummy_jpeg_bytes()).decode("ascii")
+        r_solve = tc.post(
+            "/solve",
+            headers={"X-Session-Token": token},
+            json={"image": f"data:image/jpeg;base64,{b64}", "source": "auto", "lock_ms": 224},
+        )
+        assert r_solve.status_code == 200
+        out_s = capsys.readouterr().out
+        assert "[AUTO-LOCK] Card settled in 224ms (target=220ms)" in out_s
+    finally:
+        client.close()
+        reset_model_caps()
+
+    # 3. Region-masked stability ignores timer countdown & scrolling chat while locking in 2 frames @ 110ms (=220ms)
+    def _with_header_and_chat_noise(item: dict, *, timer_sec: int, frame_idx: int) -> Image.Image:
+        img = render_synthetic_shopee_screen({**item, "timer_sec": timer_sec}).copy()
+        draw = ImageDraw.Draw(img)
+        # Mutate top stats/header bar (above white card) and live viewer chat (below white card)
+        draw.rectangle([30, 115, 510, 195], fill=(20 + (frame_idx * 55) % 200, 90, 210))
+        chat_y = 850 + (frame_idx % 4) * 55
+        draw.rectangle([20, chat_y, 520, chat_y + 42], fill=(240, 240 - frame_idx * 30, 240))
+        draw.text((35, chat_y + 10), f"viewer_{frame_idx}: halo live chat #{timer_sec}", fill=(20, 20, 20))
+        return img
+
+    for item_idx in (0, 1):  # 0=Active, 1=Spectator
+        tracker = MaskedFrameStabilityTracker(settle_ms=220)
+        f0 = _with_header_and_chat_noise(UNSEEN_SET_B[item_idx], timer_sec=14, frame_idx=0)
+        f1 = _with_header_and_chat_noise(UNSEEN_SET_B[item_idx], timer_sec=13, frame_idx=1)
+        f2 = _with_header_and_chat_noise(UNSEEN_SET_B[item_idx], timer_sec=12, frame_idx=2)
+        f3 = _with_header_and_chat_noise(UNSEEN_SET_B[item_idx], timer_sec=11, frame_idx=3)
+
+        r0 = tracker.observe(f0, timestamp_ms=0.0)
+        assert r0["locked"] is False and r0["reason"] == "baseline" and r0["stable_frames"] == 0
+        r1 = tracker.observe(f1, timestamp_ms=110.0)
+        assert r1["locked"] is False and r1["reason"] == "settling" and r1["stable_frames"] == 1
+        r2 = tracker.observe(f2, timestamp_ms=220.0)
+        assert r2["locked"] is True and r2["reason"] == "locked"
+        assert r2["lock_ms"] == 220 and r2["stable_frames"] == 2
+
+        # Already-solved card must never double-fire even as timer ticks to 11 & chat scrolls
+        r3 = tracker.observe(f3, timestamp_ms=330.0)
+        assert r3["locked"] is False and r3["reason"] == "already_solved"
+
+    # Half-rendered fade/slide transition rejects early lock and only locks after 2 stable frames of new card
+    tracker_tr = MaskedFrameStabilityTracker(settle_ms=220)
+    card_a = _with_header_and_chat_noise(UNSEEN_SET_B[0], timer_sec=14, frame_idx=0)
+    card_b = _with_header_and_chat_noise(UNSEEN_SET_B[2], timer_sec=14, frame_idx=1)
+    assert analyze_masked_card_frame(card_a)["is_clean_question"] is True
+    assert tracker_tr.observe(card_a, timestamp_ms=0.0)["reason"] == "baseline"
+    assert tracker_tr.observe(card_a, timestamp_ms=110.0)["stable_frames"] == 1
+    assert tracker_tr.observe(card_a, timestamp_ms=220.0)["locked"] is True
+
+    # Transition blend mid-animation breaks stability -> resetting to 0 stable frames
+    blended = Image.blend(card_a, card_b, 0.45)
+    r_tr = tracker_tr.observe(blended, timestamp_ms=330.0)
+    assert r_tr["locked"] is False and r_tr["stable_frames"] == 0
+
+    assert tracker_tr.observe(card_b, timestamp_ms=440.0)["locked"] is False
+    assert tracker_tr.observe(card_b, timestamp_ms=550.0)["stable_frames"] == 1
+    r_b2 = tracker_tr.observe(card_b, timestamp_ms=660.0)
+    assert r_b2["locked"] is True and r_b2["lock_ms"] == 220
+

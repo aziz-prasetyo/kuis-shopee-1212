@@ -610,6 +610,27 @@ VISION_MAX_LONG_EDGE = 1280
 VISION_MIN_WIDTH = 680
 USE_JSON_SCHEMA = os.getenv("QUIZ_USE_JSON_SCHEMA", "false").strip().lower() in ("1", "true", "yes")
 
+TRANSITION_SETTLE_MIN_MS = 150
+TRANSITION_SETTLE_MAX_MS = 500
+DEFAULT_TRANSITION_SETTLE_MS = 220
+CAPTURE_POLL_MS = 110
+STABLE_CONSECUTIVE_FRAMES = 2
+
+
+def resolve_transition_settle_ms(raw_value: str | int | float | None = None) -> int:
+    """Parse and clamp QUIZ_TRANSITION_SETTLE_MS into [150, 500] ms (default 220)."""
+    val = os.getenv("QUIZ_TRANSITION_SETTLE_MS") if raw_value is None else raw_value
+    if val is None or str(val).strip() == "":
+        return DEFAULT_TRANSITION_SETTLE_MS
+    try:
+        parsed = int(round(float(str(val).strip())))
+    except (TypeError, ValueError):
+        return DEFAULT_TRANSITION_SETTLE_MS
+    return max(TRANSITION_SETTLE_MIN_MS, min(TRANSITION_SETTLE_MAX_MS, parsed))
+
+
+TRANSITION_SETTLE_MS = resolve_transition_settle_ms()
+
 SEARCH_MODES = ("auto", "always", "off")
 DEFAULT_SEARCH_MODE = os.getenv("QUIZ_SEARCH_MODE", "off").strip().lower()
 if DEFAULT_SEARCH_MODE not in SEARCH_MODES:

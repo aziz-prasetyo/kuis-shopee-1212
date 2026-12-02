@@ -12,12 +12,15 @@ from flask import Flask, Response, jsonify, render_template, request
 
 from .config import (
     BACKUP_MODEL,
+    CAPTURE_POLL_MS,
     DEFAULT_PROFILE,
     DEFAULT_SEARCH_MODE,
     MODEL_PROFILES,
     PRIMARY_MODEL,
+    STABLE_CONSECUTIVE_FRAMES,
     load_api_key,
     resolve_profile_key,
+    resolve_transition_settle_ms,
 )
 from .solver import QuizSolver
 from .sumopod_client import SumoPodClient, get_model_caps
@@ -31,9 +34,15 @@ def create_app(
     session_token: str | None = None,
     default_profile: str = DEFAULT_PROFILE,
     default_search_mode: str = DEFAULT_SEARCH_MODE,
+    transition_settle_ms: int | None = None,
 ) -> tuple[Flask, str, QuizSolver]:
     """Create and configure the Flask app, session token, and QuizSolver."""
     default_profile = resolve_profile_key(default_profile)
+    settle_ms = resolve_transition_settle_ms(transition_settle_ms)
+    effective_poll_ms = min(
+        CAPTURE_POLL_MS,
+        max(50, settle_ms // max(1, STABLE_CONSECUTIVE_FRAMES)),
+    )
     if solver is None:
         api_key = load_api_key(allow_interactive=True)
         client = SumoPodClient(api_key=api_key)
@@ -57,6 +66,10 @@ def create_app(
                 "primary_model": PRIMARY_MODEL,
                 "backup_model": BACKUP_MODEL,
                 "profiles": list(MODEL_PROFILES.keys()),
+                "transition_settle_ms": settle_ms,
+                "capture_poll_ms": CAPTURE_POLL_MS,
+                "effective_poll_ms": effective_poll_ms,
+                "stable_consecutive_frames": STABLE_CONSECUTIVE_FRAMES,
             }
         ), 200
 
@@ -73,6 +86,10 @@ def create_app(
             profiles=MODEL_PROFILES,
             default_profile=default_profile,
             default_search_mode=default_search_mode,
+            transition_settle_ms=settle_ms,
+            capture_poll_ms=CAPTURE_POLL_MS,
+            effective_poll_ms=effective_poll_ms,
+            stable_consecutive_frames=STABLE_CONSECUTIVE_FRAMES,
         )
         return Response(html, mimetype="text/html")
 
@@ -135,6 +152,17 @@ def create_app(
         raw_image = str(payload["image"])
         b64_img = raw_image.split(",", 1)[1] if "," in raw_image else raw_image
         img_bytes = base64.b64decode(b64_img)
+
+        raw_lock_ms = payload.get("lock_ms")
+        if raw_lock_ms is not None:
+            try:
+                lock_ms_int = max(0, int(round(float(raw_lock_ms))))
+                print(
+                    f"[AUTO-LOCK] Card settled in {lock_ms_int}ms (target={settle_ms}ms)",
+                    flush=True,
+                )
+            except (TypeError, ValueError):
+                pass
 
         try:
             body, status = solver.solve_card_image(

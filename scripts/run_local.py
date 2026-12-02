@@ -16,10 +16,13 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from quiz_assistant.config import (
+    CAPTURE_POLL_MS,
     DEFAULT_PROFILE,
     DEFAULT_SEARCH_MODE,
     MODEL_PROFILES,
     SEARCH_MODES,
+    STABLE_CONSECUTIVE_FRAMES,
+    TRANSITION_SETTLE_MS,
     load_api_key,
     resolve_profile_key,
 )
@@ -89,6 +92,10 @@ def main() -> None:
     print("ASISTEN KUIS 12.12 — SUMOPOD MULTI-MODEL AI (LOCAL SERVER)", flush=True)
     print(f"Profil Default : {prof_key} ({MODEL_PROFILES[prof_key]['label']})", flush=True)
     print(f"Search Mode    : {args.search_mode}", flush=True)
+    print(
+        f"Settle Window  : {TRANSITION_SETTLE_MS}ms ({STABLE_CONSECUTIVE_FRAMES} frames @ {CAPTURE_POLL_MS}ms)",
+        flush=True,
+    )
     print(f"Buka di browser:\n{local_url}", flush=True)
     print("============================================================\n", flush=True)
 

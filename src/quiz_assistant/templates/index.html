@@ -317,7 +317,7 @@
         </select>
       </div>
 
-      <div id="autoStatus">AUTO PENUH (stabilisasi 500ms): hubungkan layar HP dulu...</div>
+      <div id="autoStatus">AUTO PENUH (stabilisasi {{ transition_settle_ms }}ms): hubungkan layar HP dulu...</div>
 
       <div class="sliders">
         <div>
@@ -391,7 +391,10 @@
 
     const DEFAULT_BTN_TEXT = "JAWAB SEKARANG (SPASI)";
     const FETCH_TIMEOUT_MS = 8800;
-    const STABLE_DURATION_MS = 500;
+    const TRANSITION_SETTLE_MS = {{ transition_settle_ms | tojson }};
+    const CAPTURE_POLL_MS = {{ capture_poll_ms | tojson }};
+    const EFFECTIVE_POLL_MS = {{ effective_poll_ms | tojson }};
+    const REQUIRED_STABLE_FRAMES = {{ stable_consecutive_frames | tojson }};
 
     const savedTop = localStorage.getItem('kuis_v7_top');
     const savedBot = localStorage.getItem('kuis_v7_bot');
@@ -414,7 +417,9 @@
     let lastSolvedAt = 0;
     let lastSolvedGrid = null;
     let prevGrid = null;
+    let prevLumaGrid = null;
     let stableSince = 0;
+    let stableFrames = 0;
     let resultTicks = 0;
 
     let lastStats = null;
@@ -424,7 +429,9 @@
       fsmState = "READY";
       lastSolvedGrid = null;
       prevGrid = null;
+      prevLumaGrid = null;
       stableSince = 0;
+      stableFrames = 0;
       resultTicks = 0;
       if (resetCounter) {
         solvedCount = 0;
@@ -477,7 +484,7 @@
       document.getElementById('modeManual').classList.toggle('active', mode === 'MANUAL');
 
       if (mode === 'AUTO') {
-        resetSession(false, streamActive ? "AUTO PENUH (500ms): siaga memantau kartu soal..." : "AUTO PENUH: hubungkan layar HP dulu...");
+        resetSession(false, streamActive ? `AUTO PENUH (${TRANSITION_SETTLE_MS}ms): siaga memantau kartu soal...` : "AUTO PENUH: hubungkan layar HP dulu...");
       } else if (mode === 'SEMI') {
         resetSession(false, "SEMI-AUTO: tekan SPASI atau klik JAWAB SEKARANG saat soal tampil");
       } else {
@@ -705,7 +712,7 @@
         btnSolve.disabled = false;
         btnSolve.textContent = DEFAULT_BTN_TEXT;
         metaEl.textContent = "Layar terhubung. Parkir kursor mouse di luar jendela HP!";
-        if (appMode === 'AUTO') resetSession(false, "AUTO PENUH (500ms): memantau kartu soal...");
+        if (appMode === 'AUTO') resetSession(false, `AUTO PENUH (${TRANSITION_SETTLE_MS}ms): memantau kartu soal...`);
 
         stream.getVideoTracks()[0].onended = () => {
           streamActive = false;
@@ -831,35 +838,54 @@
       let whiteCount = 0;
       let resultColorCount = 0;
       let inkCount = 0;
-      let totalLuma = 0;
+      let totalInteriorLuma = 0;
+      let interiorAreaPx = 0;
+      let resAreaPx = 0;
       const inkGrid = new Uint16Array(16 * 16);
+      const lumaSum = new Float32Array(16 * 16);
+      const lumaCnt = new Uint16Array(16 * 16);
+      const lumaGrid = new Float32Array(16 * 16);
 
+      // Masked card interior only (excludes header, countdown timer circle, active progress bar, and live chat)
+      const xMin = 4;
+      const xMax = 92;
       const yInkStart = 21;
+      const yMax = 92;
       const yResultStart = 25;
 
       for (let y = 0; y < 96; y++) {
         const cellY = Math.floor(y / 6);
         for (let x = 0; x < 96; x++) {
+          const inX = (x >= xMin && x < xMax);
+          const isTimerCorner = (y < 26 && x < 24);
+          const inInterior = inX && (y >= yInkStart && y < yMax) && !isTimerCorner;
+          const inResult = inX && (y >= yResultStart && y < yMax);
+          if (!inInterior && !inResult) continue;
+
           const idx = (y * 96 + x) * 4;
           const r = img[idx], g = img[idx + 1], b = img[idx + 2];
           const maxC = r > g ? (r > b ? r : b) : (g > b ? g : b);
           const minC = r < g ? (r < b ? r : b) : (g < b ? g : b);
           const chroma = maxC - minC;
           const luma = 0.299 * r + 0.587 * g + 0.114 * b;
-          totalLuma += luma;
 
-          if (y >= yInkStart) {
+          if (inInterior) {
+            interiorAreaPx++;
+            totalInteriorLuma += luma;
+            const cIdx = cellY * 16 + Math.floor(x / 6);
+            lumaSum[cIdx] += luma;
+            lumaCnt[cIdx]++;
             if (r > 205 && g > 205 && b > 205 && chroma < 35) {
               whiteCount++;
             }
-            if (luma < 130 && chroma < 40) {
+            if (luma < 185 && chroma < 45) {
               inkCount++;
-              const cellX = Math.floor(x / 6);
-              inkGrid[cellY * 16 + cellX]++;
+              inkGrid[cIdx]++;
             }
           }
 
-          if (y >= yResultStart) {
+          if (inResult) {
+            resAreaPx++;
             const isStrongGreen = (g > 85 && (g - r) >= 20 && (g - b) >= 10);
             const isStrongRed = (r > 165 && (r - g) >= 35 && (r - b) >= 30 && Math.abs(g - b) < 35);
             if (isStrongGreen || isStrongRed) {
@@ -869,14 +895,17 @@
         }
       }
 
-      const inkAreaPx = 96 * (96 - yInkStart);
-      const resAreaPx = 96 * (96 - yResultStart);
+      for (let i = 0; i < 256; i++) {
+        lumaGrid[i] = lumaCnt[i] > 0 ? (lumaSum[i] / lumaCnt[i]) : -1;
+      }
+
       return {
-        avgLuma: totalLuma / (96 * 96),
-        whiteRatio: whiteCount / inkAreaPx,
-        resultRatio: resultColorCount / resAreaPx,
+        avgLuma: interiorAreaPx > 0 ? (totalInteriorLuma / interiorAreaPx) : 0,
+        whiteRatio: interiorAreaPx > 0 ? (whiteCount / interiorAreaPx) : 0,
+        resultRatio: resAreaPx > 0 ? (resultColorCount / resAreaPx) : 0,
         inkCount,
-        inkGrid
+        inkGrid,
+        lumaGrid
       };
     }
 
@@ -891,11 +920,71 @@
       return diffSum / totalSum;
     }
 
+    function lumaGridDiff(a, b) {
+      if (!a || !b || a.length !== b.length) return 1.0;
+      let diffSum = 0, cnt = 0;
+      for (let i = 0; i < a.length; i++) {
+        if (a[i] >= 0 && b[i] >= 0) {
+          diffSum += Math.abs(a[i] - b[i]);
+          cnt++;
+        }
+      }
+      if (cnt === 0) return 0.0;
+      return (diffSum / cnt) / 255.0;
+    }
+
+    function evaluateStabilityLock(info, dSolvedPct, lockTag) {
+      const now = Date.now();
+      if (!prevGrid || !prevLumaGrid) {
+        prevGrid = info.inkGrid;
+        prevLumaGrid = info.lumaGrid;
+        stableSince = now;
+        stableFrames = 0;
+        autoStatusEl.textContent = `[#${solvedCount}/10 ${lockTag}] STABILISASI 0/${TRANSITION_SETTLE_MS}ms (0/${REQUIRED_STABLE_FRAMES}f) | Beda:${dSolvedPct}%`;
+        return true;
+      }
+
+      const dPrevInk = gridDiff(info.inkGrid, prevGrid);
+      const dPrevLuma = lumaGridDiff(info.lumaGrid, prevLumaGrid);
+      prevGrid = info.inkGrid;
+      prevLumaGrid = info.lumaGrid;
+
+      if (dPrevInk < 0.10 && dPrevLuma < 0.035) {
+        if (stableSince === 0) stableSince = now;
+        stableFrames++;
+        const lockMs = Math.max(0, Math.round(now - stableSince));
+        if (stableFrames >= REQUIRED_STABLE_FRAMES && lockMs >= Math.max(0, TRANSITION_SETTLE_MS - 10)) {
+          stableSince = 0;
+          stableFrames = 0;
+          resultTicks = 0;
+          syncAutoCardNow();
+          const freshInfo = analyzeCardFrame();
+          if (freshInfo.resultRatio >= 0.003) return true;
+          lastSolvedGrid = freshInfo.inkGrid;
+          lastSolvedAt = Date.now();
+          fsmState = "WAIT_RESULT";
+          console.info(
+            `[AUTO-LOCK] Card settled | lock_ms=${lockMs}ms (${REQUIRED_STABLE_FRAMES}f @ ${EFFECTIVE_POLL_MS}ms, target=${TRANSITION_SETTLE_MS}ms) | Beda=${dSolvedPct}%`
+          );
+          autoStatusEl.textContent = `TERKUNCI STABIL (lock_ms=${lockMs}ms) | Beda:${dSolvedPct}%`;
+          solveNow("auto", freshInfo.inkGrid, lockMs);
+          return true;
+        }
+        autoStatusEl.textContent = `[#${solvedCount}/10 ${lockTag}] STABILISASI ${lockMs}/${TRANSITION_SETTLE_MS}ms (${stableFrames}/${REQUIRED_STABLE_FRAMES}f) | Beda:${dSolvedPct}%`;
+        return true;
+      }
+
+      stableSince = now;
+      stableFrames = 0;
+      autoStatusEl.textContent = `[#${solvedCount}/10 ${lockTag}] TRANSISI | dInk:${Math.round(dPrevInk * 100)}% dLuma:${(dPrevLuma * 100).toFixed(1)}%`;
+      return false;
+    }
+
     let scanTickMod = 0;
     function runDetectionTick() {
       if (!streamActive || video.readyState < 2 || video.videoWidth === 0) return;
 
-      scanTickMod = (scanTickMod + 1) % 3;
+      scanTickMod = (scanTickMod + 1) % 2;
       if (autoCardToggle.checked && scanTickMod === 0) {
         syncAutoCardNow();
       }
@@ -909,6 +998,9 @@
 
       if (info.avgLuma < 5) {
         stableSince = 0;
+        stableFrames = 0;
+        prevGrid = null;
+        prevLumaGrid = null;
         autoStatusEl.textContent = `LAYAR HITAM | cek jendela HP`;
         return;
       }
@@ -925,7 +1017,9 @@
             fsmState = "ARMED";
             resultTicks = 0;
             stableSince = 0;
+            stableFrames = 0;
             prevGrid = null;
+            prevLumaGrid = null;
           }
           autoStatusEl.textContent = `[#${solvedCount}/10 ${lockTag}] HASIL | H/M:${resPct}%`;
           return;
@@ -933,31 +1027,12 @@
         resultTicks = 0;
 
         if (!isSolving && isCleanQuestion && (Date.now() - lastSolvedAt >= 3500) && dSolved >= 0.26) {
-          const dPrev = gridDiff(info.inkGrid, prevGrid);
-          prevGrid = info.inkGrid;
-          if (dPrev < 0.12) {
-            if (stableSince === 0) stableSince = Date.now();
-            const heldMs = Date.now() - stableSince;
-            if (heldMs >= STABLE_DURATION_MS) {
-              stableSince = 0;
-              syncAutoCardNow();
-              const freshInfo = analyzeCardFrame();
-              if (freshInfo.resultRatio >= 0.003) return;
-              lastSolvedGrid = freshInfo.inkGrid;
-              lastSolvedAt = Date.now();
-              fsmState = "WAIT_RESULT";
-              autoStatusEl.textContent = `SOAL BARU (${heldMs}ms) | Beda:${dSolvedPct}%`;
-              solveNow("auto", freshInfo.inkGrid);
-              return;
-            }
-            autoStatusEl.textContent = `[#${solvedCount}/10 ${lockTag}] STABILISASI ${heldMs}/${STABLE_DURATION_MS}ms`;
-            return;
-          } else {
-            stableSince = 0;
-          }
+          if (evaluateStabilityLock(info, dSolvedPct, lockTag)) return;
         } else {
           stableSince = 0;
+          stableFrames = 0;
           prevGrid = info.inkGrid;
+          prevLumaGrid = info.lumaGrid;
         }
         autoStatusEl.textContent = `[#${solvedCount}/10 ${lockTag}] TUNGGU_HASIL | Putih:${whitePct}% Beda:${dSolvedPct}%`;
         return;
@@ -970,7 +1045,9 @@
 
       if (!isCleanQuestion) {
         stableSince = 0;
+        stableFrames = 0;
         prevGrid = null;
+        prevLumaGrid = null;
         const lbl = fsmState === "ARMED" ? "SIAP_SOAL_BARU" : "MENUNGGU_KARTU";
         autoStatusEl.textContent = `[#${solvedCount}/10 ${lockTag}] ${lbl} | Putih:${whitePct}% H/M:${resPct}%`;
         return;
@@ -979,44 +1056,25 @@
       const minDiff = (fsmState === "ARMED") ? 0.18 : 0.0;
       if (lastSolvedGrid && dSolved < minDiff) {
         stableSince = 0;
+        stableFrames = 0;
         prevGrid = info.inkGrid;
+        prevLumaGrid = info.lumaGrid;
         autoStatusEl.textContent = `[#${solvedCount}/10 ${lockTag}] SIAGA | Beda:${dSolvedPct}%`;
         return;
       }
 
-      const dPrev = gridDiff(info.inkGrid, prevGrid);
-      prevGrid = info.inkGrid;
-      if (dPrev < 0.12) {
-        if (stableSince === 0) stableSince = Date.now();
-        const heldMs = Date.now() - stableSince;
-        if (heldMs >= STABLE_DURATION_MS) {
-          stableSince = 0;
-          resultTicks = 0;
-          syncAutoCardNow();
-          const freshInfo = analyzeCardFrame();
-          if (freshInfo.resultRatio >= 0.003) return;
-          lastSolvedGrid = freshInfo.inkGrid;
-          lastSolvedAt = Date.now();
-          fsmState = "WAIT_RESULT";
-          autoStatusEl.textContent = `TERKUNCI STABIL (${heldMs}ms) | Beda:${dSolvedPct}%`;
-          solveNow("auto", freshInfo.inkGrid);
-          return;
-        }
-        autoStatusEl.textContent = `[#${solvedCount}/10 ${lockTag}] STABILISASI ${heldMs}/${STABLE_DURATION_MS}ms | Beda:${dSolvedPct}%`;
-      } else {
-        stableSince = 0;
-      }
+      evaluateStabilityLock(info, dSolvedPct, lockTag);
     }
 
     try {
-      const workerBlob = new Blob(["setInterval(() => postMessage(1), 60);"], { type: "application/javascript" });
+      const workerBlob = new Blob([`setInterval(() => postMessage(1), ${EFFECTIVE_POLL_MS});`], { type: "application/javascript" });
       const timerWorker = new Worker(URL.createObjectURL(workerBlob));
       timerWorker.onmessage = runDetectionTick;
     } catch {
-      setInterval(runDetectionTick, 60);
+      setInterval(runDetectionTick, EFFECTIVE_POLL_MS);
     }
 
-    async function solveNow(source = "manual", capturedGrid = null) {
+    async function solveNow(source = "manual", capturedGrid = null, lockMs = null) {
       if (isSolving || !streamActive || video.readyState < 2 || video.videoWidth === 0) return;
       if (source === "manual" && Date.now() < manualBlockedUntil) return;
 
@@ -1051,6 +1109,7 @@
         fsmState = "WAIT_RESULT";
         resultTicks = 0;
         stableSince = 0;
+        stableFrames = 0;
       }
 
       const t0 = performance.now();
@@ -1078,7 +1137,8 @@
             source,
             profile: profileSelect.value,
             search_mode: searchModeSelect.value,
-            stop_on_spectator: stopSpecToggle.checked
+            stop_on_spectator: stopSpecToggle.checked,
+            lock_ms: lockMs
           }),
           cache: 'no-store',
           signal: ctrl.signal
@@ -1153,7 +1213,8 @@
         const votesTag = data.votes_str ? ` | votes=${data.votes_str}` : "";
         const payloadTag = data.payload_mode ? ` [${data.payload_mode}]` : "";
         const thTag = data.thoughts ? ` think=${data.thoughts}` : "";
-        metaEl.textContent = `#${solvedCount}/10 [${langTag}]${decTag}${payloadTag}${riskTag}${webTag} | ${elapsed}d (Guard ${data.ocr_ms}ms + LLM ${data.llm_ms}ms${thTag})${votesTag} | ${data.model}${specTag}`;
+        const lockTag = (typeof lockMs === 'number') ? ` lock=${lockMs}ms` : "";
+        metaEl.textContent = `#${solvedCount}/10 [${langTag}]${decTag}${payloadTag}${riskTag}${webTag} | ${elapsed}d (Guard ${data.ocr_ms}ms + LLM ${data.llm_ms}ms${thTag}${lockTag})${votesTag} | ${data.model}${specTag}`;
         speakAnswer(letter, text, ttsLang, confPct, needsCheck);
         refreshBalance();
       } catch (err) {
