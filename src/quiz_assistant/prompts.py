@@ -113,12 +113,13 @@ RIDDLE_PUN_USER_ADDENDUM = (
     '"en_idioms": [<3 frasa idiom atau slang bahasa Inggris MULTI-KATA yang umum (bukan terjemahan satu kata) '
     "untuk mengungkapkan sifat/emosi/aksi kunci pada soal>], "
     '"phonetic_hits": {"A": "<kecocokan bunyi atau none>", "B": "...", "C": "...", "D": "..."} '
-    "untuk memeriksa apakah pelafalan Indonesia atau Inggris dari tiap opsi A-D terdengar mirip (homofon/plesetan bunyi) "
-    "dengan SALAH SATU kata di dalam 'en_idioms' (tulis 'none' jika tidak ada kemiripan bunyi). "
+    "dengan mengeja pelafalan Indonesia dari kata kunci di dalam 'en_idioms' terlebih dahulu lalu memeriksa HANYA kemiripan bunyi ucapan "
+    "(homofon atau nyaris homofon) antara kata pada opsi A-D dengan kata di dalam 'en_idioms'—wajib tulis 'none' untuk makna "
+    "harfiah murni atau metafora lokasi fisik yang tidak mirip bunyinya secara lisan. "
     "Aturan keputusan: jika ada opsi yang cocok bunyinya dengan kata di dalam 'en_idioms' membentuk plesetan dwibahasa/Indonesia yang cerdas, "
     "pilih opsi plesetan tersebut daripada analogi fisik literal, set question_type='PUN_JOKE_AMBIGUOUS', "
     "has_alt_interpretation=true, tulis opsi analogi literalnya di 'alt_letter', lalu tulis 'reasoning' sebagai "
-    "SATU kalimat teks biasa dalam bahasa yang sama dengan soal (maks 28 kata, bukan dict atau list)."
+    "SATU kalimat teks biasa dalam bahasa yang SAMA dengan soal (Bahasa Indonesia jika soal berbahasa Indonesia, English jika soal berbahasa Inggris; maks 28 kata, bukan dict atau list)."
 )
 
 
@@ -249,8 +250,8 @@ def build_system_prompt(
     output_rule = (
         "5. REASON-FIRST COMPACT JSON (NO QUESTION/OPTIONS TRANSCRIPTION): Derive your conclusion inside 'reasoning' FIRST, "
         "then set 'letter' and 'text' to match THAT EXACT conclusion without contradiction. "
-        "ALWAYS write 'reasoning' as a single plain-text sentence (never a dict or list) in the SAME language as the question "
-        "(Indonesian for Indonesian questions, English for English questions). Emit keys in this EXACT Reason-First order: "
+        "ALWAYS write 'reasoning' as a single plain-text sentence (never a dict or list) in the SAME language as the question: "
+        "English questions MUST have English reasoning; Indonesian questions MUST have Indonesian reasoning. Emit keys in this EXACT Reason-First order: "
         '{"reasoning": "<1 crisp sentence MAX 18 words in the SAME language as the question verifying the rule/calc/pun first>", '
         '"letter": "A|B|C|D", "text": "<exact option text matching the reasoning conclusion without translating>", '
         f'"confidence_tier": "{"|".join(CONFIDENCE_TIERS)}", "domain": "{"|".join(DOMAIN_ENUM)}", '
@@ -280,12 +281,17 @@ def build_system_prompt(
         "(homophones or multi-word idiom puns) BEFORE settling on a literal spatial/physical analogy; always set question_type='PUN_JOKE_AMBIGUOUS', "
         "and if both a pun and a literal metaphor exist among options, prefer the clever phonetic/idiom pun when clearly valid AND set "
         "has_alt_interpretation=true with the runner-up in alt_letter. "
-        "Classify objective arithmetic, calendar, biology, geometry, spatial, or order-swap trick questions that have ONE indisputable objective answer "
-        "once read carefully as 'DEDUCTIVE_LOGIC', 'MATH_LOGIC', or 'FACTUAL' (NEVER 'PUN_JOKE_AMBIGUOUS'). Reserve 'PUN_JOKE_AMBIGUOUS' strictly "
+        "Classify objective arithmetic, calendar, biology, geometry, spatial, order-swap, or impossible-premise biological/physical trick questions "
+        "that have ONE indisputable objective factual outcome once read carefully as 'DEDUCTIVE_LOGIC', 'MATH_LOGIC', or 'FACTUAL' "
+        "(NEVER 'PUN_JOKE_AMBIGUOUS'). For numeric word problems involving intervals, spacing, endpoints, discounts, or two-variable equations, "
+        "explicitly write out the formula or enumerate boundary positions starting from 0 (intervals = length/step; inclusive points = intervals + 1, "
+        "never + 2) before choosing A/B/C/D. Reserve 'PUN_JOKE_AMBIGUOUS' strictly "
         "for subjective humor, cross-lingual/phonetic puns, dad jokes, or physical-state riddles with genuinely competing literal vs. implicit interpretations.\n"
         "3. NEAR-MISS & UNIFORMITY CHECK: When two or more options differ by only one word, syllable, digit, or spelling, "
-        "compare their exact differences. NEVER pick an option just because a surface word from the prompt appears verbatim in it; "
-        "verify that any linguistic transformation, cipher rule, translation, or formula applies UNIFORMLY to EVERY word from start to end.\n"
+        "compare their exact differences. NEVER pick an option just because a surface word from the prompt appears verbatim in it. "
+        "For word-substitution, syllable-insertion, or letter-cipher decoding questions, apply the exact inverse rule uniformly to "
+        "EVERY word from the very first word to the last—never skip transforming a word just because its encoded form looks like a real "
+        "dictionary word—then match the exact decoded string against options A-D.\n"
         "4. ANTI-HALLUCINATION & LYRIC/POP-CULTURE GROUNDING: Keep internal reasoning brief (under ~250 tokens). NEVER invent song titles, "
         "artist names, or facts, and NEVER write vague circular excuses. When `[EXTERNAL VERIFICATION EVIDENCE]` is present in the user message, "
         "ground facts strictly in it. For songs, lyrics, quotes, films, or pop-culture trivia, set question_type='LYRIC_POP_CULTURE' and select "

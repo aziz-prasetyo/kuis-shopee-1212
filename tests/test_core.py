@@ -1278,9 +1278,9 @@ def test_strict_two_profiles_and_invalid_profile_raises() -> None:
     assert cfg.DEFAULT_SEARCH_MODE == "off"
     assert cfg.PRIMARY_MODEL == "gpt-5.6-luna"
     assert cfg.BACKUP_MODEL == "gemini/gemini-3.1-flash-lite"
-    assert cfg.ENSEMBLE_CUTOFF_SEC == 6.8
-    assert cfg.HARD_DEADLINE_SEC == 7.2
-    assert cfg.PAY_TO_WIN_HARD_DEADLINE_SEC == 7.7
+    assert cfg.ENSEMBLE_CUTOFF_SEC == 7.4
+    assert cfg.HARD_DEADLINE_SEC == 7.8
+    assert cfg.PAY_TO_WIN_HARD_DEADLINE_SEC == 8.2
 
     assert cfg.resolve_profile_key("") == "eco_smart"
     assert cfg.resolve_profile_key(None) == "eco_smart"
@@ -1297,27 +1297,36 @@ def test_strict_two_profiles_and_invalid_profile_raises() -> None:
     assert eco["primary_model"] == "gpt-5.6-luna"
     assert eco["primary_reasoning_effort"] is None
     assert eco["primary_max_tokens"] == 768
+    assert eco["deep_primary_max_tokens"] == 1024
     assert eco["verifier_model"] == "gemini/gemini-3.1-flash-lite"
     assert eco["verifier_reasoning_effort"] == "low"
     assert eco["verifier_max_tokens"] == 768
     assert eco["riddle_verifier_model"] == "gemini/gemini-3.5-flash"
     assert eco["riddle_verifier_reasoning_effort"] == "low"
-    assert eco["riddle_verifier_max_tokens"] == 768
+    assert eco["riddle_verifier_max_tokens"] == 1024
+    assert eco["cipher_verifier_model"] == "gemini/gemini-3.5-flash"
+    assert eco["cipher_verifier_reasoning_effort"] == "low"
+    assert eco["cipher_verifier_max_tokens"] == 1024
     assert eco["lyric_verifier_model"] == "gemini/gemini-3.5-flash"
     assert eco["lyric_verifier_reasoning_effort"] == "low"
-    assert eco["lyric_verifier_max_tokens"] == 768
+    assert eco["lyric_verifier_max_tokens"] == 1024
     assert eco["fast_hedge_model"] == "gemini/gemini-3.1-flash-lite"
     assert eco["vision_fallback_model"] == "gemini/gemini-3.1-flash-lite"
     assert eco["vision_secondary_fallback_model"] == "gemini/gemini-3-flash-preview"
     assert eco["authority_priority"] == ["primary", "verifier"]
-    assert eco["hedge_trigger_sec"] == 2.5
-    assert eco["hedge_grace_sec"] == 0.35
-    assert eco["partner_grace_sec"] == 2.0
-    assert eco["risky_partner_cap_sec"] == 4.2
-    assert eco["riddle_pun_partner_cap_sec"] == 4.8
-    assert eco["dual_cutoff_sec"] == 5.6
-    assert eco["hard_deadline_sec"] == 7.2
-    assert eco["read_timeout_sec"] == 6.8
+    assert eco["hedge_trigger_sec"] == 3.0
+    assert eco["hedge_grace_sec"] == 0.5
+    assert eco["partner_grace_sec"] == 2.6
+    assert eco["escalated_partner_grace_sec"] == 3.4
+    assert eco["risky_partner_cap_sec"] == 5.6
+    assert eco["deep_partner_cap_sec"] == 6.2
+    assert eco["riddle_pun_partner_cap_sec"] == 6.2
+    assert eco["primary_protect_cap_sec"] == 5.8
+    assert eco["deep_primary_protect_cap_sec"] == 6.5
+    assert eco["dual_cutoff_sec"] == 6.6
+    assert eco["zero_result_deadline_sec"] == 7.6
+    assert eco["hard_deadline_sec"] == 7.8
+    assert eco["read_timeout_sec"] == 7.4
     assert eco["top_p"] == 1.0
     assert eco["seed"] == 42
 
@@ -1352,10 +1361,10 @@ def test_strict_two_profiles_and_invalid_profile_raises() -> None:
     assert p2w["ensemble_models"][2]["vision_fallback_model"] == "gpt-4o"
     assert p2w["ensemble_models"][2]["vision_fallback_max_tokens"] == 320
     assert p2w["ensemble_provider_priority"] == ["google", "openai", "anthropic"]
-    assert p2w["ensemble_cutoff_sec"] == 6.8
-    assert p2w["zero_result_deadline_sec"] == 7.6
-    assert p2w["hard_deadline_sec"] == 7.7
-    assert p2w["read_timeout_sec"] == 7.5
+    assert p2w["ensemble_cutoff_sec"] == 7.4
+    assert p2w["zero_result_deadline_sec"] == 8.0
+    assert p2w["hard_deadline_sec"] == 8.2
+    assert p2w["read_timeout_sec"] == 8.0
 
 
 def test_persistent_tesseract_close_is_idempotent() -> None:
@@ -1746,12 +1755,14 @@ def test_classify_card_risk_and_ocr_question_extraction() -> None:
     r_q, reason_q = classify_card_risk('Siapakah tokoh dalam kutipan "Bhineka Tunggal Ika" ini?\nA. A\nB. B')
     assert r_q is True and reason_q == "quoted-text"
 
-    # 2. Pop-culture/lyric attribution -> lyric_pop:<cue>, cipher & local trivia keywords -> keyword:<cue>
+    # 2. Pop-culture/lyric attribution -> lyric_pop:<cue>, cipher prompts -> cipher_decode:<cue>, local trivia -> keyword:<cue>
     flag_lyr, why_lyr = classify_card_risk("Siapa penyanyi lagu tersebut?")
     assert flag_lyr is True and why_lyr.startswith("lyric_pop:")
 
+    flag_ciph, why_ciph = classify_card_risk('Terjemahkan sandi berikut ini "kata sandi rahasia"')
+    assert flag_ciph is True and why_ciph == "cipher_decode:terjemahkan"
+
     for sample, expected_kw in (
-        ("Terjemahkan sandi berikut ini", "terjemahkan"),
         ("Sutradara film terkenal", "sutradara"),
         ("Manakah penulisan kata baku yang benar menurut KBBI?", "kata baku"),
         ("Pilih kata tidak baku pada daftar", "tidak baku"),
@@ -2543,7 +2554,7 @@ def test_tri_single_immediate_return_and_vision_400_degradation(monkeypatch) -> 
         client_v.close()
         reset_model_caps()
 
-    # 3. Verify TRI-SINGLE returns immediately (<< 6.8s ensemble_cutoff) when 2 other models fail early
+    # 3. Verify TRI-SINGLE returns immediately (<< 7.4s ensemble_cutoff) when 2 other models fail early
     ocr_txt = "Pertanyaan\nA. Satu\nB. Dua\nC. Tiga\nD. Empat"
     monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(ocr_txt), False, False, 8, ocr_txt))
 
@@ -2561,7 +2572,7 @@ def test_tri_single_immediate_return_and_vision_400_degradation(monkeypatch) -> 
     client_s = SumoPodClient(api_key="sk-test", openai_client=fake_openai_s)
     solver = QuizSolver(client=client_s)
     try:
-        assert cfg.MODEL_PROFILES["pay_to_win"]["ensemble_cutoff_sec"] == 6.8
+        assert cfg.MODEL_PROFILES["pay_to_win"]["ensemble_cutoff_sec"] == 7.4
         t0 = time.time()
         body, status = solver.solve_card_image(
             img_bytes=_make_dummy_jpeg_bytes(),
@@ -2574,7 +2585,7 @@ def test_tri_single_immediate_return_and_vision_400_degradation(monkeypatch) -> 
         assert body["decision"] == "TRI-SINGLE"
         assert body["letter"] == "B"
         assert body["votes_str"] == "G4:X G3.5:B Luna:X"
-        assert elapsed < 1.0  # Did NOT stall until 6.80s ensemble_cutoff!
+        assert elapsed < 1.0  # Did NOT stall until 7.40s ensemble_cutoff!
     finally:
         client_s.close()
         reset_model_caps()
@@ -3325,9 +3336,9 @@ def test_eco_smart_solo_hedge_verify_and_risky_dual_routing(monkeypatch) -> None
         )
         assert calls_esc == ["gpt-5.6-luna", "gemini/gemini-3.1-flash-lite"]
         assert body_e["decision"] == "ECO-VERIFY"
-        assert body_e["letter"] == "A"  # authority_priority = ["primary", "verifier"] -> Luna wins
-        assert body_e["alt_letter"] == "B"
-        assert body_e["confidence_pct"] <= 78
+        assert body_e["letter"] == "B"  # Tier-First: VERIFIED_FACT Seat #2 overrides MODERATE_UNCERTAIN Luna
+        assert body_e["alt_letter"] == "A"
+        assert body_e["confidence_pct"] == 76
         assert body_e["needs_check"] is True
         assert body_e["votes_str"] == "Luna:A G3.1L:B"
     finally:
@@ -3378,8 +3389,8 @@ def test_eco_smart_solo_hedge_verify_and_risky_dual_routing(monkeypatch) -> None
         assert body_h["hedge_launched"] is True
     finally:
         client_hdg.close()
-        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hedge_trigger_sec", 2.5)
-        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "dual_cutoff_sec", 5.6)
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hedge_trigger_sec", 3.0)
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "dual_cutoff_sec", 6.6)
 
     # 4. Lyric risky card -> concurrent Primary Luna + Verifier G3.5 -> ECO-CONSENSUS (Conf 95%)
     reset_model_caps()
@@ -3488,7 +3499,7 @@ def test_eco_smart_solo_hedge_verify_and_risky_dual_routing(monkeypatch) -> None
         assert body_v400["decision"] == "ECO-VERIFY"
         assert body_v400["letter"] == "B"
         assert body_v400["alt_letter"] == "D"
-        assert body_v400["confidence_pct"] <= 74
+        assert body_v400["confidence_pct"] == 76
         assert body_v400["votes_str"] == "G3-Flash:B G3.5:D"
         assert body_v400["needs_check"] is True
     finally:
@@ -3903,9 +3914,9 @@ def test_eco_smart_zero_result_guard_fast_hedge_grace_and_early_release(monkeypa
         assert body_z["letter"] == "B"
     finally:
         client_z.close()
-        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "dual_cutoff_sec", 5.6)
-        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "zero_result_deadline_sec", 7.1)
-        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hard_deadline_sec", 7.2)
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "dual_cutoff_sec", 6.6)
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "zero_result_deadline_sec", 7.6)
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hard_deadline_sec", 7.8)
 
     # 2. Fast Hedge Release: primary stalls, hedge arrives early -> releases within 0.08s grace instead of 1.5s cutoff
     reset_model_caps()
@@ -3954,10 +3965,10 @@ def test_eco_smart_zero_result_guard_fast_hedge_grace_and_early_release(monkeypa
         assert dt_h < 0.65
     finally:
         client_h.close()
-        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hedge_trigger_sec", 2.5)
-        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hedge_grace_sec", 0.35)
-        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "dual_cutoff_sec", 5.6)
-        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hard_deadline_sec", 7.2)
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hedge_trigger_sec", 3.0)
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hedge_grace_sec", 0.5)
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "dual_cutoff_sec", 6.6)
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hard_deadline_sec", 7.8)
 
     # 3. Smart Early-Release on Non-Riddle Risky vs Full Wait on Riddle
     reset_model_caps()
@@ -4022,8 +4033,8 @@ def test_eco_smart_zero_result_guard_fast_hedge_grace_and_early_release(monkeypa
         client_er.close()
         monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "non_riddle_primary_fast_sec", 2.2)
         monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "non_riddle_early_release_sec", 3.6)
-        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "dual_cutoff_sec", 5.6)
-        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hard_deadline_sec", 7.2)
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "dual_cutoff_sec", 6.6)
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hard_deadline_sec", 7.8)
         reset_model_caps()
 
 
@@ -4332,6 +4343,7 @@ def test_riddle_pun_vs_state_scratchpad_determinism_and_stability(monkeypatch, c
 
         monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "partner_grace_sec", 0.15)
         monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "risky_partner_cap_sec", 0.25)
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "primary_protect_cap_sec", 0.25)
         luna_sleep["sec"] = 0.9
         buf_st = io.StringIO()
         t0_st = time.perf_counter()
@@ -4352,8 +4364,9 @@ def test_riddle_pun_vs_state_scratchpad_determinism_and_stability(monkeypatch, c
         assert b_st2["question_type"] == "PUN_JOKE_AMBIGUOUS"
         assert "[CONCURRENT-DROP Luna]" in out_st
     finally:
-        cfg.MODEL_PROFILES["eco_smart"]["partner_grace_sec"] = 2.0
-        cfg.MODEL_PROFILES["eco_smart"]["risky_partner_cap_sec"] = 4.2
+        cfg.MODEL_PROFILES["eco_smart"]["partner_grace_sec"] = 2.6
+        cfg.MODEL_PROFILES["eco_smart"]["risky_partner_cap_sec"] = 5.6
+        cfg.MODEL_PROFILES["eco_smart"]["primary_protect_cap_sec"] = 5.8
         client_st.close()
         reset_model_caps()
 
@@ -4424,13 +4437,13 @@ def test_riddle_pun_vs_state_scratchpad_determinism_and_stability(monkeypatch, c
             assert models_called == {"gpt-5.6-luna", "gemini/gemini-3.5-flash"}
             assert all(rm == "pun" for _, _, rm in seen_r)
             g35_prof = next(p for m, p, _ in seen_r if m == "gemini/gemini-3.5-flash")
-            assert g35_prof["max_tokens"] == 768
+            assert g35_prof["max_tokens"] == 1024
             assert g35_prof["reasoning_effort"] == "low"
             assert "[PUN-SCAN G3.5]" in out_r
             assert b_r["decision"] == "ECO-VERIFY"
             assert b_r["letter"] == "B"
             assert b_r["model"] == "gemini/gemini-3.5-flash"
-            assert b_r["confidence_pct"] <= 58
+            assert b_r["confidence_pct"] == 62
             assert b_r["needs_check"] is True
             assert b_r["alt_letter"] == "A"
             assert b_r["votes_str"] == "Luna:A G3.5:B"
@@ -4491,7 +4504,7 @@ def test_riddle_pun_vs_state_scratchpad_determinism_and_stability(monkeypatch, c
         dt_lc = time.time() - t0
         assert s_lc == 200
         assert {m for m, _ in seen_lyr_models} == {"gpt-5.6-luna", "gemini/gemini-3.5-flash"}
-        assert all(tok == 768 for _, tok in seen_lyr_models)
+        assert all(tok == 1024 for _, tok in seen_lyr_models)
         assert b_lc["decision"] == "ECO-SOLO-VERIFIED"
         assert b_lc["confidence_pct"] == 78
         assert b_lc["needs_check"] is True
@@ -4499,8 +4512,8 @@ def test_riddle_pun_vs_state_scratchpad_determinism_and_stability(monkeypatch, c
     finally:
         client_lyr_cap.close()
         monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "lyric_primary_fast_sec", 3.0)
-        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "lyric_verifier_cap_sec", 4.0)
-        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "dual_cutoff_sec", 5.6)
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "lyric_verifier_cap_sec", 6.2)
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "dual_cutoff_sec", 6.6)
         reset_model_caps()
 
     # 6. Direct calibrate_confidence (DEDUCTIVE_LOGIC vs PUN_JOKE_AMBIGUOUS), benchmark EcoSng + hedge invariant, & stability report
@@ -4567,4 +4580,723 @@ def test_riddle_pun_vs_state_scratchpad_determinism_and_stability(monkeypatch, c
     stab_out = capsys.readouterr().out
     assert stab["flipped_cards"] == 1 and stab["total_cards"] == 3
     assert "STABILITY CONSISTENCY (2 runs): Flip Rate: 1/3 cards changed letter across runs" in stab_out
+
+
+def test_relaxed_deadlines_asymmetric_grace_cipher_route_and_secondary_cap(monkeypatch, capsys) -> None:
+    from quiz_assistant import config as cfg
+    from quiz_assistant import solver as solver_mod
+    from quiz_assistant.benchmark import print_benchmark_table, print_grand_total_scoreboard
+    from quiz_assistant.ocr_guard import StructuredCardOCR, classify_card_risk
+    from quiz_assistant.prompts import RIDDLE_PUN_USER_ADDENDUM, build_system_prompt
+    from quiz_assistant.solver import calibrate_confidence
+    from quiz_assistant.sumopod_client import SumoPodClient, reset_model_caps
+
+    # 1. Zero-leakage prompt refinements
+    sys_p = build_system_prompt(search_mode="off", json_mode=True, ocr_text_mode=False)
+    assert "apply the exact inverse rule uniformly to every word from the very first word to the last" in sys_p.lower()
+    assert "impossible-premise biological/physical trick questions" in sys_p.lower()
+    assert "metafora lokasi fisik" in RIDDLE_PUN_USER_ADDENDUM.lower()
+    assert "hanya kemiripan bunyi ucapan" in RIDDLE_PUN_USER_ADDENDUM.lower()
+
+    # 2. Benchmark pass-rate labels reflect 7.8s (eco_smart) and 8.2s (pay_to_win)
+    capsys.readouterr()
+    dummy_rows = [
+        {"no": "B01", "label": "Factual", "crop": "CARD-BOX", "exp": "A", "got": "A", "ok": True, "dec": "ECO-SOLO", "conf": 92, "think": 0, "needs_check": False, "hedged": False, "sec": 1.4, "ans": "A. Satu", "ai_reason": "OK", "gt_reason": "-"},
+    ]
+    sec_eco = print_benchmark_table("ECO-78", dummy_rows, deadline_sec=cfg.MODEL_PROFILES["eco_smart"]["hard_deadline_sec"], profile_key="eco_smart")
+    print_grand_total_scoreboard([("ECO", sec_eco)], deadline_sec=cfg.MODEL_PROFILES["eco_smart"]["hard_deadline_sec"], profile_key="eco_smart")
+    out_eco = capsys.readouterr().out
+    assert "Lolos <=7.8d" in out_eco and "<= 7.8d" in out_eco
+
+    sec_p2w = print_benchmark_table("P2W-82", dummy_rows, deadline_sec=cfg.MODEL_PROFILES["pay_to_win"]["hard_deadline_sec"], profile_key="pay_to_win")
+    print_grand_total_scoreboard([("P2W", sec_p2w)], deadline_sec=cfg.MODEL_PROFILES["pay_to_win"]["hard_deadline_sec"], profile_key="pay_to_win")
+    out_p2w = capsys.readouterr().out
+    assert "Lolos <=8.2d" in out_p2w and "<= 8.2d" in out_p2w
+
+    # 3. cipher_decode: prioritized over quoted-text / keyword: in both unstructured and structured OCR
+    for c_sample in (
+        'Terjemahkan kode rahasia berikut "abc def ghi" ke makna asli!\nA. X\nB. Y\nC. Z\nD. W',
+        'Kalimat sandi "klm nop qrs" jika dibaca terbalik?\nA. A\nB. B\nC. C\nD. D',
+    ):
+        is_r, r_tag = classify_card_risk(c_sample)
+        assert is_r is True and r_tag.startswith("cipher_decode:"), f"Got {r_tag}"
+
+    struct_cipher = StructuredCardOCR(
+        question='Terjemahkan kode rahasia "xyz uvw"',
+        options={"A": "Satu", "B": "Dua", "C": "Tiga", "D": "Empat"},
+        clean_text='Terjemahkan kode rahasia "xyz uvw"\nA. Satu\nB. Dua\nC. Tiga\nD. Empat',
+        structured=True,
+    )
+    is_rs, r_tags = classify_card_risk(struct_cipher.clean_text, structured=struct_cipher)
+    assert is_rs is True and r_tags == "cipher_decode:terjemahkan"
+
+    # 4. Asymmetric partner-grace: Case B protects Authority #1 (gpt-5.6-luna) even when Seat #2 (gemini/gemini-3.5-flash) finishes fast!
+    reset_model_caps()
+    cipher_ocr = 'Terjemahkan sandi "qrs tuv wxy" secara seragam!\nA. Salah\nB. Benar\nC. Lain\nD. Kosong'
+    monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(cipher_ocr), False, False, 10, cipher_ocr))
+    monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "partner_grace_sec", 0.12)
+    monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "deep_partner_cap_sec", 0.25)
+    monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "deep_primary_protect_cap_sec", 0.70)
+
+    seen_ciph: list[tuple[str, int, Any]] = []
+    client_asym = SumoPodClient(api_key="sk-test")
+
+    def _asym_case_b(**kwargs):
+        mid = kwargs["model_id"]
+        seen_ciph.append((mid, int(kwargs["profile"]["max_tokens"]), kwargs["profile"].get("reasoning_effort")))
+        if mid == "gpt-5.6-luna":
+            time.sleep(0.30)  # Slower than partner_grace_sec=0.12s, but well within deep_primary_protect_cap_sec=0.70s!
+            return {
+                "letter": "B",
+                "text": "Benar",
+                "answer": "B. Benar",
+                "domain": "LANGUAGE_COMMUNICATION",
+                "question_type": "LANGUAGE_CIPHER",
+                "has_alt_interpretation": False,
+                "alt_letter": "",
+                "reasoning": "Seluruh kata didekode seragam menjadi opsi B.",
+                "confidence_tier": "VERIFIED_FACT",
+                "thoughts": 10,
+                "search_used": False,
+                "ocr_fallback": False,
+                "model": mid,
+            }
+        return {
+            "letter": "A",
+            "text": "Salah",
+            "answer": "A. Salah",
+            "domain": "LANGUAGE_COMMUNICATION",
+            "question_type": "LANGUAGE_CIPHER",
+            "has_alt_interpretation": False,
+            "alt_letter": "",
+            "reasoning": "Hanya sebagian kata yang didekode.",
+            "confidence_tier": "HIGH_LOGIC",
+            "thoughts": 4,
+            "search_used": False,
+            "ocr_fallback": False,
+            "model": mid,
+        }
+
+    monkeypatch.setattr(client_asym, "complete_quiz", _asym_case_b)
+    solver_asym = solver_mod.QuizSolver(client=client_asym)
+    try:
+        b_cb, s_cb = solver_asym.solve_card_image(
+            img_bytes=_make_dummy_jpeg_bytes(),
+            source="manual",
+            profile_key="eco_smart",
+            search_mode="off",
+            bypass_cache=True,
+        )
+        assert s_cb == 200
+        assert {m for m, _, _ in seen_ciph} == {"gpt-5.6-luna", "gemini/gemini-3.5-flash"}
+        assert "gemini/gemini-3.1-flash-lite" not in {m for m, _, _ in seen_ciph}
+        assert all(tok == 1024 for _, tok, _ in seen_ciph)
+        g35_eff = next(eff for m, _, eff in seen_ciph if m == "gemini/gemini-3.5-flash")
+        assert g35_eff == "low"
+        # Luna completed under protection -> Authority #1 wins B (not A), ECO-VERIFY <= 72%, needs_check=True
+        assert b_cb["decision"] == "ECO-VERIFY"
+        assert b_cb["letter"] == "B"
+        assert b_cb["alt_letter"] == "A"
+        assert b_cb["confidence_pct"] <= 72
+        assert b_cb["needs_check"] is True
+
+        # Case A: Luna finishes fast on cipher_decode:, G3.5 stalls past partner_grace -> ECO-SINGLE <= 74%, needs_check=True, [CONCURRENT-DROP G3.5]
+        def _asym_case_a(**kwargs):
+            mid = kwargs["model_id"]
+            if mid == "gemini/gemini-3.5-flash":
+                time.sleep(0.8)
+                return {
+                    "letter": "A",
+                    "text": "Salah",
+                    "answer": "A. Salah",
+                    "domain": "LANGUAGE_COMMUNICATION",
+                    "question_type": "LANGUAGE_CIPHER",
+                    "confidence_tier": "HIGH_LOGIC",
+                    "model": mid,
+                }
+            return {
+                "letter": "B",
+                "text": "Benar",
+                "answer": "B. Benar",
+                "domain": "LANGUAGE_COMMUNICATION",
+                "question_type": "LANGUAGE_CIPHER",
+                "has_alt_interpretation": False,
+                "alt_letter": "",
+                "reasoning": "Seluruh kata didekode seragam.",
+                "confidence_tier": "HIGH_LOGIC",
+                "thoughts": 5,
+                "search_used": False,
+                "ocr_fallback": False,
+                "model": mid,
+            }
+
+        monkeypatch.setattr(client_asym, "complete_quiz", _asym_case_a)
+        capsys.readouterr()
+        b_ca, s_ca = solver_asym.solve_card_image(
+            img_bytes=_make_dummy_jpeg_bytes(),
+            source="manual",
+            profile_key="eco_smart",
+            search_mode="off",
+            bypass_cache=True,
+        )
+        out_ca = capsys.readouterr().out
+        assert s_ca == 200
+        assert b_ca["decision"] == "ECO-SINGLE"
+        assert "[CONCURRENT-DROP G3.5]" in out_ca
+        assert b_ca["confidence_pct"] <= 74
+        assert b_ca["needs_check"] is True
+
+        # Normal non-deep card still uses max_tokens=768
+        std_ocr = "Berapa hasil 6 x 7?\nA. 36\nB. 42\nC. 48\nD. 54"
+        monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(std_ocr), False, False, 5, std_ocr))
+        std_toks: list[int] = []
+
+        def _std_only(**kwargs):
+            std_toks.append(int(kwargs["profile"]["max_tokens"]))
+            return {
+                "letter": "B",
+                "text": "42",
+                "answer": "B. 42",
+                "domain": "LOGIC_NUMERICAL_REASONING",
+                "question_type": "MATH_LOGIC",
+                "has_alt_interpretation": False,
+                "alt_letter": "",
+                "reasoning": "6 dikali 7 sama dengan 42.",
+                "confidence_tier": "VERIFIED_FACT",
+                "thoughts": 2,
+                "search_used": False,
+                "ocr_fallback": False,
+                "model": kwargs["model_id"],
+            }
+
+        monkeypatch.setattr(client_asym, "complete_quiz", _std_only)
+        b_std, _ = solver_asym.solve_card_image(
+            img_bytes=_make_dummy_jpeg_bytes(),
+            source="manual",
+            profile_key="eco_smart",
+            search_mode="off",
+            bypass_cache=True,
+        )
+        assert b_std["decision"] == "ECO-SOLO"
+        assert std_toks == [768]
+    finally:
+        client_asym.close()
+        cfg.MODEL_PROFILES["eco_smart"]["partner_grace_sec"] = 2.6
+        cfg.MODEL_PROFILES["eco_smart"]["deep_partner_cap_sec"] = 6.2
+        cfg.MODEL_PROFILES["eco_smart"]["deep_primary_protect_cap_sec"] = 6.5
+        reset_model_caps()
+
+    # 5. calibrate_confidence invariant: weak secondary survivor / unverified cipher ALWAYS capped <= 72..76% & needs_check=True
+    c_sec_ciph, d_sec_ciph, nc_sec_ciph, _ = calibrate_confidence(
+        "VERIFIED_FACT",
+        "ECO-SINGLE",
+        question_type="LANGUAGE_CIPHER",
+        risk_reason="cipher_decode:terjemahkan",
+        is_risky=True,
+        is_primary_authority=False,
+        winning_model="gemini/gemini-3.1-flash-lite",
+        profile_routing="eco_smart",
+    )
+    assert c_sec_ciph <= 72 and nc_sec_ciph is True and "Secondary-Single" in d_sec_ciph
+
+    c_sec_g35, _, nc_sec_g35, _ = calibrate_confidence(
+        "VERIFIED_FACT",
+        "ECO-SINGLE",
+        question_type="LYRIC_POP_CULTURE",
+        risk_reason="lyric_pop:lirik",
+        is_risky=True,
+        is_primary_authority=False,
+        winning_model="gemini/gemini-3.5-flash",
+        profile_routing="eco_smart",
+    )
+    assert c_sec_g35 <= 76 and nc_sec_g35 is True
+
+    c_pri_ciph, _, nc_pri_ciph, _ = calibrate_confidence(
+        "VERIFIED_FACT",
+        "ECO-SINGLE",
+        question_type="LANGUAGE_CIPHER",
+        risk_reason="cipher_decode:sandi",
+        is_risky=True,
+        is_primary_authority=True,
+        winning_model="gpt-5.6-luna",
+        profile_routing="eco_smart",
+    )
+    assert c_pri_ciph <= 74 and nc_pri_ciph is True
+
+    c_cons_ciph, _, nc_cons_ciph, _ = calibrate_confidence(
+        "VERIFIED_FACT",
+        "ECO-CONSENSUS",
+        question_type="LANGUAGE_CIPHER",
+        risk_reason="cipher_decode:terjemahkan",
+        is_risky=True,
+        is_primary_authority=True,
+        profile_routing="eco_smart",
+    )
+    assert c_cons_ciph == 93 and nc_cons_ciph is False
+
+    c_p2w_sec, _, nc_p2w_sec, _ = calibrate_confidence(
+        "VERIFIED_FACT",
+        "TRI-SINGLE",
+        question_type="FACTUAL",
+        risk_reason="keyword:kata baku",
+        is_risky=True,
+        is_primary_authority=False,
+        winning_model="gemini/gemini-3.1-flash-lite",
+        profile_routing="tri_ensemble",
+    )
+    assert c_p2w_sec <= 72 and nc_p2w_sec is True
+
+    # 6. Pre-search 1.5s budget does NOT eat into LLM's 6.6s/7.8s window
+    reset_model_caps()
+    lyr_ocr = 'Siapa penyanyi lagu "Senja Merona Indah" ini?\nA. A\nB. B\nC. C\nD. D'
+    monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(lyr_ocr), False, False, 10, lyr_ocr))
+    monkeypatch.setattr(
+        solver_mod,
+        "run_web_search",
+        lambda **kw: (time.sleep(0.18), {"ok": True, "provider": "lrclib", "summary": '1. "Senja" oleh A', "results": [], "source_diag": {}, "elapsed_ms": 180})[1],
+    )
+    seen_deadlines: list[float] = []
+    client_ps = SumoPodClient(api_key="sk-test")
+
+    def _capture_dl(**kwargs):
+        seen_deadlines.append(float(kwargs["hard_deadline"]))
+        return {
+            "letter": "A",
+            "text": "A",
+            "answer": "A. A",
+            "domain": "ARTS_POP_CULTURE",
+            "question_type": "LYRIC_POP_CULTURE",
+            "has_alt_interpretation": False,
+            "alt_letter": "",
+            "reasoning": 'Lagu berjudul "Senja Merona Indah" dinyanyikan oleh A.',
+            "confidence_tier": "VERIFIED_FACT",
+            "thoughts": 3,
+            "search_used": True,
+            "ocr_fallback": False,
+            "model": kwargs["model_id"],
+        }
+
+    monkeypatch.setattr(client_ps, "complete_quiz", _capture_dl)
+    solver_ps = solver_mod.QuizSolver(client=client_ps)
+    try:
+        t0_ps = time.time()
+        b_ps, s_ps = solver_ps.solve_card_image(
+            img_bytes=_make_dummy_jpeg_bytes(),
+            source="manual",
+            profile_key="eco_smart",
+            search_mode="auto",
+            bypass_cache=True,
+        )
+        assert s_ps == 200 and b_ps["search_used"] is True
+        # hard_deadline must be shifted forward by presearch_elapsed_sec (~0.18s) so full ~7.8s remains
+        assert min(seen_deadlines) - t0_ps >= cfg.MODEL_PROFILES["eco_smart"]["hard_deadline_sec"] + 0.10
+    finally:
+        client_ps.close()
+        reset_model_caps()
+
+    # 7. pay_to_win deep_risk token bump (1024) + TRI-WEIGHTED phonetic_hits tie-breaker
+    reset_model_caps()
+    pun_ocr = "Benda apa yang paling sabar menunggu?\nA. Batu\nB. Kursi\nC. Jam\nD. Pintu"
+    monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(pun_ocr), False, False, 10, pun_ocr))
+    p2w_seen: list[tuple[str, int]] = []
+    client_p2w = SumoPodClient(api_key="sk-test")
+
+    def _p2w_pun(**kwargs):
+        mid = kwargs["model_id"]
+        p2w_seen.append((mid, int(kwargs["profile"]["max_tokens"])))
+        if mid == "gemini/gemini-4-argon":
+            return {
+                "letter": "A",
+                "text": "Batu",
+                "answer": "A. Batu",
+                "domain": "LANGUAGE_COMMUNICATION",
+                "question_type": "PUN_JOKE_AMBIGUOUS",
+                "has_alt_interpretation": False,
+                "alt_letter": "",
+                "en_idioms": ["solid as rock", "wait it out", "hold horses"],
+                "phonetic_hits": {"A": "none", "B": "none", "C": "none", "D": "none"},
+                "reasoning": "Batu diam tanpa bergerak.",
+                "confidence_tier": "HIGH_LOGIC",
+                "model": mid,
+            }
+        if mid == "gemini/gemini-3.5-flash":
+            return {
+                "letter": "B",
+                "text": "Kursi",
+                "answer": "B. Kursi",
+                "domain": "LANGUAGE_COMMUNICATION",
+                "question_type": "PUN_JOKE_AMBIGUOUS",
+                "has_alt_interpretation": True,
+                "alt_letter": "A",
+                "en_idioms": ["take a seat", "bide your time", "be patient"],
+                "phonetic_hits": {"A": "none", "B": "homophone seat pun", "C": "none", "D": "none"},
+                "reasoning": "Opsi B cocok pelafalan pun sabar.",
+                "confidence_tier": "HIGH_LOGIC",
+                "model": mid,
+            }
+        return {
+            "letter": "C",
+            "text": "Jam",
+            "answer": "C. Jam",
+            "domain": "LOGIC_NUMERICAL_REASONING",
+            "question_type": "PUN_JOKE_AMBIGUOUS",
+            "has_alt_interpretation": False,
+            "alt_letter": "",
+            "en_idioms": ["kill time", "watch hours", "wait long"],
+            "phonetic_hits": {"A": "none", "B": "none", "C": "none", "D": "none"},
+            "reasoning": "Jam terus berputar menunggu waktu.",
+            "confidence_tier": "HIGH_LOGIC",
+            "model": mid,
+        }
+
+    monkeypatch.setattr(client_p2w, "complete_quiz", _p2w_pun)
+    solver_p2w = solver_mod.QuizSolver(client=client_p2w)
+    try:
+        b_p2w, s_p2w = solver_p2w.solve_card_image(
+            img_bytes=_make_dummy_jpeg_bytes(),
+            source="manual",
+            profile_key="pay_to_win",
+            search_mode="off",
+            bypass_cache=True,
+        )
+        assert s_p2w == 200
+        assert all(tok == 1024 for _, tok in p2w_seen)
+        assert b_p2w["decision"] == "TRI-WEIGHTED"
+        assert b_p2w["letter"] == "B"
+        assert b_p2w["confidence_pct"] <= 56
+        assert b_p2w["needs_check"] is True
+    finally:
+        client_p2w.close()
+        reset_model_caps()
+
+
+def test_tier_first_math_word_phonetic_pun_override_and_escalated_grace(monkeypatch, capsys) -> None:
+    from quiz_assistant import config as cfg
+    from quiz_assistant import solver as solver_mod
+    from quiz_assistant.ocr_guard import StructuredCardOCR, classify_card_risk
+    from quiz_assistant.phonetics import find_bilingual_phonetic_pun_matches, normalize_english_to_id_phonetic
+    from quiz_assistant.prompts import RIDDLE_PUN_USER_ADDENDUM, build_system_prompt
+    from quiz_assistant.sumopod_client import SumoPodClient, reset_model_caps
+
+    # 1. General English-to-Indonesian phonetic normalizer & matcher (zero benchmark words)
+    assert normalize_english_to_id_phonetic("town") == "taun"
+    assert normalize_english_to_id_phonetic("brown") == "braun"
+    assert normalize_english_to_id_phonetic("deep") == "dip"
+    assert normalize_english_to_id_phonetic("cool") == "kul"
+    assert normalize_english_to_id_phonetic("phone") == "fon"
+
+    auto_demo = find_bilingual_phonetic_pun_matches(
+        ["brown town crew", "deep cool breeze"],
+        {"A": "Batu", "B": "Braun", "C": "Kayu", "D": "Besok"},
+    )
+    assert list(auto_demo.keys()) == ["B"]
+    assert "/braun/" in auto_demo["B"]
+
+    # Zero-leakage prompt checks for MATH_LOGIC interval formula & English/Indonesian language enforcement
+    sys_p = build_system_prompt(search_mode="off", json_mode=True, ocr_text_mode=False)
+    assert "intervals = length/step; inclusive points = intervals + 1" in sys_p.lower()
+    assert "english questions must have english reasoning" in sys_p.lower()
+    assert "mengeja pelafalan indonesia" in RIDDLE_PUN_USER_ADDENDUM.lower()
+
+    # 2. math_word: classification on multi-number calculation problems vs exclusions (single timestamp/year/bare expr)
+    mw_ok1, mw_tag1 = classify_card_risk("Sebuah lorong sepanjang 40 meter dipasangi lampu setiap 10 meter dari ujung ke ujung. Berapa jumlah lampu?")
+    assert mw_ok1 is True and mw_tag1.startswith("math_word:")
+    mw_ok2, mw_tag2 = classify_card_risk("Harga jaket Rp200.000 didiskon 25 persen. Berapa total harga setelah diskon?")
+    assert mw_ok2 is True and mw_tag2.startswith("math_word:")
+
+    struct_mw = StructuredCardOCR(
+        question="Ada 3 kotak masing-masing berisi 12 permen. Berapa jumlah semua permen?",
+        options={"A": "24", "B": "36", "C": "48", "D": "15"},
+        clean_text="Ada 3 kotak masing-masing berisi 12 permen. Berapa jumlah semua permen?\nA. 24\nB. 36\nC. 48\nD. 15",
+        structured=True,
+    )
+    mw_ok3, mw_tag3 = classify_card_risk(struct_mw.clean_text, structured=struct_mw)
+    assert mw_ok3 is True and mw_tag3 == "math_word:berapa"
+
+    for non_mw in (
+        "Berapa hasil 25 x 4?\nA. 80\nB. 90\nC. 100\nD. 120",
+        "Pukul 03.00 WIB kereta berangkat dengan 2 gerbong. Berapa gerbong?",
+        "Tahun 1930 turnamen digelar pertama kali di kota mana?",
+    ):
+        flag_n, tag_n = classify_card_risk(non_mw)
+        assert flag_n is False and tag_n == "standard", f"Unexpected trigger on {non_mw}: {tag_n}"
+
+    # 3. Tier-First ECO-VERIFY: VERIFIED_FACT Seat #2 (G3.5) overrides LOW_GUESS Luna; equal-tier lyric_pop prefers G3.5; equal-tier math_word prefers Luna
+    reset_model_caps()
+    lyr_ocr = 'Siapa penyanyi lagu "Senja Di Pelabuhan" ini?\nA. Artis A\nB. Artis B\nC. Artis C\nD. Artis D'
+    monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(lyr_ocr), False, False, 10, lyr_ocr))
+    client_tf = SumoPodClient(api_key="sk-test")
+
+    def _tier_override_fn(**kwargs):
+        mid = kwargs["model_id"]
+        if mid == "gpt-5.6-luna":
+            return {
+                "letter": "D",
+                "text": "Artis D",
+                "answer": "D. Artis D",
+                "domain": "ARTS_POP_CULTURE",
+                "question_type": "LYRIC_POP_CULTURE",
+                "has_alt_interpretation": True,
+                "alt_letter": "A",
+                "reasoning": "Tidak yakin / perlu cek layar.",
+                "confidence_tier": "LOW_GUESS",
+                "model": mid,
+            }
+        return {
+            "letter": "B",
+            "text": "Artis B",
+            "answer": "B. Artis B",
+            "domain": "ARTS_POP_CULTURE",
+            "question_type": "LYRIC_POP_CULTURE",
+            "has_alt_interpretation": False,
+            "alt_letter": "",
+            "reasoning": 'Lagu berjudul "Senja Di Pelabuhan" oleh Artis B.',
+            "confidence_tier": "VERIFIED_FACT",
+            "model": mid,
+        }
+
+    monkeypatch.setattr(client_tf, "complete_quiz", _tier_override_fn)
+    solver_tf = solver_mod.QuizSolver(client=client_tf)
+    try:
+        b_tf, s_tf = solver_tf.solve_card_image(
+            img_bytes=_make_dummy_jpeg_bytes(),
+            source="manual",
+            profile_key="eco_smart",
+            search_mode="off",
+            bypass_cache=True,
+        )
+        assert s_tf == 200
+        assert b_tf["decision"] == "ECO-VERIFY"
+        assert b_tf["letter"] == "B"  # G3.5 VERIFIED_FACT beats Luna LOW_GUESS
+        assert b_tf["alt_letter"] == "D"
+        assert b_tf["confidence_pct"] == 76
+        assert b_tf["needs_check"] is True
+
+        # Equal-tier on lyric_pop prefers gemini/gemini-3.5-flash (Conf 72% with concrete title)
+        def _equal_lyric_fn(**kwargs):
+            mid = kwargs["model_id"]
+            if mid == "gpt-5.6-luna":
+                return {
+                    "letter": "A",
+                    "text": "Artis A",
+                    "answer": "A. Artis A",
+                    "domain": "ARTS_POP_CULTURE",
+                    "question_type": "LYRIC_POP_CULTURE",
+                    "has_alt_interpretation": False,
+                    "alt_letter": "",
+                    "reasoning": 'Lagu berjudul "Pagi Cerah" oleh Artis A.',
+                    "confidence_tier": "VERIFIED_FACT",
+                    "model": mid,
+                }
+            return {
+                "letter": "B",
+                "text": "Artis B",
+                "answer": "B. Artis B",
+                "domain": "ARTS_POP_CULTURE",
+                "question_type": "LYRIC_POP_CULTURE",
+                "has_alt_interpretation": False,
+                "alt_letter": "",
+                "reasoning": 'Lagu berjudul "Senja Di Pelabuhan" oleh Artis B.',
+                "confidence_tier": "VERIFIED_FACT",
+                "model": mid,
+            }
+
+        monkeypatch.setattr(client_tf, "complete_quiz", _equal_lyric_fn)
+        b_eq_lyr, _ = solver_tf.solve_card_image(
+            img_bytes=_make_dummy_jpeg_bytes(),
+            source="manual",
+            profile_key="eco_smart",
+            search_mode="off",
+            bypass_cache=True,
+        )
+        assert b_eq_lyr["decision"] == "ECO-VERIFY"
+        assert b_eq_lyr["letter"] == "B"
+        assert b_eq_lyr["alt_letter"] == "A"
+        assert b_eq_lyr["confidence_pct"] == 72
+        assert b_eq_lyr["needs_check"] is True
+
+        # math_word: routes concurrently to gpt-5.6-luna + gemini/gemini-3.1-flash-lite (95% agree, <=68% equal-tier tie keeping Luna)
+        mw_ocr = "Panjang pagar 40 meter dipasang tiang tiap 10 meter dari ujung ke ujung. Berapa total tiang?\nA. 4\nB. 5\nC. 6\nD. 3"
+        monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(mw_ocr), False, False, 8, mw_ocr))
+        seen_mw: list[str] = []
+
+        def _mw_agree(**kwargs):
+            seen_mw.append(kwargs["model_id"])
+            return {
+                "letter": "B",
+                "text": "5",
+                "answer": "B. 5",
+                "domain": "LOGIC_NUMERICAL_REASONING",
+                "question_type": "MATH_LOGIC",
+                "has_alt_interpretation": False,
+                "alt_letter": "",
+                "reasoning": "Interval 40/10 = 4, titik ujung inklusif 4 + 1 = 5.",
+                "confidence_tier": "HIGH_LOGIC",
+                "model": kwargs["model_id"],
+            }
+
+        monkeypatch.setattr(client_tf, "complete_quiz", _mw_agree)
+        b_mwa, _ = solver_tf.solve_card_image(
+            img_bytes=_make_dummy_jpeg_bytes(),
+            source="manual",
+            profile_key="eco_smart",
+            search_mode="off",
+            bypass_cache=True,
+        )
+        assert set(seen_mw) == {"gpt-5.6-luna", "gemini/gemini-3.1-flash-lite"}
+        assert b_mwa["decision"] == "ECO-CONSENSUS"
+        assert b_mwa["confidence_pct"] == 95
+        assert b_mwa["needs_check"] is False
+
+        def _mw_disagree(**kwargs):
+            mid = kwargs["model_id"]
+            if mid == "gpt-5.6-luna":
+                return {
+                    "letter": "B",
+                    "text": "5",
+                    "answer": "B. 5",
+                    "domain": "LOGIC_NUMERICAL_REASONING",
+                    "question_type": "MATH_LOGIC",
+                    "reasoning": "40/10 + 1 = 5.",
+                    "confidence_tier": "HIGH_LOGIC",
+                    "model": mid,
+                }
+            return {
+                "letter": "C",
+                "text": "6",
+                "answer": "C. 6",
+                "domain": "LOGIC_NUMERICAL_REASONING",
+                "question_type": "MATH_LOGIC",
+                "reasoning": "4 + 2 ujung = 6.",
+                "confidence_tier": "HIGH_LOGIC",
+                "model": mid,
+            }
+
+        monkeypatch.setattr(client_tf, "complete_quiz", _mw_disagree)
+        b_mwd, _ = solver_tf.solve_card_image(
+            img_bytes=_make_dummy_jpeg_bytes(),
+            source="manual",
+            profile_key="eco_smart",
+            search_mode="off",
+            bypass_cache=True,
+        )
+        assert b_mwd["decision"] == "ECO-VERIFY"
+        assert b_mwd["letter"] == "B"  # Equal-tier tie prefers Luna
+        assert b_mwd["alt_letter"] == "C"
+        assert b_mwd["confidence_pct"] == 68
+        assert b_mwd["needs_check"] is True
+    finally:
+        client_tf.close()
+        reset_model_caps()
+
+    # 4. PUN-PHONETIC-AUTO unique-match promotion (ECO-PUN-OVERRIDE & TRI-PUN-OVERRIDE) when both models pick literal with empty hits
+    reset_model_caps()
+    pun_auto_ocr = "Apa yang dikatakan benda paling keren itu?\nA. Batu\nB. Braun\nC. Kayu\nD. Meja"
+    monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(pun_auto_ocr), False, False, 10, pun_auto_ocr))
+    client_pa = SumoPodClient(api_key="sk-test")
+
+    def _both_literal_miss_pun(**kwargs):
+        return {
+            "letter": "A",
+            "text": "Batu",
+            "answer": "A. Batu",
+            "domain": "LANGUAGE_COMMUNICATION",
+            "question_type": "PUN_JOKE_AMBIGUOUS",
+            "has_alt_interpretation": False,
+            "alt_letter": "",
+            "en_idioms": ["brown town style", "keep it calm", "stay cool"],
+            "phonetic_hits": {"A": "none", "B": "none", "C": "none", "D": "none"},
+            "reasoning": "Batu benda alam paling keras secara fisik.",
+            "confidence_tier": "HIGH_LOGIC",
+            "model": kwargs["model_id"],
+        }
+
+    monkeypatch.setattr(client_pa, "complete_quiz", _both_literal_miss_pun)
+    solver_pa = solver_mod.QuizSolver(client=client_pa)
+    try:
+        capsys.readouterr()
+        b_pa_eco, s_pa_eco = solver_pa.solve_card_image(
+            img_bytes=_make_dummy_jpeg_bytes(),
+            source="manual",
+            profile_key="eco_smart",
+            search_mode="off",
+            bypass_cache=True,
+        )
+        out_pa = capsys.readouterr().out
+        assert s_pa_eco == 200
+        assert "[PUN-PHONETIC-AUTO]" in out_pa
+        assert b_pa_eco["decision"] == "ECO-PUN-OVERRIDE"
+        assert b_pa_eco["letter"] == "B"
+        assert b_pa_eco["alt_letter"] == "A"
+        assert b_pa_eco["confidence_pct"] == 64
+        assert b_pa_eco["needs_check"] is True
+        assert b_pa_eco["failover_used"] is False
+        assert "/braun/" in b_pa_eco["reasoning"].lower()
+
+        capsys.readouterr()
+        b_pa_p2w, s_pa_p2w = solver_pa.solve_card_image(
+            img_bytes=_make_dummy_jpeg_bytes(),
+            source="manual",
+            profile_key="pay_to_win",
+            search_mode="off",
+            bypass_cache=True,
+        )
+        out_pa2 = capsys.readouterr().out
+        assert s_pa_p2w == 200
+        assert "[PUN-PHONETIC-AUTO]" in out_pa2
+        assert b_pa_p2w["decision"] == "TRI-PUN-OVERRIDE"
+        assert b_pa_p2w["letter"] == "B"
+        assert b_pa_p2w["alt_letter"] == "A"
+        assert b_pa_p2w["confidence_pct"] == 64
+        assert b_pa_p2w["needs_check"] is True
+    finally:
+        client_pa.close()
+        reset_model_caps()
+
+    # 5. Escalated G3.5 grace (3.4s vs standard 2.6s) protects G3.5 when Luna finishes fast
+    reset_model_caps()
+    monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(lyr_ocr), False, False, 10, lyr_ocr))
+    monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "partner_grace_sec", 0.08)
+    monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "escalated_partner_grace_sec", 0.45)
+    monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "deep_partner_cap_sec", 0.60)
+    client_gr = SumoPodClient(api_key="sk-test")
+
+    def _grace_g35(**kwargs):
+        if kwargs["model_id"] == "gemini/gemini-3.5-flash":
+            time.sleep(0.22)  # Exceeds standard partner_grace_sec (0.08s), within escalated_partner_grace_sec (0.45s)
+        return {
+            "letter": "B",
+            "text": "Artis B",
+            "answer": "B. Artis B",
+            "domain": "ARTS_POP_CULTURE",
+            "question_type": "LYRIC_POP_CULTURE",
+            "has_alt_interpretation": False,
+            "alt_letter": "",
+            "reasoning": 'Lagu berjudul "Senja Di Pelabuhan" oleh Artis B.',
+            "confidence_tier": "VERIFIED_FACT",
+            "model": kwargs["model_id"],
+        }
+
+    monkeypatch.setattr(client_gr, "complete_quiz", _grace_g35)
+    solver_gr = solver_mod.QuizSolver(client=client_gr)
+    try:
+        capsys.readouterr()
+        b_gr, s_gr = solver_gr.solve_card_image(
+            img_bytes=_make_dummy_jpeg_bytes(),
+            source="manual",
+            profile_key="eco_smart",
+            search_mode="off",
+            bypass_cache=True,
+        )
+        out_gr = capsys.readouterr().out
+        assert s_gr == 200
+        assert "[CONCURRENT-DROP G3.5]" not in out_gr
+        assert b_gr["decision"] == "ECO-CONSENSUS"
+        assert b_gr["confidence_pct"] == 95
+    finally:
+        client_gr.close()
+        cfg.MODEL_PROFILES["eco_smart"]["partner_grace_sec"] = 2.6
+        cfg.MODEL_PROFILES["eco_smart"]["escalated_partner_grace_sec"] = 3.4
+        cfg.MODEL_PROFILES["eco_smart"]["deep_partner_cap_sec"] = 6.2
+        reset_model_caps()
 

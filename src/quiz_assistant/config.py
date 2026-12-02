@@ -593,13 +593,13 @@ def get_model_spec(model_id: str) -> dict[str, Any]:
 ALL_KNOWN_MODELS = tuple(MODEL_SPECS.keys())
 
 CONNECT_TIMEOUT_SEC = 1.2
-HARD_DEADLINE_SEC = float(os.getenv("QUIZ_HARD_DEADLINE_SEC", "7.2"))
-PAY_TO_WIN_HARD_DEADLINE_SEC = float(os.getenv("QUIZ_PAY_TO_WIN_HARD_DEADLINE_SEC", "7.7"))
-ENSEMBLE_CUTOFF_SEC = float(os.getenv("QUIZ_ENSEMBLE_CUTOFF_SEC", "6.8"))
+HARD_DEADLINE_SEC = float(os.getenv("QUIZ_HARD_DEADLINE_SEC", "7.8"))
+PAY_TO_WIN_HARD_DEADLINE_SEC = float(os.getenv("QUIZ_PAY_TO_WIN_HARD_DEADLINE_SEC", "8.2"))
+ENSEMBLE_CUTOFF_SEC = float(os.getenv("QUIZ_ENSEMBLE_CUTOFF_SEC", "7.4"))
 PRIMARY_HOLD_BUFFER_SEC = 0.35
 TOOL_LOOP_MIN_REMAINING_SEC = 2.2
 TRUNCATION_RETRY_MIN_REMAINING_SEC = 2.0
-WEB_SEARCH_TIMEOUT_SEC = 1.25
+WEB_SEARCH_TIMEOUT_SEC = 1.5
 CIRCUIT_BREAKER_COOLDOWN_SEC = 90.0
 RATE_LIMIT_COOLDOWN_SEC = 18.0
 KEEPALIVE_EXPIRY_SEC = 18.0
@@ -627,6 +627,7 @@ MODEL_PROFILES: dict[str, dict[str, Any]] = {
         "primary_model": "gpt-5.6-luna",
         "verifier_model": "gemini/gemini-3.1-flash-lite",
         "riddle_verifier_model": "gemini/gemini-3.5-flash",
+        "cipher_verifier_model": "gemini/gemini-3.5-flash",
         "lyric_verifier_model": "gemini/gemini-3.5-flash",
         "fast_hedge_model": "gemini/gemini-3.1-flash-lite",
         "vision_fallback_model": "gemini/gemini-3.1-flash-lite",
@@ -637,30 +638,37 @@ MODEL_PROFILES: dict[str, dict[str, Any]] = {
         "authority_priority": ["primary", "verifier"],
         "primary_reasoning_effort": None,
         "primary_max_tokens": 768,
+        "deep_primary_max_tokens": 1024,
         "verifier_reasoning_effort": "low",
         "verifier_max_tokens": 768,
         "riddle_verifier_reasoning_effort": "low",
-        "riddle_verifier_max_tokens": 768,
+        "riddle_verifier_max_tokens": 1024,
+        "cipher_verifier_reasoning_effort": "low",
+        "cipher_verifier_max_tokens": 1024,
         "lyric_verifier_reasoning_effort": "low",
-        "lyric_verifier_max_tokens": 768,
+        "lyric_verifier_max_tokens": 1024,
         "hedge_reasoning_effort": "low",
         "hedge_max_tokens": 768,
         "vision_fallback_reasoning_effort": "low",
         "vision_fallback_max_tokens": 768,
-        "hedge_trigger_sec": 2.5,
-        "hedge_grace_sec": 0.35,
-        "partner_grace_sec": 2.0,
-        "risky_partner_cap_sec": 4.2,
-        "riddle_pun_partner_cap_sec": 4.8,
+        "hedge_trigger_sec": 3.0,
+        "hedge_grace_sec": 0.5,
+        "partner_grace_sec": 2.6,
+        "escalated_partner_grace_sec": 3.4,
+        "risky_partner_cap_sec": 5.6,
+        "deep_partner_cap_sec": 6.2,
+        "riddle_pun_partner_cap_sec": 6.2,
+        "primary_protect_cap_sec": 5.8,
+        "deep_primary_protect_cap_sec": 6.5,
         "non_riddle_primary_fast_sec": 2.2,
         "non_riddle_early_release_sec": 3.6,
         "lyric_primary_fast_sec": 3.0,
-        "lyric_verifier_cap_sec": 4.0,
+        "lyric_verifier_cap_sec": 6.2,
         "verify_min_remaining_sec": 3.0,
-        "dual_cutoff_sec": 5.6,
-        "zero_result_deadline_sec": 7.1,
-        "hard_deadline_sec": 7.2,
-        "read_timeout_sec": 6.8,
+        "dual_cutoff_sec": 6.6,
+        "zero_result_deadline_sec": 7.6,
+        "hard_deadline_sec": HARD_DEADLINE_SEC,
+        "read_timeout_sec": 7.4,
         "temperature": 0.0,
         "top_p": 1.0,
         "seed": 42,
@@ -709,7 +717,7 @@ MODEL_PROFILES: dict[str, dict[str, Any]] = {
         ],
         "ensemble_provider_priority": ["google", "openai", "anthropic"],
         "ensemble_cutoff_sec": ENSEMBLE_CUTOFF_SEC,
-        "zero_result_deadline_sec": 7.6,
+        "zero_result_deadline_sec": 8.0,
         "thinking_enabled": True,
         "reasoning_effort": "low",
         "max_tokens": 1024,
@@ -720,7 +728,7 @@ MODEL_PROFILES: dict[str, dict[str, Any]] = {
         "image_detail": "high",
         "use_json_schema": USE_JSON_SCHEMA,
         "hard_deadline_sec": PAY_TO_WIN_HARD_DEADLINE_SEC,
-        "read_timeout_sec": 7.5,
+        "read_timeout_sec": 8.0,
     },
 }
 PROFILES = MODEL_PROFILES

@@ -45,6 +45,7 @@ from .ocr_guard import (
     run_local_ocr_guard,
     should_presearch,
 )
+from .phonetics import find_bilingual_phonetic_pun_scored
 from .prompts import TIER_SCORE_MAP, build_text_quiz_user_prompt
 
 _DEFAULT_RUN_LOCAL_OCR_GUARD = run_local_ocr_guard
@@ -140,6 +141,82 @@ def _phonetic_scan_matches_letter(res: dict[str, Any]) -> bool:
     if ltr not in ("A", "B", "C", "D"):
         return False
     return ltr in _extract_positive_phonetic_hits(res)
+
+
+_EPISTEMIC_TIER_RANK: dict[str, int] = {
+    "LOW_GUESS": 1,
+    "MODERATE_UNCERTAIN": 2,
+    "HIGH_LOGIC": 3,
+    "VERIFIED_FACT": 4,
+}
+
+
+def _compute_auto_phonetic_pun(
+    results_list: list[dict[str, Any]],
+    card_options: dict[str, str],
+    min_ratio: float = 0.85,
+) -> dict[str, dict[str, Any]]:
+    """Run bilingual English-to-Indonesian phonetic matching over model-emitted en_idioms."""
+    if not results_list or not card_options:
+        return {}
+    all_idioms: list[str] = []
+    seen: set[str] = set()
+    for res in results_list:
+        for raw_idiom in (res.get("en_idioms") or res.get("idiom_variants") or []):
+            txt = str(raw_idiom or "").strip()
+            low = txt.lower()
+            if txt and low not in seen:
+                seen.add(low)
+                all_idioms.append(txt)
+    if not all_idioms:
+        return {}
+    auto_scored = find_bilingual_phonetic_pun_scored(all_idioms, card_options, min_ratio=min_ratio)
+    if auto_scored:
+        print(
+            f"[PUN-PHONETIC-AUTO] { {ltr: info['desc'] for ltr, info in auto_scored.items()} }",
+            flush=True,
+        )
+    return auto_scored
+
+
+def _maybe_apply_phonetic_pun_override(
+    results_list: list[dict[str, Any]],
+    auto_scored: dict[str, dict[str, Any]],
+    card_options: dict[str, str],
+    fallback_chosen: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Promote unique high-confidence phonetic match when all models fell back to literal options."""
+    if len(auto_scored) != 1:
+        return None
+    auto_ltr, auto_info = next(iter(auto_scored.items()))
+    if float(auto_info.get("score", 0.0)) < 0.90:
+        return None
+    if any(_extract_positive_phonetic_hits(r) for r in results_list):
+        return None
+    if any(str(r.get("letter") or "").strip().upper()[:1] == auto_ltr for r in results_list):
+        return None
+
+    lit_ltr = ""
+    for cand_r in [fallback_chosen, *results_list]:
+        ltr_c = str(cand_r.get("letter") or "").strip().upper()[:1]
+        if ltr_c in ("A", "B", "C", "D") and ltr_c != auto_ltr:
+            lit_ltr = ltr_c
+            break
+
+    out = dict(fallback_chosen)
+    opt_body = str(card_options.get(auto_ltr) or auto_info.get("opt_word") or "").strip()
+    out["letter"] = auto_ltr
+    out["text"] = opt_body
+    out["answer"] = f"{auto_ltr}. {opt_body}" if opt_body else auto_ltr
+    out["question_type"] = "PUN_JOKE_AMBIGUOUS"
+    out["has_alt_interpretation"] = True
+    out["alt_letter"] = lit_ltr
+    out["secondary_letter"] = lit_ltr
+    out["reasoning"] = (
+        f"Plesetan fonetik dwibahasa: '{auto_info['opt_word']}' mirip bunyi "
+        f"'{auto_info['en_word']}' (/{auto_info['phon']}/) dalam idiom '{auto_info['idiom']}'."
+    )
+    return out
 
 
 def compute_calibrated_confidence(
@@ -300,6 +377,10 @@ def calibrate_confidence(
     profile_routing: str = "",
     consensus_count: int = 0,
     reasoning: str = "",
+    is_primary_authority: bool = True,
+    winning_model: str = "",
+    tier_override: bool = False,
+    pun_match_win: bool = False,
 ) -> tuple[int, str, bool, str]:
     """Deterministic epistemic confidence calibration shared by eco_smart and pay_to_win."""
     tier = (tier_name or "HIGH_LOGIC").strip().upper()
@@ -322,6 +403,10 @@ def calibrate_confidence(
     risk_is_riddle = bool(_riddle_kind(risk_reason))
     is_riddle_card = (qtype == "PUN_JOKE_AMBIGUOUS") or risk_is_riddle
     is_lyric_pop = (qtype == "LYRIC_POP_CULTURE") or (not qtype and domain == "ARTS_POP_CULTURE")
+    is_cipher_card = (qtype == "LANGUAGE_CIPHER") or str(risk_reason or "").strip().lower().startswith("cipher_decode:")
+    is_flash35_survivor = ("gemini-3.5-flash" in str(winning_model or "").lower()) or (
+        "gemini-3.5-flash" in str(rescue_model_short or "").lower()
+    )
 
     tags: list[str] = [tier]
     if qtype:
@@ -342,6 +427,14 @@ def calibrate_confidence(
     if decision == "STREAM-PARTIAL":
         tags.append("Stream-Partial")
         return max(35, min(55, 55 - penalty)), " | ".join(tags), True, alt
+
+    if decision in ("ECO-PUN-OVERRIDE", "TRI-PUN-OVERRIDE"):
+        tags.append("Pun-Auto-Override")
+        cap = 64
+        if tier == "LOW_GUESS":
+            cap = min(cap, 48)
+        conf_pct = max(35, min(cap, cap - penalty))
+        return conf_pct, " | ".join(tags), True, (alt or sec_l)
 
     is_tri_consensus = decision == "TRI-CONSENSUS"
     is_eco_consensus = decision == "ECO-CONSENSUS"
@@ -364,10 +457,14 @@ def calibrate_confidence(
         and _has_concrete_work_title(reasoning)
     )
 
-    if is_riddle_card or (has_alt_interpretation and not is_cipher_consensus and not is_lyric_verified_title_disagree):
+    if is_riddle_card or (has_alt_interpretation and not is_cipher_consensus and not is_lyric_verified_title_disagree and not tier_override):
         if is_disagree:
-            cap = 56
-            tags.append(f"Eco-Verify{suffix}" if decision == "ECO-VERIFY" else "Tri-Weighted")
+            if pun_match_win and decision == "ECO-VERIFY":
+                cap = 62
+                tags.append(f"Eco-Verify-Pun{suffix}")
+            else:
+                cap = 56
+                tags.append(f"Eco-Verify{suffix}" if decision == "ECO-VERIFY" else "Tri-Weighted")
         elif is_eco_single:
             cap = 58
             tags.append("Eco-Single")
@@ -406,12 +503,14 @@ def calibrate_confidence(
         if is_disagree:
             tags.append(f"Eco-Verify{suffix}" if decision == "ECO-VERIFY" else "Tri-Weighted")
             if decision == "ECO-VERIFY":
-                if tier == "VERIFIED_FACT" and (_has_concrete_work_title(reasoning) or not has_alt_interpretation):
+                if tier_override:
+                    base_d = 76
+                elif tier == "VERIFIED_FACT" and _has_concrete_work_title(reasoning):
                     base_d = 72
-                elif has_alt_interpretation:
+                elif has_alt_interpretation and tier != "VERIFIED_FACT":
                     base_d = 56
                 else:
-                    base_d = 72
+                    base_d = 68
             else:
                 base_d = 72
             cap = 62 if tier == "MODERATE_UNCERTAIN" else (48 if tier == "LOW_GUESS" else base_d)
@@ -422,16 +521,35 @@ def calibrate_confidence(
             cap = 78 if tier == "VERIFIED_FACT" else (72 if tier == "HIGH_LOGIC" else (62 if tier == "MODERATE_UNCERTAIN" else 48))
             conf_pct = max(35, min(cap, cap - penalty))
             return conf_pct, " | ".join(tags), True, final_alt
+        if (is_eco_single or (is_tri_single and is_risky)) and (not is_primary_authority):
+            tags.append("Secondary-Single")
+            if is_flash35_survivor and tier == "VERIFIED_FACT":
+                cap = 76
+            elif tier == "MODERATE_UNCERTAIN":
+                cap = 62
+            elif tier == "LOW_GUESS":
+                cap = 48
+            else:
+                cap = 72
+            conf_pct = max(35, min(cap, cap - penalty))
+            return conf_pct, " | ".join(tags), True, final_alt
         tags.append(decision)
         cap = 62 if tier == "MODERATE_UNCERTAIN" else (48 if tier == "LOW_GUESS" else 72)
         conf_pct = max(35, min(cap, cap - penalty))
         return conf_pct, " | ".join(tags), True, final_alt
 
-    # Objective Non-Ambiguous (FACTUAL, MATH_LOGIC, LANGUAGE_CIPHER)
+    # Objective Non-Ambiguous (FACTUAL, MATH_LOGIC, DEDUCTIVE_LOGIC, LANGUAGE_CIPHER)
+    is_math_word_card = str(risk_reason or "").strip().lower().startswith("math_word:")
     if is_consensus:
         if is_cipher_consensus and has_alt_interpretation:
             tags.append("Cipher-Consensus")
             cap = 84 if tier in ("VERIFIED_FACT", "HIGH_LOGIC") else (62 if tier == "MODERATE_UNCERTAIN" else 48)
+        elif is_cipher_card and is_eco_consensus:
+            tags.append("Eco-Consensus")
+            cap = 93 if tier in ("VERIFIED_FACT", "HIGH_LOGIC") else (62 if tier == "MODERATE_UNCERTAIN" else 48)
+        elif is_math_word_card and is_eco_consensus:
+            tags.append("Eco-Consensus")
+            cap = 95 if tier in ("VERIFIED_FACT", "HIGH_LOGIC") else (62 if tier == "MODERATE_UNCERTAIN" else 48)
         else:
             tags.append("Tri-Consensus" if is_tri_consensus else "Eco-Consensus")
             if tier == "VERIFIED_FACT":
@@ -462,13 +580,28 @@ def calibrate_confidence(
 
     if is_disagree:
         tags.append(f"Eco-Verify{suffix}" if decision == "ECO-VERIFY" else "Tri-Weighted")
-        base_d = 78 if decision == "ECO-VERIFY" else 72
+        if decision == "ECO-VERIFY":
+            base_d = 76 if tier_override else 68
+        else:
+            base_d = 72
         cap = 62 if tier == "MODERATE_UNCERTAIN" else (48 if tier == "LOW_GUESS" else base_d)
         conf_pct = max(35, min(cap, cap - penalty))
         return conf_pct, " | ".join(tags), True, final_alt
 
     if is_tri_single:
         tags.append("Tri-Single")
+        if is_cipher_card:
+            tags.append("Secondary-Single" if not is_primary_authority else "Unverified-Cipher")
+            base_cap = 72 if not is_primary_authority else 74
+            cap = 62 if tier == "MODERATE_UNCERTAIN" else (48 if tier == "LOW_GUESS" else base_cap)
+            conf_pct = max(35, min(cap, cap - penalty))
+            return conf_pct, " | ".join(tags), True, final_alt
+        if is_risky and not is_primary_authority:
+            tags.append("Secondary-Single")
+            base_cap = 76 if (is_flash35_survivor and qtype in ("", "FACTUAL")) else 72
+            cap = 62 if tier == "MODERATE_UNCERTAIN" else (48 if tier == "LOW_GUESS" else base_cap)
+            conf_pct = max(35, min(cap, cap - penalty))
+            return conf_pct, " | ".join(tags), True, final_alt
         if tier == "VERIFIED_FACT":
             cap = 85
         elif tier == "HIGH_LOGIC":
@@ -497,7 +630,9 @@ def calibrate_confidence(
     if is_hedge:
         tags.append(f"Hedge{suffix}")
         is_clear_hedge = (not is_risky) and (qtype in ("", "FACTUAL", "MATH_LOGIC", "DEDUCTIVE_LOGIC"))
-        if tier == "VERIFIED_FACT":
+        if is_risky:
+            cap = 62 if tier == "MODERATE_UNCERTAIN" else (48 if tier == "LOW_GUESS" else 72)
+        elif tier == "VERIFIED_FACT":
             cap = 88 if is_clear_hedge else 82
         elif tier == "HIGH_LOGIC":
             cap = 84 if is_clear_hedge else 76
@@ -508,6 +643,21 @@ def calibrate_confidence(
         conf_pct = max(35, min(cap, cap - penalty))
         needs_check = (not is_clear_hedge) or tier in ("MODERATE_UNCERTAIN", "LOW_GUESS") or truncated_recovery or conf_pct < 70
         return conf_pct, " | ".join(tags), needs_check, final_alt
+
+    if is_eco_single:
+        tags.append("Eco-Single")
+        if is_cipher_card:
+            tags.append("Secondary-Single" if not is_primary_authority else "Unverified-Cipher")
+            base_cap = 72 if not is_primary_authority else 74
+            cap = 62 if tier == "MODERATE_UNCERTAIN" else (48 if tier == "LOW_GUESS" else base_cap)
+            conf_pct = max(35, min(cap, cap - penalty))
+            return conf_pct, " | ".join(tags), True, final_alt
+        if not is_primary_authority:
+            tags.append("Secondary-Single")
+            base_cap = 76 if (is_flash35_survivor and qtype in ("", "FACTUAL")) else 72
+            cap = 62 if tier == "MODERATE_UNCERTAIN" else (48 if tier == "LOW_GUESS" else base_cap)
+            conf_pct = max(35, min(cap, cap - penalty))
+            return conf_pct, " | ".join(tags), True, final_alt
 
     tags.append("Eco-Single" if is_eco_single else ("Eco-Solo" if decision == "ECO-SOLO" else decision))
     if tier == "VERIFIED_FACT":
@@ -624,8 +774,13 @@ class QuizSolver:
         presearch_meta: dict[str, Any] | None,
         errors: list[str],
         riddle_mode: str | bool = "",
+        risk_reason: str = "standard",
+        ocr_options: dict[str, str] | None = None,
     ) -> tuple[dict[str, Any] | None, str, bool]:
         """Run Cross-Provider Tri-Ensemble with Text-First, 2-of-3 early lock, and Vision 400 fallback."""
+        is_deep_risk = (
+            str(riddle_mode or "").strip().lower() in ("pun", "true", "riddle_pun")
+        ) or str(risk_reason or "").strip().lower().startswith(("cipher_decode:", "lyric_pop:"))
         raw_members = list(prof.get("ensemble_models") or [])
         if not raw_members:
             raw_members = [
@@ -645,7 +800,7 @@ class QuizSolver:
             hard_deadline - 0.15,
         )
         zero_result_stop = min(
-            t_start + float(prof.get("zero_result_deadline_sec", 7.6)),
+            t_start + float(prof.get("zero_result_deadline_sec", 8.0)),
             hard_deadline - 0.1,
         )
 
@@ -671,6 +826,8 @@ class QuizSolver:
                 effort = member.get("reasoning_effort", spec.get("default_reasoning_effort"))
                 default_mtok = int(spec.get("default_max_tokens", 768 if (effort and str(effort).lower() != "none") else 320))
                 max_tok = int(member.get("max_tokens", default_mtok))
+                if is_deep_risk:
+                    max_tok = max(max_tok, 1024)
 
             provider = str(member.get("provider") or spec.get("provider") or "openai").lower()
             slots.append(
@@ -807,6 +964,29 @@ class QuizSolver:
             ordered = sorted(best_idxs, key=lambda si: _priority_key(si, completed[si]))
             return best_ltr, ordered
 
+        def _select_weighted_winner() -> int:
+            if str(riddle_mode or "").strip().lower() in ("pun", "true", "riddle_pun"):
+                card_opts_w = dict(ocr_options or {})
+                for r in completed.values():
+                    card_opts_w.update(r.get("options") or {})
+                auto_w = _compute_auto_phonetic_pun(list(completed.values()), card_opts_w)
+                scan_hits = [
+                    si
+                    for si, r in completed.items()
+                    if _phonetic_scan_matches_letter(r)
+                    or str(r.get("letter") or "").strip().upper()[:1] in auto_w
+                ]
+                if scan_hits:
+                    return min(scan_hits, key=lambda si: _priority_key(si, completed[si]))
+                reason_hits = [
+                    si
+                    for si, r in completed.items()
+                    if _reasoning_detects_phonetic_pun(str(r.get("reasoning") or ""))
+                ]
+                if reason_hits:
+                    return min(reason_hits, key=lambda si: _priority_key(si, completed[si]))
+            return min(completed.keys(), key=lambda si: _priority_key(si, completed[si]))
+
         def _consume_done(done_futs: set[Future[dict[str, Any]]]) -> None:
             ordered = sorted(
                 done_futs,
@@ -928,6 +1108,21 @@ class QuizSolver:
             out["votes"] = v_dict
             out["votes_str"] = v_str
             out["cancelled_models"] = cancelled_models
+            if (
+                str(riddle_mode or "").strip().lower() in ("pun", "true", "riddle_pun")
+                and len(all_res) >= 2
+                and decision_name in ("TRI-CONSENSUS", "TRI-MAJORITY", "TRI-WEIGHTED")
+            ):
+                card_opts_t = dict(ocr_options or {})
+                for r in all_res:
+                    card_opts_t.update(r.get("options") or {})
+                auto_t = _compute_auto_phonetic_pun(all_res, card_opts_t)
+                override_t = _maybe_apply_phonetic_pun_override(all_res, auto_t, card_opts_t, out)
+                if override_t is not None:
+                    override_t["votes"] = v_dict
+                    override_t["votes_str"] = v_str
+                    override_t["cancelled_models"] = cancelled_models
+                    return override_t, "TRI-PUN-OVERRIDE", False
             return out, decision_name, False
 
         # Phase 1: Collect completions up to ensemble_cutoff, locking immediately on 2-of-3 agreement
@@ -955,7 +1150,7 @@ class QuizSolver:
                 win_idx = next(iter(completed.keys()))
                 return _finalize_result(completed[win_idx], "TRI-SINGLE", cancelled)
             if len(completed) >= 2 and not pending:
-                win_idx = min(completed.keys(), key=lambda si: _priority_key(si, completed[si]))
+                win_idx = _select_weighted_winner()
                 return _finalize_result(completed[win_idx], "TRI-WEIGHTED", [])
 
         # Phase 2 (Zero-Result Cutoff Guard): if 0 models completed by ensemble_cutoff, wait up to zero_result_stop
@@ -980,7 +1175,7 @@ class QuizSolver:
             )
 
         if len(completed) >= 2:
-            win_idx = min(completed.keys(), key=lambda si: _priority_key(si, completed[si]))
+            win_idx = _select_weighted_winner()
             return _finalize_result(completed[win_idx], "TRI-WEIGHTED", cancelled)
 
         if len(completed) == 1:
@@ -1029,6 +1224,7 @@ class QuizSolver:
         presearch_meta: dict[str, Any] | None,
         errors: list[str],
         riddle_mode: str | bool = "",
+        ocr_options: dict[str, str] | None = None,
     ) -> tuple[dict[str, Any] | None, str, bool]:
         """Run Eco-Smart Text-First routing (1 call standard, 2 concurrent calls risky)."""
         primary_m = prof["primary_model"]
@@ -1040,17 +1236,26 @@ class QuizSolver:
             elif rm_low in ("state", "riddle_state"):
                 r_kind = "state"
         riddle_verifier_m = str(prof.get("riddle_verifier_model") or "")
+        cipher_verifier_m = str(prof.get("cipher_verifier_model") or "")
         lyric_verifier_m = str(prof.get("lyric_verifier_model") or "")
+        is_cipher_decode_risk = str(risk_reason or "").lower().startswith("cipher_decode:")
         is_lyric_pop_risk = str(risk_reason or "").lower().startswith("lyric_pop:")
+        is_math_word_risk = str(risk_reason or "").lower().startswith("math_word:")
+        is_deep_risk = (r_kind == "pun") or is_cipher_decode_risk or is_lyric_pop_risk
         use_riddle_verifier = (r_kind == "pun") and bool(riddle_verifier_m)
-        use_lyric_verifier = (not use_riddle_verifier) and is_lyric_pop_risk and bool(lyric_verifier_m)
+        use_cipher_verifier = (not use_riddle_verifier) and is_cipher_decode_risk and bool(cipher_verifier_m)
+        use_lyric_verifier = (not use_riddle_verifier) and (not use_cipher_verifier) and is_lyric_pop_risk and bool(lyric_verifier_m)
         verifier_m = (
             riddle_verifier_m
             if use_riddle_verifier
             else (
-                lyric_verifier_m
-                if use_lyric_verifier
-                else (prof.get("verifier_model") or "gemini/gemini-3.1-flash-lite")
+                cipher_verifier_m
+                if use_cipher_verifier
+                else (
+                    lyric_verifier_m
+                    if use_lyric_verifier
+                    else (prof.get("verifier_model") or "gemini/gemini-3.1-flash-lite")
+                )
             )
         )
         hedge_m = prof.get("fast_hedge_model") or "gemini/gemini-3.1-flash-lite"
@@ -1087,14 +1292,19 @@ class QuizSolver:
                 "stream": True,
             }
 
-        primary_prof = _role_profile(primary_m, "primary_reasoning_effort", "primary_max_tokens", 768)
+        primary_tok_key = "deep_primary_max_tokens" if (is_deep_risk and "deep_primary_max_tokens" in prof) else "primary_max_tokens"
+        primary_prof = _role_profile(primary_m, "primary_reasoning_effort", primary_tok_key, 1024 if is_deep_risk else 768)
         verifier_prof = (
-            _role_profile(verifier_m, "riddle_verifier_reasoning_effort", "riddle_verifier_max_tokens", 768)
+            _role_profile(verifier_m, "riddle_verifier_reasoning_effort", "riddle_verifier_max_tokens", 1024)
             if use_riddle_verifier
             else (
-                _role_profile(verifier_m, "lyric_verifier_reasoning_effort", "lyric_verifier_max_tokens", 768)
-                if use_lyric_verifier
-                else _role_profile(verifier_m, "verifier_reasoning_effort", "verifier_max_tokens", 768)
+                _role_profile(verifier_m, "cipher_verifier_reasoning_effort", "cipher_verifier_max_tokens", 1024)
+                if use_cipher_verifier
+                else (
+                    _role_profile(verifier_m, "lyric_verifier_reasoning_effort", "lyric_verifier_max_tokens", 1024)
+                    if use_lyric_verifier
+                    else _role_profile(verifier_m, "verifier_reasoning_effort", "verifier_max_tokens", 768)
+                )
             )
         )
         hedge_prof = _role_profile(hedge_m, "hedge_reasoning_effort", "hedge_max_tokens", 768)
@@ -1182,20 +1392,41 @@ class QuizSolver:
             v_mid: str = verifier_m,
         ) -> tuple[dict[str, Any], str, bool]:
             votes_map, votes_str = _format_two_votes(p_res, v_res, p_mid=p_mid, v_mid=v_mid)
+            card_opts = {**(ocr_options or {}), **(p_res.get("options") or {}), **(v_res.get("options") or {})}
+            auto_scored: dict[str, dict[str, Any]] = {}
+            if r_kind == "pun":
+                auto_scored = _compute_auto_phonetic_pun([p_res, v_res], card_opts)
+                override_res = _maybe_apply_phonetic_pun_override([p_res, v_res], auto_scored, card_opts, p_res)
+                if override_res is not None:
+                    override_res["votes"] = votes_map
+                    override_res["votes_str"] = votes_str
+                    return override_res, "ECO-PUN-OVERRIDE", used_hedge
+
             if p_res.get("letter") == v_res.get("letter"):
                 chosen = dict(p_res)
                 _merge_epistemic_fields(p_res, v_res, chosen, disagreed=False, winner_role="primary")
                 chosen["votes"] = votes_map
                 chosen["votes_str"] = votes_str
                 return chosen, "ECO-CONSENSUS", used_hedge
+
             prio = list(prof.get("authority_priority") or ["primary", "verifier"])
+            p_rank = _EPISTEMIC_TIER_RANK.get(str(p_res.get("confidence_tier") or "HIGH_LOGIC").strip().upper(), 3)
+            v_rank = _EPISTEMIC_TIER_RANK.get(str(v_res.get("confidence_tier") or "HIGH_LOGIC").strip().upper(), 3)
+            pun_match_win = False
+            tier_override = False
+
             if r_kind == "pun":
-                p_scan = _phonetic_scan_matches_letter(p_res)
-                v_scan = _phonetic_scan_matches_letter(v_res)
+                p_scan = _phonetic_scan_matches_letter(p_res) or (str(p_res.get("letter") or "").strip().upper()[:1] in auto_scored)
+                v_scan = _phonetic_scan_matches_letter(v_res) or (str(v_res.get("letter") or "").strip().upper()[:1] in auto_scored)
                 if p_scan and not v_scan:
                     winner_role = "primary"
+                    pun_match_win = True
                 elif v_scan and not p_scan:
                     winner_role = "verifier"
+                    pun_match_win = True
+                elif p_rank != v_rank:
+                    winner_role = "primary" if p_rank > v_rank else "verifier"
+                    tier_override = max(p_rank, v_rank) >= 4 and min(p_rank, v_rank) <= 2
                 else:
                     p_pun = _reasoning_detects_phonetic_pun(str(p_res.get("reasoning") or ""))
                     v_pun = _reasoning_detects_phonetic_pun(str(v_res.get("reasoning") or ""))
@@ -1208,27 +1439,41 @@ class QuizSolver:
                     else:
                         winner_role = prio[0] if prio else "primary"
             else:
-                winner_role = prio[0] if prio else "primary"
+                if p_rank > v_rank:
+                    winner_role = "primary"
+                    tier_override = p_rank >= 4 and v_rank <= 2
+                elif v_rank > p_rank:
+                    winner_role = "verifier"
+                    tier_override = v_rank >= 4 and p_rank <= 2
+                elif (is_lyric_pop_risk or is_cipher_decode_risk) and (
+                    v_mid == "gemini/gemini-3.5-flash" or v_mid in (lyric_verifier_m, cipher_verifier_m)
+                ):
+                    winner_role = "verifier"
+                else:
+                    winner_role = prio[0] if prio else "primary"
+
             chosen = dict(v_res if winner_role == "verifier" else p_res)
             _merge_epistemic_fields(p_res, v_res, chosen, disagreed=True, winner_role=winner_role)
+            chosen["tier_override"] = tier_override
+            chosen["pun_match_win"] = pun_match_win
             chosen["votes"] = votes_map
             chosen["votes_str"] = votes_str
             return chosen, "ECO-VERIFY", used_hedge
 
         dual_cutoff = min(
-            t_start + float(prof.get("dual_cutoff_sec", 5.6)),
+            t_start + float(prof.get("dual_cutoff_sec", 6.6)),
             hard_deadline - float(prof.get("primary_hold_buffer_sec", PRIMARY_HOLD_BUFFER_SEC)),
         )
         zero_result_stop = min(
-            t_start + float(prof.get("zero_result_deadline_sec", 7.1)),
+            t_start + float(prof.get("zero_result_deadline_sec", 7.6)),
             hard_deadline - 0.1,
         )
-        hedge_at = t_start + float(prof.get("hedge_trigger_sec", 2.5))
-        hedge_grace_sec = float(prof.get("hedge_grace_sec", 0.35))
+        hedge_at = t_start + float(prof.get("hedge_trigger_sec", 3.0))
+        hedge_grace_sec = float(prof.get("hedge_grace_sec", 0.5))
         early_fast_sec = float(prof.get("non_riddle_primary_fast_sec", 2.2))
         early_release_sec = float(prof.get("non_riddle_early_release_sec", 3.6))
         lyric_fast_sec = float(prof.get("lyric_primary_fast_sec", 3.0))
-        lyric_cap_sec = float(prof.get("lyric_verifier_cap_sec", 4.0))
+        lyric_cap_sec = float(prof.get("lyric_verifier_cap_sec", 6.2))
         verify_min_rem = float(prof.get("verify_min_remaining_sec", 3.0))
         hedge_launched = False
 
@@ -1276,12 +1521,26 @@ class QuizSolver:
             v_res: dict[str, Any] | None = None
             early_release_at: float | None = None
             early_release_decision: str = "ECO-SINGLE"
-            partner_grace = float(prof.get("partner_grace_sec", 2.0))
-            partner_cap = float(
-                prof.get("riddle_pun_partner_cap_sec", 4.8)
-                if r_kind == "pun"
-                else prof.get("risky_partner_cap_sec", 4.2)
+            early_release_reason: str = "Timeout: missed partner-grace"
+            is_escalated_verifier = (
+                use_riddle_verifier
+                or use_cipher_verifier
+                or use_lyric_verifier
+                or (active_v_model == "gemini/gemini-3.5-flash")
             )
+            partner_grace = float(
+                prof.get("escalated_partner_grace_sec", 3.4)
+                if is_escalated_verifier
+                else prof.get("partner_grace_sec", 2.6)
+            )
+            if is_deep_risk:
+                primary_first_cap = float(prof.get("deep_partner_cap_sec", 6.2))
+                if r_kind == "pun" and "riddle_pun_partner_cap_sec" in prof:
+                    primary_first_cap = min(primary_first_cap, float(prof["riddle_pun_partner_cap_sec"]))
+                secondary_first_cap = float(prof.get("deep_primary_protect_cap_sec", 6.5))
+            else:
+                primary_first_cap = float(prof.get("risky_partner_cap_sec", 5.6))
+                secondary_first_cap = float(prof.get("primary_protect_cap_sec", 5.8))
 
             def _drop_pending_partners(reason_msg: str) -> None:
                 now_d = time.time()
@@ -1300,7 +1559,7 @@ class QuizSolver:
                 pending.clear()
 
             def _handle_risky_done(done_futs: set[Future[dict[str, Any]]]) -> tuple[dict[str, Any], str, bool] | None:
-                nonlocal p_res, v_res, early_release_at, early_release_decision, vision_fb_attempted, active_p_model, active_p_prog
+                nonlocal p_res, v_res, early_release_at, early_release_decision, early_release_reason, vision_fb_attempted, active_p_model, active_p_prog
                 for fut in done_futs:
                     role = pending.pop(fut)
                     mid = active_p_model if role == "primary" else active_v_model
@@ -1347,7 +1606,8 @@ class QuizSolver:
                     if r_kind == "pun":
                         _log_pun_scan(alias, res)
                     now_done = time.time()
-                    base_partner_dl = min(dual_cutoff, now_done + partner_grace, t_start + partner_cap)
+                    primary_partner_dl = min(dual_cutoff, now_done + partner_grace, t_start + primary_first_cap)
+                    secondary_protect_dl = min(dual_cutoff, t_start + secondary_first_cap)
                     if role == "primary":
                         p_res = res
                         p_dt = now_done - t_start
@@ -1366,31 +1626,39 @@ class QuizSolver:
                         if (
                             v_res is None
                             and not r_kind
+                            and not is_cipher_decode_risk
+                            and not is_math_word_risk
                             and p_tier == "VERIFIED_FACT"
                             and not p_alt
-                            and p_qt not in ("PUN_JOKE_AMBIGUOUS", "RIDDLE_PUN_TRAP")
+                            and p_qt not in ("PUN_JOKE_AMBIGUOUS", "RIDDLE_PUN_TRAP", "LANGUAGE_CIPHER")
                         ):
                             if not is_lyric_q and p_dt <= early_fast_sec:
-                                early_release_at = min(base_partner_dl, t_start + early_release_sec)
+                                early_release_at = min(primary_partner_dl, t_start + early_release_sec)
                                 early_release_decision = "ECO-SOLO-FAST"
+                                early_release_reason = "Timeout: missed partner-grace"
                             elif (
                                 is_lyric_q
                                 and p_dt <= lyric_fast_sec
                                 and _has_concrete_work_title(str(res.get("reasoning") or ""))
                             ):
-                                early_release_at = min(base_partner_dl, t_start + lyric_cap_sec)
+                                early_release_at = min(primary_partner_dl, t_start + lyric_cap_sec)
                                 early_release_decision = "ECO-SOLO-VERIFIED"
+                                early_release_reason = "Timeout: missed partner-grace"
                             elif pending:
-                                early_release_at = base_partner_dl
+                                early_release_at = primary_partner_dl
                                 early_release_decision = "ECO-SINGLE"
+                                early_release_reason = "Timeout: missed partner-grace"
                         elif v_res is None and pending:
-                            early_release_at = base_partner_dl
+                            early_release_at = primary_partner_dl
                             early_release_decision = "ECO-SINGLE"
+                            early_release_reason = "Timeout: missed partner-grace"
                     else:
                         v_res = res
                         if p_res is None and pending and early_release_at is None:
-                            early_release_at = base_partner_dl
+                            # Case B: Seat #2 finished first; protect Authority #1 up to secondary_protect_dl
+                            early_release_at = secondary_protect_dl
                             early_release_decision = "ECO-SINGLE"
+                            early_release_reason = "Timeout: missed primary-protect"
                     if p_res is not None and v_res is not None:
                         return _resolve_authority(
                             p_res,
@@ -1409,7 +1677,7 @@ class QuizSolver:
                     and not (p_res is not None and v_res is not None)
                     and now >= early_release_at
                 ):
-                    _drop_pending_partners("Timeout: missed partner-grace")
+                    _drop_pending_partners(early_release_reason)
                     survivor = p_res if p_res is not None else v_res
                     print(
                         f"[{early_release_decision}] Concurrent single survivor ({now - t_start:.2f}s) -> early release",
@@ -1734,40 +2002,44 @@ class QuizSolver:
                         "stats": self.get_stats_snapshot(prof_key),
                     }, 200
 
-        hard_deadline = t_start + float(prof["hard_deadline_sec"])
-
         # Optional OCR-triggered pre-search with strict option/phrase relevance filtering
         presearch_evidence: str | None = None
         presearch_meta: dict[str, Any] | None = None
+        presearch_elapsed_sec = 0.0
         if s_mode != "off" and should_presearch(ocr_text):
             gen_q, lrc_q = extract_presearch_queries(ocr_text)
             cand_opts = extract_ocr_options(ocr_text)
             if gen_q or lrc_q:
-                search_budget = min(WEB_SEARCH_TIMEOUT_SEC, max(0.35, hard_deadline - time.time() - 2.2))
-                if search_budget >= 0.35:
-                    s_res = run_web_search(
-                        query=gen_q,
-                        max_results=3,
-                        timeout=search_budget,
-                        max_chars=750,
-                        lrclib_query=lrc_q or None,
-                        candidate_options=cand_opts or None,
-                        exact_phrase=lrc_q or None,
+                presearch_cap_sec = min(float(WEB_SEARCH_TIMEOUT_SEC), 1.5)
+                search_budget = max(0.35, min(presearch_cap_sec, float(prof["hard_deadline_sec"]) - 2.2))
+                t_ps0 = time.time()
+                s_res = run_web_search(
+                    query=gen_q,
+                    max_results=3,
+                    timeout=search_budget,
+                    max_chars=750,
+                    lrclib_query=lrc_q or None,
+                    candidate_options=cand_opts or None,
+                    exact_phrase=lrc_q or None,
+                )
+                presearch_elapsed_sec = min(presearch_cap_sec, max(0.0, time.time() - t_ps0))
+                if s_res.get("ok") and s_res.get("summary"):
+                    presearch_evidence = str(s_res["summary"])
+                    presearch_meta = {
+                        "query": lrc_q or gen_q,
+                        "elapsed_ms": int(s_res.get("elapsed_ms", 0)),
+                        "provider": str(s_res.get("provider", "") or ""),
+                        "diag": format_source_diag(s_res.get("source_diag") or {}),
+                        "results": s_res.get("results") or [],
+                    }
+                    print(
+                        f"[PRE-SEARCH] q='{presearch_meta['query'][:60]}' win={presearch_meta['provider']} "
+                        f"{presearch_meta['elapsed_ms']}ms",
+                        flush=True,
                     )
-                    if s_res.get("ok") and s_res.get("summary"):
-                        presearch_evidence = str(s_res["summary"])
-                        presearch_meta = {
-                            "query": lrc_q or gen_q,
-                            "elapsed_ms": int(s_res.get("elapsed_ms", 0)),
-                            "provider": str(s_res.get("provider", "") or ""),
-                            "diag": format_source_diag(s_res.get("source_diag") or {}),
-                            "results": s_res.get("results") or [],
-                        }
-                        print(
-                            f"[PRE-SEARCH] q='{presearch_meta['query'][:60]}' win={presearch_meta['provider']} "
-                            f"{presearch_meta['elapsed_ms']}ms",
-                            flush=True,
-                        )
+
+        llm_t_start = t_start + presearch_elapsed_sec
+        hard_deadline = llm_t_start + float(prof["hard_deadline_sec"])
 
         riddle_kind = _riddle_kind(risk_reason)
         complete_ocr = bool((ocr_question or "").strip()) and all(
@@ -1812,13 +2084,14 @@ class QuizSolver:
                 s_mode=s_mode,
                 mime_type=mime_type,
                 hard_deadline=hard_deadline,
-                t_start=t_start,
+                t_start=llm_t_start,
                 is_risky=is_risky,
                 risk_reason=risk_reason,
                 presearch_evidence=presearch_evidence,
                 presearch_meta=presearch_meta,
                 errors=errors,
                 riddle_mode=riddle_kind,
+                ocr_options=ocr_options,
             )
         elif routing == "tri_ensemble":
             result, decision, hedge_launched = self._solve_tri_ensemble(
@@ -1830,11 +2103,13 @@ class QuizSolver:
                 s_mode=s_mode,
                 mime_type=mime_type,
                 hard_deadline=hard_deadline,
-                t_start=t_start,
+                t_start=llm_t_start,
                 presearch_evidence=presearch_evidence,
                 presearch_meta=presearch_meta,
                 errors=errors,
                 riddle_mode=riddle_kind,
+                risk_reason=risk_reason,
+                ocr_options=ocr_options,
             )
         else:
             raise ValueError(f"Routing profil tidak didukung: {routing!r}")
@@ -1863,9 +2138,11 @@ class QuizSolver:
             "ECO-SINGLE",
             "ECO-CONSENSUS",
             "ECO-VERIFY",
+            "ECO-PUN-OVERRIDE",
             "TRI-CONSENSUS",
             "TRI-MAJORITY",
             "TRI-WEIGHTED",
+            "TRI-PUN-OVERRIDE",
             "TRI-SINGLE",
         )
 
@@ -1884,6 +2161,7 @@ class QuizSolver:
         full_ans = f"{letter}. {body}" if (letter and body) else (result.get("answer") or letter)
 
         tier_name = result.get("confidence_tier") or "HIGH_LOGIC"
+        winning_model = str(result.get("model") or primary_m)
         rescue_short = get_model_spec(result.get("model") or backup_m)["short"]
         conf_pct, conf_detail, needs_check, final_alt = calibrate_confidence(
             tier_name=tier_name,
@@ -1904,6 +2182,10 @@ class QuizSolver:
             profile_routing=str(prof.get("routing") or ""),
             consensus_count=int(result.get("consensus_count", 0)),
             reasoning=reasoning,
+            is_primary_authority=(winning_model == primary_m),
+            winning_model=winning_model,
+            tier_override=bool(result.get("tier_override", False)),
+            pun_match_win=bool(result.get("pun_match_win", False)),
         )
         lang = detect_lang_profile(f"{question} {format_options_line(options)}")
         tts_lang = detect_tts_lang(body, lang)

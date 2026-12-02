@@ -538,6 +538,10 @@ _LYRIC_POP_CUE_RE = re.compile(
     r"\b(?:lirik|lagu|penyanyi|band|album|dipopulerkan|dinyanyikan|vokalis)\b",
     re.I,
 )
+_CIPHER_DECODE_CUE_RE = re.compile(
+    r"\b(?:terjemahkan|sandi|dekode|kode\s+rahasia|enkripsi|ubah\s+kata|sisipan)\b",
+    re.I,
+)
 _RISK_KW_RE = re.compile(
     r"\b(?:"
     + "|".join(r"\s+".join(re.escape(part) for part in k.split()) for k in RISK_KEYWORDS)
@@ -564,6 +568,42 @@ _RIDDLE_PUN_CUE_RE = re.compile(
     r")\b",
     re.I,
 )
+_TRIVIAL_BARE_ARITH_RE = re.compile(
+    r"^(?:q\s*:\s*)?(?:berapa(?:\s+hasil(?:\s+dari)?)?|hasil(?:\s+dari)?)\s*\d+(?:[.,]\d+)?\s*[x×\*\/\+\-\:÷]\s*\d+(?:[.,]\d+)?\s*\??$",
+    re.I,
+)
+_MATH_WORD_CUE_RE = re.compile(
+    r"(?:\b(?:berapa|total|jumlah|sisa|harga|diskon|persen|lembar|setiap|jarak|ujung|kecepatan|waktu|luas|keliling|rata[\s-]+rata|perbandingan|lebih\s+(?:banyak|sedikit))\b|%)",
+    re.I,
+)
+_CLOCK_TIME_RE = re.compile(
+    r"(?:\b(?:pukul|jam)\s+\d{1,2}[.:]\d{2}\b|\b\d{1,2}[.:]\d{2}\s*(?:wib|wita|wit|am|pm)\b|\b\d{1,2}:\d{2}\b)",
+    re.I,
+)
+_STANDALONE_YEAR_RE = re.compile(
+    r"(?<!rp\s)(?<!rp)\b(?:1[5-9]\d{2}|20\d{2})\b(?!\s*(?:km|m|cm|mm|kg|gram|g|liter|l|jam|menit|detik|tahun|bulan|hari|minggu|buah|orang|butir|ekor|lembar|batang|titik|tiang|pohon|kali|%))",
+    re.I,
+)
+_NUM_TOKEN_RE = re.compile(r"\b\d+(?:[.,]\d+)?\b")
+
+
+def _detect_math_word_risk(question_text: str) -> str | None:
+    """Return 'math_word:<cue>' when a question has >=2 distinct numeric tokens and a quantitative cue."""
+    flat = re.sub(r"\s+", " ", question_text or "").strip()
+    if not flat or _TRIVIAL_BARE_ARITH_RE.match(flat):
+        return None
+    m_cue = _MATH_WORD_CUE_RE.search(flat)
+    if not m_cue:
+        return None
+    cleaned = _CLOCK_TIME_RE.sub(" ", flat)
+    cleaned = _STANDALONE_YEAR_RE.sub(" ", cleaned)
+    cleaned = re.sub(r"\brp\.?\s*", " ", cleaned, flags=re.I)
+    nums = _NUM_TOKEN_RE.findall(cleaned)
+    if len(set(nums)) < 2:
+        return None
+    raw_cue = re.sub(r"\s+", " ", m_cue.group(0).lower()).strip()[:24]
+    cue = "persen" if raw_cue == "%" else raw_cue
+    return f"math_word:{cue}"
 
 
 def question_has_embedded_graphic(
@@ -631,6 +671,10 @@ def classify_card_risk(
         if m_lyr:
             cue = re.sub(r"\s+", " ", m_lyr.group(0).lower()).strip()[:24]
             return True, f"lyric_pop:{cue}"
+        m_ciph = _CIPHER_DECODE_CUE_RE.search(re.sub(r"\s+", " ", q_clean).strip())
+        if m_ciph:
+            cue = re.sub(r"\s+", " ", m_ciph.group(0).lower()).strip()[:24]
+            return True, f"cipher_decode:{cue}"
         if extract_quoted_spans(combined_clean):
             return True, "quoted-text"
         m_kw = _RISK_KW_RE.search(re.sub(r"\s+", " ", combined_clean).strip())
@@ -653,6 +697,9 @@ def classify_card_risk(
         if m_state:
             cue = re.sub(r"\s+", " ", m_state.group(0).lower()).strip()[:24]
             return True, f"riddle_state:{cue}"
+        math_tag = _detect_math_word_risk(q_clean)
+        if math_tag:
+            return True, math_tag
         return False, "standard"
 
     cleaned = _clean_ocr_lines(ocr_text)
@@ -664,6 +711,10 @@ def classify_card_risk(
     if m_lyr:
         cue = re.sub(r"\s+", " ", m_lyr.group(0).lower()).strip()[:24]
         return True, f"lyric_pop:{cue}"
+    m_ciph = _CIPHER_DECODE_CUE_RE.search(flat_cleaned)
+    if m_ciph:
+        cue = re.sub(r"\s+", " ", m_ciph.group(0).lower()).strip()[:24]
+        return True, f"cipher_decode:{cue}"
 
     if extract_quoted_spans(cleaned):
         return True, "quoted-text"
@@ -698,6 +749,14 @@ def classify_card_risk(
     if m_state:
         cue = re.sub(r"\s+", " ", m_state.group(0).lower()).strip()[:24]
         return True, f"riddle_state:{cue}"
+
+    q_only_lines = [
+        ln for ln in cleaned.splitlines()
+        if not re.match(r"^\s*[A-D]\s*[\.\)\:\-]\s*", ln, re.I)
+    ]
+    math_tag = _detect_math_word_risk(" ".join(q_only_lines))
+    if math_tag:
+        return True, math_tag
 
     return False, "standard"
 
