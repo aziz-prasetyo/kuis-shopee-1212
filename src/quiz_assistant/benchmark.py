@@ -658,7 +658,7 @@ def print_benchmark_table(
     eco_solo_cnt = sum(1 for r in rows if r["dec"] in ("ECO-SOLO", "ECO-SOLO-FAST", "ECO-SOLO-VERIFIED"))
     eco_cons_cnt = sum(1 for r in rows if r["dec"] == "ECO-CONSENSUS")
     eco_ver_cnt = sum(1 for r in rows if r["dec"] in ("ECO-VERIFY", "ECO-PUN-OVERRIDE"))
-    eco_single_cnt = sum(1 for r in rows if r["dec"] == "ECO-SINGLE")
+    eco_single_cnt = sum(1 for r in rows if r["dec"] in ("ECO-SINGLE", "EMERGENCY-RESCUE"))
     hedge_cnt = sum(1 for r in rows if r.get("hedged"))
     hedge_wins = sum(1 for r in rows if "HEDGE" in r["dec"])
     partial_cnt = sum(1 for r in rows if r["dec"] == "STREAM-PARTIAL")

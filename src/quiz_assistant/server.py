@@ -103,6 +103,7 @@ def create_app(
                         prof.get("cipher_verifier_model"),
                         prof.get("lyric_verifier_model"),
                         prof.get("fast_hedge_model"),
+                        prof.get("emergency_rescue_model"),
                         prof.get("vision_fallback_model"),
                         prof.get("vision_secondary_fallback_model"),
                         prof.get("backup_model"),

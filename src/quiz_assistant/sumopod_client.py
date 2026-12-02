@@ -671,6 +671,66 @@ def extract_partial_stream_answer(content_buf: str, reasoning_buf: str) -> dict[
     return candidate
 
 
+def salvage_stream_buffer_vote(
+    content_buf: str,
+    reasoning_buf: str = "",
+    model_id: str = "",
+) -> dict[str, Any] | None:
+    """Attempt strict JSON recovery (complete or missing closing brace) from a live stream buffer."""
+    c_raw = _strip_markdown_fences(content_buf or "").strip()
+    if not c_raw or '"letter"' not in c_raw:
+        return None
+
+    candidates: list[str] = [c_raw]
+    trimmed = c_raw.rstrip(", \t\r\n")
+
+    depth = 0
+    in_str = False
+    esc = False
+    for ch in trimmed:
+        if esc:
+            esc = False
+        elif ch == "\\" and in_str:
+            esc = True
+        elif ch == '"':
+            in_str = not in_str
+        elif not in_str:
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth = max(0, depth - 1)
+    if depth > 0 and not in_str:
+        candidates.append(trimmed + ("}" * depth))
+
+    seen: set[str] = set()
+    for cand in candidates:
+        if not cand or cand in seen:
+            continue
+        seen.add(cand)
+        obj = _extract_balanced_json_object(cand)
+        if not isinstance(obj, dict):
+            continue
+        ltr_raw = str(obj.get("letter", "") or "").strip().upper()[:1]
+        if ltr_raw not in ("A", "B", "C", "D"):
+            continue
+        parsed = parse_quiz_response(cand)
+        if parsed.get("parsed_json") and parsed.get("letter") in ("A", "B", "C", "D"):
+            parsed.update(
+                {
+                    "model": model_id or "",
+                    "thoughts": max(0, len(reasoning_buf or "") // 4),
+                    "reasoning_content": reasoning_buf or "",
+                    "ocr_fallback": False,
+                    "json_fallback": False,
+                    "truncated_recovery": False,
+                    "search_used": False,
+                    "salvaged_buffer": True,
+                }
+            )
+            return parsed
+    return None
+
+
 def _parse_web_search_query(raw_args: str) -> str:
     txt = (raw_args or "").strip()
     if not txt:
@@ -1012,45 +1072,98 @@ class SumoPodClient:
         self.base_url = base_url.rstrip("/")
         self.user_info_url = user_info_url
         self._owns_http = http_client is None
-        self._http = http_client or httpx.Client(
-            limits=httpx.Limits(
-                max_connections=12,
-                max_keepalive_connections=6,
-                keepalive_expiry=KEEPALIVE_EXPIRY_SEC,
-            ),
-            timeout=httpx.Timeout(
-                connect=CONNECT_TIMEOUT_SEC,
-                read=max(HARD_DEADLINE_SEC, 8.0),
-                write=2.0,
-                pool=CONNECT_TIMEOUT_SEC,
-            ),
-        )
-        self._client = openai_client or OpenAI(
-            api_key=self.api_key,
-            base_url=self.base_url,
-            http_client=self._http,
-            max_retries=0,
-        )
+        self._custom_openai = openai_client is not None
+        self._http_lock = threading.RLock()
+        self._pool_recycles = 0
+        self._retired_httpx: list[httpx.Client] = []
+        if http_client is not None:
+            self._http = http_client
+            self._client = openai_client or OpenAI(
+                api_key=self.api_key,
+                base_url=self.base_url,
+                http_client=self._http,
+                max_retries=0,
+            )
+        else:
+            pooled_http, pooled_openai = self._create_pooled_clients()
+            self._http = pooled_http
+            self._client = openai_client or pooled_openai
         self._balance_lock = threading.Lock()
         self._session_start_spend: float | None = None
         self._last_balance: dict[str, Any] | None = None
 
+    def _create_pooled_clients(self) -> tuple[httpx.Client, OpenAI]:
+        pooled_http = httpx.Client(
+            http2=False,
+            limits=httpx.Limits(
+                max_connections=24,
+                max_keepalive_connections=10,
+                keepalive_expiry=KEEPALIVE_EXPIRY_SEC,
+            ),
+            timeout=httpx.Timeout(
+                connect=CONNECT_TIMEOUT_SEC,
+                read=max(HARD_DEADLINE_SEC, 8.2),
+                write=2.0,
+                pool=1.5,
+            ),
+        )
+        pooled_openai = OpenAI(
+            api_key=self.api_key,
+            base_url=self.base_url,
+            http_client=pooled_http,
+            max_retries=0,
+        )
+        return pooled_http, pooled_openai
+
+    def recycle_pooled_client(self, expected_client: Any = None, reason: str = "") -> bool:
+        """Recreate the pooled HTTP/1.1 client after a 0-byte stall to purge zombie sockets."""
+        with self._http_lock:
+            if expected_client is not None and self._client is not expected_client:
+                return False
+            self._pool_recycles += 1
+            recycle_num = self._pool_recycles
+            if (not self._owns_http) or self._custom_openai:
+                return False
+            old_http = self._http
+            new_http, new_openai = self._create_pooled_clients()
+            self._http = new_http
+            self._client = new_openai
+            self._retired_httpx.append(old_http)
+            while len(self._retired_httpx) > 4:
+                stale = self._retired_httpx.pop(0)
+                try:
+                    stale.close()
+                except Exception:
+                    pass
+        print(
+            f"[POOL-RECYCLE] Recreated HTTP/1.1 pool (count={recycle_num}): {reason or '0-byte stall'}",
+            flush=True,
+        )
+        return True
+
     def close(self) -> None:
         if self._owns_http:
-            try:
-                self._http.close()
-            except Exception:
-                pass
+            with self._http_lock:
+                to_close = [self._http] + list(self._retired_httpx)
+                self._retired_httpx.clear()
+            for hc in to_close:
+                try:
+                    hc.close()
+                except Exception:
+                    pass
 
-    def _build_fresh_openai(self, read_timeout: float) -> tuple[OpenAI, httpx.Client]:
+    def _build_fresh_openai(self, read_timeout: float) -> tuple[OpenAI, httpx.Client | None]:
+        if self._custom_openai:
+            return self._client, None
         fresh_http = httpx.Client(
+            http2=False,
             headers={"Connection": "close"},
             limits=httpx.Limits(max_connections=2, max_keepalive_connections=0),
             timeout=httpx.Timeout(
                 connect=CONNECT_TIMEOUT_SEC,
                 read=max(0.5, read_timeout),
                 write=2.0,
-                pool=CONNECT_TIMEOUT_SEC,
+                pool=1.5,
             ),
         )
         fresh_openai = OpenAI(
@@ -1252,7 +1365,12 @@ class SumoPodClient:
             progress.set_stream(response)
 
         try:
-            for chunk in response:
+            iter_resp = (
+                iter(())
+                if ((cancel_event is not None and cancel_event.is_set()) or time.time() >= deadline)
+                else response
+            )
+            for chunk in iter_resp:
                 if (cancel_event is not None and cancel_event.is_set()) or time.time() >= deadline:
                     break
                 usage = _get_field(chunk, "usage")
@@ -1351,6 +1469,13 @@ class SumoPodClient:
                     close_fn()
                 except Exception:
                     pass
+            raw_resp = getattr(response, "response", None)
+            raw_close = getattr(raw_resp, "close", None) if raw_resp is not None else None
+            if callable(raw_close):
+                try:
+                    raw_close()
+                except Exception:
+                    pass
 
         content_str = "".join(content_pieces).strip()
         reasoning_str = "".join(reason_pieces).strip()
@@ -1387,9 +1512,12 @@ class SumoPodClient:
         if cancel_event is not None and cancel_event.is_set():
             raise TimeoutError(f"Cancelled before calling {model_id}")
         fresh_http: httpx.Client | None = None
-        client_to_use = self._client
         if fresh_connection:
             client_to_use, fresh_http = self._build_fresh_openai(read_timeout)
+        else:
+            with self._http_lock:
+                client_to_use = self._client
+        bytes_before = progress.snapshot()["bytes_received"] if progress is not None else 0
         record_call_start(model_id)
         try:
             resp = client_to_use.chat.completions.create(**kwargs)
@@ -1399,9 +1527,32 @@ class SumoPodClient:
                 progress=progress,
                 cancel_event=cancel_event,
             )
-        except Exception:
+        except Exception as exc:
             if cancel_event is not None and cancel_event.is_set():
-                raise TimeoutError(f"Cancelled in-flight request for {model_id}")
+                raise TimeoutError(f"Cancelled in-flight request for {model_id}") from exc
+            bytes_delta = (
+                progress.snapshot()["bytes_received"] - bytes_before
+                if progress is not None
+                else 0
+            )
+            if (
+                not fresh_connection
+                and bytes_delta == 0
+                and isinstance(
+                    exc,
+                    (
+                        httpx.ReadTimeout,
+                        httpx.ConnectTimeout,
+                        httpx.RemoteProtocolError,
+                        openai.APITimeoutError,
+                        openai.APIConnectionError,
+                    ),
+                )
+            ):
+                self.recycle_pooled_client(
+                    expected_client=client_to_use,
+                    reason=f"{model_id} {type(exc).__name__} bytes=0",
+                )
             raise
         finally:
             if fresh_http is not None:

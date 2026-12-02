@@ -592,7 +592,7 @@ def get_model_spec(model_id: str) -> dict[str, Any]:
 
 ALL_KNOWN_MODELS = tuple(MODEL_SPECS.keys())
 
-CONNECT_TIMEOUT_SEC = 1.2
+CONNECT_TIMEOUT_SEC = 2.2
 HARD_DEADLINE_SEC = float(os.getenv("QUIZ_HARD_DEADLINE_SEC", "7.8"))
 PAY_TO_WIN_HARD_DEADLINE_SEC = float(os.getenv("QUIZ_PAY_TO_WIN_HARD_DEADLINE_SEC", "8.2"))
 ENSEMBLE_CUTOFF_SEC = float(os.getenv("QUIZ_ENSEMBLE_CUTOFF_SEC", "7.4"))
@@ -602,7 +602,7 @@ TRUNCATION_RETRY_MIN_REMAINING_SEC = 2.0
 WEB_SEARCH_TIMEOUT_SEC = 1.5
 CIRCUIT_BREAKER_COOLDOWN_SEC = 90.0
 RATE_LIMIT_COOLDOWN_SEC = 18.0
-KEEPALIVE_EXPIRY_SEC = 18.0
+KEEPALIVE_EXPIRY_SEC = 12.0
 CACHE_TTL_SEC = 600.0
 VISION_MIN_LONG_EDGE = 720
 VISION_MAX_LONG_EDGE = 1280
@@ -651,8 +651,14 @@ MODEL_PROFILES: dict[str, dict[str, Any]] = {
         "hedge_max_tokens": 768,
         "vision_fallback_reasoning_effort": "low",
         "vision_fallback_max_tokens": 768,
-        "hedge_trigger_sec": 3.0,
-        "hedge_grace_sec": 0.5,
+        "hedge_trigger_sec": 2.6,
+        "hedge_grace_sec": 0.35,
+        "emergency_rescue_model": "gemini/gemini-3.5-flash",
+        "emergency_rescue_reasoning_effort": "low",
+        "emergency_rescue_max_tokens": 384,
+        "emergency_rescue_trigger_sec": 5.0,
+        "emergency_rescue_timeout_sec": 2.4,
+        "risky_emergency_rescue_sec": 5.4,
         "partner_grace_sec": 2.6,
         "escalated_partner_grace_sec": 3.4,
         "risky_partner_cap_sec": 5.6,

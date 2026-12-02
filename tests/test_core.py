@@ -1310,12 +1310,20 @@ def test_strict_two_profiles_and_invalid_profile_raises() -> None:
     assert eco["lyric_verifier_model"] == "gemini/gemini-3.5-flash"
     assert eco["lyric_verifier_reasoning_effort"] == "low"
     assert eco["lyric_verifier_max_tokens"] == 1024
+    assert cfg.CONNECT_TIMEOUT_SEC == 2.2
+    assert cfg.KEEPALIVE_EXPIRY_SEC == 12.0
     assert eco["fast_hedge_model"] == "gemini/gemini-3.1-flash-lite"
+    assert eco["emergency_rescue_model"] == "gemini/gemini-3.5-flash"
+    assert eco["emergency_rescue_reasoning_effort"] == "low"
+    assert eco["emergency_rescue_max_tokens"] == 384
+    assert eco["emergency_rescue_trigger_sec"] == 5.0
+    assert eco["emergency_rescue_timeout_sec"] == 2.4
+    assert eco["risky_emergency_rescue_sec"] == 5.4
     assert eco["vision_fallback_model"] == "gemini/gemini-3.1-flash-lite"
     assert eco["vision_secondary_fallback_model"] == "gemini/gemini-3-flash-preview"
     assert eco["authority_priority"] == ["primary", "verifier"]
-    assert eco["hedge_trigger_sec"] == 3.0
-    assert eco["hedge_grace_sec"] == 0.5
+    assert eco["hedge_trigger_sec"] == 2.6
+    assert eco["hedge_grace_sec"] == 0.35
     assert eco["partner_grace_sec"] == 2.6
     assert eco["escalated_partner_grace_sec"] == 3.4
     assert eco["risky_partner_cap_sec"] == 5.6
@@ -3389,7 +3397,7 @@ def test_eco_smart_solo_hedge_verify_and_risky_dual_routing(monkeypatch) -> None
         assert body_h["hedge_launched"] is True
     finally:
         client_hdg.close()
-        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hedge_trigger_sec", 3.0)
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hedge_trigger_sec", 2.6)
         monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "dual_cutoff_sec", 6.6)
 
     # 4. Lyric risky card -> concurrent Primary Luna + Verifier G3.5 -> ECO-CONSENSUS (Conf 95%)
@@ -3965,8 +3973,8 @@ def test_eco_smart_zero_result_guard_fast_hedge_grace_and_early_release(monkeypa
         assert dt_h < 0.65
     finally:
         client_h.close()
-        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hedge_trigger_sec", 3.0)
-        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hedge_grace_sec", 0.5)
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hedge_trigger_sec", 2.6)
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hedge_grace_sec", 0.35)
         monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "dual_cutoff_sec", 6.6)
         monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hard_deadline_sec", 7.8)
 
@@ -5298,5 +5306,302 @@ def test_tier_first_math_word_phonetic_pun_override_and_escalated_grace(monkeypa
         cfg.MODEL_PROFILES["eco_smart"]["partner_grace_sec"] = 2.6
         cfg.MODEL_PROFILES["eco_smart"]["escalated_partner_grace_sec"] = 3.4
         cfg.MODEL_PROFILES["eco_smart"]["deep_partner_cap_sec"] = 6.2
+        reset_model_caps()
+
+
+def test_transport_hardening_branch_b_emergency_rescue_buffer_salvage_and_pool_recycle(monkeypatch, capsys) -> None:
+    import threading
+    import httpx
+    from quiz_assistant import config as cfg
+    from quiz_assistant import solver as solver_mod
+    from quiz_assistant.sumopod_client import CallProgress, SumoPodClient, reset_model_caps, salvage_stream_buffer_vote
+
+    # 1. Verify HTTP/1.1 pool configuration & fresh_connection ephemeral client isolation
+    c_real = SumoPodClient(api_key="sk-test")
+    try:
+        pool_limits = c_real._http._transport._pool  # type: ignore[attr-defined]
+        assert getattr(pool_limits, "_max_connections", 24) == 24
+        assert getattr(pool_limits, "_max_keepalive_connections", 10) == 10
+        assert c_real._http.timeout.connect == 2.2
+        assert c_real._http.timeout.write == 2.0
+        assert c_real._http.timeout.pool == 1.5
+
+        fresh_oai, fresh_http = c_real._build_fresh_openai(2.4)
+        assert fresh_http is not None
+        try:
+            assert fresh_http.headers.get("Connection") == "close"
+            assert fresh_http.timeout.connect == 2.2
+            assert fresh_http.timeout.read == 2.4
+            assert fresh_http.timeout.write == 2.0
+            assert fresh_http.timeout.pool == 1.5
+        finally:
+            fresh_http.close()
+
+        # 2. Stale-pool self-healing on 0-byte timeout triggers recycle_pooled_client()
+        orig_http = c_real._http
+        orig_client = c_real._client
+        prog0 = CallProgress(model_id="gpt-5.6-luna")
+        monkeypatch.setattr(
+            orig_client.chat.completions,
+            "create",
+            lambda **kw: (_ for _ in ()).throw(httpx.ReadTimeout("stalled socket")),
+        )
+        capsys.readouterr()
+        try:
+            c_real._invoke_and_collect(
+                kwargs={"model": "gpt-5.6-luna", "messages": []},
+                model_id="gpt-5.6-luna",
+                fresh_connection=False,
+                read_timeout=2.0,
+                deadline=time.time() + 5.0,
+                progress=prog0,
+            )
+            raise AssertionError("Expected ReadTimeout")
+        except httpx.ReadTimeout:
+            pass
+        out_rec = capsys.readouterr().out
+        assert c_real._pool_recycles == 1
+        assert c_real._http is not orig_http
+        assert c_real._client is not orig_client
+        assert "[POOL-RECYCLE]" in out_rec
+    finally:
+        c_real.close()
+
+    # 3. Cooperative cancel_event immediately stops stream iteration & closes underlying response
+    class _FakeClosableStream:
+        def __init__(self, ev: threading.Event):
+            self.ev = ev
+            self.closed = False
+            self.yielded = 0
+
+        def __iter__(self):
+            yield {"choices": [{"delta": {"content": '{"reasoning": "part'}}]}
+            self.yielded += 1
+            self.ev.set()  # Cancel mid-stream
+            yield {"choices": [{"delta": {"content": '", "letter": "B"}'}}]}
+            self.yielded += 1
+
+        def close(self):
+            self.closed = True
+
+    cancel_ev = threading.Event()
+    fake_stream = _FakeClosableStream(cancel_ev)
+    prog_c = CallProgress(model_id="gpt-5.6-luna")
+    parts_c = SumoPodClient._collect_stream_parts(
+        fake_stream,
+        deadline=time.time() + 5.0,
+        progress=prog_c,
+        cancel_event=cancel_ev,
+    )
+    assert fake_stream.closed is True
+    assert fake_stream.yielded == 1
+    assert parts_c["content"] == '{"reasoning": "part'
+
+    # 4. Branch B Stage-3 EMERGENCY-RESCUE when Stage 1 + Stage 2 fail/stall, plus fresh_connection=True verification
+    reset_model_caps()
+    std_ocr = "Q: Planet terbesar di tata surya?\nA. Mars\nB. Venus\nC. Jupiter\nD. Saturnus"
+    monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(std_ocr), False, False, 8, std_ocr))
+    monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hedge_trigger_sec", 0.08)
+    monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "emergency_rescue_trigger_sec", 0.20)
+    monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "dual_cutoff_sec", 1.2)
+    monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hard_deadline_sec", 2.0)
+
+    client_b3 = SumoPodClient(api_key="sk-test")
+    calls_b3: list[tuple[str, bool, int, Any, float]] = []
+
+    def _branch_b_three_stage(**kwargs):
+        mid = kwargs["model_id"]
+        calls_b3.append(
+            (
+                mid,
+                bool(kwargs.get("fresh_connection")),
+                int(kwargs["profile"]["max_tokens"]),
+                kwargs["profile"].get("reasoning_effort"),
+                float(kwargs["profile"].get("read_timeout_sec", 0.0)),
+            )
+        )
+        if mid == "gpt-5.6-luna":
+            raise httpx.ReadTimeout("primary zombie timeout")
+        if mid == "gemini/gemini-3.1-flash-lite":
+            raise httpx.ConnectTimeout("hedge stalled 0B")
+        return {
+            "letter": "C",
+            "text": "Jupiter",
+            "answer": "C. Jupiter",
+            "domain": "SCIENCE_TECH",
+            "question_type": "FACTUAL",
+            "has_alt_interpretation": False,
+            "alt_letter": "",
+            "reasoning": "Jupiter planet terbesar tata surya.",
+            "confidence_tier": "VERIFIED_FACT",
+            "thoughts": 4,
+            "search_used": False,
+            "ocr_fallback": False,
+            "model": mid,
+        }
+
+    monkeypatch.setattr(client_b3, "complete_quiz", _branch_b_three_stage)
+    solver_b3 = solver_mod.QuizSolver(client=client_b3)
+    try:
+        capsys.readouterr()
+        b3, s3 = solver_b3.solve_card_image(
+            img_bytes=_make_dummy_jpeg_bytes(),
+            source="manual",
+            profile_key="eco_smart",
+            search_mode="off",
+            bypass_cache=True,
+        )
+        out_b3 = capsys.readouterr().out
+        assert s3 == 200
+        assert b3["decision"] == "EMERGENCY-RESCUE"
+        assert b3["letter"] == "C"
+        assert b3["confidence_pct"] == 86
+        assert b3["needs_check"] is False
+        assert "[BRANCH-B-RESCUE]" in out_b3
+        assert "[HEDGE-DROP Luna]" in out_b3
+        assert "[HEDGE-DROP G3.1L]" in out_b3
+        assert [c[0] for c in calls_b3] == [
+            "gpt-5.6-luna",
+            "gemini/gemini-3.1-flash-lite",
+            "gemini/gemini-3.5-flash",
+        ]
+        assert calls_b3[0][1] is False  # Stage 1 pooled
+        assert calls_b3[1][1] is True   # Stage 2 fresh socket
+        assert calls_b3[2][1] is True   # Stage 3 fresh socket
+        assert calls_b3[2][2] == 384    # max_tokens=384
+        assert calls_b3[2][3] == "low"
+        assert calls_b3[2][4] == 2.4
+    finally:
+        client_b3.close()
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hedge_trigger_sec", 2.6)
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "emergency_rescue_trigger_sec", 5.0)
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "dual_cutoff_sec", 6.6)
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hard_deadline_sec", 7.8)
+        reset_model_caps()
+
+    # 5. Stream-buffer JSON salvage (bytes=308 nearly-complete payload missing closing '}') promotes vote in Branch A and pay_to_win
+    salv_ok = salvage_stream_buffer_vote(
+        '{"reasoning": "Ini fakta ilmiah yang sangat jelas dari buku biologi.", "letter": "B", "text": "Klorofil", "confidence_tier": "VERIFIED_FACT", "domain": "SCIENCE_TECH", "question_type": "FACTUAL", "has_alt_interpretation": false, "alt_letter": ""',
+        "",
+        model_id="gemini/gemini-3.5-flash",
+    )
+    assert salv_ok is not None and salv_ok["letter"] == "B" and salv_ok["salvaged_buffer"] is True
+
+    reset_model_caps()
+    lyr_ocr = 'Siapa penyanyi lagu "Pelangi Sore" ini?\nA. A\nB. Tulus\nC. C\nD. D'
+    monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(lyr_ocr), False, False, 10, lyr_ocr))
+    monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "partner_grace_sec", 0.10)
+    monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "escalated_partner_grace_sec", 0.10)
+    monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "deep_partner_cap_sec", 0.14)
+    client_sv = SumoPodClient(api_key="sk-test")
+    saw_cancel_flags: list[bool] = []
+    saw_fresh_v: list[bool] = []
+
+    def _salvage_concurrent(**kwargs):
+        mid = kwargs["model_id"]
+        prog = kwargs.get("progress")
+        ev = kwargs.get("cancel_event")
+        if mid == "gpt-5.6-luna":
+            return {
+                "letter": "B",
+                "text": "Tulus",
+                "answer": "B. Tulus",
+                "domain": "ARTS_POP_CULTURE",
+                "question_type": "LYRIC_POP_CULTURE",
+                "has_alt_interpretation": False,
+                "alt_letter": "",
+                "reasoning": 'Lagu berjudul "Pelangi Sore" oleh Tulus.',
+                "confidence_tier": "VERIFIED_FACT",
+                "model": mid,
+            }
+        saw_fresh_v.append(bool(kwargs.get("fresh_connection")))
+        if prog is not None:
+            prog.append_content(
+                '{"reasoning": "Lagu Pelangi Sore oleh Tulus dengan vokal khas.", "letter": "B", "text": "Tulus", '
+                '"confidence_tier": "VERIFIED_FACT", "domain": "ARTS_POP_CULTURE", "question_type": "LYRIC_POP_CULTURE", '
+                '"has_alt_interpretation": false, "alt_letter": ""'
+            )
+        time.sleep(0.35)
+        if ev is not None:
+            saw_cancel_flags.append(bool(ev.is_set()))
+        raise TimeoutError("dropped after grace")
+
+    monkeypatch.setattr(client_sv, "complete_quiz", _salvage_concurrent)
+    solver_sv = solver_mod.QuizSolver(client=client_sv)
+    try:
+        capsys.readouterr()
+        b_sv, s_sv = solver_sv.solve_card_image(
+            img_bytes=_make_dummy_jpeg_bytes(),
+            source="manual",
+            profile_key="eco_smart",
+            search_mode="off",
+            bypass_cache=True,
+        )
+        out_sv = capsys.readouterr().out
+        assert s_sv == 200
+        assert saw_fresh_v == [True]
+        assert "[BUFFER-SALVAGE G3.5]" in out_sv
+        assert b_sv["decision"] == "ECO-CONSENSUS"
+        assert b_sv["letter"] == "B"
+        assert b_sv["confidence_pct"] == 95
+        time.sleep(0.30)
+        assert saw_cancel_flags == [True]
+    finally:
+        client_sv.close()
+        cfg.MODEL_PROFILES["eco_smart"]["partner_grace_sec"] = 2.6
+        cfg.MODEL_PROFILES["eco_smart"]["escalated_partner_grace_sec"] = 3.4
+        cfg.MODEL_PROFILES["eco_smart"]["deep_partner_cap_sec"] = 6.2
+        reset_model_caps()
+
+    # 6. Risky Branch A emergency rescue when both seats hang at 0 bytes
+    reset_model_caps()
+    monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(lyr_ocr), False, False, 10, lyr_ocr))
+    monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "risky_emergency_rescue_sec", 0.10)
+    monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "dual_cutoff_sec", 0.40)
+    monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hard_deadline_sec", 1.80)
+    client_re = SumoPodClient(api_key="sk-test")
+
+    def _risky_hang_zero(**kwargs):
+        mid = kwargs["model_id"]
+        if kwargs["profile"]["max_tokens"] == 384:
+            assert kwargs.get("fresh_connection") is True
+            return {
+                "letter": "B",
+                "text": "Tulus",
+                "answer": "B. Tulus",
+                "domain": "ARTS_POP_CULTURE",
+                "question_type": "LYRIC_POP_CULTURE",
+                "has_alt_interpretation": False,
+                "alt_letter": "",
+                "reasoning": 'Lagu berjudul "Pelangi Sore" karya Tulus.',
+                "confidence_tier": "VERIFIED_FACT",
+                "model": mid,
+            }
+        time.sleep(0.9)
+        raise TimeoutError("0B hang")
+
+    monkeypatch.setattr(client_re, "complete_quiz", _risky_hang_zero)
+    solver_re = solver_mod.QuizSolver(client=client_re)
+    try:
+        capsys.readouterr()
+        b_re, s_re = solver_re.solve_card_image(
+            img_bytes=_make_dummy_jpeg_bytes(),
+            source="manual",
+            profile_key="eco_smart",
+            search_mode="off",
+            bypass_cache=True,
+        )
+        out_re = capsys.readouterr().out
+        assert s_re == 200
+        assert "[RISKY-RESCUE]" in out_re
+        assert b_re["decision"] == "EMERGENCY-RESCUE"
+        assert b_re["letter"] == "B"
+        assert b_re["confidence_pct"] <= 76
+        assert b_re["needs_check"] is True
+    finally:
+        client_re.close()
+        cfg.MODEL_PROFILES["eco_smart"]["risky_emergency_rescue_sec"] = 5.4
+        cfg.MODEL_PROFILES["eco_smart"]["dual_cutoff_sec"] = 6.6
+        cfg.MODEL_PROFILES["eco_smart"]["hard_deadline_sec"] = 7.8
         reset_model_caps()
 

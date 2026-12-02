@@ -60,6 +60,7 @@ from .sumopod_client import (
     is_transient_error,
     record_hedge,
     record_transient_error,
+    salvage_stream_buffer_vote,
 )
 from .web_search import format_source_diag
 from .web_search import web_search as run_web_search
@@ -428,6 +429,11 @@ def calibrate_confidence(
         tags.append("Stream-Partial")
         return max(35, min(55, 55 - penalty)), " | ".join(tags), True, alt
 
+    if decision == "LOW-CONF-FALLBACK":
+        return 35, "LOW_GUESS | OCR-Last-Resort", True, ""
+
+    is_emerg_rescue = decision == "EMERGENCY-RESCUE"
+
     if decision in ("ECO-PUN-OVERRIDE", "TRI-PUN-OVERRIDE"):
         tags.append("Pun-Auto-Override")
         cap = 64
@@ -626,6 +632,29 @@ def calibrate_confidence(
         cap = 78 if tier == "VERIFIED_FACT" else (72 if tier == "HIGH_LOGIC" else (62 if tier == "MODERATE_UNCERTAIN" else 48))
         conf_pct = max(35, min(cap, cap - penalty))
         return conf_pct, " | ".join(tags), True, final_alt
+
+    if is_emerg_rescue:
+        tags.append(f"Emergency-Rescue{suffix}")
+        if is_cipher_card:
+            cap = 62 if tier == "MODERATE_UNCERTAIN" else (48 if tier == "LOW_GUESS" else 74)
+            conf_pct = max(35, min(cap, cap - penalty))
+            needs_check = True
+        elif is_risky:
+            cap = 62 if tier == "MODERATE_UNCERTAIN" else (48 if tier == "LOW_GUESS" else 76)
+            conf_pct = max(35, min(cap, cap - penalty))
+            needs_check = True
+        else:
+            if tier == "VERIFIED_FACT":
+                cap = 86
+            elif tier == "HIGH_LOGIC":
+                cap = 82
+            elif tier == "MODERATE_UNCERTAIN":
+                cap = 62
+            else:
+                cap = 48
+            conf_pct = max(35, min(cap, cap - penalty))
+            needs_check = tier in ("MODERATE_UNCERTAIN", "LOW_GUESS") or truncated_recovery or conf_pct < 70
+        return conf_pct, " | ".join(tags), needs_check, final_alt
 
     if is_hedge:
         tags.append(f"Hedge{suffix}")
@@ -886,7 +915,7 @@ class QuizSolver:
                 "profile": m_prof,
                 "search_mode": s_mode,
                 "hard_deadline": hard_deadline,
-                "fresh_connection": False,
+                "fresh_connection": (sl["idx"] > 0),
                 "mime_type": mime_type,
                 "progress": sl["prog"],
                 "presearch_evidence": presearch_evidence,
@@ -930,16 +959,33 @@ class QuizSolver:
                 parts.append(f"{sl['code']}:{val}")
             return v_dict, " ".join(parts)
 
-        def _cancel_pending(reason_label: str = "cutoff") -> list[str]:
+        def _cancel_pending(reason_label: str = "cutoff", allow_salvage: bool = False) -> list[str]:
             cancelled: list[str] = []
             now_c = time.time()
             for f_rem, si in list(pending.items()):
                 sl = slots_by_idx[si]
                 snap_c = sl["prog"].snapshot()
-                print(
-                    f"[CONCURRENT-DROP {sl['code']}] {reason_label} (bytes={snap_c['bytes_received']}, t={now_c - t_start:.2f}s)",
-                    flush=True,
+                salvaged = (
+                    salvage_stream_buffer_vote(
+                        snap_c["content_buf"],
+                        snap_c["reasoning_buf"],
+                        model_id=sl["model_id"],
+                    )
+                    if allow_salvage
+                    else None
                 )
+                if salvaged is not None:
+                    completed[si] = salvaged
+                    print(
+                        f"[BUFFER-SALVAGE {sl['code']}] Promoted valid JSON vote={salvaged['letter']} "
+                        f"from {snap_c['bytes_received']}B buffer (t={now_c - t_start:.2f}s)",
+                        flush=True,
+                    )
+                else:
+                    print(
+                        f"[CONCURRENT-DROP {sl['code']}] {reason_label} (bytes={snap_c['bytes_received']}, t={now_c - t_start:.2f}s)",
+                        flush=True,
+                    )
                 sl["cancel_event"].set()
                 sl["prog"].abort_stream()
                 f_rem.cancel()
@@ -1135,7 +1181,7 @@ class QuizSolver:
             _consume_done(done)
             maj_ltr, maj_idxs = _find_majority()
             if maj_ltr is not None:
-                cancelled = _cancel_pending() if pending else []
+                cancelled = _cancel_pending("Early lock majority", allow_salvage=False) if pending else []
                 win_idx = maj_idxs[0]
                 is_consensus = len(maj_idxs) == len(completed)
                 dec = "TRI-CONSENSUS" if is_consensus else "TRI-MAJORITY"
@@ -1146,7 +1192,7 @@ class QuizSolver:
                     consensus_cnt=len(maj_idxs) if is_consensus else 0,
                 )
             if len(completed) == 1 and (not pending or len(failed) >= max(1, len(usable_slots) - 1)):
-                cancelled = _cancel_pending() if pending else []
+                cancelled = _cancel_pending("Early single resolve", allow_salvage=False) if pending else []
                 win_idx = next(iter(completed.keys()))
                 return _finalize_result(completed[win_idx], "TRI-SINGLE", cancelled)
             if len(completed) >= 2 and not pending:
@@ -1160,7 +1206,7 @@ class QuizSolver:
             if done:
                 _consume_done(done)
 
-        cancelled = _cancel_pending()
+        cancelled = _cancel_pending("Timeout: exceeded cutoff", allow_salvage=True)
 
         maj_ltr, maj_idxs = _find_majority()
         if maj_ltr is not None:
@@ -1468,8 +1514,18 @@ class QuizSolver:
             t_start + float(prof.get("zero_result_deadline_sec", 7.6)),
             hard_deadline - 0.1,
         )
-        hedge_at = t_start + float(prof.get("hedge_trigger_sec", 3.0))
-        hedge_grace_sec = float(prof.get("hedge_grace_sec", 0.5))
+        hedge_at = t_start + float(prof.get("hedge_trigger_sec", 2.6))
+        hedge_grace_sec = float(prof.get("hedge_grace_sec", 0.35))
+        emerg_m = str(prof.get("emergency_rescue_model") or "gemini/gemini-3.5-flash")
+        if payload_mode == "VISION" and not get_model_caps(emerg_m).vision:
+            emerg_m = verifier_vis_fb if get_model_caps(verifier_vis_fb).vision else vision_sec_fb_m
+        emerg_prof = _role_profile(
+            emerg_m,
+            "emergency_rescue_reasoning_effort",
+            "emergency_rescue_max_tokens",
+            384,
+        )
+        emerg_prof["read_timeout_sec"] = float(prof.get("emergency_rescue_timeout_sec", 2.4))
         early_fast_sec = float(prof.get("non_riddle_primary_fast_sec", 2.2))
         early_release_sec = float(prof.get("non_riddle_early_release_sec", 3.6))
         lyric_fast_sec = float(prof.get("lyric_primary_fast_sec", 3.0))
@@ -1481,8 +1537,10 @@ class QuizSolver:
         if is_risky:
             p_cancel = threading.Event()
             v_cancel = threading.Event()
+            e_cancel = threading.Event()
             active_p_model = primary_m
             active_p_prog = primary_prog
+            emerg_prog = CallProgress(model_id=emerg_m)
             vision_fb_attempted = False
             fail_v400 = (payload_mode == "VISION") and (active_p_model != vision_sec_fb_m)
             p_fut = (
@@ -1519,6 +1577,9 @@ class QuizSolver:
 
             p_res: dict[str, Any] | None = None
             v_res: dict[str, Any] | None = None
+            risky_emerg_launched = False
+            risky_emerg_at = t_start + float(prof.get("risky_emergency_rescue_sec", 5.4))
+            risky_hard_stop = max(zero_result_stop, hard_deadline - 0.15)
             early_release_at: float | None = None
             early_release_decision: str = "ECO-SINGLE"
             early_release_reason: str = "Timeout: missed partner-grace"
@@ -1542,18 +1603,43 @@ class QuizSolver:
                 primary_first_cap = float(prof.get("risky_partner_cap_sec", 5.6))
                 secondary_first_cap = float(prof.get("primary_protect_cap_sec", 5.8))
 
-            def _drop_pending_partners(reason_msg: str) -> None:
+            def _drop_pending_partners(reason_msg: str, allow_salvage: bool = False) -> None:
+                nonlocal p_res, v_res
                 now_d = time.time()
                 for fut_d, role_d in list(pending.items()):
-                    mid_d = active_p_model if role_d == "primary" else active_v_model
-                    prog_d = active_p_prog if role_d == "primary" else v_prog
+                    if role_d == "primary":
+                        mid_d, prog_d, cancel_d = active_p_model, active_p_prog, p_cancel
+                    elif role_d == "verifier":
+                        mid_d, prog_d, cancel_d = active_v_model, v_prog, v_cancel
+                    else:
+                        mid_d, prog_d, cancel_d = emerg_m, emerg_prog, e_cancel
                     snap_d = prog_d.snapshot()
-                    print(
-                        f"[CONCURRENT-DROP {_seat_alias(mid_d)}] {reason_msg} "
-                        f"(bytes={snap_d['bytes_received']}, t={now_d - t_start:.2f}s)",
-                        flush=True,
+                    salvaged = (
+                        salvage_stream_buffer_vote(
+                            snap_d["content_buf"],
+                            snap_d["reasoning_buf"],
+                            model_id=mid_d,
+                        )
+                        if (allow_salvage and role_d in ("primary", "verifier"))
+                        else None
                     )
-                    (p_cancel if role_d == "primary" else v_cancel).set()
+                    if salvaged is not None:
+                        if role_d == "primary" and p_res is None:
+                            p_res = salvaged
+                        elif role_d == "verifier" and v_res is None:
+                            v_res = salvaged
+                        print(
+                            f"[BUFFER-SALVAGE {_seat_alias(mid_d)}] Promoted valid JSON vote={salvaged['letter']} "
+                            f"from {snap_d['bytes_received']}B buffer (t={now_d - t_start:.2f}s)",
+                            flush=True,
+                        )
+                    else:
+                        print(
+                            f"[CONCURRENT-DROP {_seat_alias(mid_d)}] {reason_msg} "
+                            f"(bytes={snap_d['bytes_received']}, t={now_d - t_start:.2f}s)",
+                            flush=True,
+                        )
+                    cancel_d.set()
                     prog_d.abort_stream()
                     fut_d.cancel()
                 pending.clear()
@@ -1562,7 +1648,12 @@ class QuizSolver:
                 nonlocal p_res, v_res, early_release_at, early_release_decision, early_release_reason, vision_fb_attempted, active_p_model, active_p_prog
                 for fut in done_futs:
                     role = pending.pop(fut)
-                    mid = active_p_model if role == "primary" else active_v_model
+                    if role == "primary":
+                        mid = active_p_model
+                    elif role == "verifier":
+                        mid = active_v_model
+                    else:
+                        mid = emerg_m
                     alias = _seat_alias(mid)
                     try:
                         res = fut.result()
@@ -1603,6 +1694,9 @@ class QuizSolver:
                             flush=True,
                         )
                         continue
+                    if role == "emergency":
+                        _drop_pending_partners("Emergency rescue completed", allow_salvage=False)
+                        return res, "EMERGENCY-RESCUE", False
                     if r_kind == "pun":
                         _log_pun_scan(alias, res)
                     now_done = time.time()
@@ -1660,6 +1754,7 @@ class QuizSolver:
                             early_release_decision = "ECO-SINGLE"
                             early_release_reason = "Timeout: missed primary-protect"
                     if p_res is not None and v_res is not None:
+                        _drop_pending_partners("Both partners resolved", allow_salvage=False)
                         return _resolve_authority(
                             p_res,
                             v_res,
@@ -1669,7 +1764,26 @@ class QuizSolver:
                         )
                 return None
 
-            while pending and time.time() < dual_cutoff:
+            def _maybe_launch_risky_emergency(now_t: float) -> None:
+                nonlocal risky_emerg_launched
+                if risky_emerg_launched or p_res is not None or v_res is not None:
+                    return
+                if not _usable(emerg_m) or (risky_hard_stop - now_t) < 0.8:
+                    return
+                both_zero_bytes = (
+                    active_p_prog.snapshot()["bytes_received"] == 0
+                    and v_prog.snapshot()["bytes_received"] == 0
+                )
+                if (now_t >= risky_emerg_at and both_zero_bytes) or (not pending):
+                    risky_emerg_launched = True
+                    print(
+                        f"[RISKY-RESCUE] 0 votes at t={now_t - t_start:.2f}s (bytes=0/0) -> "
+                        f"firing fresh emergency rescue ({emerg_m})",
+                        flush=True,
+                    )
+                    pending[_submit(emerg_m, emerg_prof, True, emerg_prog, e_cancel)] = "emergency"
+
+            while (pending or (not risky_emerg_launched and p_res is None and v_res is None and (risky_hard_stop - time.time()) >= 0.8)) and time.time() < dual_cutoff:
                 now = time.time()
                 if (
                     early_release_at is not None
@@ -1677,14 +1791,27 @@ class QuizSolver:
                     and not (p_res is not None and v_res is not None)
                     and now >= early_release_at
                 ):
-                    _drop_pending_partners(early_release_reason)
+                    _drop_pending_partners(early_release_reason, allow_salvage=True)
+                    if p_res is not None and v_res is not None:
+                        return _resolve_authority(
+                            p_res,
+                            v_res,
+                            False,
+                            p_mid=p_res.get("model") or active_p_model,
+                            v_mid=v_res.get("model") or active_v_model,
+                        )
                     survivor = p_res if p_res is not None else v_res
                     print(
                         f"[{early_release_decision}] Concurrent single survivor ({now - t_start:.2f}s) -> early release",
                         flush=True,
                     )
                     return survivor, early_release_decision, False
+                _maybe_launch_risky_emergency(now)
+                if not pending:
+                    break
                 cap_t = min(dual_cutoff, early_release_at) if early_release_at is not None else dual_cutoff
+                if (not risky_emerg_launched) and p_res is None and v_res is None:
+                    cap_t = min(cap_t, risky_emerg_at)
                 wait_slice = max(0.01, min(0.03, cap_t - now))
                 done, _ = wait(list(pending), timeout=wait_slice, return_when=FIRST_COMPLETED)
                 if done:
@@ -1692,15 +1819,21 @@ class QuizSolver:
                     if resolved is not None:
                         return resolved
 
-            # Fix 1 (Zero-Result Cutoff Guard): if 0 models finished by dual_cutoff, wait up to zero_result_stop
-            if p_res is None and v_res is None and pending and time.time() < zero_result_stop:
+            # Fix 1 (Zero-Result Cutoff Guard): if 0 models finished by dual_cutoff, wait up to zero_result_stop / risky_hard_stop
+            guard_stop = risky_hard_stop if risky_emerg_launched else zero_result_stop
+            if p_res is None and v_res is None and (pending or not risky_emerg_launched) and time.time() < guard_stop:
                 print(
                     f"[ECO-ZERO-GUARD] 0 model selesai di {dual_cutoff - t_start:.2f}s -> "
-                    f"tunggu hingga {zero_result_stop - t_start:.2f}s",
+                    f"tunggu hingga {guard_stop - t_start:.2f}s",
                     flush=True,
                 )
-                while pending and p_res is None and v_res is None and time.time() < zero_result_stop:
-                    wait_slice = max(0.01, min(0.03, zero_result_stop - time.time()))
+                while p_res is None and v_res is None and time.time() < guard_stop:
+                    now_z = time.time()
+                    _maybe_launch_risky_emergency(now_z)
+                    if not pending:
+                        break
+                    guard_stop = max(guard_stop, risky_hard_stop if risky_emerg_launched else zero_result_stop)
+                    wait_slice = max(0.01, min(0.03, guard_stop - now_z))
                     done, _ = wait(list(pending), timeout=wait_slice, return_when=FIRST_COMPLETED)
                     if done:
                         resolved = _handle_risky_done(done)
@@ -1708,13 +1841,25 @@ class QuizSolver:
                             return resolved
 
             if pending:
-                _drop_pending_partners("Timeout: exceeded cutoff")
+                _drop_pending_partners("Timeout: exceeded cutoff", allow_salvage=True)
+            if p_res is not None and v_res is not None:
+                return _resolve_authority(
+                    p_res,
+                    v_res,
+                    False,
+                    p_mid=p_res.get("model") or active_p_model,
+                    v_mid=v_res.get("model") or active_v_model,
+                )
             if p_res is not None:
                 return p_res, "ECO-SINGLE", False
             if v_res is not None:
                 return v_res, "ECO-SINGLE", False
 
-            for snap_src, mid in ((active_p_prog.snapshot(), active_p_model), (v_prog.snapshot(), active_v_model)):
+            for snap_src, mid in (
+                (active_p_prog.snapshot(), active_p_model),
+                (v_prog.snapshot(), active_v_model),
+                (emerg_prog.snapshot(), emerg_m),
+            ):
                 if snap_src["content_buf"] or snap_src["reasoning_buf"]:
                     partial = extract_partial_stream_answer(snap_src["content_buf"], snap_src["reasoning_buf"])
                     if partial is not None and partial.get("letter") in ("A", "B", "C", "D"):
@@ -1723,9 +1868,11 @@ class QuizSolver:
                         return partial, "STREAM-PARTIAL", False
             return None, "PRIMARY", False
 
-        # Branch B: Standard card -> 1 call Primary solo (+ hedge on stall / verify only on uncertain)
+        # Branch B: Standard card -> Stage 1 Primary, Stage 2 Fresh Hedge, Stage 3 Fresh Emergency Rescue
         p_cancel = threading.Event()
         h_cancel = threading.Event()
+        e_cancel = threading.Event()
+        emerg_prog = CallProgress(model_id=emerg_m)
         p_fut = _submit(primary_m, primary_prof, False, primary_prog, p_cancel) if _usable(primary_m) else None
         pending_s: dict[Future[dict[str, Any]], str] = {}
         if p_fut is not None:
@@ -1736,72 +1883,145 @@ class QuizSolver:
 
         hedge_res: dict[str, Any] | None = None
         hedge_release_at: float | None = None
-        while pending_s and time.time() < dual_cutoff:
+        emergency_launched = False
+        emergency_at = t_start + float(prof.get("emergency_rescue_trigger_sec", 5.0))
+        branch_b_stop = min(hard_deadline - 0.15, max(zero_result_stop, hard_deadline - 0.15))
+        seat_errors: dict[str, str] = {}
+
+        def _abort_branch_b_all() -> None:
+            p_cancel.set()
+            h_cancel.set()
+            e_cancel.set()
+            primary_prog.abort_stream()
+            hedge_prog.abort_stream()
+            emerg_prog.abort_stream()
+            for f_rem in list(pending_s.keys()):
+                f_rem.cancel()
+
+        def _branch_b_diag(role_name: str, prog_obj: CallProgress) -> str:
+            b_cnt = prog_obj.snapshot()["bytes_received"]
+            err_s = seat_errors.get(role_name)
+            return f"bytes={b_cnt}/{err_s}" if err_s else f"bytes={b_cnt}"
+
+        while True:
             now = time.time()
             if hedge_res is not None and hedge_release_at is not None and now >= hedge_release_at:
-                p_cancel.set()
-                h_cancel.set()
-                for other in pending_s:
-                    other.cancel()
+                _abort_branch_b_all()
                 print(
                     f"[ECO-HEDGE-RELEASE] Hedge {hedge_m} selesai -> lepas cepat ({now - t_start:.2f}s)",
                     flush=True,
                 )
                 return hedge_res, "HEDGE-RESCUE", hedge_launched
 
+            if now >= branch_b_stop:
+                break
+
             if (
                 not hedge_launched
                 and p_fut in pending_s
                 and now >= hedge_at
                 and _usable(hedge_m)
-                and (hard_deadline - now) >= 1.0
+                and (branch_b_stop - now) >= 0.8
             ):
                 hedge_launched = True
                 record_hedge(primary_m, hedge_m)
                 print(
-                    f"[ECO-HEDGE] {primary_m} stall at t={now - t_start:.2f}s -> launching {hedge_m}",
+                    f"[ECO-HEDGE] {primary_m} stall at t={now - t_start:.2f}s -> launching {hedge_m} (fresh)",
                     flush=True,
                 )
                 pending_s[_submit(hedge_m, hedge_prof, True, hedge_prog, h_cancel)] = "hedge"
 
-            cap_s = min(dual_cutoff, hedge_release_at) if hedge_release_at is not None else dual_cutoff
-            wait_slice = max(0.01, min(0.03, cap_s - now))
+            if (
+                not emergency_launched
+                and hedge_res is None
+                and ((now >= emergency_at) or (not pending_s))
+                and _usable(emerg_m)
+                and (branch_b_stop - now) >= 0.55
+            ):
+                emergency_launched = True
+                print(
+                    f"[BRANCH-B-RESCUE] 0 results at t={now - t_start:.2f}s "
+                    f"({_seat_alias(primary_m)} {_branch_b_diag('primary', primary_prog)}, "
+                    f"{_seat_alias(hedge_m)} {_branch_b_diag('hedge', hedge_prog)}) -> "
+                    f"firing fresh emergency rescue ({emerg_m})",
+                    flush=True,
+                )
+                pending_s[_submit(emerg_m, emerg_prof, True, emerg_prog, e_cancel)] = "emergency"
+
+            if not pending_s:
+                break
+
+            next_evt = branch_b_stop
+            if hedge_release_at is not None:
+                next_evt = min(next_evt, hedge_release_at)
+            if not hedge_launched and p_fut in pending_s:
+                next_evt = min(next_evt, hedge_at)
+            if not emergency_launched and hedge_res is None:
+                next_evt = min(next_evt, emergency_at)
+            wait_slice = max(0.01, min(0.03, next_evt - time.time()))
             done, _ = wait(list(pending_s), timeout=wait_slice, return_when=FIRST_COMPLETED)
             for fut in done:
                 role = pending_s.pop(fut)
-                mid = primary_m if role == "primary" else hedge_m
+                if role == "primary":
+                    mid, prog_r = primary_m, primary_prog
+                elif role == "hedge":
+                    mid, prog_r = hedge_m, hedge_prog
+                else:
+                    mid, prog_r = emerg_m, emerg_prog
                 try:
                     res = fut.result()
                 except Exception as exc:
                     status = extract_status_code(exc)
-                    errors.append(f"{mid}({status or type(exc).__name__}): {str(exc)[:100]}")
-                    print(f"[ECO-ERR-{role.upper()}] {errors[-1]}", flush=True)
+                    msg = f"{mid}({status or type(exc).__name__}): {str(exc)[:100]}"
+                    errors.append(msg)
+                    seat_errors[role] = type(exc).__name__
+                    b_rx = prog_r.snapshot()["bytes_received"]
+                    print(
+                        f"[HEDGE-DROP {_seat_alias(mid)}] {type(exc).__name__}: {str(exc)[:100]} "
+                        f"(bytes={b_rx}, t={time.time() - t_start:.2f}s)",
+                        flush=True,
+                    )
                     if is_transient_error(exc):
                         record_transient_error(mid, status_code=status, error_msg=str(exc))
                     if role == "primary":
                         if hedge_res is not None:
+                            _abort_branch_b_all()
                             return hedge_res, "HEDGE-RESCUE", hedge_launched
-                        if not hedge_launched and _usable(hedge_m) and (hard_deadline - time.time()) >= 1.2:
+                        if not hedge_launched and _usable(hedge_m) and (branch_b_stop - time.time()) >= 0.8:
                             hedge_launched = True
                             record_hedge(primary_m, hedge_m)
+                            print(
+                                f"[ECO-HEDGE] {primary_m} failed early -> launching {hedge_m} (fresh)",
+                                flush=True,
+                            )
                             pending_s[_submit(hedge_m, hedge_prof, True, hedge_prog, h_cancel)] = "hedge"
                     continue
 
                 if res.get("letter") not in ("A", "B", "C", "D"):
+                    seat_errors[role] = "InvalidAnswer"
+                    b_rx = prog_r.snapshot()["bytes_received"]
+                    print(
+                        f"[HEDGE-DROP {_seat_alias(mid)}] InvalidAnswer: missing valid letter A-D "
+                        f"(bytes={b_rx}, t={time.time() - t_start:.2f}s)",
+                        flush=True,
+                    )
                     continue
 
+                if role == "emergency":
+                    _abort_branch_b_all()
+                    return res, "EMERGENCY-RESCUE", hedge_launched
+
                 if role == "hedge":
-                    if p_fut in pending_s and time.time() < dual_cutoff:
+                    if p_fut in pending_s and time.time() < branch_b_stop:
                         hedge_res = res
                         if res.get("confidence_tier") in ("VERIFIED_FACT", "HIGH_LOGIC"):
                             hedge_release_at = min(dual_cutoff, time.time() + hedge_grace_sec)
                         continue
+                    _abort_branch_b_all()
                     return res, "HEDGE-RESCUE", hedge_launched
 
                 # role == "primary" succeeded cleanly!
-                h_cancel.set()
-                for other in pending_s:
-                    other.cancel()
+                _abort_branch_b_all()
 
                 tier_p = res.get("confidence_tier") or "HIGH_LOGIC"
                 if tier_p in ("VERIFIED_FACT", "HIGH_LOGIC"):
@@ -1852,42 +2072,45 @@ class QuizSolver:
                             record_transient_error(verifier_m, status_code=status, error_msg=str(exc))
                 return res, "ECO-SOLO", hedge_launched
 
-        # Fix 1 (Zero-Result Cutoff Guard for Branch B): wait up to zero_result_stop if 0 results arrived
-        if hedge_res is None and pending_s and time.time() < zero_result_stop:
+        now_end = time.time()
+        for f_rem, role_rem in list(pending_s.items()):
+            mid_rem = primary_m if role_rem == "primary" else (hedge_m if role_rem == "hedge" else emerg_m)
+            prog_rem = primary_prog if role_rem == "primary" else (hedge_prog if role_rem == "hedge" else emerg_prog)
+            snap_rem = prog_rem.snapshot()
             print(
-                f"[ECO-ZERO-GUARD] Branch B 0 model selesai di {dual_cutoff - t_start:.2f}s -> "
-                f"tunggu hingga {zero_result_stop - t_start:.2f}s",
+                f"[HEDGE-DROP {_seat_alias(mid_rem)}] Timeout: exceeded deadline "
+                f"(bytes={snap_rem['bytes_received']}, t={now_end - t_start:.2f}s)",
                 flush=True,
             )
-            while pending_s and time.time() < zero_result_stop:
-                wait_slice = max(0.01, min(0.03, zero_result_stop - time.time()))
-                done, _ = wait(list(pending_s), timeout=wait_slice, return_when=FIRST_COMPLETED)
-                for fut in done:
-                    role = pending_s.pop(fut)
-                    mid = primary_m if role == "primary" else hedge_m
-                    try:
-                        res = fut.result()
-                    except Exception as exc:
-                        status = extract_status_code(exc)
-                        errors.append(f"{mid}({status or type(exc).__name__}): {str(exc)[:100]}")
-                        if is_transient_error(exc):
-                            record_transient_error(mid, status_code=status, error_msg=str(exc))
-                        continue
-                    if res.get("letter") in ("A", "B", "C", "D"):
-                        p_cancel.set()
-                        h_cancel.set()
-                        for other in pending_s:
-                            other.cancel()
-                        return res, ("HEDGE-RESCUE" if role == "hedge" else "ECO-SOLO"), hedge_launched
 
-        p_cancel.set()
-        h_cancel.set()
-        for other in pending_s:
-            other.cancel()
         if hedge_res is not None:
+            _abort_branch_b_all()
             return hedge_res, "HEDGE-RESCUE", hedge_launched
 
-        for snap_src, mid in ((primary_prog.snapshot(), primary_m), (hedge_prog.snapshot(), hedge_m)):
+        for prog_s, mid_s, role_s in (
+            (primary_prog, primary_m, "primary"),
+            (hedge_prog, hedge_m, "hedge"),
+            (emerg_prog, emerg_m, "emergency"),
+        ):
+            snap_s = prog_s.snapshot()
+            salvaged_s = salvage_stream_buffer_vote(snap_s["content_buf"], snap_s["reasoning_buf"], model_id=mid_s)
+            if salvaged_s is not None:
+                _abort_branch_b_all()
+                print(
+                    f"[BUFFER-SALVAGE {_seat_alias(mid_s)}] Promoted valid JSON vote={salvaged_s['letter']} "
+                    f"from {snap_s['bytes_received']}B buffer",
+                    flush=True,
+                )
+                dec_s = "EMERGENCY-RESCUE" if role_s == "emergency" else ("HEDGE-RESCUE" if role_s == "hedge" else "ECO-SOLO")
+                return salvaged_s, dec_s, hedge_launched
+
+        _abort_branch_b_all()
+
+        for snap_src, mid in (
+            (primary_prog.snapshot(), primary_m),
+            (hedge_prog.snapshot(), hedge_m),
+            (emerg_prog.snapshot(), emerg_m),
+        ):
             if snap_src["content_buf"] or snap_src["reasoning_buf"]:
                 partial = extract_partial_stream_answer(snap_src["content_buf"], snap_src["reasoning_buf"])
                 if partial is not None and partial.get("letter") in ("A", "B", "C", "D"):
