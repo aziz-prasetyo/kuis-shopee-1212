@@ -24,11 +24,30 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 SPECTATOR_HINTS = (
     "hanya pemain aktif",
+    "hanya untuk pemain aktif",
     "pemain aktif",
     "mode penonton",
+    "kamu salah",
+    "terlambat jawab",
+    "tonton kuis",
     "tonton sampai akhir",
     "spectator mode",
     "active players only",
+)
+
+SPECTATOR_BANNER_RE = re.compile(
+    r"(?:"
+    r"han[yv]a\s+(?:untuk\s+)?pemain\s+aktif(?:\s+yang\s+bisa\s+men[ji]awab)?"
+    r"|pemain\s+aktif.*men[ji]awab"
+    r"|mode\s+penonton"
+    r"|kamu\s+salah"
+    r"|terlambat\s+jawab"
+    r"|tonton\s+kuis"
+    r"|tonton\s+sampai\s+akhir"
+    r"|spectator\s+mode"
+    r"|active\s+players\s+only"
+    r")",
+    re.I,
 )
 
 NON_QUIZ_HINTS = (
@@ -74,6 +93,24 @@ OPTION_DEPENDENT_QUESTION_RE = re.compile(
     r"|which\s+of\s+the\s+following"
     r"|following"
     r")\b",
+    re.I,
+)
+
+_OPT_DEP_SPELLING_RE = re.compile(
+    r"\b(?:penulisan|ejaan|penggunaan)\s+(?:kata\s+)?(?:baku|tidak\s+baku|yang\s+(?:benar|tepat|baku|salah))\b",
+    re.I,
+)
+_OPT_DEP_STATEMENT_RE = re.compile(
+    r"\b(?:kata\s+(?:baku|tidak\s+baku)|pernyataan|kalimat|pilihan|opsi|pasangan|urutan)\s+"
+    r"yang\s+(?:benar|tepat|salah|sesuai|tidak\s+sesuai|efektif|baku)\b",
+    re.I,
+)
+_OPT_DEP_SEMANTIC_UNSPEC_RE = re.compile(
+    r"^(?:sinonim|antonim|arti|makna)\s+yang\s+(?:benar|tepat)\s+(?:adalah|yaitu)\b",
+    re.I,
+)
+_OPT_DEP_SUFFIX_ONLY_RE = re.compile(
+    r"^.{0,35}\byang\s+(?:benar|tepat|salah|paling\s+tepat|paling\s+benar)\s+(?:adalah|yaitu)\b",
     re.I,
 )
 
@@ -439,8 +476,9 @@ _SGL_QUOTE_SPAN_RE = re.compile(
     r"(?<![A-Za-z0-9])['\u2018]([^'\u2018\u2019\n]{10,180})['\u2019](?![A-Za-z0-9])"
 )
 _UI_NOISE_LINE_RE = re.compile(
-    r"(?:(?:de?t)?ik\s+tersisa|han[yv]a\s+pemain\s+aktif|pemain\s+aktif.*men[ji]awab|"
-    r"mode penonton|tonton sampai akhir|soal\s+\d+\s*/\s*\d+|pemain saat ini|potensi|kuis shopee|sm-a\d+|koin\s*:)",
+    r"(?:(?:de?t)?ik\s+tersisa|han[yv]a\s+(?:untuk\s+)?pemain\s+aktif|pemain\s+aktif.*men[ji]awab|"
+    r"mode penonton|kamu salah|terlambat jawab|tonton kuis|tonton sampai akhir|"
+    r"soal\s+\d+\s*/\s*\d+|pemain saat ini|potensi|kuis shopee|sm-a\d+|koin\s*:)",
     re.I,
 )
 _PROGRESS_BAR_NOISE_RE = re.compile(r"(?:^[\W_1lI\s]{3,}$|[-—–_=~]{4,})")
@@ -458,12 +496,38 @@ def normalize_ocr_whitespace(text: str) -> str:
     return re.sub(r"(\w)-\s+(\w)", r"\1-\2", collapsed)
 
 
+def strip_spectator_banner_text(text: str) -> str:
+    """Remove Spectator Mode lock/status notices before finalizing Block-1 question or Block-2 options."""
+    kept: list[str] = []
+    for raw_ln in (text or "").splitlines():
+        ln = re.sub(r"\s+", " ", raw_ln).strip()
+        if not ln:
+            continue
+        cleaned_ln = SPECTATOR_BANNER_RE.sub("", ln)
+        cleaned_ln = re.sub(r"^[\s\-\u2014\u2013:|]+|[\s\-\u2014\u2013:|]+$", "", cleaned_ln).strip()
+        if not cleaned_ln:
+            continue
+        if len(re.sub(r"[\W_]+", "", cleaned_ln)) < 1:
+            continue
+        kept.append(cleaned_ln)
+    return normalize_ocr_whitespace(" ".join(kept))
+
+
 def is_option_dependent_question(question_text: str) -> bool:
     """Return True if a question structurally requires reading options A-D before answering."""
-    norm = normalize_ocr_whitespace(question_text or "")
+    cleaned = strip_spectator_banner_text(question_text or "")
+    norm = normalize_ocr_whitespace(re.sub(r"^(?:q\s*:|soal\s*\d+\s*/\s*\d+\s*[:\-]?)\s*", "", cleaned, flags=re.I))
     if not norm:
         return False
-    return bool(OPTION_DEPENDENT_QUESTION_RE.search(norm))
+    if OPTION_DEPENDENT_QUESTION_RE.search(norm):
+        return True
+    if _OPT_DEP_SPELLING_RE.search(norm) or _OPT_DEP_STATEMENT_RE.search(norm):
+        return True
+    if _OPT_DEP_SEMANTIC_UNSPEC_RE.search(norm) and not re.search(r"['\"“”‘’]", norm):
+        return True
+    if _OPT_DEP_SUFFIX_ONLY_RE.search(norm) and not re.search(r"['\"“”‘’]", norm):
+        return True
+    return False
 
 
 def _strip_ready_phase_multiline(text: str) -> tuple[str, list[str]]:
@@ -1368,17 +1432,37 @@ def detect_question_box(
     return (qx1, q_y1, qx2, q_y2), excluded, has_lock_banner
 
 
-def _preprocess_ocr_strip(crop_rgb: Image.Image) -> Image.Image:
-    """Upscale 3x Lanczos, gentle linear ink-to-paper stretch (no binary threshold), + 14px white pad."""
+def _preprocess_ocr_strip(
+    crop_rgb: Image.Image,
+    *,
+    low_contrast_boost: bool = False,
+) -> Image.Image:
+    """Upscale 3x Lanczos, adaptive local contrast enhancement on dim Spectator text, + 14px white pad."""
     gray = crop_rgb.convert("L")
     w, h = gray.size
     up = gray.resize((max(1, w * 3), max(1, h * 3)), Image.LANCZOS)
     arr = np.asarray(up, dtype=np.float32)
-    p90 = float(np.percentile(arr, 90))
-    ink = arr[arr < (p90 - 15.0)]
-    bp = float(np.percentile(ink, 4)) if ink.size >= 15 else float(np.percentile(arr, 2))
-    wp = max(bp + 20.0, min(252.0, p90 - 2.0))
-    u8 = np.clip((arr - bp) / max(1.0, wp - bp) * 239.0 + 16.0, 0.0, 255.0).astype(np.uint8)
+    p5 = float(np.percentile(arr, 5))
+    p92 = float(np.percentile(arr, 92))
+    is_dim = low_contrast_boost or ((p92 - p5) < 95.0 and p92 > 170.0)
+    if is_dim:
+        bg_arr = np.asarray(up.filter(ImageFilter.BoxBlur(radius=10)), dtype=np.float32)
+        fg_diff = bg_arr - arr
+        dim_ink = arr[fg_diff > 6.0]
+        bp = float(np.percentile(dim_ink, 8)) if dim_ink.size >= 15 else p5
+        wp = max(bp + 14.0, min(252.0, float(np.percentile(arr, 88))))
+        norm = np.clip((arr - bp) / max(1.0, wp - bp), 0.0, 1.0)
+        u8 = np.clip((norm**1.35) * 242.0 + 13.0, 0.0, 255.0).astype(np.uint8)
+        sharp = Image.fromarray(u8, mode="L").filter(
+            ImageFilter.UnsharpMask(radius=0.8, percent=85, threshold=2)
+        )
+        u8 = np.asarray(sharp, dtype=np.uint8)
+    else:
+        p90 = float(np.percentile(arr, 90))
+        ink = arr[arr < (p90 - 15.0)]
+        bp = float(np.percentile(ink, 4)) if ink.size >= 15 else float(np.percentile(arr, 2))
+        wp = max(bp + 20.0, min(252.0, p90 - 2.0))
+        u8 = np.clip((arr - bp) / max(1.0, wp - bp) * 239.0 + 16.0, 0.0, 255.0).astype(np.uint8)
     padded = np.full((u8.shape[0] + 28, u8.shape[1] + 28), 255, dtype=np.uint8)
     padded[14:-14, 14:-14] = u8
     return Image.fromarray(padded, mode="L")
@@ -1467,32 +1551,40 @@ def extract_structured_card_ocr(
             q_box, excluded, has_lock = detect_question_box(card_rgb, opt_boxes)
             q_crop = card_rgb.crop(q_box)
             opt_crops = {k: card_rgb.crop(text_boxes[k]) for k in ("A", "B", "C", "D")}
-            q_pre = _preprocess_ocr_strip(q_crop)
-            opt_pre = {k: _preprocess_ocr_strip(opt_crops[k]) for k in ("A", "B", "C", "D")}
+            is_spec_visual = bool(has_lock or card_mode == "SPECTATOR" or (dark_cnt >= 30 and 65.0 < p5 < 210.0))
+            q_pre = _preprocess_ocr_strip(q_crop, low_contrast_boost=is_spec_visual)
+            opt_pre = {
+                k: _preprocess_ocr_strip(opt_crops[k], low_contrast_boost=is_spec_visual)
+                for k in ("A", "B", "C", "D")
+            }
             opt_psms = {
                 k: (6 if _needs_multiline_psm(opt_crops[k], ch) else 7)
                 for k in ("A", "B", "C", "D")
             }
             tasks = [(q_pre, 6)] + [(opt_pre[k], opt_psms[k]) for k in ("A", "B", "C", "D")]
             raw_outs = engine.recognize_batch(tasks)
-            q_txt = normalize_ocr_whitespace(raw_outs[0])
+            raw_q_txt = raw_outs[0] or ""
+            raw_opt_txts = [raw_outs[idx] or "" for idx in range(1, 5)]
+            has_banner_text = bool(
+                SPECTATOR_BANNER_RE.search(raw_q_txt)
+                or any(SPECTATOR_BANNER_RE.search(t) for t in raw_opt_txts)
+            )
+            q_txt = strip_spectator_banner_text(raw_q_txt) or normalize_ocr_whitespace(raw_q_txt)
             opts: dict[str, str] = {}
             for idx, k in enumerate(("A", "B", "C", "D"), start=1):
-                val = normalize_ocr_whitespace(raw_outs[idx])
-                if (not val) and opt_psms[k] != 6:
-                    val = normalize_ocr_whitespace(engine.recognize_image(opt_pre[k], psm=6))
+                val = strip_spectator_banner_text(raw_outs[idx]) or normalize_ocr_whitespace(raw_outs[idx])
+                if not val:
+                    boost_pre = _preprocess_ocr_strip(opt_crops[k], low_contrast_boost=True)
+                    retry_raw = engine.recognize_image(boost_pre, psm=6 if opt_psms[k] != 6 else 7)
+                    val = strip_spectator_banner_text(retry_raw) or normalize_ocr_whitespace(retry_raw)
                 opts[k] = val
 
-            is_spec = bool(
-                has_lock
-                or card_mode == "SPECTATOR"
-                or (dark_cnt >= 30 and 65.0 < p5 < 210.0)
-            )
+            is_spec = bool(is_spec_visual or has_banner_text)
             lines = [f"Q: {q_txt}"] + [f"{k}. {opts[k]}" for k in ("A", "B", "C", "D") if opts.get(k)]
             clean_text = "\n".join(lines).strip()
             _, _, is_non_quiz = classify_ocr_text(clean_text)
-            if has_lock or re.search(r"detik tersisa|hanya pemain aktif", q_txt, re.I):
-                q_txt = strip_ocr_ui_chrome(q_txt)
+            if has_lock or has_banner_text or re.search(r"detik tersisa|hanya .*pemain aktif", q_txt, re.I):
+                q_txt = strip_spectator_banner_text(strip_ocr_ui_chrome(q_txt))
                 lines = [f"Q: {q_txt}"] + [f"{k}. {opts[k]}" for k in ("A", "B", "C", "D") if opts.get(k)]
                 clean_text = "\n".join(lines).strip()
 

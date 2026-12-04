@@ -636,6 +636,12 @@ DEFAULT_SEARCH_MODE = os.getenv("QUIZ_SEARCH_MODE", "off").strip().lower()
 if DEFAULT_SEARCH_MODE not in SEARCH_MODES:
     DEFAULT_SEARCH_MODE = "off"
 
+DEFAULT_STOP_ON_SPECTATOR = os.getenv("QUIZ_STOP_ON_SPECTATOR", "false").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+)
+
 VALID_PROFILES = ("eco_smart", "pay_to_win")
 DEFAULT_PROFILE = os.getenv("QUIZ_DEFAULT_PROFILE", "eco_smart").strip() or "eco_smart"
 if DEFAULT_PROFILE not in VALID_PROFILES:

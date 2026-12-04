@@ -15,6 +15,7 @@ from .config import (
     CAPTURE_POLL_MS,
     DEFAULT_PROFILE,
     DEFAULT_SEARCH_MODE,
+    DEFAULT_STOP_ON_SPECTATOR,
     MODEL_PROFILES,
     PRIMARY_MODEL,
     STABLE_CONSECUTIVE_FRAMES,
@@ -35,6 +36,7 @@ def create_app(
     default_profile: str = DEFAULT_PROFILE,
     default_search_mode: str = DEFAULT_SEARCH_MODE,
     transition_settle_ms: int | None = None,
+    default_stop_on_spectator: bool | None = None,
 ) -> tuple[Flask, str, QuizSolver]:
     """Create and configure the Flask app, session token, and QuizSolver."""
     default_profile = resolve_profile_key(default_profile)
@@ -47,6 +49,10 @@ def create_app(
         api_key = load_api_key(allow_interactive=True)
         client = SumoPodClient(api_key=api_key)
         solver = QuizSolver(client=client)
+    if default_stop_on_spectator is not None:
+        solver.set_spectator_stopped(bool(default_stop_on_spectator))
+    elif DEFAULT_STOP_ON_SPECTATOR:
+        solver.set_spectator_stopped(True)
 
     token = session_token or secrets.token_urlsafe(16)
     app = Flask(__name__, template_folder="templates")
@@ -70,6 +76,7 @@ def create_app(
                 "capture_poll_ms": CAPTURE_POLL_MS,
                 "effective_poll_ms": effective_poll_ms,
                 "stable_consecutive_frames": STABLE_CONSECUTIVE_FRAMES,
+                "stop_on_spectator": solver.is_spectator_stopped(),
             }
         ), 200
 
@@ -90,6 +97,7 @@ def create_app(
             capture_poll_ms=CAPTURE_POLL_MS,
             effective_poll_ms=effective_poll_ms,
             stable_consecutive_frames=STABLE_CONSECUTIVE_FRAMES,
+            default_stop_on_spectator=solver.is_spectator_stopped(),
         )
         return Response(html, mimetype="text/html")
 
@@ -141,6 +149,52 @@ def create_app(
         except Exception as exc:
             return jsonify({"ok": False, "error": str(exc)}), 500
 
+    @app.route("/control/spectator", methods=["POST"])
+    def control_spectator() -> tuple[Any, int]:
+        if not _is_authorized():
+            return jsonify({"error": "unauthorized"}), 403
+        payload = request.get_json(silent=True) or {}
+        action = str(payload.get("action") or "").strip().lower()
+        if action in ("stop", "pause", "disable", "off"):
+            stopped = solver.set_spectator_stopped(True)
+            cancelled = solver.cancel_inflight(spectator_only=True)
+            print(f"[SPECTATOR-CONTROL] action=stop cancelled={cancelled}", flush=True)
+            return jsonify(
+                {
+                    "ok": True,
+                    "action": "stop",
+                    "stop_on_spectator": stopped,
+                    "cancelled": cancelled,
+                }
+            ), 200
+        if action in ("start", "resume", "enable", "on"):
+            stopped = solver.set_spectator_stopped(False)
+            print("[SPECTATOR-CONTROL] action=start", flush=True)
+            return jsonify(
+                {
+                    "ok": True,
+                    "action": "start",
+                    "stop_on_spectator": stopped,
+                    "cancelled": 0,
+                }
+            ), 200
+        return jsonify({"error": "action harus 'stop' atau 'start'"}), 400
+
+    @app.route("/cancel", methods=["POST"])
+    def cancel_requests() -> tuple[Any, int]:
+        if not _is_authorized():
+            return jsonify({"error": "unauthorized"}), 403
+        payload = request.get_json(silent=True) or {}
+        spectator_only = bool(payload.get("spectator_only", True))
+        cancelled = solver.cancel_inflight(spectator_only=spectator_only)
+        return jsonify(
+            {
+                "ok": True,
+                "spectator_only": spectator_only,
+                "cancelled": cancelled,
+            }
+        ), 200
+
     @app.route("/solve", methods=["POST"])
     def solve() -> tuple[Any, int]:
         if not _is_authorized():
@@ -180,13 +234,15 @@ def create_app(
             except (TypeError, ValueError):
                 pass
 
+        raw_stop_spec = payload.get("stop_on_spectator")
+        stop_spec_arg = None if raw_stop_spec is None else bool(raw_stop_spec)
         try:
             body, status = solver.solve_card_image(
                 img_bytes=img_bytes,
                 source=payload.get("source", "manual"),
                 profile_key=payload.get("profile", default_profile),
                 search_mode=payload.get("search_mode", default_search_mode),
-                stop_on_spectator=bool(payload.get("stop_on_spectator", True)),
+                stop_on_spectator=stop_spec_arg,
                 bypass_cache=(payload.get("source", "manual") != "auto"),
                 force_vision=bool(payload.get("force_vision", False)),
             )

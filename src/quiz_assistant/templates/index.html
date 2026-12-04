@@ -195,6 +195,43 @@
       font-size: 11px;
       max-width: 100%;
     }
+    .spectator-ctrl {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .spec-badge {
+      padding: 3px 8px;
+      border-radius: 999px;
+      font-size: 10.5px;
+      font-weight: 700;
+      border: 1px solid #334155;
+      background: #1e293b;
+      color: #cbd5e1;
+    }
+    .spec-badge.running {
+      background: #064e3b;
+      color: #6ee7b7;
+      border-color: #10b981;
+    }
+    .spec-badge.paused {
+      background: #451a03;
+      color: #fcd34d;
+      border-color: #f59e0b;
+    }
+    .btn-spec-stop {
+      background: #dc2626;
+      padding: 5px 10px;
+      font-size: 11px;
+      border-radius: 7px;
+    }
+    .btn-spec-start {
+      background: #059669;
+      padding: 5px 10px;
+      font-size: 11px;
+      border-radius: 7px;
+    }
     .sliders {
       display: grid;
       grid-template-columns: 1fr 1fr;
@@ -300,7 +337,11 @@
     <div class="panel">
       <div class="controls-grid">
         <label><input type="checkbox" id="autoCardToggle" checked> Auto-Kunci Kartu Putih (Anti-Chat)</label>
-        <label><input type="checkbox" id="stopSpecToggle" checked> Stop jika Penonton</label>
+        <div class="spectator-ctrl">
+          <span id="spectatorStateBadge" class="spec-badge running">Penonton: AKTIF</span>
+          <button type="button" id="btnSpectatorStop" class="btn-spec-stop" title="Hentikan paksa solving saat Mode Penonton (Pemain Aktif tetap jalan)">Stop Penonton</button>
+          <button type="button" id="btnSpectatorStart" class="btn-spec-start" title="Aktifkan kembali solving Mode Penonton sekarang" style="display:none;">Start Penonton</button>
+        </div>
       </div>
       <div class="controls-grid">
         <select id="profileSelect" style="flex:1.5;" title="Profil Model SumoPod (Eco-Smart / Pay-to-Win: D-Day 3-Vendor G3.5-Flash + GPT-5.6-Luna + Qwen4-Max)">
@@ -372,7 +413,9 @@
     const btnSolve = document.getElementById('btnSolve');
     const btnNewSession = document.getElementById('btnNewSession');
     const autoCardToggle = document.getElementById('autoCardToggle');
-    const stopSpecToggle = document.getElementById('stopSpecToggle');
+    const spectatorStateBadge = document.getElementById('spectatorStateBadge');
+    const btnSpectatorStop = document.getElementById('btnSpectatorStop');
+    const btnSpectatorStart = document.getElementById('btnSpectatorStart');
     const profileSelect = document.getElementById('profileSelect');
     const searchModeSelect = document.getElementById('searchModeSelect');
     const ttsModeEl = document.getElementById('ttsMode');
@@ -400,6 +443,7 @@
     const CAPTURE_POLL_MS = {{ capture_poll_ms | tojson }};
     const EFFECTIVE_POLL_MS = {{ effective_poll_ms | tojson }};
     const REQUIRED_STABLE_FRAMES = {{ stable_consecutive_frames | tojson }};
+    const DEFAULT_STOP_ON_SPECTATOR = {{ default_stop_on_spectator | tojson }};
 
     const savedTop = localStorage.getItem('kuis_v7_top');
     const savedBot = localStorage.getItem('kuis_v7_bot');
@@ -409,6 +453,7 @@
     let appMode = "AUTO";
     let isSolving = false;
     let inFlightPhase = "";
+    let inFlightIsSpectator = false;
     let activeSolveCtrl = null;
     let activeReqSeq = 0;
     let manualBlockedUntil = 0;
@@ -417,11 +462,17 @@
     let audioCtx = null;
     let solvedCount = 0;
 
+    let spectatorStopped = Boolean(DEFAULT_STOP_ON_SPECTATOR);
+    let activeRecoveryTicks = 0;
+    let lastFrameWasActive = false;
+    let lastFrameWasSpectator = false;
+    let lastPhase1Snapshot = null;
+
     let activeTopPct = +cropTopEl.value;
     let activeBotPct = +cropBotEl.value;
     let autoCardLocked = false;
 
-    let cardState = "IDLE"; // "IDLE" | "AWAITING_OPTIONS" | "SOLVED"
+    let cardState = "IDLE"; // "IDLE" | "AWAITING_OPTIONS" | "SOLVED" | "SPECTATOR_PAUSED"
     let lastSolvedAt = 0;
     let lastSolvedGrid = null;
     let lastSolvedQuestionGrid = null;
@@ -465,7 +516,9 @@
       activeQuestionGrid = null;
       activeFullGridSnapshot = null;
       optionsPlaceholderSnapshot = null;
+      lastPhase1Snapshot = null;
       resultTicks = 0;
+      activeRecoveryTicks = 0;
       resetQuestionWindow();
       resetOptionsWindow();
       if (clearSolved) {
@@ -475,6 +528,116 @@
         lastLockOptMs = null;
       }
     }
+
+    function syncSpectatorControlUI() {
+      if (spectatorStopped) {
+        spectatorStateBadge.textContent = "Penonton: DIHENTIKAN";
+        spectatorStateBadge.className = "spec-badge paused";
+        btnSpectatorStop.style.display = "none";
+        btnSpectatorStart.style.display = "inline-block";
+      } else {
+        spectatorStateBadge.textContent = "Penonton: AKTIF";
+        spectatorStateBadge.className = "spec-badge running";
+        btnSpectatorStop.style.display = "inline-block";
+        btnSpectatorStart.style.display = "none";
+      }
+    }
+    syncSpectatorControlUI();
+
+    function postSpectatorControl(path, bodyObj) {
+      return fetch(path, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Session-Token': SESSION_TOKEN
+        },
+        body: JSON.stringify(bodyObj),
+        cache: 'no-store'
+      }).catch(() => {});
+    }
+
+    function renderSpectatorPausedCard(msg = "Mode Penonton dihentikan manual — klik Start Penonton untuk lanjut (Pemain Aktif tetap otomatis)") {
+      resultCard.className = "result-card opt-WARN";
+      letterBox.textContent = "";
+      answerText.textContent = "Penonton Dijeda";
+      confRow.style.display = "none";
+      reasoningBox.style.display = "none";
+      metaEl.textContent = `${msg} (0 kuota)`;
+      autoStatusEl.textContent = `[#${solvedCount}/10] PENONTON DIHENTIKAN | Pemain Aktif tetap jalan`;
+    }
+
+    async function stopSpectatorMode() {
+      initAudio();
+      spectatorStopped = true;
+      activeRecoveryTicks = 0;
+      syncSpectatorControlUI();
+
+      if ('speechSynthesis' in window) {
+        try { window.speechSynthesis.cancel(); } catch {}
+      }
+
+      const abortInFlight = isSolving && (inFlightIsSpectator || lastFrameWasSpectator || !lastFrameWasActive);
+      if (abortInFlight && activeSolveCtrl) {
+        inFlightPhase = "";
+        inFlightIsSpectator = false;
+        isSolving = false;
+        try { activeSolveCtrl.abort(); } catch {}
+        activeSolveCtrl = null;
+        if (streamActive) {
+          btnSolve.disabled = false;
+          btnSolve.textContent = DEFAULT_BTN_TEXT;
+        }
+      }
+
+      if (!lastFrameWasActive) {
+        resetCardToIdle(false);
+        cardState = "SPECTATOR_PAUSED";
+        renderSpectatorPausedCard("Mode Penonton dihentikan paksa");
+      } else {
+        autoStatusEl.textContent = `[#${solvedCount}/10] Penonton dihentikan (kartu Pemain Aktif tetap diproses)`;
+      }
+
+      await Promise.all([
+        postSpectatorControl('/control/spectator', { action: 'stop' }),
+        postSpectatorControl('/cancel', { spectator_only: true })
+      ]);
+    }
+
+    async function startSpectatorMode() {
+      initAudio();
+      spectatorStopped = false;
+      activeRecoveryTicks = 0;
+      syncSpectatorControlUI();
+
+      await postSpectatorControl('/control/spectator', { action: 'start' });
+
+      resetCardToIdle(true);
+      if (appMode === 'AUTO' && streamActive && video.readyState >= 2 && video.videoWidth > 0) {
+        const nowInfo = analyzeCardFrame();
+        const nowClean = (nowInfo.whiteRatio >= 0.32) && (nowInfo.resultRatio < 0.003)
+          && (nowInfo.inkCount >= 16) && (nowInfo.inkCount <= 3800)
+          && (nowInfo.inkCount >= 24 || nowInfo.qInkCount >= 10);
+        if (nowClean && !isSolving) {
+          lastLockQMs = 0;
+          lastLockOptMs = null;
+          activeQuestionGrid = nowInfo.qInkGrid;
+          activeFullGridSnapshot = nowInfo.inkGrid;
+          optionsPlaceholderSnapshot = {
+            inkGrid: nowInfo.optInkGrid,
+            lumaGrid: nowInfo.optLumaGrid,
+            inkCount: nowInfo.optInkCount
+          };
+          lastPhase1Snapshot = { qInkGrid: nowInfo.qInkGrid, ts: Date.now() };
+          autoStatusEl.textContent = `[#${solvedCount}/10] PENONTON DILANJUTKAN -> memproses soal...`;
+          solveNow("auto", nowInfo, 0, null, "INITIAL");
+          return;
+        }
+      }
+      autoStatusEl.textContent = `[#${solvedCount}/10] PENONTON AKTIF -> memantau kartu soal...`;
+    }
+
+    btnSpectatorStop.onclick = () => { stopSpectatorMode(); };
+    btnSpectatorStart.onclick = () => { startSpectatorMode(); };
 
     function resetSession(resetCounter = false, msg = null) {
       resetCardToIdle(true);
@@ -888,6 +1051,9 @@
       let totalInteriorLuma = 0;
       let interiorAreaPx = 0;
       let resAreaPx = 0;
+      let activeBluePx = 0;
+      let veryDarkOptPx = 0;
+      let greyOptPx = 0;
 
       const inkGrid = new Uint16Array(16 * 16);
       const lumaSum = new Float32Array(16 * 16);
@@ -904,24 +1070,27 @@
       const optLumaCnt = new Uint16Array(16 * 16);
       const optLumaGrid = new Float32Array(16 * 16);
 
-      // Masked interior (excludes header, countdown timer circle, active progress bar, and live chat),
-      // split into questionSubRegion (top ~40% y<50) and optionsSubRegion (bottom ~60% y>=50).
+      // Masked interior: excludes top header/timer/post-answer reveal banner (y<20),
+      // middle Spectator lock banner (y in [31, 42)), and live chat (y>=92).
       const xMin = 4;
       const xMax = 92;
-      const yInkStart = 21;
-      const ySplit = 50;
+      const yInkStart = 20;
+      const yQEnd = 31;
+      const yOptStart = 42;
       const yMax = 92;
       const yResultStart = 25;
 
       for (let y = 0; y < 96; y++) {
         const cellY = Math.floor(y / 6);
-        const isQuestionBand = (y < ySplit);
+        const isQuestionBand = (y < yQEnd);
+        const isOptionsBand = (y >= yOptStart);
         for (let x = 0; x < 96; x++) {
           const inX = (x >= xMin && x < xMax);
-          const isTimerCorner = (y < 26 && x < 24);
+          const inCardRoi = inX && (y >= 2 && y < yMax);
+          const isTimerCorner = (y < 24 && x < 24);
           const inInterior = inX && (y >= yInkStart && y < yMax) && !isTimerCorner;
           const inResult = inX && (y >= yResultStart && y < yMax);
-          if (!inInterior && !inResult) continue;
+          if (!inCardRoi && !inInterior && !inResult) continue;
 
           const idx = (y * 96 + x) * 4;
           const r = img[idx], g = img[idx + 1], b = img[idx + 2];
@@ -929,6 +1098,10 @@
           const minC = r < g ? (r < b ? r : b) : (g < b ? g : b);
           const chroma = maxC - minC;
           const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+
+          if (inCardRoi && b > 130 && (b - r) >= 35 && (b - g) >= 5) {
+            activeBluePx++;
+          }
 
           if (inInterior) {
             interiorAreaPx++;
@@ -939,20 +1112,27 @@
             if (isQuestionBand) {
               qLumaSum[cIdx] += luma;
               qLumaCnt[cIdx]++;
-            } else {
+            } else if (isOptionsBand) {
               optLumaSum[cIdx] += luma;
               optLumaCnt[cIdx]++;
             }
             if (r > 205 && g > 205 && b > 205 && chroma < 35) {
               whiteCount++;
             }
-            if (luma < 185 && chroma < 45) {
+            if (isOptionsBand && chroma < 45) {
+              if (luma < 185) veryDarkOptPx++;
+              else if (luma < 215) greyOptPx++;
+            }
+            const hasInkPx = isOptionsBand
+              ? (luma < 205 && chroma < 45)
+              : (luma < 185 && chroma < 45);
+            if (hasInkPx) {
               inkCount++;
               inkGrid[cIdx]++;
               if (isQuestionBand) {
                 qInkCount++;
                 qInkGrid[cIdx]++;
-              } else {
+              } else if (isOptionsBand) {
                 optInkCount++;
                 optInkGrid[cIdx]++;
               }
@@ -976,6 +1156,9 @@
         optLumaGrid[i] = optLumaCnt[i] > 0 ? (optLumaSum[i] / optLumaCnt[i]) : -1;
       }
 
+      const isActiveVisual = (activeBluePx >= 18) || (veryDarkOptPx >= 15);
+      const isSpectatorVisual = (activeBluePx < 12) && (veryDarkOptPx < 10) && (qInkCount >= 10);
+
       return {
         avgLuma: interiorAreaPx > 0 ? (totalInteriorLuma / interiorAreaPx) : 0,
         whiteRatio: interiorAreaPx > 0 ? (whiteCount / interiorAreaPx) : 0,
@@ -983,6 +1166,11 @@
         inkCount,
         qInkCount,
         optInkCount,
+        activeBluePx,
+        veryDarkOptPx,
+        greyOptPx,
+        isActiveVisual,
+        isSpectatorVisual,
         inkGrid,
         lumaGrid,
         qInkGrid,
@@ -1047,6 +1235,7 @@
           lastLockOptMs = null;
           activeQuestionGrid = freshInfo.qInkGrid;
           activeFullGridSnapshot = freshInfo.inkGrid;
+          lastPhase1Snapshot = { qInkGrid: freshInfo.qInkGrid, ts: Date.now() };
           optionsPlaceholderSnapshot = {
             inkGrid: freshInfo.optInkGrid,
             lumaGrid: freshInfo.optLumaGrid,
@@ -1125,6 +1314,8 @@
       if (appMode !== 'AUTO') return;
 
       const info = analyzeCardFrame();
+      lastFrameWasActive = info.isActiveVisual;
+      lastFrameWasSpectator = info.isSpectatorVisual;
       const whitePct = Math.round(info.whiteRatio * 100);
       const resPct = (info.resultRatio * 100).toFixed(1);
       const lockTag = autoCardLocked ? `LOCK(${activeTopPct}-${activeBotPct}%)` : "MANUAL";
@@ -1137,7 +1328,35 @@
       }
 
       const isResultOrBlank = (info.resultRatio >= 0.004) || (info.whiteRatio < 0.22);
-      const isCleanQuestion = (info.whiteRatio >= 0.32) && (info.resultRatio < 0.003) && (info.inkCount >= 18) && (info.inkCount <= 3800) && (info.inkCount >= 30 || info.qInkCount >= 12);
+      const isCleanQuestion = (info.whiteRatio >= 0.32) && (info.resultRatio < 0.003) && (info.inkCount >= 16) && (info.inkCount <= 3800) && (info.inkCount >= 24 || info.qInkCount >= 10);
+
+      if (cardState === "SPECTATOR_PAUSED") {
+        if (!spectatorStopped) {
+          resetCardToIdle(false);
+        } else if (isCleanQuestion && info.isActiveVisual) {
+          activeRecoveryTicks++;
+          if (activeRecoveryTicks >= 2) {
+            resetCardToIdle(false);
+          } else {
+            resetQuestionWindow();
+            resetOptionsWindow();
+            return;
+          }
+        } else {
+          activeRecoveryTicks = 0;
+          resetQuestionWindow();
+          resetOptionsWindow();
+          return;
+        }
+      }
+
+      if (spectatorStopped && isCleanQuestion && info.isSpectatorVisual) {
+        resetCardToIdle(false);
+        cardState = "SPECTATOR_PAUSED";
+        renderSpectatorPausedCard();
+        return;
+      }
+
       const dSolvedQ = gridDiff(info.qInkGrid, lastSolvedQuestionGrid);
       const dSolvedFull = gridDiff(info.inkGrid, lastSolvedGrid);
       const dSolvedPct = Math.round(dSolvedFull * 100);
@@ -1218,10 +1437,15 @@
         return;
       }
 
-      // 3. State == IDLE: prevent re-firing identical already-solved full card
+      // 3. State == IDLE: prevent re-firing identical already-solved full card or duplicate Phase-1 snapshot
       if (lastSolvedGrid && dSolvedFull < 0.18 && (!lastSolvedQuestionGrid || dSolvedQ < 0.18)) {
         resetQuestionWindow();
         autoStatusEl.textContent = `[#${solvedCount}/10 ${lockTag}] SIAGA | Beda:${dSolvedPct}%`;
+        return;
+      }
+
+      if (lastPhase1Snapshot && (Date.now() - lastPhase1Snapshot.ts) < 6000 && gridDiff(info.qInkGrid, lastPhase1Snapshot.qInkGrid) < 0.14) {
+        resetQuestionWindow();
         return;
       }
 
@@ -1251,6 +1475,13 @@
         syncAutoCardNow();
       }
       const preCheck = capturedInfo || analyzeCardFrame();
+      const predSpec = Boolean(preCheck && preCheck.isSpectatorVisual && !preCheck.isActiveVisual);
+      if (source === "auto" && spectatorStopped && predSpec) {
+        resetCardToIdle(false);
+        cardState = "SPECTATOR_PAUSED";
+        renderSpectatorPausedCard();
+        return;
+      }
       if (preCheck.avgLuma < 5) {
         resultCard.className = "result-card opt-ERR";
         letterBox.textContent = "";
@@ -1264,6 +1495,10 @@
       const reqSeq = ++activeReqSeq;
       isSolving = true;
       inFlightPhase = triggerPhase === "INITIAL" ? "QUESTION_ONLY" : "FULL_CARD";
+      inFlightIsSpectator = predSpec;
+      if (triggerPhase === "INITIAL" && preCheck.qInkGrid) {
+        lastPhase1Snapshot = { qInkGrid: preCheck.qInkGrid, ts: Date.now() };
+      }
       btnSolve.disabled = true;
       btnSolve.textContent = triggerPhase === "OPTIONS_REVEAL" ? "Mencocokkan Opsi..." : "Menalar...";
       if (triggerPhase !== "OPTIONS_REVEAL") {
@@ -1312,7 +1547,7 @@
             source,
             profile: profileSelect.value,
             search_mode: searchModeSelect.value,
-            stop_on_spectator: stopSpecToggle.checked,
+            stop_on_spectator: spectatorStopped,
             lock_ms: lockOptMs !== null ? lockOptMs : lockQMs,
             lock_q_ms: lockQMs,
             lock_opt_ms: lockOptMs
@@ -1329,15 +1564,31 @@
         try { data = JSON.parse(raw); } catch { throw new Error(`HTTP ${res.status}`); }
         if (data.stats || data.balance) updateQuotaUI(data.stats, data.balance);
 
+        if (source === "auto" && spectatorStopped && data.spectator) {
+          resetCardToIdle(false);
+          cardState = "SPECTATOR_PAUSED";
+          renderSpectatorPausedCard("Mode Penonton dihentikan manual");
+          return;
+        }
+
         if (data.ignored) {
+          if (data.cancelled) {
+            if (!spectatorStopped) resetCardToIdle(false);
+            return;
+          }
           resetCardToIdle(false);
           if (data.spectator) {
-            resultCard.className = "result-card opt-WARN";
-            letterBox.textContent = "";
-            answerText.textContent = "Mode Penonton";
-            confRow.style.display = "none";
-            reasoningBox.style.display = "none";
-            metaEl.textContent = `${data.reason} (${elapsed}d | 0 kuota)`;
+            if (data.spectator_paused || spectatorStopped) {
+              cardState = "SPECTATOR_PAUSED";
+              renderSpectatorPausedCard(data.reason || "Mode Penonton dihentikan manual");
+            } else {
+              resultCard.className = "result-card opt-WARN";
+              letterBox.textContent = "";
+              answerText.textContent = "Mode Penonton";
+              confRow.style.display = "none";
+              reasoningBox.style.display = "none";
+              metaEl.textContent = `${data.reason} (${elapsed}d | 0 kuota)`;
+            }
           } else {
             autoStatusEl.textContent = `[SIAGA 0-KUOTA] ${data.reason}`;
           }
@@ -1387,6 +1638,19 @@
           return;
         }
 
+        if (data.already_solved) {
+          const curLockTag = autoCardLocked ? `LOCK(${activeTopPct}-${activeBotPct}%)` : "MANUAL";
+          lastSolvedQuestionGrid = preCheck.qInkGrid || activeQuestionGrid;
+          lastSolvedGrid = preCheck.inkGrid || activeFullGridSnapshot;
+          lastSolvedAt = Date.now();
+          cardState = "SOLVED";
+          optionsPlaceholderSnapshot = null;
+          lastPhase1Snapshot = null;
+          metaEl.textContent = `#${solvedCount}/10 [SUDAH DIJAWAB | 0 Kuota] | ${data.answer || '-'}`;
+          autoStatusEl.textContent = `[#${solvedCount}/10 ${curLockTag}] SUDAH DIJAWAB | Penjelasan tampil (0 kuota)`;
+          return;
+        }
+
         // Phase 2 or simultaneous FULL_CARD -> mark solved & fire TTS
         solvedCount++;
         lastSolvedQuestionGrid = preCheck.qInkGrid || activeQuestionGrid;
@@ -1394,6 +1658,7 @@
         lastSolvedAt = Date.now();
         cardState = "SOLVED";
         optionsPlaceholderSnapshot = null;
+        lastPhase1Snapshot = null;
         updateQuotaUI(data.stats, data.balance);
 
         const letter = data.letter || "";
@@ -1444,7 +1709,7 @@
         }
         refreshBalance();
       } catch (err) {
-        if (reqSeq !== activeReqSeq || err.name === 'AbortError' && triggerPhase === "INITIAL") {
+        if (reqSeq !== activeReqSeq || (err.name === 'AbortError' && (triggerPhase === "INITIAL" || spectatorStopped))) {
           return;
         }
         resultCard.className = "result-card opt-ERR";
@@ -1461,6 +1726,7 @@
         if (reqSeq === activeReqSeq) {
           isSolving = false;
           inFlightPhase = "";
+          inFlightIsSpectator = false;
           activeSolveCtrl = null;
           manualBlockedUntil = Date.now() + (appMode === 'MANUAL' ? 400 : 750);
           if (streamActive) {

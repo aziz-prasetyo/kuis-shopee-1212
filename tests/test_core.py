@@ -7078,7 +7078,7 @@ def test_two_phase_end_to_end_both_profiles(monkeypatch, capsys) -> None:
             assert sd2 == 200
             assert bd2["phase"] == "FULL_CARD"
             assert bd2["decision"] != "PRESOLVE-MATCH"
-            assert "[PHASE2-FALLBACK] reason=status:deferred_option_dependent" in capsys.readouterr().out
+            assert "[PHASE2-FALLBACK] reason=option_dependent" in capsys.readouterr().out
             assert full_calls["count"] >= 1
         finally:
             client.close()
@@ -7380,3 +7380,493 @@ def test_two_phase_frontend_state_machine_and_dedup(monkeypatch) -> None:
             assert sym in html_txt
     finally:
         client.close()
+
+
+def test_spectator_default_enabled_and_banner_ocr_stripping(monkeypatch) -> None:
+    import quiz_assistant.config as cfg
+    import quiz_assistant.solver as solver_mod
+    from quiz_assistant.ocr_guard import (
+        classify_ocr_text,
+        detect_card_phase,
+        extract_structured_card_ocr,
+        has_tesseract,
+        strip_spectator_banner_text,
+    )
+
+    # 1. Default stop_on_spectator is False everywhere
+    assert cfg.DEFAULT_STOP_ON_SPECTATOR is False
+    banner_sample = (
+        "Hanya untuk pemain aktif yang bisa menjawab\n"
+        "Mode Penonton - Tonton kuis sampai akhir\n"
+        "Kamu salah | Terlambat jawab\n"
+        "Berapakah jumlah sisi pada segi lima?"
+    )
+    stripped = strip_spectator_banner_text(banner_sample)
+    assert "pemain aktif" not in stripped.lower()
+    assert "kamu salah" not in stripped.lower()
+    assert "terlambat jawab" not in stripped.lower()
+    assert "tonton kuis" not in stripped.lower()
+    assert "segi lima" in stripped.lower()
+
+    # Status cues inside Spectator/reveal cards must NOT trigger NOT_QUIZ lobby discard
+    _, is_spec_hint, is_non_quiz_hint = classify_ocr_text(
+        "Kamu salah\nBerapakah jumlah sisi pada segi lima?\nA. 3\nB. 4\nC. 5\nD. 6"
+    )
+    assert is_spec_hint is True
+    assert is_non_quiz_hint is False
+
+    # 2. Synthetic Spectator screenshot extracts clean FULL_CARD and uses TEXT-ONLY by default
+    spec_item = {
+        **UNSEEN_SET_B[0],
+        "mode": "SPECTATOR",
+    }
+    spec_img = render_synthetic_shopee_screen(spec_item)
+    if has_tesseract():
+        struct = extract_structured_card_ocr(spec_img)
+        assert detect_card_phase(struct, spec_img) == "FULL_CARD"
+        assert "pemain aktif" not in struct.question.lower()
+        assert all(str(struct.options.get(k) or "").strip() for k in ("A", "B", "C", "D"))
+
+    # 3. Backend /health and /solve default to active Spectator solving when stop_on_spectator omitted
+    reset_model_caps()
+    fake_openai = MagicMock()
+    fake_openai.chat.completions.create.return_value = _make_fake_response(
+        json.dumps(
+            {
+                "reasoning": "Oktagon memiliki 8 sisi.",
+                "letter": "C",
+                "text": "8 sisi",
+                "confidence_tier": "VERIFIED_FACT",
+                "domain": "MATH_LOGIC",
+                "question_type": "FACTUAL",
+                "has_alt_interpretation": False,
+                "alt_letter": "",
+            }
+        )
+    )
+    client = SumoPodClient(api_key="sk-test", openai_client=fake_openai)
+    monkeypatch.setattr(client, "_build_fresh_openai", lambda read_timeout: (fake_openai, MagicMock()))
+    solver = QuizSolver(client=client)
+    assert solver.is_spectator_stopped() is False
+    try:
+        app, token, _ = create_app(solver=solver, session_token="tokspecdef")
+        tc = app.test_client()
+        h = tc.get("/health").get_json()
+        assert h["stop_on_spectator"] is False
+
+        spec_ocr = "Hanya pemain aktif\nQ: Berapa jumlah sisi oktagon?\nA. 4 sisi\nB. 6 sisi\nC. 8 sisi\nD. 10 sisi"
+        monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(spec_ocr), True, False, 5, spec_ocr))
+        b64 = base64.b64encode(_make_dummy_jpeg_bytes()).decode("ascii")
+        resp = tc.post(
+            "/solve",
+            headers={"X-Session-Token": token},
+            json={"image": f"data:image/jpeg;base64,{b64}", "source": "auto", "profile": "eco_smart"},
+        )
+        assert resp.status_code == 200
+        body = resp.get_json()
+        assert body.get("ignored") is not True
+        assert body["phase"] == "FULL_CARD"
+        assert body["letter"] == "C"
+        assert body["speak_tts"] is True
+        assert body["spectator"] is True
+        assert body["payload_mode"] == "TEXT-ONLY"
+    finally:
+        client.close()
+        reset_model_caps()
+
+
+def test_spectator_force_stop_start_and_active_isolation(monkeypatch) -> None:
+    import threading
+    import quiz_assistant.solver as solver_mod
+    from quiz_assistant.frame_stability import TwoPhaseCardStateMachine
+
+    reset_model_caps()
+    spec_cancel_seen = threading.Event()
+    spec_entered = threading.Event()
+
+    def _mock_complete_quiz(*, cancel_event=None, **kwargs):
+        txt = str(kwargs.get("text_prompt") or kwargs.get("user_text") or kwargs.get("messages") or "")
+        if "SpectatorQ" in txt:
+            spec_entered.set()
+            for _ in range(80):
+                if cancel_event is not None and cancel_event.is_set():
+                    spec_cancel_seen.set()
+                    raise TimeoutError("spectator force stopped")
+                time.sleep(0.02)
+            return {
+                "reasoning": "Late",
+                "letter": "A",
+                "text": "Late",
+                "confidence_tier": "LOW_GUESS",
+                "model": "gpt-5.6-luna",
+            }
+        return {
+            "reasoning": "Active answered normally.",
+            "letter": "B",
+            "text": "Aktif OK",
+            "confidence_tier": "VERIFIED_FACT",
+            "domain": "GENERAL",
+            "question_type": "FACTUAL",
+            "has_alt_interpretation": False,
+            "alt_letter": "",
+            "model": "gpt-5.6-luna",
+            "dt": 0.03,
+            "thoughts": 0,
+            "search_used": False,
+            "ocr_fallback": False,
+            "json_fallback": False,
+            "truncated_recovery": False,
+        }
+
+    client = SumoPodClient(api_key="sk-test", openai_client=MagicMock())
+    solver = QuizSolver(client=client)
+    monkeypatch.setattr(client, "complete_quiz", _mock_complete_quiz)
+    try:
+        app, token, _ = create_app(solver=solver, session_token="tokctl")
+        tc = app.test_client()
+
+        assert tc.post("/control/spectator", json={"action": "stop"}).status_code == 403
+        assert tc.post("/control/spectator", headers={"X-Session-Token": token}, json={"action": "bad"}).status_code == 400
+
+        # Launch Spectator request in background thread; stop button aborts it immediately
+        spec_ocr = "Mode Penonton\nQ: SpectatorQ berapa sisi kubus?\nA. 4\nB. 6\nC. 8\nD. 12"
+        act_ocr = "Q: ActiveQ berapa sisi kubus?\nA. 4\nB. 6\nC. 8\nD. 12"
+
+        spec_holder: dict[str, tuple[dict, int]] = {}
+        orig_guard = solver_mod.run_local_ocr_guard
+
+        def _spec_thread():
+            b_s, st_s = solver.solve_card_image(
+                img_bytes=_make_dummy_jpeg_bytes(),
+                source="auto",
+                profile_key="eco_smart",
+                bypass_cache=True,
+            )
+            spec_holder["res"] = (b_s, st_s)
+
+        monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(spec_ocr), True, False, 5, spec_ocr))
+        th = threading.Thread(target=_spec_thread, daemon=True)
+        th.start()
+        assert spec_entered.wait(timeout=1.5) is True
+
+        r_stop = tc.post(
+            "/control/spectator",
+            headers={"X-Session-Token": token},
+            json={"action": "stop"},
+        )
+        assert r_stop.status_code == 200
+        assert r_stop.get_json()["stop_on_spectator"] is True
+        assert spec_cancel_seen.wait(timeout=1.5) is True
+
+        th.join(timeout=2.0)
+        assert "res" in spec_holder
+        assert spec_holder["res"][0]["ignored"] is True
+        assert spec_holder["res"][0]["cancelled"] is True
+        assert spec_holder["res"][0]["speak_tts"] is False
+
+        # While Spectator is stopped, Active Mode STILL solves completely normally!
+        monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(act_ocr), False, False, 5, act_ocr))
+        b64 = base64.b64encode(_make_dummy_jpeg_bytes()).decode("ascii")
+        r_act = tc.post(
+            "/solve",
+            headers={"X-Session-Token": token},
+            json={"image": f"data:image/jpeg;base64,{b64}", "source": "auto", "profile": "eco_smart"},
+        )
+        assert r_act.status_code == 200
+        j_act = r_act.get_json()
+        assert j_act.get("ignored") is not True
+        assert j_act["phase"] == "FULL_CARD"
+        assert j_act["letter"] == "B"
+        assert j_act["speak_tts"] is True
+
+        # Cancel endpoint also responds cleanly, Start resumes Spectator solving
+        assert tc.post("/cancel", headers={"X-Session-Token": token}, json={"spectator_only": True}).status_code == 200
+        r_start = tc.post("/control/spectator", headers={"X-Session-Token": token}, json={"action": "start"})
+        assert r_start.status_code == 200 and r_start.get_json()["stop_on_spectator"] is False
+        monkeypatch.setattr(solver_mod, "run_local_ocr_guard", orig_guard)
+
+        # UI template verification: explicit Stop/Start buttons replace passive checkbox
+        html_txt = tc.get(f"/?t={token}").data.decode("utf-8")
+        assert "stopSpecToggle" not in html_txt
+        for sym in (
+            "spectatorStateBadge",
+            "btnSpectatorStop",
+            "btnSpectatorStart",
+            "/control/spectator",
+            "/cancel",
+            "SPECTATOR_PAUSED",
+            "DEFAULT_STOP_ON_SPECTATOR",
+        ):
+            assert sym in html_txt
+    finally:
+        client.close()
+        reset_model_caps()
+
+    # Frontend state machine: zero-flicker SPECTATOR_PAUSED latch + 2-frame Active auto-recovery + Start reset
+    fsm = TwoPhaseCardStateMachine(settle_ms=220)
+    spec_screen = render_synthetic_shopee_screen({**UNSEEN_SET_B[0], "mode": "SPECTATOR", "timer_sec": 9})
+    act_screen = render_synthetic_shopee_screen({**UNSEEN_SET_B[2], "mode": "ACTIVE", "timer_sec": 12})
+
+    fsm.force_stop_spectator(currently_active=False)
+    assert fsm.card_state == "SPECTATOR_PAUSED"
+    for ts in (0.0, 110.0, 220.0, 330.0):
+        obs = fsm.observe(spec_screen, timestamp_ms=ts)
+        assert obs["trigger"] is False and obs["card_state"] == "SPECTATOR_PAUSED"
+
+    # 1 Active frame checks transition without prematurely unpausing; 2nd Active frame auto-recovers
+    obs_a1 = fsm.observe(act_screen, timestamp_ms=440.0)
+    assert obs_a1["trigger"] is False and obs_a1["card_state"] == "SPECTATOR_PAUSED"
+    obs_a2 = fsm.observe(act_screen, timestamp_ms=550.0)
+    assert obs_a2["card_state"] == "IDLE"
+    assert fsm.observe(act_screen, timestamp_ms=660.0)["trigger"] is False
+    obs_a4 = fsm.observe(act_screen, timestamp_ms=770.0)
+    assert obs_a4["trigger"] is True and obs_a4["trigger_phase"] == "INITIAL"
+
+    # Re-pause on Spectator, then force_start_spectator immediately re-enables Spectator locking
+    fsm.force_stop_spectator(currently_active=False)
+    assert fsm.observe(spec_screen, timestamp_ms=880.0)["card_state"] == "SPECTATOR_PAUSED"
+    fsm.force_start_spectator()
+    assert fsm.stop_on_spectator is False and fsm.card_state == "IDLE"
+    assert fsm.observe(spec_screen, timestamp_ms=990.0)["trigger"] is False
+    assert fsm.observe(spec_screen, timestamp_ms=1100.0)["trigger"] is False
+    assert fsm.observe(spec_screen, timestamp_ms=1210.0)["trigger"] is True
+
+
+def test_fuzzy_presolve_matching_and_concurrent_phase1_dedup(monkeypatch, capsys) -> None:
+    import threading
+    import quiz_assistant.solver as solver_mod
+    from quiz_assistant.solver import normalize_question_for_match, question_similarity
+
+    # 1. Fuzzy normalization vs strict numeric mismatch guard
+    q_a = normalize_question_for_match("Q: Soal 3/10 Di negara manakah menara Eiffel berada?!")
+    q_b = normalize_question_for_match("Di negara manakah menara Eifel berada")
+    assert question_similarity(q_a, q_b) >= 0.85
+
+    q_num1 = normalize_question_for_match("Pada tahun 1998 peristiwa itu terjadi?")
+    q_num2 = normalize_question_for_match("Pada tahun 2002 peristiwa itu terjadi?")
+    assert question_similarity(q_num1, q_num2) == 0.0
+
+    # 2. Concurrent Phase-1 calls dedup to a SINGLE LLM request + fuzzy Phase-2 PRESOLVE-MATCH
+    reset_model_caps()
+    pre_calls = {"count": 0}
+    full_calls = {"count": 0}
+    gate = threading.Event()
+
+    def _slow_presolve(*, cancel_event=None, **kwargs):
+        pre_calls["count"] += 1
+        gate.wait(timeout=1.0)
+        return {
+            "canonical_answer": "Prancis",
+            "aliases": ["Perancis", "France"],
+            "reasoning": "Menara Eiffel terletak di Paris, Prancis.",
+            "confidence_tier": "VERIFIED_FACT",
+            "question_type": "FACTUAL",
+            "option_dependent": False,
+            "en_idioms": [],
+            "model": "gpt-5.6-luna",
+            "dt": 0.05,
+            "thoughts": 0,
+            "search_used": False,
+            "json_fallback": False,
+        }
+
+    client = SumoPodClient(api_key="sk-test", openai_client=MagicMock())
+    monkeypatch.setattr(client, "complete_presolve", _slow_presolve)
+    monkeypatch.setattr(
+        client,
+        "complete_quiz",
+        lambda **kwargs: (
+            full_calls.__setitem__("count", full_calls["count"] + 1)
+            or {
+                "reasoning": "Fallback full",
+                "letter": "D",
+                "text": "Prancis",
+                "confidence_tier": "VERIFIED_FACT",
+                "domain": "GENERAL",
+                "question_type": "FACTUAL",
+                "has_alt_interpretation": False,
+                "alt_letter": "",
+                "model": "gpt-5.6-luna",
+            }
+        ),
+    )
+    solver = QuizSolver(client=client)
+    try:
+        out_threads: list[Any] = []
+        t1 = threading.Thread(
+            target=lambda: out_threads.append(
+                solver.pre_solve_question("Di negara apa menara Eiffel berada?", profile_key="eco_smart")
+            )
+        )
+        t2 = threading.Thread(
+            target=lambda: out_threads.append(
+                solver.pre_solve_question("Di negara apa menara Eifel berada?", profile_key="eco_smart")
+            )
+        )
+        t1.start()
+        time.sleep(0.03)
+        t2.start()
+        time.sleep(0.04)
+        gate.set()
+        t1.join(timeout=2.0)
+        t2.join(timeout=2.0)
+
+        assert len(out_threads) == 2
+        assert pre_calls["count"] == 1
+        assert out_threads[0].canonical_answer == "Prancis"
+        assert out_threads[1].canonical_answer == "Prancis"
+
+        # Phase 2 with noisy OCR punctuation/prefix hits fuzzy PRESOLVE-MATCH with 0 full LLM calls
+        noisy_full = "Soal 2/10\nQ: Di negara apa menara Eiffel berada\nA. Italia\nB. Spanyol\nC. Jerman\nD. Prancis"
+        monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(noisy_full), False, False, 4, noisy_full))
+        res_b, status_b = solver.solve_card_image(
+            img_bytes=_make_dummy_jpeg_bytes(),
+            source="auto",
+            profile_key="eco_smart",
+            bypass_cache=True,
+        )
+        assert status_b == 200
+        assert res_b["decision"] == "PRESOLVE-MATCH"
+        assert res_b["letter"] == "D"
+        assert full_calls["count"] == 0
+
+        # Canonical [PHASE2-FALLBACK] reason=cache_miss on unseen question
+        capsys.readouterr()
+        miss_full = "Q: Apa ibu kota negara Australia?\nA. Sydney\nB. Melbourne\nC. Canberra\nD. Perth"
+        monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(miss_full), False, False, 4, miss_full))
+        _, status_m = solver.solve_card_image(
+            img_bytes=_make_dummy_jpeg_bytes(),
+            source="auto",
+            profile_key="eco_smart",
+            bypass_cache=True,
+        )
+        assert status_m == 200
+        assert "[PHASE2-FALLBACK] reason=cache_miss" in capsys.readouterr().out
+        assert full_calls["count"] == 1
+    finally:
+        client.close()
+        reset_model_caps()
+
+
+def test_expanded_option_dependent_deferral_and_solved_dedup(monkeypatch) -> None:
+    import quiz_assistant.solver as solver_mod
+    from quiz_assistant.frame_stability import TwoPhaseCardStateMachine, analyze_masked_card_frame, grid_diff
+    from quiz_assistant.ocr_guard import detect_white_card_bbox, is_option_dependent_question
+
+    # 1. Zero-leakage option-dependent grammar checks
+    for q_dep in (
+        "Penulisan kata baku yang benar adalah...",
+        "Ejaan yang tepat sesuai PUEBI adalah...",
+        "Pernyataan yang salah di bawah ini adalah...",
+        "Kalimat yang efektif adalah...",
+        "Sinonim yang tepat adalah...",
+        "Hanya pemain aktif\nKata baku yang tepat yaitu...",
+    ):
+        assert is_option_dependent_question(q_dep) is True
+
+    for q_indep in (
+        "Sinonim kata 'abadi' yang tepat adalah...",
+        'Antonim dari kata "besar" adalah...',
+        "Berapa jumlah bulan dalam satu tahun kabisat?",
+    ):
+        assert is_option_dependent_question(q_indep) is False
+
+    # 2. Top-strip post-answer explanation reveal masking (y < 20 in 96x96)
+    base_screen = render_synthetic_shopee_screen(
+        {
+            "id": "EXP1",
+            "question": "Berapa jumlah provinsi di Indonesia?",
+            "options": {"A": "34", "B": "36", "C": "38", "D": "40"},
+            "timer_sec": 10,
+            "mode": "ACTIVE",
+        }
+    )
+    reveal_screen = base_screen.copy()
+    bx1, by1, bx2, by2 = detect_white_card_bbox(reveal_screen)["bbox"]
+    ch = by2 - by1
+    draw = ImageDraw.Draw(reveal_screen)
+    # Explanation notice in top strip (< 18% of white card height, leaving card borders intact)
+    draw.rounded_rectangle(
+        [bx1 + 60, by1 + 16, bx2 - 60, by1 + int(ch * 0.17)],
+        radius=12,
+        fill=(245, 248, 255),
+        outline=(210, 220, 235),
+        width=2,
+    )
+    draw.text((bx1 + 80, by1 + 32), "Penjelasan singkat muncul di sini", fill=(40, 40, 40))
+
+    info_base = analyze_masked_card_frame(base_screen)
+    info_reveal = analyze_masked_card_frame(reveal_screen)
+    assert grid_diff(info_base["q_ink_grid"], info_reveal["q_ink_grid"]) < 0.05
+
+    fsm = TwoPhaseCardStateMachine(settle_ms=220)
+    assert fsm.observe(base_screen, timestamp_ms=0.0)["trigger"] is False
+    assert fsm.observe(base_screen, timestamp_ms=110.0)["trigger"] is False
+    assert fsm.observe(base_screen, timestamp_ms=220.0)["trigger"] is True
+    fsm.apply_solve_response({"phase": "FULL_CARD", "letter": "C", "speak_tts": True}, timestamp_ms=250.0)
+    assert fsm.card_state == "SOLVED"
+    # Even 4 seconds later, top-banner explanation reveal must NOT re-trigger SOLVED
+    obs_rev = fsm.observe(reveal_screen, timestamp_ms=4250.0)
+    assert obs_rev["trigger"] is False and obs_rev["card_state"] == "SOLVED"
+
+    # 3. Backend solved-question fuzzy dedup (TTL 20s): 0 cost + speak_tts=False on auto, bypassed on manual
+    reset_model_caps()
+    llm_calls = {"count": 0}
+
+    def _full_create(**kwargs):
+        llm_calls["count"] += 1
+        return _make_fake_response(
+            json.dumps(
+                {
+                    "reasoning": "38 provinsi.",
+                    "letter": "C",
+                    "text": "38",
+                    "confidence_tier": "VERIFIED_FACT",
+                    "domain": "GEOGRAPHY",
+                    "question_type": "FACTUAL",
+                    "has_alt_interpretation": False,
+                    "alt_letter": "",
+                }
+            )
+        )
+
+    fake_openai = MagicMock()
+    fake_openai.chat.completions.create.side_effect = _full_create
+    client = SumoPodClient(api_key="sk-test", openai_client=fake_openai)
+    monkeypatch.setattr(client, "_build_fresh_openai", lambda read_timeout: (fake_openai, MagicMock()))
+    solver = QuizSolver(client=client)
+    try:
+        # Phase-1 option-dependent question incurs 0 LLM calls
+        dep_only = "Penulisan kata baku yang benar adalah?\nSiap-siap!"
+        monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(dep_only), False, False, 4, dep_only))
+        r_dep, st_dep = solver.solve_card_image(_make_dummy_jpeg_bytes(), source="auto", profile_key="eco_smart")
+        assert st_dep == 200 and r_dep["presolve_status"] == "DEFERRED_OPTION_DEPENDENT"
+        assert llm_calls["count"] == 0
+
+        # Solve real question once
+        q_full = "Q: Berapa jumlah provinsi di Indonesia?\nA. 34\nB. 36\nC. 38\nD. 40"
+        monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(q_full), False, False, 4, q_full))
+        r1, st1 = solver.solve_card_image(_make_dummy_jpeg_bytes(), source="auto", profile_key="eco_smart")
+        assert st1 == 200 and r1["letter"] == "C" and r1["speak_tts"] is True
+        after_first = llm_calls["count"]
+        assert after_first >= 1
+
+        # Re-send altered OCR + different image bytes within 20s -> already_solved=True, speak_tts=False, 0 LLM calls
+        q_explain = "Soal 4/10\nQ: Berapa jumlah provinsi di Indonesia!\nA. 34\nB. 36\nC. 38\nD. 40"
+        monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(q_explain), False, False, 4, q_explain))
+        other_img = io.BytesIO()
+        reveal_screen.crop(detect_white_card_bbox(reveal_screen)["bbox"]).save(other_img, format="JPEG")
+        r2, st2 = solver.solve_card_image(other_img.getvalue(), source="auto", profile_key="eco_smart", bypass_cache=False)
+        assert st2 == 200
+        assert r2.get("already_solved") is True
+        assert r2["speak_tts"] is False
+        assert r2["decision"] == "SOLVED-DEDUP"
+        assert llm_calls["count"] == after_first
+
+        # Manual click bypasses dedup and speaks TTS
+        r3, st3 = solver.solve_card_image(other_img.getvalue(), source="manual", profile_key="eco_smart", bypass_cache=True)
+        assert st3 == 200 and r3.get("already_solved") is not True and r3["speak_tts"] is True
+        assert llm_calls["count"] > after_first
+    finally:
+        client.close()
+        reset_model_caps()

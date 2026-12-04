@@ -21,6 +21,7 @@ from .config import (
     CACHE_TTL_SEC,
     DEFAULT_PROFILE,
     DEFAULT_SEARCH_MODE,
+    DEFAULT_STOP_ON_SPECTATOR,
     ENSEMBLE_CUTOFF_SEC,
     PRIMARY_HOLD_BUFFER_SEC,
     PRIMARY_MODEL,
@@ -51,6 +52,7 @@ from .ocr_guard import (
     run_local_ocr_guard,
     should_presearch,
     strip_ready_phase_lines,
+    strip_spectator_banner_text,
 )
 from .phonetics import find_bilingual_phonetic_pun_scored
 from .prompts import TIER_SCORE_MAP, build_text_quiz_user_prompt
@@ -58,6 +60,8 @@ from .prompts import TIER_SCORE_MAP, build_text_quiz_user_prompt
 PRESOLVE_CACHE_TTL_SEC = 25.0
 PRESOLVE_INFLIGHT_GRACE_SEC = 0.9
 PRESOLVE_WAIT_TIMEOUT_SEC = 3.2
+PRESOLVE_FUZZY_THRESHOLD = 0.85
+SOLVED_DEDUP_TTL_SEC = 20.0
 
 _DEFAULT_RUN_LOCAL_OCR_GUARD = run_local_ocr_guard
 from .sumopod_client import (
@@ -231,12 +235,44 @@ class PreSolveResult:
 
 
 @dataclass
+class _InFlightHandle:
+    """Cancellable in-flight request handle tagged with spectator/active scope."""
+
+    req_id: int
+    is_spectator: bool = False
+    cancel_event: threading.Event = field(default_factory=threading.Event)
+    _child_lock: threading.Lock = field(default_factory=threading.Lock)
+    _child_events: list[threading.Event] = field(default_factory=list)
+    _child_progs: list[CallProgress] = field(default_factory=list)
+
+    def register_seat(self, child_ev: threading.Event, prog: CallProgress | None = None) -> None:
+        with self._child_lock:
+            self._child_events.append(child_ev)
+            if prog is not None:
+                self._child_progs.append(prog)
+            if self.cancel_event.is_set():
+                child_ev.set()
+                if prog is not None:
+                    prog.abort_stream()
+
+    def cancel_all(self) -> None:
+        self.cancel_event.set()
+        with self._child_lock:
+            for ev in self._child_events:
+                ev.set()
+            for prog in self._child_progs:
+                prog.abort_stream()
+
+
+@dataclass
 class _PreSolveCacheEntry:
     """Thread-safe TTL entry holding in-flight Future, cancellation signals, and PreSolveResult."""
 
     question_key: str
     profile_key: str
     created_at: float
+    normalized_question: str = ""
+    is_spectator: bool = False
     cancel_event: threading.Event = field(default_factory=threading.Event)
     future: Future[PreSolveResult] | None = None
     result: PreSolveResult | None = None
@@ -279,12 +315,43 @@ class MatchResult:
     scores: dict[str, float] = field(default_factory=dict)
 
 
-def normalize_question_key(question_text: str) -> str:
-    """Compute stable hash key from normalized Block-1 question text across ready/full phases."""
+def normalize_question_for_match(question_text: str) -> str:
+    """Aggressively normalize OCR question text (strip ready/spectator banners, numbering, punctuation)."""
     cleaned = strip_ready_phase_lines(question_text or "")
-    cleaned = re.sub(r"^(?:q|soal)\s*:\s*", "", cleaned, flags=re.I)
+    cleaned = strip_spectator_banner_text(cleaned)
+    cleaned = re.sub(
+        r"^(?:q\s*[:\-]?\s*|soal\s*\d+\s*/\s*\d+\s*[:\-]?\s*|\d{1,2}[\.\)\:\-]\s+)+",
+        "",
+        cleaned.strip(),
+        flags=re.I,
+    )
     cleaned = unicodedata.normalize("NFKC", cleaned).lower()
     cleaned = re.sub(r"[^\w]+", " ", cleaned).strip()
+    return re.sub(r"\s+", " ", cleaned)
+
+
+def question_similarity(norm_a: str, norm_b: str) -> float:
+    """Compute OCR-tolerant similarity in [0.0, 1.0] with strict numeric-token conflict protection."""
+    a = (norm_a or "").strip()
+    b = (norm_b or "").strip()
+    if not a or not b:
+        return 0.0
+    if a == b:
+        return 1.0
+    nums_a = re.findall(r"\d+", a)
+    nums_b = re.findall(r"\d+", b)
+    if nums_a and nums_b and nums_a != nums_b:
+        return 0.0
+    seq = SequenceMatcher(None, a, b).ratio()
+    tok_a = set(a.split())
+    tok_b = set(b.split())
+    jaccard = (len(tok_a & tok_b) / float(len(tok_a | tok_b))) if (tok_a or tok_b) else 0.0
+    return 0.65 * seq + 0.35 * jaccard
+
+
+def normalize_question_key(question_text: str) -> str:
+    """Compute stable hash key from aggressively normalized Block-1 question text."""
+    cleaned = normalize_question_for_match(question_text)
     if not cleaned:
         return ""
     return hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:16]
@@ -1221,10 +1288,67 @@ class QuizSolver:
     def __init__(self, client: SumoPodClient) -> None:
         self.client = client
         self._cache: dict[str, dict[str, Any]] = {}
+        self._last_solved_cache: dict[str, dict[str, Any]] = {}
         self._cache_lock = threading.Lock()
         self._presolve_cache: dict[str, _PreSolveCacheEntry] = {}
         self._presolve_lock = threading.Lock()
+        self._spectator_stopped: bool = bool(DEFAULT_STOP_ON_SPECTATOR)
+        self._spectator_lock = threading.Lock()
+        self._inflight_lock = threading.Lock()
+        self._inflight_seq: int = 0
+        self._active_handles: dict[int, _InFlightHandle] = {}
         self._executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="quiz-llm")
+
+    def is_spectator_stopped(self) -> bool:
+        with self._spectator_lock:
+            return self._spectator_stopped
+
+    def set_spectator_stopped(self, stopped: bool) -> bool:
+        with self._spectator_lock:
+            self._spectator_stopped = bool(stopped)
+            return self._spectator_stopped
+
+    def _register_inflight_handle(self, *, is_spectator: bool) -> _InFlightHandle:
+        with self._inflight_lock:
+            self._inflight_seq += 1
+            handle = _InFlightHandle(req_id=self._inflight_seq, is_spectator=bool(is_spectator))
+            self._active_handles[handle.req_id] = handle
+            return handle
+
+    def _unregister_inflight_handle(self, handle: _InFlightHandle | None) -> None:
+        if handle is None:
+            return
+        with self._inflight_lock:
+            self._active_handles.pop(handle.req_id, None)
+
+    def cancel_inflight(self, *, spectator_only: bool = True) -> int:
+        """Immediately cancel active Phase-1/Phase-2 requests matching spectator_only scope."""
+        cancelled_count = 0
+        with self._inflight_lock:
+            targets = [
+                h
+                for h in self._active_handles.values()
+                if (not spectator_only) or h.is_spectator
+            ]
+        for h in targets:
+            if not h.cancel_event.is_set():
+                cancelled_count += 1
+            h.cancel_all()
+
+        with self._presolve_lock:
+            for k in list(self._presolve_cache.keys()):
+                entry = self._presolve_cache[k]
+                if (not spectator_only) or entry.is_spectator:
+                    is_unfinished = entry.result is None or (entry.future is not None and not entry.future.done())
+                    if is_unfinished or spectator_only:
+                        entry.cancel_all()
+                        cancelled_count += 1
+                        if is_unfinished:
+                            self._presolve_cache.pop(k, None)
+        if cancelled_count:
+            scope = "SPECTATOR" if spectator_only else "ALL"
+            print(f"[CANCEL-INFLIGHT | {scope}] Aborted {cancelled_count} active job(s)", flush=True)
+        return cancelled_count
 
     @property
     def pre_solve_cache(self) -> dict[str, _PreSolveCacheEntry]:
@@ -1234,6 +1358,7 @@ class QuizSolver:
     def clear_cache(self) -> None:
         with self._cache_lock:
             self._cache.clear()
+            self._last_solved_cache.clear()
         with self._presolve_lock:
             for entry in self._presolve_cache.values():
                 entry.cancel_all()
@@ -1251,13 +1376,70 @@ class QuizSolver:
             if old is not None:
                 old.cancel_all()
 
-    def _get_presolve_entry(self, profile_key: str, q_key: str) -> _PreSolveCacheEntry | None:
-        if not q_key:
-            return None
+    def _find_presolve_entry(self, profile_key: str, question_text: str) -> tuple[_PreSolveCacheEntry | None, float]:
+        """Find matching Phase-1 cache entry by exact key or fuzzy similarity >= 0.85."""
+        norm_q = normalize_question_for_match(question_text)
+        q_key = normalize_question_key(question_text)
+        if not q_key or not norm_q:
+            return None, 0.0
         cache_id = f"{profile_key}:{q_key}"
         with self._presolve_lock:
             self._prune_presolve_cache_locked()
-            return self._presolve_cache.get(cache_id)
+            exact = self._presolve_cache.get(cache_id)
+            if exact is not None and not exact.cancel_event.is_set():
+                return exact, 1.0
+            best_entry: _PreSolveCacheEntry | None = None
+            best_sim = 0.0
+            for entry in self._presolve_cache.values():
+                if entry.profile_key != profile_key or entry.cancel_event.is_set():
+                    continue
+                if entry.result is not None and entry.result.status in ("CANCELLED", "FAILED"):
+                    continue
+                sim = question_similarity(norm_q, entry.normalized_question)
+                if sim >= PRESOLVE_FUZZY_THRESHOLD and sim > best_sim:
+                    best_sim = sim
+                    best_entry = entry
+            return best_entry, best_sim
+
+    def _find_solved_dedup(self, profile_key: str, question_text: str) -> tuple[dict[str, Any] | None, float]:
+        """Look up recently solved full-card answer by fuzzy question similarity (>= 0.85, TTL 20s)."""
+        norm_q = normalize_question_for_match(question_text)
+        if not norm_q:
+            return None, 0.0
+        now = time.time()
+        with self._cache_lock:
+            stale = [
+                k for k, v in self._last_solved_cache.items()
+                if (now - float(v.get("ts", 0.0))) >= SOLVED_DEDUP_TTL_SEC
+            ]
+            for k in stale:
+                self._last_solved_cache.pop(k, None)
+            exact_k = f"{profile_key}:{norm_q}"
+            if exact_k in self._last_solved_cache:
+                return dict(self._last_solved_cache[exact_k]["payload"]), 1.0
+            best_payload: dict[str, Any] | None = None
+            best_sim = 0.0
+            for item in self._last_solved_cache.values():
+                if item.get("profile_key") != profile_key:
+                    continue
+                sim = question_similarity(norm_q, str(item.get("norm_q") or ""))
+                if sim >= PRESOLVE_FUZZY_THRESHOLD and sim > best_sim:
+                    best_sim = sim
+                    best_payload = dict(item["payload"])
+            return best_payload, best_sim
+
+    def _record_solved_dedup(self, profile_key: str, question_text: str, payload_out: dict[str, Any]) -> None:
+        norm_q = normalize_question_for_match(question_text)
+        if not norm_q:
+            return
+        now = time.time()
+        with self._cache_lock:
+            self._last_solved_cache[f"{profile_key}:{norm_q}"] = {
+                "profile_key": profile_key,
+                "norm_q": norm_q,
+                "payload": dict(payload_out),
+                "ts": now,
+            }
 
     def get_stats_snapshot(self, profile_key: str | None = None) -> dict[str, Any]:
         prof = get_profile(profile_key or DEFAULT_PROFILE)
@@ -1295,6 +1477,7 @@ class QuizSolver:
         risk_reason: str = "standard",
         ocr_options: dict[str, str] | None = None,
         presolve_en_idioms: list[str] | None = None,
+        external_handle: _InFlightHandle | None = None,
     ) -> tuple[dict[str, Any] | None, str, bool]:
         """Run Cross-Provider Tri-Ensemble with Smart Arbiter Escalation, Domain-Aware Tie-Break, and Google-Stall Backup."""
         riddle_norm = str(riddle_mode or "").strip().lower()
@@ -1415,6 +1598,8 @@ class QuizSolver:
         pun_auto_cached: dict[str, dict[str, Any]] = {}
 
         def _submit_slot(sl: dict[str, Any]) -> Future[dict[str, Any]]:
+            if external_handle is not None:
+                external_handle.register_seat(sl["cancel_event"], sl["prog"])
             m_prof = {
                 **prof,
                 "thinking_enabled": bool(sl["effort"] and str(sl["effort"]).lower() != "none"),
@@ -1861,6 +2046,9 @@ class QuizSolver:
         # Phase 1: Collect completions up to ensemble_cutoff, locking immediately on 2-of-3 agreement,
         # escalating Qwen4-Max / fresh G3.1L backup symmetrically on 0B stalls, and cutting off 0B dead-waits.
         while time.time() < ensemble_cutoff:
+            if external_handle is not None and external_handle.cancel_event.is_set():
+                cancelled = _cancel_pending("Cancelled by user", allow_salvage=False)
+                return None, "CANCELLED", False
             now_t = time.time()
             elapsed_t = now_t - t_start
 
@@ -1998,6 +2186,9 @@ class QuizSolver:
 
         # Phase 2 (Zero-Result Cutoff Guard): if 0 models completed by ensemble_cutoff, wait up to zero_result_stop
         while pending and len(completed) == 0 and time.time() < zero_result_stop:
+            if external_handle is not None and external_handle.cancel_event.is_set():
+                _cancel_pending("Cancelled by user", allow_salvage=False)
+                return None, "CANCELLED", False
             wait_slice = max(0.01, min(0.03, zero_result_stop - time.time()))
             done, _ = wait(list(pending), timeout=wait_slice, return_when=FIRST_COMPLETED)
             if done:
@@ -2069,6 +2260,7 @@ class QuizSolver:
         riddle_mode: str | bool = "",
         ocr_options: dict[str, str] | None = None,
         presolve_en_idioms: list[str] | None = None,
+        external_handle: _InFlightHandle | None = None,
     ) -> tuple[dict[str, Any] | None, str, bool]:
         """Run Eco-Smart Text-First routing (1 call standard, 2 concurrent calls risky)."""
         primary_m = prof["primary_model"]
@@ -2191,6 +2383,8 @@ class QuizSolver:
             cancel_ev: threading.Event | None = None,
             fail_on_vision_400: bool = False,
         ) -> Future[dict[str, Any]]:
+            if external_handle is not None and cancel_ev is not None:
+                external_handle.register_seat(cancel_ev, prog)
             submit_kw: dict[str, Any] = {
                 "model_id": model_id,
                 "img_bytes": img_bytes if payload_mode == "VISION" else None,
@@ -2586,6 +2780,9 @@ class QuizSolver:
                     pending[_submit(emerg_m, emerg_prof, True, emerg_prog, e_cancel)] = "emergency"
 
             while (pending or (not risky_emerg_launched and p_res is None and v_res is None and (risky_hard_stop - time.time()) >= 0.8)) and time.time() < dual_cutoff:
+                if external_handle is not None and external_handle.cancel_event.is_set():
+                    _drop_pending_partners("Cancelled by user", allow_salvage=False)
+                    return None, "CANCELLED", False
                 now = time.time()
                 if (
                     early_release_at is not None
@@ -2630,6 +2827,9 @@ class QuizSolver:
                     flush=True,
                 )
                 while p_res is None and v_res is None and time.time() < guard_stop:
+                    if external_handle is not None and external_handle.cancel_event.is_set():
+                        _drop_pending_partners("Cancelled by user", allow_salvage=False)
+                        return None, "CANCELLED", False
                     now_z = time.time()
                     _maybe_launch_risky_emergency(now_z)
                     if not pending:
@@ -2706,6 +2906,9 @@ class QuizSolver:
             return f"bytes={b_cnt}/{err_s}" if err_s else f"bytes={b_cnt}"
 
         while True:
+            if external_handle is not None and external_handle.cancel_event.is_set():
+                _abort_branch_b_all()
+                return None, "CANCELLED", hedge_launched
             now = time.time()
             if hedge_res is not None and hedge_release_at is not None and now >= hedge_release_at:
                 _abort_branch_b_all()
@@ -3567,11 +3770,12 @@ class QuizSolver:
             json_fallback=bool(raw_res.get("json_fallback")),
         )
         entry.result = ps_ok
-        print(
-            f"[PRESOLVE | {prof_key} | {decision} | Conf {conf_pct}%] {winning_m} ({ps_ok.llm_ms}ms) "
-            f"-> '{ps_ok.canonical_answer}' aliases={ps_ok.aliases}",
-            flush=True,
-        )
+        if not entry.cancel_event.is_set():
+            print(
+                f"[PRESOLVE | {prof_key} | {decision} | Conf {conf_pct}%] {winning_m} ({ps_ok.llm_ms}ms) "
+                f"-> '{ps_ok.canonical_answer}' aliases={ps_ok.aliases}",
+                flush=True,
+            )
         return ps_ok
 
     def pre_solve_question(
@@ -3584,17 +3788,45 @@ class QuizSolver:
         wait_timeout_sec: float = PRESOLVE_WAIT_TIMEOUT_SEC,
         presearch_evidence: str | None = None,
         presearch_meta: dict[str, Any] | None = None,
+        is_spectator: bool = False,
     ) -> PreSolveResult:
-        """Speculatively pre-solve Block-1 Question during the ready phase and cache Future/result."""
+        """Speculatively pre-solve Block-1 Question with atomic fuzzy dedup and cancellation tracking."""
         prof_key = resolve_profile_key(profile_key)
         s_mode = normalize_search_mode(search_mode)
-        clean_q = strip_ready_phase_lines(question_text or "")
+        clean_q = strip_spectator_banner_text(strip_ready_phase_lines(question_text or ""))
+        norm_q = normalize_question_for_match(clean_q)
         q_key = normalize_question_key(clean_q) or hashlib.sha256((clean_q or "").encode("utf-8")).hexdigest()[:16]
         cache_id = f"{prof_key}:{q_key}"
 
         with self._presolve_lock:
             self._prune_presolve_cache_locked()
-            if is_option_dependent_question(clean_q):
+
+            # Atomic exact OR fuzzy (>= 0.85) in-flight / completed lookup BEFORE checking deferral/launch
+            existing: _PreSolveCacheEntry | None = self._presolve_cache.get(cache_id)
+            if existing is None or existing.cancel_event.is_set():
+                best_sim = 0.0
+                for cand in self._presolve_cache.values():
+                    if cand.profile_key != prof_key or cand.cancel_event.is_set():
+                        continue
+                    if cand.result is not None and cand.result.status in ("CANCELLED", "FAILED"):
+                        continue
+                    sim = question_similarity(norm_q, cand.normalized_question)
+                    if sim >= PRESOLVE_FUZZY_THRESHOLD and sim > best_sim:
+                        best_sim = sim
+                        existing = cand
+
+            if existing is not None and not existing.cancel_event.is_set() and (
+                existing.result is None
+                or existing.result.status in ("PREDICTED", "DEFERRED_OPTION_DEPENDENT")
+            ):
+                if is_spectator:
+                    existing.is_spectator = True
+                if existing.result is not None:
+                    return existing.result
+                entry = existing
+                fut = existing.future
+                print(f"[PRESOLVE-DEDUP] {prof_key} key={entry.question_key} attached to in-flight Future", flush=True)
+            elif is_option_dependent_question(clean_q):
                 deferred = PreSolveResult(
                     question_key=q_key,
                     question_text=clean_q,
@@ -3611,21 +3843,13 @@ class QuizSolver:
                     question_key=q_key,
                     profile_key=prof_key,
                     created_at=time.time(),
+                    normalized_question=norm_q,
+                    is_spectator=bool(is_spectator),
                     result=deferred,
                 )
                 self._presolve_cache[cache_id] = entry
                 print(f"[PRESOLVE-DEFER] {prof_key} key={q_key} option_dependent=True (0 kuota)", flush=True)
                 return deferred
-
-            existing = self._presolve_cache.get(cache_id)
-            if existing is not None and (
-                existing.result is None
-                or existing.result.status in ("PREDICTED", "DEFERRED_OPTION_DEPENDENT")
-            ):
-                if existing.result is not None:
-                    return existing.result
-                entry = existing
-                fut = existing.future
             else:
                 if existing is not None:
                     existing.cancel_all()
@@ -3633,7 +3857,10 @@ class QuizSolver:
                     question_key=q_key,
                     profile_key=prof_key,
                     created_at=time.time(),
+                    normalized_question=norm_q,
+                    is_spectator=bool(is_spectator),
                 )
+                # Insert atomically BEFORE submitting to executor so concurrent requests attach cleanly
                 self._presolve_cache[cache_id] = entry
                 fut = self._executor.submit(
                     self._execute_presolve,
@@ -3649,7 +3876,8 @@ class QuizSolver:
 
         if wait_for_result and fut is not None:
             try:
-                return fut.result(timeout=max(0.05, float(wait_timeout_sec)))
+                res_out = fut.result(timeout=max(0.05, float(wait_timeout_sec)))
+                return res_out
             except FuturesTimeoutError:
                 return PreSolveResult(
                     question_key=q_key,
@@ -3682,16 +3910,19 @@ class QuizSolver:
         source: str = "manual",
         profile_key: str | None = None,
         search_mode: str = DEFAULT_SEARCH_MODE,
-        stop_on_spectator: bool = True,
+        stop_on_spectator: bool | None = None,
         bypass_cache: bool = False,
         mime_type: str = "image/jpeg",
         raw_card_img: Image.Image | None = None,
         force_vision: bool = False,
     ) -> tuple[dict[str, Any], int]:
-        """Solve a Shopee 12.12 quiz screenshot with proactive pre-search and Zero-ERR fallback."""
+        """Solve a Shopee 12.12 quiz screenshot with proactive pre-search, 2-phase cache, and Zero-ERR fallback."""
         prof_key = resolve_profile_key(profile_key)
         prof = get_profile(prof_key)
         s_mode = normalize_search_mode(search_mode)
+        effective_stop_on_spectator = (
+            self.is_spectator_stopped() if stop_on_spectator is None else bool(stop_on_spectator)
+        )
 
         primary_m = prof["primary_model"]
         backup_m = prof.get("backup_model") or BACKUP_MODEL
@@ -3755,19 +3986,46 @@ class QuizSolver:
 
         card_phase = detect_card_phase(ocr_meta, phase_img)
 
-        if source == "auto" and is_spectator and stop_on_spectator:
-            print(f"[SKIP-0KUOTA] Mode Penonton terdeteksi (Guard {ocr_ms}ms)", flush=True)
+        if source == "auto" and is_spectator and effective_stop_on_spectator:
+            print(f"[SKIP-0KUOTA] Mode Penonton dihentikan (Guard {ocr_ms}ms)", flush=True)
             return {
                 "phase": "NOT_QUIZ",
                 "speak_tts": False,
                 "ignored": True,
                 "spectator": True,
-                "reason": "Mode Penonton aktif (hemat kuota)",
+                "spectator_paused": True,
+                "reason": "Mode Penonton dihentikan manual",
                 "stats": self.get_stats_snapshot(prof_key),
             }, 200
 
+        if (
+            source == "auto"
+            and (not bypass_cache)
+            and card_phase != "NOT_QUIZ"
+            and (ocr_question or "").strip()
+        ):
+            dedup_payload, dedup_sim = self._find_solved_dedup(prof_key, ocr_question)
+            if dedup_payload is not None:
+                total_dt = time.time() - t_start
+                print(
+                    f"[SOLVED-DEDUP] Skip re-solve ({dedup_sim:.2f} | Guard {ocr_ms}ms) -> {dedup_payload.get('answer', '')}",
+                    flush=True,
+                )
+                return {
+                    **dedup_payload,
+                    "phase": "FULL_CARD",
+                    "speak_tts": False,
+                    "already_solved": True,
+                    "decision": "SOLVED-DEDUP",
+                    "spectator": is_spectator,
+                    "ocr_ms": ocr_ms,
+                    "llm_ms": 0,
+                    "total_sec": round(total_dt, 2),
+                    "stats": self.get_stats_snapshot(prof_key),
+                }, 200
+
         if card_phase == "QUESTION_ONLY":
-            clean_q = strip_ready_phase_lines(ocr_question or extract_ocr_question_and_options(ocr_text)[0])
+            clean_q = strip_spectator_banner_text(strip_ready_phase_lines(ocr_question or extract_ocr_question_and_options(ocr_text)[0]))
             ps_presearch_ev: str | None = None
             ps_presearch_meta: dict[str, Any] | None = None
             if s_mode != "off" and (not is_option_dependent_question(clean_q)) and should_presearch(clean_q):
@@ -3799,7 +4057,19 @@ class QuizSolver:
                 wait_timeout_sec=min(PRESOLVE_WAIT_TIMEOUT_SEC, max(0.2, float(prof.get("hard_deadline_sec", 7.8)) - 0.2)),
                 presearch_evidence=ps_presearch_ev,
                 presearch_meta=ps_presearch_meta,
+                is_spectator=is_spectator,
             )
+            if pre_res.status == "CANCELLED":
+                return {
+                    "phase": "NOT_QUIZ",
+                    "ignored": True,
+                    "cancelled": True,
+                    "spectator": is_spectator,
+                    "spectator_paused": bool(is_spectator and self.is_spectator_stopped()),
+                    "speak_tts": False,
+                    "reason": "Pre-solve dibatalkan",
+                    "stats": self.get_stats_snapshot(prof_key),
+                }, 200
             return {
                 "phase": "QUESTION_ONLY",
                 "ignored": False,
@@ -3872,9 +4142,11 @@ class QuizSolver:
         )
         presolve_en_idioms: list[str] | None = None
         if (ocr_question or "").strip():
-            ps_q_key = normalize_question_key(ocr_question)
-            ps_entry = self._get_presolve_entry(prof_key, ps_q_key)
-            if ps_entry is not None:
+            ps_entry, ps_q_sim = self._find_presolve_entry(prof_key, ocr_question)
+            if ps_entry is None:
+                fb_miss = "option_dependent" if is_option_dependent_question(ocr_question) else "cache_miss"
+                print(f"[PHASE2-FALLBACK] reason={fb_miss}", flush=True)
+            else:
                 ps_res: PreSolveResult | None = ps_entry.result
                 if ps_res is None and ps_entry.future is not None:
                     try:
@@ -3883,6 +4155,17 @@ class QuizSolver:
                         ps_entry.cancel_all()
                         ps_res = None
                         print("[PHASE2-FALLBACK] reason=inflight_timeout", flush=True)
+                if ps_entry.cancel_event.is_set() and source == "auto" and is_spectator and self.is_spectator_stopped():
+                    return {
+                        "phase": "NOT_QUIZ",
+                        "speak_tts": False,
+                        "ignored": True,
+                        "cancelled": True,
+                        "spectator": True,
+                        "spectator_paused": True,
+                        "reason": "Mode Penonton dihentikan manual",
+                        "stats": self.get_stats_snapshot(prof_key),
+                    }, 200
                 if ps_res is not None:
                     if ps_res.en_idioms:
                         presolve_en_idioms = list(ps_res.en_idioms)
@@ -3939,7 +4222,9 @@ class QuizSolver:
                                 "presolve_matched": True,
                                 "matched_via": ps_match.matched_via,
                                 "match_score": round(ps_match.top_score, 3),
+                                "question_similarity": round(ps_q_sim, 3),
                             }
+                            self._record_solved_dedup(prof_key, ocr_question, payload_match)
                             if ps_res.decision not in ("STREAM-PARTIAL", "LOW-CONF-FALLBACK"):
                                 with self._cache_lock:
                                     self._cache[cache_key] = {
@@ -3952,7 +4237,7 @@ class QuizSolver:
                             print(
                                 f"[PRESOLVE-MATCH | TEXT-ONLY | Conf {ps_res.confidence_pct}% ({conf_detail_out}) | "
                                 f"{lang.upper()}->TTS:{tts_lang.upper()}] {payload_match['model']} "
-                                f"(total {total_dt:.2f}d | Guard {ocr_ms}ms + LLM 0ms | via={ps_match.matched_via} {ps_match.top_score:.2f})\n"
+                                f"(total {total_dt:.2f}d | Guard {ocr_ms}ms + LLM 0ms | via={ps_match.matched_via} {ps_match.top_score:.2f} q={ps_q_sim:.2f})\n"
                                 f"  Q: {ocr_question}\n"
                                 f"  Opsi: {format_options_line(ocr_options)}\n"
                                 f"  -> JAWABAN: {full_ans}",
@@ -3964,7 +4249,25 @@ class QuizSolver:
                                 "balance": self.client.get_cached_balance(),
                             }, 200
                         ps_entry.cancel_all()
-                        print(f"[PHASE2-FALLBACK] reason={ps_match.reason or 'no_match'}", flush=True)
+                        raw_reason = str(ps_match.reason or "")
+                        if (
+                            raw_reason in ("option_dependent", "status:deferred_option_dependent")
+                            or ps_res.option_dependent
+                        ):
+                            canon_reason = "option_dependent"
+                        elif raw_reason.startswith("low_tier:"):
+                            canon_reason = "low_tier"
+                        elif raw_reason == "riddle_or_ambiguous":
+                            canon_reason = "riddle_guard"
+                        elif raw_reason in ("tie_exact", "low_score", "narrow_margin", "empty_canonical_answer"):
+                            canon_reason = "ambiguous_match"
+                        elif raw_reason.startswith("status:cancelled"):
+                            canon_reason = "inflight_timeout"
+                        elif raw_reason.startswith("status:"):
+                            canon_reason = "cache_miss"
+                        else:
+                            canon_reason = raw_reason or "cache_miss"
+                        print(f"[PHASE2-FALLBACK] reason={canon_reason}", flush=True)
                     else:
                         ps_entry.cancel_all()
                         fb_why = "embedded_graphic" if has_graphic else ("force_vision" if force_vision else "incomplete_ocr")
@@ -4033,53 +4336,89 @@ class QuizSolver:
             b64_img = base64.b64encode(img_bytes).decode("ascii")
         t_llm_start = time.time()
 
+        if (
+            source == "auto"
+            and is_spectator
+            and (self.is_spectator_stopped() if stop_on_spectator is None else bool(stop_on_spectator))
+        ):
+            print("[SKIP-0KUOTA] Mode Penonton dihentikan sebelum panggilan LLM", flush=True)
+            return {
+                "phase": "NOT_QUIZ",
+                "speak_tts": False,
+                "ignored": True,
+                "spectator": True,
+                "spectator_paused": True,
+                "reason": "Mode Penonton dihentikan manual",
+                "stats": self.get_stats_snapshot(prof_key),
+            }, 200
+
         result: dict[str, Any] | None = None
         decision = "PRIMARY"
         hedge_launched = False
         errors: list[str] = []
 
         routing = prof.get("routing")
-        if routing == "eco_smart":
-            result, decision, hedge_launched = self._solve_eco_smart(
-                img_bytes=img_bytes if payload_mode == "VISION" else None,
-                b64_img=b64_img if payload_mode == "VISION" else None,
-                text_prompt=text_payload,
-                payload_mode=payload_mode,
-                prof=prof,
-                s_mode=s_mode,
-                mime_type=mime_type,
-                hard_deadline=hard_deadline,
-                t_start=llm_t_start,
-                is_risky=is_risky,
-                risk_reason=risk_reason,
-                presearch_evidence=presearch_evidence,
-                presearch_meta=presearch_meta,
-                errors=errors,
-                riddle_mode=riddle_kind,
-                ocr_options=ocr_options,
-                presolve_en_idioms=presolve_en_idioms,
-            )
-        elif routing == "tri_ensemble":
-            result, decision, hedge_launched = self._solve_tri_ensemble(
-                img_bytes=img_bytes if payload_mode == "VISION" else None,
-                b64_img=b64_img if payload_mode == "VISION" else None,
-                text_prompt=text_payload,
-                payload_mode=payload_mode,
-                prof=prof,
-                s_mode=s_mode,
-                mime_type=mime_type,
-                hard_deadline=hard_deadline,
-                t_start=llm_t_start,
-                presearch_evidence=presearch_evidence,
-                presearch_meta=presearch_meta,
-                errors=errors,
-                riddle_mode=riddle_kind,
-                risk_reason=risk_reason,
-                ocr_options=ocr_options,
-                presolve_en_idioms=presolve_en_idioms,
-            )
-        else:
-            raise ValueError(f"Routing profil tidak didukung: {routing!r}")
+        req_handle = self._register_inflight_handle(is_spectator=is_spectator)
+        try:
+            if routing == "eco_smart":
+                result, decision, hedge_launched = self._solve_eco_smart(
+                    img_bytes=img_bytes if payload_mode == "VISION" else None,
+                    b64_img=b64_img if payload_mode == "VISION" else None,
+                    text_prompt=text_payload,
+                    payload_mode=payload_mode,
+                    prof=prof,
+                    s_mode=s_mode,
+                    mime_type=mime_type,
+                    hard_deadline=hard_deadline,
+                    t_start=llm_t_start,
+                    is_risky=is_risky,
+                    risk_reason=risk_reason,
+                    presearch_evidence=presearch_evidence,
+                    presearch_meta=presearch_meta,
+                    errors=errors,
+                    riddle_mode=riddle_kind,
+                    ocr_options=ocr_options,
+                    presolve_en_idioms=presolve_en_idioms,
+                    external_handle=req_handle,
+                )
+            elif routing == "tri_ensemble":
+                result, decision, hedge_launched = self._solve_tri_ensemble(
+                    img_bytes=img_bytes if payload_mode == "VISION" else None,
+                    b64_img=b64_img if payload_mode == "VISION" else None,
+                    text_prompt=text_payload,
+                    payload_mode=payload_mode,
+                    prof=prof,
+                    s_mode=s_mode,
+                    mime_type=mime_type,
+                    hard_deadline=hard_deadline,
+                    t_start=llm_t_start,
+                    presearch_evidence=presearch_evidence,
+                    presearch_meta=presearch_meta,
+                    errors=errors,
+                    riddle_mode=riddle_kind,
+                    risk_reason=risk_reason,
+                    ocr_options=ocr_options,
+                    presolve_en_idioms=presolve_en_idioms,
+                    external_handle=req_handle,
+                )
+            else:
+                raise ValueError(f"Routing profil tidak didukung: {routing!r}")
+        finally:
+            self._unregister_inflight_handle(req_handle)
+
+        if req_handle.cancel_event.is_set():
+            total_dt = time.time() - t_start
+            print(f"[CANCEL-PHASE2] Request dibatalkan sebelum selesai ({total_dt:.2f}d)", flush=True)
+            return {
+                "phase": "NOT_QUIZ",
+                "speak_tts": False,
+                "ignored": True,
+                "cancelled": True,
+                "spectator": is_spectator,
+                "spectator_paused": bool(is_spectator and self.is_spectator_stopped()),
+                "reason": "Permintaan dibatalkan (Mode Penonton dihentikan)" if is_spectator else "Permintaan dibatalkan",
+                "stats": self.get_stats_snapshot(prof_key),
+            }, 200
 
         # Tier 4 Zero-ERR guarantee: last-resort OCR fallback if all model paths returned nothing
         if result is None or result.get("letter") not in ("A", "B", "C", "D"):
@@ -4204,6 +4543,8 @@ class QuizSolver:
             "total_sec": round(total_dt, 2),
         }
 
+        if decision != "LOW-CONF-FALLBACK":
+            self._record_solved_dedup(prof_key, question or ocr_question, payload_out)
         if decision not in ("STREAM-PARTIAL", "LOW-CONF-FALLBACK"):
             with self._cache_lock:
                 self._cache[cache_key] = {
