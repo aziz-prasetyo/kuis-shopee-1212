@@ -17,7 +17,7 @@ import shutil
 import subprocess
 import threading
 import time
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
@@ -53,6 +53,28 @@ NON_QUIZ_HINTS = (
     "practice mode finished",
     "starting in",
     "waiting for quiz",
+)
+
+_STRONG_NON_QUIZ_HINTS = tuple(h for h in NON_QUIZ_HINTS if h != "bersiap-siap")
+
+READY_PHASE_CUE_RE = re.compile(
+    r"(?:siap[\s-]*siap|get\s*ready|bersiap|tunggu|segera\s*mulai|menunggu\s*pilihan)",
+    re.I,
+)
+
+OPTION_DEPENDENT_QUESTION_RE = re.compile(
+    r"\b(?:"
+    r"manakah"
+    r"|mana\s+yang"
+    r"|berikut(?:\s+ini)?"
+    r"|di\s+bawah\s+ini"
+    r"|pilihan\s+di\s+atas"
+    r"|kecuali"
+    r"|yang\s+bukan"
+    r"|which\s+of\s+the\s+following"
+    r"|following"
+    r")\b",
+    re.I,
 )
 
 EN_CUES = {
@@ -436,6 +458,46 @@ def normalize_ocr_whitespace(text: str) -> str:
     return re.sub(r"(\w)-\s+(\w)", r"\1-\2", collapsed)
 
 
+def is_option_dependent_question(question_text: str) -> bool:
+    """Return True if a question structurally requires reading options A-D before answering."""
+    norm = normalize_ocr_whitespace(question_text or "")
+    if not norm:
+        return False
+    return bool(OPTION_DEPENDENT_QUESTION_RE.search(norm))
+
+
+def _strip_ready_phase_multiline(text: str) -> tuple[str, list[str]]:
+    """Separate standalone ready-phase placeholder lines from question text without dropping real '?' lines."""
+    kept: list[str] = []
+    ready_lines: list[str] = []
+    for raw_ln in (text or "").splitlines():
+        ln = re.sub(r"\s+", " ", raw_ln).strip()
+        if not ln:
+            continue
+        if "?" in ln:
+            q_idx = ln.rfind("?")
+            head = ln[: q_idx + 1].strip()
+            tail = ln[q_idx + 1 :].strip(" \t\r\n!.:-")
+            if tail and READY_PHASE_CUE_RE.search(tail) and not tail.endswith("?"):
+                ready_lines.append(tail)
+                if head:
+                    kept.append(head)
+                continue
+            kept.append(ln)
+            continue
+        if READY_PHASE_CUE_RE.search(ln) and len(ln) <= 64:
+            ready_lines.append(ln)
+            continue
+        kept.append(ln)
+    return "\n".join(kept), ready_lines
+
+
+def strip_ready_phase_lines(text: str) -> str:
+    """Remove standalone Block-2 ready-phase placeholder cues while keeping real question text intact."""
+    kept_multiline, _ = _strip_ready_phase_multiline(text)
+    return normalize_ocr_whitespace(kept_multiline)
+
+
 def strip_ocr_ui_chrome(raw_text: str) -> str:
     """Remove timer, progress-bar noise, spectator lock banner, player/coin counts, and standalone timer digits."""
     kept: list[str] = []
@@ -644,6 +706,7 @@ class StructuredCardOCR:
     ocr_ms: int = 0
     mode: str = "ACTIVE"
     card_bbox: tuple[int, int, int, int] | None = None
+    raw_text: str = ""
 
 
 def classify_card_risk(
@@ -1447,9 +1510,10 @@ def extract_structured_card_ocr(
                 ocr_ms=int((time.time() - t0) * 1000),
                 mode=card_mode,
                 card_bbox=card_bbox,
+                raw_text=clean_text,
             )
 
-        # Graceful fallback for lobby/countdown/non-Shopee images without 4 option boxes
+        # Graceful fallback for lobby/countdown/non-Shopee/question-only images without 4 option boxes
         pre_im, p5_f, dark_f = _prepare_ocr_grayscale(card_rgb)
         raw_text = engine.recognize_image(pre_im)
         _, text_spec, is_non_quiz = classify_ocr_text(raw_text)
@@ -1458,6 +1522,15 @@ def extract_structured_card_ocr(
         if not cleaned and is_non_quiz:
             cleaned = _clean_ocr_lines(raw_text)
         q_fb, opts_fb = extract_ocr_question_and_options(cleaned)
+        if len(opts_fb) < 2:
+            cleaned_no_ready, _ = _strip_ready_phase_multiline(cleaned)
+            q_stripped, opts_stripped = extract_ocr_question_and_options(cleaned_no_ready)
+            if opts_stripped:
+                opts_fb = opts_stripped
+            q_fb = q_stripped or strip_ready_phase_lines(q_fb)
+            cleaned = cleaned_no_ready
+            if is_non_quiz and len(q_fb) >= 12 and not any(h in raw_text.lower() for h in _STRONG_NON_QUIZ_HINTS):
+                is_non_quiz = False
         return StructuredCardOCR(
             question=q_fb,
             options=opts_fb,
@@ -1468,11 +1541,138 @@ def extract_structured_card_ocr(
             ocr_ms=int((time.time() - t0) * 1000),
             mode=card_mode,
             card_bbox=card_bbox,
+            raw_text=raw_text,
         )
     except Exception:
         return StructuredCardOCR(
             ocr_ms=int((time.time() - t0) * 1000),
         )
+
+
+def detect_card_phase(
+    ocr_meta: StructuredCardOCR | dict[str, Any] | None,
+    card_img: Image.Image | bytes | None = None,
+) -> Literal["FULL_CARD", "QUESTION_ONLY", "NOT_QUIZ"]:
+    """Classify quiz frame into FULL_CARD, QUESTION_ONLY (ready-phase), or NOT_QUIZ without breaking Vision."""
+    raw_text = ""
+    clean_text = ""
+    question = ""
+    options: dict[str, str] = {}
+    block2_text = ""
+    option_boxes: dict[str, Any] | list[Any] | None = None
+    is_non_quiz = False
+
+    if isinstance(ocr_meta, StructuredCardOCR):
+        raw_text = ocr_meta.raw_text or ocr_meta.clean_text or ""
+        clean_text = ocr_meta.clean_text or ""
+        question = ocr_meta.question or ""
+        options = dict(ocr_meta.options or {})
+        option_boxes = ocr_meta.option_boxes or None
+        is_non_quiz = bool(ocr_meta.is_non_quiz)
+    elif isinstance(ocr_meta, dict):
+        raw_text = str(ocr_meta.get("raw_text") or ocr_meta.get("clean_text") or "")
+        clean_text = str(ocr_meta.get("clean_text") or "")
+        question = str(ocr_meta.get("question") or "")
+        raw_opts = ocr_meta.get("options")
+        if isinstance(raw_opts, dict):
+            options = {
+                str(k).upper(): str(v)
+                for k, v in raw_opts.items()
+                if str(v or "").strip()
+            }
+        block2_text = str(ocr_meta.get("block2_text") or "")
+        option_boxes = ocr_meta.get("option_boxes") or None
+        is_non_quiz = bool(ocr_meta.get("is_non_quiz", False))
+
+    source_text = raw_text or clean_text
+    if source_text and (not question or not options):
+        ext_src = strip_ocr_ui_chrome(source_text) or _clean_ocr_lines(source_text)
+        ext_no_ready, _ = _strip_ready_phase_multiline(ext_src)
+        q_ext, opts_ext = extract_ocr_question_and_options(ext_no_ready or ext_src)
+        if not options and opts_ext:
+            options = opts_ext
+        if not question:
+            question = q_ext or strip_ready_phase_lines(ext_src)
+
+    # Check Block 2 pill/button contours so blurry 4-option cards ALWAYS preserve Vision fallback
+    has_four_option_boxes = bool(option_boxes and len(option_boxes) >= 4)
+    if (not has_four_option_boxes) and (card_img is not None):
+        try:
+            if isinstance(card_img, Image.Image):
+                card_rgb = card_img if card_img.mode == "RGB" else card_img.convert("RGB")
+            else:
+                with Image.open(io.BytesIO(card_img)) as _im:
+                    card_rgb = _im.convert("RGB")
+            cw, ch = card_rgb.size
+            if cw >= 80 and ch >= 120:
+                boxes, _ = detect_option_boxes(card_rgb)
+                if boxes is None and ch > int(cw * 1.45):
+                    det = detect_white_card_bbox(card_rgb)
+                    if det.get("found") and det.get("bbox"):
+                        boxes, _ = detect_option_boxes(card_rgb.crop(det["bbox"]))
+                has_four_option_boxes = bool(boxes and len(boxes) >= 4)
+        except Exception:
+            pass
+
+    n_valid_opts = sum(
+        1 for k in ("A", "B", "C", "D") if str(options.get(k) or "").strip()
+    ) if any(k in options for k in ("A", "B", "C", "D")) else sum(
+        1 for v in options.values() if str(v or "").strip()
+    )
+
+    clean_q = strip_ready_phase_lines(question)
+    alpha_cnt = len(re.sub(r"[^A-Za-z0-9]+", "", clean_q))
+    q_words = re.findall(r"[a-z]+", clean_q.lower())
+    looks_like_question = (
+        ("?" in clean_q)
+        or (":" in clean_q)
+        or ("..." in clean_q)
+        or ("…" in clean_q)
+        or bool(re.search(r"\d", clean_q))
+        or any((w in ID_CUES or w in EN_CUES) for w in q_words)
+        or is_option_dependent_question(clean_q)
+        or len(q_words) >= 4
+        or len(clean_q) >= 22
+    )
+    has_valid_q = (len(clean_q) >= 12) and (alpha_cnt >= 8)
+
+    _, ready_lines = _strip_ready_phase_multiline(source_text)
+    block2_parts = [block2_text] if block2_text.strip() else []
+    block2_parts.extend(ready_lines)
+    if not clean_q and source_text:
+        block2_parts.append(source_text)
+    elif source_text:
+        q_norm_low = normalize_ocr_whitespace(clean_q).lower()
+        for raw_ln in source_text.splitlines():
+            ln_clean = re.sub(r"\s+", " ", raw_ln).strip()
+            if not ln_clean or _UI_NOISE_LINE_RE.search(ln_clean):
+                continue
+            if ln_clean.lower() not in q_norm_low and ln_clean not in ready_lines:
+                block2_parts.append(ln_clean)
+    block2_candidate = "\n".join(block2_parts)
+
+    combined_lower = f"{source_text}\n{block2_text}".lower()
+    has_strong_lobby = any(h in combined_lower for h in _STRONG_NON_QUIZ_HINTS)
+    if is_non_quiz and (not has_valid_q or "bersiap-siap" not in combined_lower):
+        has_strong_lobby = True
+
+    if has_strong_lobby:
+        return "NOT_QUIZ"
+
+    if n_valid_opts >= 4:
+        return "FULL_CARD"
+
+    has_ready_cue = bool(READY_PHASE_CUE_RE.search(block2_candidate))
+    if n_valid_opts >= 2 and (has_valid_q or len(clean_q) >= 4) and not has_ready_cue:
+        return "FULL_CARD"
+
+    if has_four_option_boxes:
+        return "FULL_CARD"
+
+    if has_valid_q and (has_ready_cue or (n_valid_opts < 2 and looks_like_question)):
+        return "QUESTION_ONLY"
+
+    return "NOT_QUIZ"
 
 
 def run_local_ocr_guard(img_bytes: bytes) -> tuple[int, bool, bool, int, str]:

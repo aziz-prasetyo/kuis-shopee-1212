@@ -19,23 +19,50 @@ STABILITY_GRID_SIZE = 96
 GRID_CELLS_DIM = 16
 
 
-def _build_interior_masks() -> tuple[np.ndarray, np.ndarray]:
-    """Build boolean masks over the 96x96 cropped card excluding timer, progress bar, and borders."""
+def _build_interior_masks() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Build boolean masks over 96x96 cropped card (interior, questionSubRegion, optionsSubRegion, result)."""
     ys = np.arange(STABILITY_GRID_SIZE)[:, None]
     xs = np.arange(STABILITY_GRID_SIZE)[None, :]
     in_bounds = (xs >= 4) & (xs < 92) & (ys >= 21) & (ys < 92)
     timer_safety_corner = (ys < 26) & (xs < 24)
     interior_mask = in_bounds & (~timer_safety_corner)
+    question_mask = interior_mask & (ys < 50)
+    options_mask = interior_mask & (ys >= 50)
     result_mask = (xs >= 4) & (xs < 92) & (ys >= 25) & (ys < 92)
-    return interior_mask, result_mask
+    return interior_mask, question_mask, options_mask, result_mask
 
 
-STABILITY_INTERIOR_MASK, STABILITY_RESULT_MASK = _build_interior_masks()
+(
+    STABILITY_INTERIOR_MASK,
+    STABILITY_QUESTION_MASK,
+    STABILITY_OPTIONS_MASK,
+    STABILITY_RESULT_MASK,
+) = _build_interior_masks()
 _INTERIOR_PIXEL_AREA = int(STABILITY_INTERIOR_MASK.sum())
 _RESULT_PIXEL_AREA = int(STABILITY_RESULT_MASK.sum())
-_CELL_HAS_MASK = (
-    STABILITY_INTERIOR_MASK.reshape(GRID_CELLS_DIM, 6, GRID_CELLS_DIM, 6).sum(axis=(1, 3)) > 0
-).reshape(-1)
+
+
+def _mask_has_cells(mask: np.ndarray) -> np.ndarray:
+    return (
+        mask.reshape(GRID_CELLS_DIM, 6, GRID_CELLS_DIM, 6).sum(axis=(1, 3)) > 0
+    ).reshape(-1)
+
+
+_CELL_HAS_MASK = _mask_has_cells(STABILITY_INTERIOR_MASK)
+_Q_CELL_HAS_MASK = _mask_has_cells(STABILITY_QUESTION_MASK)
+_OPT_CELL_HAS_MASK = _mask_has_cells(STABILITY_OPTIONS_MASK)
+_Q_CELL_COUNT_MASK = (
+    STABILITY_QUESTION_MASK.astype(np.int32)
+    .reshape(GRID_CELLS_DIM, 6, GRID_CELLS_DIM, 6)
+    .sum(axis=(1, 3))
+    .reshape(-1)
+)
+_OPT_CELL_COUNT_MASK = (
+    STABILITY_OPTIONS_MASK.astype(np.int32)
+    .reshape(GRID_CELLS_DIM, 6, GRID_CELLS_DIM, 6)
+    .sum(axis=(1, 3))
+    .reshape(-1)
+)
 
 
 def _to_rgb_image(frame: Image.Image | bytes) -> Image.Image:
@@ -59,10 +86,16 @@ def analyze_masked_card_frame(
             "white_ratio": 0.0,
             "result_ratio": 0.0,
             "ink_count": 0,
+            "q_ink_count": 0,
+            "opt_ink_count": 0,
             "is_clean_question": False,
             "is_result_or_blank": True,
             "ink_grid": np.zeros(GRID_CELLS_DIM * GRID_CELLS_DIM, dtype=np.int32),
             "luma_grid": np.zeros(GRID_CELLS_DIM * GRID_CELLS_DIM, dtype=np.float32),
+            "q_ink_grid": np.zeros(GRID_CELLS_DIM * GRID_CELLS_DIM, dtype=np.int32),
+            "q_luma_grid": np.zeros(GRID_CELLS_DIM * GRID_CELLS_DIM, dtype=np.float32),
+            "opt_ink_grid": np.zeros(GRID_CELLS_DIM * GRID_CELLS_DIM, dtype=np.int32),
+            "opt_luma_grid": np.zeros(GRID_CELLS_DIM * GRID_CELLS_DIM, dtype=np.float32),
             "bbox": (0, 0, w, h),
         }
 
@@ -113,15 +146,45 @@ def analyze_masked_card_frame(
     )
     luma_grid = np.where(luma_cnt > 0, luma_sum / np.maximum(1, luma_cnt), 0.0).astype(np.float32)
 
+    q_ink = is_ink & STABILITY_QUESTION_MASK
+    opt_ink = is_ink & STABILITY_OPTIONS_MASK
+    q_ink_grid = (
+        q_ink.astype(np.int32).reshape(GRID_CELLS_DIM, 6, GRID_CELLS_DIM, 6).sum(axis=(1, 3)).reshape(-1)
+    )
+    opt_ink_grid = (
+        opt_ink.astype(np.int32).reshape(GRID_CELLS_DIM, 6, GRID_CELLS_DIM, 6).sum(axis=(1, 3)).reshape(-1)
+    )
+    q_luma_sum = (
+        np.where(STABILITY_QUESTION_MASK, luma, 0.0)
+        .reshape(GRID_CELLS_DIM, 6, GRID_CELLS_DIM, 6)
+        .sum(axis=(1, 3))
+        .reshape(-1)
+    )
+    opt_luma_sum = (
+        np.where(STABILITY_OPTIONS_MASK, luma, 0.0)
+        .reshape(GRID_CELLS_DIM, 6, GRID_CELLS_DIM, 6)
+        .sum(axis=(1, 3))
+        .reshape(-1)
+    )
+    q_luma_grid = np.where(_Q_CELL_COUNT_MASK > 0, q_luma_sum / np.maximum(1, _Q_CELL_COUNT_MASK), 0.0).astype(
+        np.float32
+    )
+    opt_luma_grid = np.where(
+        _OPT_CELL_COUNT_MASK > 0, opt_luma_sum / np.maximum(1, _OPT_CELL_COUNT_MASK), 0.0
+    ).astype(np.float32)
+
     avg_luma = float(luma[STABILITY_INTERIOR_MASK].mean()) if _INTERIOR_PIXEL_AREA > 0 else 0.0
     white_ratio = float(is_white.sum()) / float(max(1, _INTERIOR_PIXEL_AREA))
     result_ratio = float(is_res_color.sum()) / float(max(1, _RESULT_PIXEL_AREA))
     ink_count = int(is_ink.sum())
+    q_ink_count = int(q_ink.sum())
+    opt_ink_count = int(opt_ink.sum())
     is_clean_question = (
         avg_luma >= 5.0
         and white_ratio >= 0.32
         and result_ratio < 0.003
-        and 30 <= ink_count <= 3800
+        and 18 <= ink_count <= 3800
+        and (ink_count >= 30 or q_ink_count >= 12)
     )
     is_result_or_blank = (avg_luma < 5.0) or (result_ratio >= 0.004) or (white_ratio < 0.22)
 
@@ -130,10 +193,16 @@ def analyze_masked_card_frame(
         "white_ratio": white_ratio,
         "result_ratio": result_ratio,
         "ink_count": ink_count,
+        "q_ink_count": q_ink_count,
+        "opt_ink_count": opt_ink_count,
         "is_clean_question": is_clean_question,
         "is_result_or_blank": is_result_or_blank,
         "ink_grid": ink_grid,
         "luma_grid": luma_grid,
+        "q_ink_grid": q_ink_grid,
+        "q_luma_grid": q_luma_grid,
+        "opt_ink_grid": opt_ink_grid,
+        "opt_luma_grid": opt_luma_grid,
         "bbox": (bx1, by1, bx2, by2),
     }
 
@@ -149,13 +218,17 @@ def grid_diff(a: np.ndarray | None, b: np.ndarray | None) -> float:
     return float(diff_sum) / float(total_sum)
 
 
-def luma_grid_diff(a: np.ndarray | None, b: np.ndarray | None) -> float:
+def luma_grid_diff(
+    a: np.ndarray | None,
+    b: np.ndarray | None,
+    cell_mask: np.ndarray = _CELL_HAS_MASK,
+) -> float:
     """Return normalized mean absolute interior luminance delta in [0.0, 1.0]."""
     if a is None or b is None or len(a) != len(b):
         return 1.0
-    if not np.any(_CELL_HAS_MASK):
+    if not np.any(cell_mask):
         return 0.0
-    delta = np.abs(a[_CELL_HAS_MASK] - b[_CELL_HAS_MASK]).mean()
+    delta = np.abs(a[cell_mask] - b[cell_mask]).mean()
     return float(delta) / 255.0
 
 
@@ -297,5 +370,290 @@ class MaskedFrameStabilityTracker:
             "d_prev_ink": d_prev_ink,
             "d_prev_luma": d_prev_luma,
             "d_solved": d_solved,
+            "info": info,
+        }
+
+
+class TwoPhaseCardStateMachine:
+    """Dual-subregion 3-state card lifecycle (IDLE -> AWAITING_OPTIONS -> SOLVED) mirroring index.html."""
+
+    def __init__(
+        self,
+        settle_ms: int | str | float | None = None,
+        *,
+        required_frames: int = STABLE_CONSECUTIVE_FRAMES,
+        ink_stable_thresh: float = 0.10,
+        luma_stable_thresh: float = 0.035,
+        dedup_diff_thresh: float = 0.18,
+    ) -> None:
+        self.settle_ms = resolve_transition_settle_ms(settle_ms)
+        self.required_frames = max(1, int(required_frames))
+        self.ink_stable_thresh = float(ink_stable_thresh)
+        self.luma_stable_thresh = float(luma_stable_thresh)
+        self.dedup_diff_thresh = float(dedup_diff_thresh)
+
+        self.card_state: str = "IDLE"  # "IDLE" | "AWAITING_OPTIONS" | "SOLVED"
+        self.last_lock_q_ms: int | None = None
+        self.last_lock_opt_ms: int | None = None
+        self.options_placeholder_snapshot: dict[str, Any] | None = None
+        self.last_solved_q_grid: np.ndarray | None = None
+        self.last_solved_full_grid: np.ndarray | None = None
+        self.last_solved_at_ms: float = 0.0
+        self._last_locked_info: dict[str, Any] | None = None
+        self._result_ticks: int = 0
+        self._q_prev_ink: np.ndarray | None = None
+        self._q_prev_luma: np.ndarray | None = None
+        self._q_stable_since_ms: float | None = None
+        self._q_stable_frames: int = 0
+        self._opt_prev_ink: np.ndarray | None = None
+        self._opt_prev_luma: np.ndarray | None = None
+        self._opt_stable_since_ms: float | None = None
+        self._opt_stable_frames: int = 0
+
+    def _reset_q_window(self) -> None:
+        self._q_prev_ink = None
+        self._q_prev_luma = None
+        self._q_stable_since_ms = None
+        self._q_stable_frames = 0
+
+    def _reset_opt_window(self) -> None:
+        self._opt_prev_ink = None
+        self._opt_prev_luma = None
+        self._opt_stable_since_ms = None
+        self._opt_stable_frames = 0
+
+    def reset_for_new_question(self) -> None:
+        """Transition cleanly back to IDLE without clearing prior-question dedup history."""
+        self.card_state = "IDLE"
+        self.options_placeholder_snapshot = None
+        self._result_ticks = 0
+        self._reset_q_window()
+        self._reset_opt_window()
+
+    def apply_solve_response(self, response: dict[str, Any], *, timestamp_ms: float = 0.0) -> None:
+        """Update card_state and dedup grids from backend /solve JSON (QUESTION_ONLY never poisons dedup)."""
+        if response.get("ignored"):
+            self.reset_for_new_question()
+            return
+        if response.get("phase") == "QUESTION_ONLY":
+            self.card_state = "AWAITING_OPTIONS"
+            return
+        if self._last_locked_info is not None:
+            self.last_solved_q_grid = self._last_locked_info["q_ink_grid"]
+            self.last_solved_full_grid = self._last_locked_info["ink_grid"]
+        self.last_solved_at_ms = float(timestamp_ms)
+        self.options_placeholder_snapshot = None
+        self._reset_opt_window()
+        self.card_state = "SOLVED"
+
+    def observe(
+        self,
+        frame: Image.Image | bytes,
+        *,
+        timestamp_ms: float,
+        full_screen: bool = True,
+    ) -> dict[str, Any]:
+        """Evaluate one frame under dual-subregion IDLE -> AWAITING_OPTIONS -> SOLVED lifecycle."""
+        info = analyze_masked_card_frame(frame, full_screen=full_screen)
+        if not info["is_clean_question"]:
+            if info["is_result_or_blank"] and self.card_state in ("SOLVED", "AWAITING_OPTIONS"):
+                self._result_ticks += 1
+                if self._result_ticks >= 2:
+                    self.reset_for_new_question()
+            else:
+                self._result_ticks = 0
+            self._reset_q_window()
+            self._reset_opt_window()
+            return {
+                "trigger": False,
+                "trigger_phase": None,
+                "card_state": self.card_state,
+                "reason": "non_clean",
+                "lock_q_ms": self.last_lock_q_ms,
+                "lock_opt_ms": self.last_lock_opt_ms,
+                "info": info,
+            }
+
+        self._result_ticks = 0
+        q_ink = info["q_ink_grid"]
+        q_luma = info["q_luma_grid"]
+        opt_ink = info["opt_ink_grid"]
+        opt_luma = info["opt_luma_grid"]
+        d_solved_q = grid_diff(q_ink, self.last_solved_q_grid)
+        d_solved_full = grid_diff(info["ink_grid"], self.last_solved_full_grid)
+
+        if self.card_state == "SOLVED":
+            new_q_detected = (self.last_solved_q_grid is not None and d_solved_q >= 0.18) or (
+                (float(timestamp_ms) - self.last_solved_at_ms) >= 3500.0
+                and d_solved_full >= 0.26
+            )
+            if not new_q_detected:
+                return {
+                    "trigger": False,
+                    "trigger_phase": None,
+                    "card_state": self.card_state,
+                    "reason": "already_solved",
+                    "lock_q_ms": self.last_lock_q_ms,
+                    "lock_opt_ms": self.last_lock_opt_ms,
+                    "info": info,
+                }
+            self.reset_for_new_question()
+
+        if self.card_state == "AWAITING_OPTIONS" and self.options_placeholder_snapshot is not None:
+            d_q_active = grid_diff(q_ink, self._last_locked_info["q_ink_grid"] if self._last_locked_info else None)
+            if self._last_locked_info is not None and d_q_active >= 0.18:
+                self.reset_for_new_question()
+            else:
+                snap = self.options_placeholder_snapshot
+                d_opt_snap_ink = grid_diff(opt_ink, snap["ink_grid"])
+                d_opt_snap_luma = luma_grid_diff(opt_luma, snap["luma_grid"], cell_mask=_OPT_CELL_HAS_MASK)
+                ink_delta = abs(int(info["opt_ink_count"]) - int(snap["ink_count"]))
+                revealed = (d_opt_snap_ink >= 0.16) or (d_opt_snap_luma >= 0.03) or (ink_delta >= 22)
+                if not revealed:
+                    self._reset_opt_window()
+                    return {
+                        "trigger": False,
+                        "trigger_phase": None,
+                        "card_state": self.card_state,
+                        "reason": "awaiting_options_reveal",
+                        "lock_q_ms": self.last_lock_q_ms,
+                        "lock_opt_ms": self.last_lock_opt_ms,
+                        "info": info,
+                    }
+
+                if self._opt_prev_ink is None or self._opt_prev_luma is None:
+                    self._opt_prev_ink = opt_ink
+                    self._opt_prev_luma = opt_luma
+                    self._opt_stable_since_ms = float(timestamp_ms)
+                    self._opt_stable_frames = 0
+                    return {
+                        "trigger": False,
+                        "trigger_phase": None,
+                        "card_state": self.card_state,
+                        "reason": "options_baseline",
+                        "lock_q_ms": self.last_lock_q_ms,
+                        "lock_opt_ms": self.last_lock_opt_ms,
+                        "info": info,
+                    }
+
+                d_prev_opt_ink = grid_diff(opt_ink, self._opt_prev_ink)
+                d_prev_opt_luma = luma_grid_diff(opt_luma, self._opt_prev_luma, cell_mask=_OPT_CELL_HAS_MASK)
+                self._opt_prev_ink = opt_ink
+                self._opt_prev_luma = opt_luma
+                if d_prev_opt_ink < self.ink_stable_thresh and d_prev_opt_luma < self.luma_stable_thresh:
+                    if self._opt_stable_since_ms is None:
+                        self._opt_stable_since_ms = float(timestamp_ms)
+                    self._opt_stable_frames += 1
+                    held_opt_ms = max(0, int(round(float(timestamp_ms) - self._opt_stable_since_ms)))
+                    if self._opt_stable_frames >= self.required_frames and held_opt_ms >= max(0, self.settle_ms - 10):
+                        self.last_lock_opt_ms = held_opt_ms
+                        self._last_locked_info = info
+                        self._reset_opt_window()
+                        return {
+                            "trigger": True,
+                            "trigger_phase": "OPTIONS_REVEAL",
+                            "card_state": self.card_state,
+                            "reason": "options_locked",
+                            "lock_q_ms": self.last_lock_q_ms,
+                            "lock_opt_ms": held_opt_ms,
+                            "info": info,
+                        }
+                    return {
+                        "trigger": False,
+                        "trigger_phase": None,
+                        "card_state": self.card_state,
+                        "reason": "options_settling",
+                        "lock_q_ms": self.last_lock_q_ms,
+                        "lock_opt_ms": held_opt_ms,
+                        "info": info,
+                    }
+                self._opt_stable_since_ms = float(timestamp_ms)
+                self._opt_stable_frames = 0
+                return {
+                    "trigger": False,
+                    "trigger_phase": None,
+                    "card_state": self.card_state,
+                    "reason": "options_transitioning",
+                    "lock_q_ms": self.last_lock_q_ms,
+                    "lock_opt_ms": 0,
+                    "info": info,
+                }
+
+        # State == IDLE: prevent duplicate re-trigger on already-solved identical card
+        if self.last_solved_full_grid is not None and d_solved_full < self.dedup_diff_thresh:
+            self._reset_q_window()
+            return {
+                "trigger": False,
+                "trigger_phase": None,
+                "card_state": self.card_state,
+                "reason": "already_solved_dedup",
+                "lock_q_ms": self.last_lock_q_ms,
+                "lock_opt_ms": self.last_lock_opt_ms,
+                "info": info,
+            }
+
+        if self._q_prev_ink is None or self._q_prev_luma is None:
+            self._q_prev_ink = q_ink
+            self._q_prev_luma = q_luma
+            self._q_stable_since_ms = float(timestamp_ms)
+            self._q_stable_frames = 0
+            return {
+                "trigger": False,
+                "trigger_phase": None,
+                "card_state": self.card_state,
+                "reason": "question_baseline",
+                "lock_q_ms": self.last_lock_q_ms,
+                "lock_opt_ms": self.last_lock_opt_ms,
+                "info": info,
+            }
+
+        d_prev_q_ink = grid_diff(q_ink, self._q_prev_ink)
+        d_prev_q_luma = luma_grid_diff(q_luma, self._q_prev_luma, cell_mask=_Q_CELL_HAS_MASK)
+        self._q_prev_ink = q_ink
+        self._q_prev_luma = q_luma
+        if d_prev_q_ink < self.ink_stable_thresh and d_prev_q_luma < self.luma_stable_thresh:
+            if self._q_stable_since_ms is None:
+                self._q_stable_since_ms = float(timestamp_ms)
+            self._q_stable_frames += 1
+            held_q_ms = max(0, int(round(float(timestamp_ms) - self._q_stable_since_ms)))
+            if self._q_stable_frames >= self.required_frames and held_q_ms >= max(0, self.settle_ms - 10):
+                self.last_lock_q_ms = held_q_ms
+                self.last_lock_opt_ms = None
+                self._last_locked_info = info
+                self.options_placeholder_snapshot = {
+                    "ink_grid": opt_ink.copy(),
+                    "luma_grid": opt_luma.copy(),
+                    "ink_count": int(info["opt_ink_count"]),
+                }
+                self._reset_q_window()
+                self._reset_opt_window()
+                return {
+                    "trigger": True,
+                    "trigger_phase": "INITIAL",
+                    "card_state": self.card_state,
+                    "reason": "question_locked",
+                    "lock_q_ms": held_q_ms,
+                    "lock_opt_ms": None,
+                    "info": info,
+                }
+            return {
+                "trigger": False,
+                "trigger_phase": None,
+                "card_state": self.card_state,
+                "reason": "question_settling",
+                "lock_q_ms": held_q_ms,
+                "lock_opt_ms": None,
+                "info": info,
+            }
+
+        self._q_stable_since_ms = float(timestamp_ms)
+        self._q_stable_frames = 0
+        return {
+            "trigger": False,
+            "trigger_phase": None,
+            "card_state": self.card_state,
+            "reason": "question_transitioning",
+            "lock_q_ms": 0,
+            "lock_opt_ms": None,
             "info": info,
         }

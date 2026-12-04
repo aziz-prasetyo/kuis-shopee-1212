@@ -72,6 +72,38 @@ RESPONSE_FORMAT_JSON_SCHEMA: dict[str, Any] = {
 
 RESPONSE_FORMAT_JSON_OBJECT: dict[str, Any] = {"type": "json_object"}
 
+PRESOLVE_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "canonical_answer": {"type": "string"},
+        "aliases": {"type": "array", "items": {"type": "string"}},
+        "reasoning": {"type": "string"},
+        "confidence_tier": {"type": "string", "enum": CONFIDENCE_TIERS},
+        "question_type": {"type": "string", "enum": QUESTION_TYPE_ENUM},
+        "option_dependent": {"type": "boolean"},
+        "en_idioms": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": [
+        "canonical_answer",
+        "aliases",
+        "reasoning",
+        "confidence_tier",
+        "question_type",
+        "option_dependent",
+        "en_idioms",
+    ],
+    "additionalProperties": False,
+}
+
+RESPONSE_FORMAT_PRESOLVE_JSON_SCHEMA: dict[str, Any] = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "quiz_presolve",
+        "strict": True,
+        "schema": PRESOLVE_JSON_SCHEMA,
+    },
+}
+
 WEB_SEARCH_TOOL: dict[str, Any] = {
     "type": "function",
     "function": {
@@ -300,3 +332,62 @@ def build_system_prompt(
         f"{output_rule}\n"
         f"{search_rule}"
     )
+
+
+@lru_cache(maxsize=8)
+def build_presolve_system_prompt(search_mode: str = "off") -> str:
+    """Build compact zero-leakage system prompt for Question-Only speculative pre-solving before options appear."""
+    del search_mode
+    return (
+        "You are an expert, rigorously factual quiz pre-solver. Options A-D are not visible yet; solve the question "
+        "directly from exact reasoning and output STRICT JSON with these EXACT keys:\n"
+        '{"canonical_answer": "<concise exact answer>", '
+        '"aliases": ["<2 to 5 short equivalent phrasings, numeric/unit formats, synonyms, or ID/EN variants>"], '
+        '"reasoning": "<1 concise sentence MAX 18 words in the SAME language as the question>", '
+        f'"confidence_tier": "{"|".join(CONFIDENCE_TIERS)}", '
+        f'"question_type": "{"|".join(QUESTION_TYPE_ENUM)}", '
+        '"option_dependent": false, '
+        '"en_idioms": []}.\n'
+        "Rules:\n"
+        "1. CHARACTER-EXACT PRECISION: Verify every digit, currency/unit symbol, negation, interval/boundary count, and "
+        "cipher/word-transformation rule uniformly from first word to last before answering.\n"
+        "2. ALIASES: Provide 2 to 5 concise equivalent surface forms likely to match multiple-choice options (e.g., bare number "
+        "and unit form, integer and spelled-out form, official and short common name, or Indonesian/English variant).\n"
+        "3. OPTION-DEPENDENT DEFERRAL: Set \"option_dependent\": true (with empty or tentative canonical_answer and LOW_GUESS) "
+        "if the question cannot be answered reliably without reading options A-D first (open selection, exclusion, or ambiguous comparisons).\n"
+        "4. RIDDLES & WORDPLAY: If the question is a humorous riddle, personification joke, or phonetic pun, set "
+        '"question_type": "PUN_JOKE_AMBIGUOUS" and populate "en_idioms" with 3 multi-word English idioms expressing the key premise '
+        "for downstream matching; otherwise keep \"en_idioms\": [].\n"
+        "5. HONEST CALIBRATION: Reserve VERIFIED_FACT for certain objective facts/calculations and HIGH_LOGIC for solid multi-step "
+        "deductions; use MODERATE_UNCERTAIN or LOW_GUESS whenever uncertain.\n"
+        "Output ONLY valid JSON (no markdown fences)."
+    )
+
+
+def build_presolve_user_prompt(
+    question_text: str,
+    evidence_text: str = "",
+    riddle_mode: str | bool = "",
+) -> str:
+    """Build compact Question-Only pre-solve user prompt without exposing benchmark examples."""
+    r_kind = _normalize_riddle_mode(riddle_mode)
+    q_clean = (question_text or "").strip()
+    parts = [f"Soal (Opsi A-D belum muncul):\n{q_clean}"]
+    ev = (evidence_text or "").strip()
+    if ev:
+        parts.append(
+            f"[EXTERNAL VERIFICATION EVIDENCE]\n{ev}\n\n"
+            "Gunakan bukti di atas secara ketat; jangan mengarang."
+        )
+    if r_kind == "pun":
+        parts.append(
+            "[Mode Teka-Teki Plesetan]: Set question_type='PUN_JOKE_AMBIGUOUS' dan isi 'en_idioms' dengan tepat "
+            "3 frasa idiom bahasa Inggris MULTI-KATA yang relevan dengan premis soal agar fase berikutnya dapat memeriksa homofon."
+        )
+    elif r_kind == "state":
+        parts.append(
+            "[Catatan Kondisi Fisik Langsung]: Evaluasi keadaan fisik saat ini secara harfiah jika tidak ada durasi lanjutan "
+            "dan set question_type='PUN_JOKE_AMBIGUOUS' jika ada potensi tafsiran ganda."
+        )
+    parts.append("Keluarkan HANYA objek JSON pre-solve yang valid.")
+    return "\n\n".join(parts)

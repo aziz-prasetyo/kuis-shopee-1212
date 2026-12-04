@@ -37,10 +37,13 @@ from .prompts import (
     QUESTION_TYPE_ENUM,
     RESPONSE_FORMAT_JSON_OBJECT,
     RESPONSE_FORMAT_JSON_SCHEMA,
+    RESPONSE_FORMAT_PRESOLVE_JSON_SCHEMA,
     TIER_SCORE_MAP,
     USER_VISION_PROMPT,
     WEB_SEARCH_TOOL,
     build_ocr_fallback_user_prompt,
+    build_presolve_system_prompt,
+    build_presolve_user_prompt,
     build_system_prompt,
     build_vision_user_prompt,
 )
@@ -1005,6 +1008,78 @@ def parse_quiz_response(raw_text: str) -> dict[str, Any]:
     }
 
 
+def _normalize_aliases(raw_aliases: Any, canonical: str = "") -> list[str]:
+    """Normalize optional pre-solve aliases list into unique clean short strings."""
+    if isinstance(raw_aliases, (list, tuple)):
+        candidates = [_flatten_reasoning_text(x)[:80] for x in raw_aliases[:8]]
+    elif isinstance(raw_aliases, str) and raw_aliases.strip():
+        candidates = [s.strip()[:80] for s in re.split(r"[,;\n]+", raw_aliases)]
+    else:
+        candidates = []
+    out: list[str] = []
+    seen = {canonical.strip().lower()} if canonical.strip() else set()
+    for item in candidates:
+        low = item.lower().strip()
+        if item and low not in seen:
+            seen.add(low)
+            out.append(item)
+        if len(out) >= 6:
+            break
+    return out
+
+
+def parse_presolve_response(raw_text: str) -> dict[str, Any]:
+    """Parse Question-Only pre-solve JSON (with regex recovery for partial output)."""
+    raw = _strip_markdown_fences(raw_text)
+    canonical_answer = ""
+    aliases: list[str] = []
+    reasoning = ""
+    tier_name = "MODERATE_UNCERTAIN"
+    self_conf = TIER_SCORE_MAP["MODERATE_UNCERTAIN"]
+    question_type = "FACTUAL"
+    option_dependent = False
+    en_idioms: list[str] = []
+
+    parsed_obj = _extract_balanced_json_object(raw)
+    if parsed_obj is not None:
+        canonical_answer = _flatten_reasoning_text(parsed_obj.get("canonical_answer", ""))[:120]
+        aliases = _normalize_aliases(parsed_obj.get("aliases"), canonical=canonical_answer)
+        reasoning = _flatten_reasoning_text(parsed_obj.get("reasoning", ""))
+        tier_name, self_conf = _tier_to_score(parsed_obj.get("confidence_tier"), default="HIGH_LOGIC")
+        q_raw = _normalize_question_type(parsed_obj.get("question_type"))
+        question_type = q_raw or "FACTUAL"
+        option_dependent = _parse_bool_flag(parsed_obj.get("option_dependent", False))
+        en_idioms = _normalize_idiom_variants(parsed_obj.get("en_idioms"))
+    elif raw:
+        m_ans = re.search(r'"canonical_answer"\s*:\s*"((?:[^"\\]|\\.)*)', raw)
+        if m_ans:
+            canonical_answer = _flatten_reasoning_text(m_ans.group(1))[:120]
+        m_r = re.search(r'"reasoning"\s*:\s*"((?:[^"\\]|\\.)*)', raw)
+        if m_r:
+            reasoning = _flatten_reasoning_text(m_r.group(1))
+        m_t = re.search(r'"confidence_tier"\s*:\s*"([A-Z_]+)"', raw)
+        if m_t:
+            tier_name, self_conf = _tier_to_score(m_t.group(1), default="MODERATE_UNCERTAIN")
+        m_qt = re.search(r'"question_type"\s*:\s*"([A-Z_]+)"', raw)
+        if m_qt:
+            question_type = _normalize_question_type(m_qt.group(1)) or "FACTUAL"
+        m_od = re.search(r'"option_dependent"\s*:\s*(true|false|"true"|"false")', raw, flags=re.I)
+        if m_od:
+            option_dependent = _parse_bool_flag(m_od.group(1).strip('"'))
+
+    return {
+        "canonical_answer": canonical_answer,
+        "aliases": aliases,
+        "reasoning": reasoning,
+        "confidence_tier": tier_name,
+        "self_confidence": self_conf,
+        "question_type": question_type,
+        "option_dependent": option_dependent,
+        "en_idioms": en_idioms,
+        "parsed_json": parsed_obj is not None,
+    }
+
+
 def _extract_numeric_field(data: dict[str, Any], *keys: str) -> float | None:
     containers = [data]
     for sub in ("user_info", "data", "key_info", "info", "account"):
@@ -1937,6 +2012,198 @@ class SumoPodClient:
             return parsed
 
         raise RuntimeError(f"Exhausted HTTP 400 degradation retries for {model_id}")
+
+    def complete_presolve(
+        self,
+        model_id: str,
+        question_text: str,
+        profile: dict[str, Any],
+        search_mode: str = "off",
+        hard_deadline: float | None = None,
+        fresh_connection: bool = False,
+        progress: CallProgress | None = None,
+        presearch_evidence: str | None = None,
+        presearch_meta: dict[str, Any] | None = None,
+        cancel_event: threading.Event | None = None,
+        riddle_mode: str | bool = "",
+    ) -> dict[str, Any]:
+        """Invoke Question-Only speculative pre-solve completion reusing HTTP 400 isolation and cancellation."""
+        q_clean = (question_text or "").strip()
+        if not q_clean:
+            raise ValueError("Empty question_text for complete_presolve")
+
+        deadline = hard_deadline or (time.time() + float(profile.get("hard_deadline_sec", HARD_DEADLINE_SEC)))
+        stream_enabled = bool(profile.get("stream", True))
+        max_400_retries = 8
+        ev_text = (presearch_evidence or "").strip()
+        spec = get_model_spec(model_id)
+
+        sys_prompt = build_presolve_system_prompt(search_mode=search_mode)
+        user_prompt = build_presolve_user_prompt(q_clean, evidence_text=ev_text, riddle_mode=riddle_mode)
+        base_messages = [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
+
+        for _ in range(max_400_retries):
+            if cancel_event is not None and cancel_event.is_set():
+                raise TimeoutError(f"Cancelled presolve {model_id}")
+            caps = get_model_caps(model_id)
+            if caps.disabled:
+                raise RuntimeError(f"Model {model_id} disabled after repeated HTTP 400 rejections")
+
+            if progress is not None:
+                progress.set_turn("turn1", model_id=model_id, reset_content=True)
+            remaining = deadline - time.time()
+            if remaining <= 0.35:
+                raise TimeoutError(f"Hard deadline reached before presolve {model_id}")
+            read_to = min(float(profile.get("read_timeout_sec", 6.5)), max(0.8, remaining - 0.05))
+
+            kwargs, used_features, _ = self._build_request_kwargs(
+                model_id=model_id,
+                caps=caps,
+                img_bytes=None,
+                b64_img=None,
+                mime_type="image/jpeg",
+                profile=profile,
+                search_mode="off",
+                read_timeout=read_to,
+                remaining=remaining,
+                allow_tools=False,
+                messages_override=base_messages,
+                ocr_fallback_override=False,
+                presearch_evidence=ev_text or None,
+                stream=stream_enabled,
+            )
+            if used_features.get("json_schema"):
+                kwargs["response_format"] = RESPONSE_FORMAT_PRESOLVE_JSON_SCHEMA
+
+            t0 = time.time()
+            try:
+                parts = self._invoke_and_collect(
+                    kwargs=kwargs,
+                    model_id=model_id,
+                    fresh_connection=fresh_connection,
+                    read_timeout=read_to,
+                    deadline=deadline,
+                    progress=progress,
+                    cancel_event=cancel_event,
+                )
+            except Exception as exc:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise TimeoutError(f"Cancelled presolve {model_id}") from exc
+                status = extract_status_code(exc)
+                if status == 400:
+                    can_retry, degraded = degrade_model_caps_on_400(model_id, str(exc), used_features)
+                    print(
+                        f"[PRESOLVE-400-DEGRADE] {model_id} disabled '{degraded}' (can_retry={can_retry})",
+                        flush=True,
+                    )
+                    if can_retry and (deadline - time.time()) > 0.9:
+                        continue
+                raise
+
+            if cancel_event is not None and cancel_event.is_set():
+                raise TimeoutError(f"Cancelled presolve {model_id}")
+
+            total_dt = time.time() - t0
+            total_in = parts["in_tok"]
+            total_out = parts["out_tok"]
+            total_thoughts = parts["thoughts"]
+            reasoning_acc = parts["reasoning_content"]
+            final_content = parts["content"]
+            finish_reason = parts["finish_reason"]
+
+            parsed = parse_presolve_response(final_content)
+            truncated_recovery = False
+            needs_nudge = (
+                finish_reason == "length" or not final_content
+            ) and (not parsed.get("canonical_answer") and not parsed.get("option_dependent"))
+            if needs_nudge and (deadline - time.time()) >= TRUNCATION_RETRY_MIN_REMAINING_SEC:
+                rem_retry = deadline - time.time()
+                retry_to = max(0.8, rem_retry - 0.1)
+                nudge_msgs = list(base_messages) + [
+                    {
+                        "role": "user",
+                        "content": (
+                            "Previous response was truncated. Output ONLY valid JSON immediately with keys: "
+                            "canonical_answer, aliases, reasoning, confidence_tier, question_type, option_dependent, en_idioms."
+                        ),
+                    }
+                ]
+                retry_prof = {**profile, "thinking_enabled": False, "reasoning_effort": None}
+                retry_kwargs, retry_feat, _ = self._build_request_kwargs(
+                    model_id=model_id,
+                    caps=caps,
+                    img_bytes=None,
+                    b64_img=None,
+                    mime_type="image/jpeg",
+                    profile=retry_prof,
+                    search_mode="off",
+                    read_timeout=retry_to,
+                    remaining=rem_retry,
+                    allow_tools=False,
+                    messages_override=nudge_msgs,
+                    ocr_fallback_override=False,
+                    stream=stream_enabled,
+                )
+                if retry_feat.get("json_schema"):
+                    retry_kwargs["response_format"] = RESPONSE_FORMAT_PRESOLVE_JSON_SCHEMA
+                try:
+                    parts_r = self._invoke_and_collect(
+                        kwargs=retry_kwargs,
+                        model_id=model_id,
+                        fresh_connection=fresh_connection,
+                        read_timeout=retry_to,
+                        deadline=deadline,
+                        progress=progress,
+                        cancel_event=cancel_event,
+                    )
+                    total_dt = time.time() - t0
+                    total_in += parts_r["in_tok"]
+                    total_out += parts_r["out_tok"]
+                    total_thoughts += parts_r["thoughts"]
+                    if parts_r["content"]:
+                        final_content = parts_r["content"]
+                        parsed = parse_presolve_response(final_content)
+                        used_features["json_schema"] = retry_feat["json_schema"]
+                        used_features["json_object"] = retry_feat["json_object"]
+                        truncated_recovery = True
+                except Exception:
+                    pass
+
+            if not parsed.get("canonical_answer") and not parsed.get("option_dependent"):
+                raise RuntimeError(
+                    f"Empty/unparseable presolve completion from {model_id} (finish_reason={finish_reason or 'unknown'})"
+                )
+
+            record_success(model_id, total_dt * 1000.0)
+            used_rf = bool(used_features["json_schema"] or used_features["json_object"])
+            json_fallback = (bool(spec.get("supports_json_object", True)) and not used_rf) or (
+                not bool(parsed.get("parsed_json", True))
+            )
+            parsed.update(
+                {
+                    "model": model_id,
+                    "dt": total_dt,
+                    "thoughts": total_thoughts,
+                    "reasoning_content": reasoning_acc,
+                    "in_tok": total_in,
+                    "out_tok": total_out,
+                    "search_used": parts["search_used"] or bool(ev_text),
+                    "search_sources": list(presearch_meta["results"])
+                    if (ev_text and presearch_meta and presearch_meta.get("results"))
+                    else list(parts["search_sources"]),
+                    "search_query": str((presearch_meta or {}).get("query", "") or "") if ev_text else "",
+                    "search_ms": int((presearch_meta or {}).get("elapsed_ms", 0) or 0) if ev_text else 0,
+                    "json_fallback": json_fallback,
+                    "fresh_connection": fresh_connection,
+                    "truncated_recovery": truncated_recovery,
+                }
+            )
+            return parsed
+
+        raise RuntimeError(f"Exhausted HTTP 400 degradation retries for presolve {model_id}")
 
     def fetch_balance(self, timeout: float = 3.0) -> dict[str, Any]:
         """Fetch live balance via GET /v2/user/info (balance = max_budget - spend)."""

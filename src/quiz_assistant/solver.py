@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import re
 import threading
 import time
-from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+import unicodedata
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, TimeoutError as FuturesTimeoutError, wait
+from dataclasses import dataclass, field
+from difflib import SequenceMatcher
 from typing import Any
 
 from PIL import Image
@@ -32,6 +36,7 @@ from .config import (
 from .ocr_guard import (
     classify_card_risk,
     compute_visual_cache_key,
+    detect_card_phase,
     detect_lang_profile,
     detect_tts_lang,
     extract_high_contrast_text,
@@ -40,13 +45,19 @@ from .ocr_guard import (
     extract_presearch_queries,
     extract_structured_card_ocr,
     has_tesseract,
+    is_option_dependent_question,
     normalize_vision_jpeg,
     question_has_embedded_graphic,
     run_local_ocr_guard,
     should_presearch,
+    strip_ready_phase_lines,
 )
 from .phonetics import find_bilingual_phonetic_pun_scored
 from .prompts import TIER_SCORE_MAP, build_text_quiz_user_prompt
+
+PRESOLVE_CACHE_TTL_SEC = 25.0
+PRESOLVE_INFLIGHT_GRACE_SEC = 0.9
+PRESOLVE_WAIT_TIMEOUT_SEC = 3.2
 
 _DEFAULT_RUN_LOCAL_OCR_GUARD = run_local_ocr_guard
 from .sumopod_client import (
@@ -156,9 +167,10 @@ def _compute_auto_phonetic_pun(
     results_list: list[dict[str, Any]],
     card_options: dict[str, str],
     min_ratio: float = 0.85,
+    extra_idioms: list[str] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Run bilingual English-to-Indonesian phonetic matching over model-emitted en_idioms."""
-    if not results_list or not card_options:
+    if (not results_list and not extra_idioms) or not card_options:
         return {}
     all_idioms: list[str] = []
     seen: set[str] = set()
@@ -169,6 +181,12 @@ def _compute_auto_phonetic_pun(
             if txt and low not in seen:
                 seen.add(low)
                 all_idioms.append(txt)
+    for raw_idiom in (extra_idioms or []):
+        txt = str(raw_idiom or "").strip()
+        low = txt.lower()
+        if txt and low not in seen:
+            seen.add(low)
+            all_idioms.append(txt)
     if not all_idioms:
         return {}
     auto_scored = find_bilingual_phonetic_pun_scored(all_idioms, card_options, min_ratio=min_ratio)
@@ -178,6 +196,439 @@ def _compute_auto_phonetic_pun(
             flush=True,
         )
     return auto_scored
+
+
+@dataclass
+class PreSolveResult:
+    """Result of Phase-1 Question-Only speculative pre-solving before options A-D appear."""
+
+    question_key: str
+    question_text: str
+    profile_key: str
+    status: str = "PREDICTED"
+    canonical_answer: str = ""
+    aliases: list[str] = field(default_factory=list)
+    reasoning: str = ""
+    confidence_tier: str = "HIGH_LOGIC"
+    question_type: str = "FACTUAL"
+    option_dependent: bool = False
+    en_idioms: list[str] = field(default_factory=list)
+    risk_reason: str = "standard"
+    is_risky: bool = False
+    model: str = ""
+    decision: str = "ECO-SOLO"
+    confidence_pct: int = 85
+    confidence_detail: str = ""
+    needs_check: bool = False
+    votes: dict[str, str] = field(default_factory=dict)
+    votes_str: str = ""
+    consensus_count: int = 0
+    thoughts: int = 0
+    llm_ms: int = 0
+    search_used: bool = False
+    json_fallback: bool = False
+    created_at: float = field(default_factory=time.time)
+
+
+@dataclass
+class _PreSolveCacheEntry:
+    """Thread-safe TTL entry holding in-flight Future, cancellation signals, and PreSolveResult."""
+
+    question_key: str
+    profile_key: str
+    created_at: float
+    cancel_event: threading.Event = field(default_factory=threading.Event)
+    future: Future[PreSolveResult] | None = None
+    result: PreSolveResult | None = None
+    _child_lock: threading.Lock = field(default_factory=threading.Lock)
+    _child_events: list[threading.Event] = field(default_factory=list)
+    _child_progs: list[CallProgress] = field(default_factory=list)
+
+    def register_seat(self, child_ev: threading.Event, prog: CallProgress | None = None) -> None:
+        with self._child_lock:
+            self._child_events.append(child_ev)
+            if prog is not None:
+                self._child_progs.append(prog)
+            if self.cancel_event.is_set():
+                child_ev.set()
+                if prog is not None:
+                    prog.abort_stream()
+
+    def cancel_all(self) -> None:
+        self.cancel_event.set()
+        with self._child_lock:
+            for ev in self._child_events:
+                ev.set()
+            for prog in self._child_progs:
+                prog.abort_stream()
+        if self.future is not None and not self.future.done():
+            self.future.cancel()
+
+
+@dataclass
+class MatchResult:
+    """Outcome of deterministic Phase-2 matching against revealed options A-D."""
+
+    matched: bool
+    letter: str = ""
+    option_text: str = ""
+    top_score: float = 0.0
+    second_score: float = 0.0
+    matched_via: str = ""
+    reason: str = ""
+    scores: dict[str, float] = field(default_factory=dict)
+
+
+def normalize_question_key(question_text: str) -> str:
+    """Compute stable hash key from normalized Block-1 question text across ready/full phases."""
+    cleaned = strip_ready_phase_lines(question_text or "")
+    cleaned = re.sub(r"^(?:q|soal)\s*:\s*", "", cleaned, flags=re.I)
+    cleaned = unicodedata.normalize("NFKC", cleaned).lower()
+    cleaned = re.sub(r"[^\w]+", " ", cleaned).strip()
+    if not cleaned:
+        return ""
+    return hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:16]
+
+
+_LEADING_ARTICLES = ("the", "a", "an", "sebuah", "seorang", "sang", "para", "si")
+_ORDINAL_WORDS: dict[str, int] = {
+    "pertama": 1,
+    "kesatu": 1,
+    "first": 1,
+    "kedua": 2,
+    "second": 2,
+    "ketiga": 3,
+    "third": 3,
+    "keempat": 4,
+    "fourth": 4,
+    "kelima": 5,
+    "fifth": 5,
+    "keenam": 6,
+    "sixth": 6,
+    "ketujuh": 7,
+    "seventh": 7,
+    "kedelapan": 8,
+    "eighth": 8,
+    "kesembilan": 9,
+    "ninth": 9,
+    "kesepuluh": 10,
+    "tenth": 10,
+    "kesebelas": 11,
+    "eleventh": 11,
+    "keduabelas": 12,
+    "twelfth": 12,
+}
+_CARDINAL_ONES: dict[str, int] = {
+    "nol": 0,
+    "zero": 0,
+    "satu": 1,
+    "one": 1,
+    "dua": 2,
+    "two": 2,
+    "tiga": 3,
+    "three": 3,
+    "empat": 4,
+    "four": 4,
+    "lima": 5,
+    "five": 5,
+    "enam": 6,
+    "six": 6,
+    "tujuh": 7,
+    "seven": 7,
+    "delapan": 8,
+    "eight": 8,
+    "sembilan": 9,
+    "nine": 9,
+    "sepuluh": 10,
+    "ten": 10,
+    "sebelas": 11,
+    "eleven": 11,
+    "twelve": 12,
+    "thirteen": 13,
+    "fourteen": 14,
+    "fifteen": 15,
+    "sixteen": 16,
+    "seventeen": 17,
+    "eighteen": 18,
+    "nineteen": 19,
+    "seratus": 100,
+    "hundred": 100,
+    "seribu": 1000,
+    "sejuta": 1000000,
+}
+_CARDINAL_TENS: dict[str, int] = {
+    "twenty": 20,
+    "thirty": 30,
+    "forty": 40,
+    "fifty": 50,
+    "sixty": 60,
+    "seventy": 70,
+    "eighty": 80,
+    "ninety": 90,
+}
+_NUM_SCALE_WORDS: dict[str, int] = {
+    "ribu": 1000,
+    "rb": 1000,
+    "thousand": 1000,
+    "juta": 1000000,
+    "jt": 1000000,
+    "million": 1000000,
+}
+
+
+def _canonical_num_token(tok: str, mult: int = 1) -> str:
+    s = tok.strip()
+    if re.fullmatch(r"\d{1,3}(?:\.\d{3})+(?:,0+)?", s):
+        val = float(s.split(",")[0].replace(".", "")) * mult
+    elif re.fullmatch(r"\d{1,3}(?:,\d{3})+(?:\.0+)?", s):
+        val = float(s.split(".")[0].replace(",", "")) * mult
+    else:
+        s_clean = s.replace(",", ".") if ("," in s and "." not in s) else s.replace(",", "")
+        try:
+            val = float(s_clean) * mult
+        except ValueError:
+            return s.lstrip("0") or "0"
+    if abs(val - round(val)) < 1e-9:
+        return str(int(round(val)))
+    return f"{val:.6f}".rstrip("0").rstrip(".")
+
+
+def _parse_spelled_number(text: str) -> tuple[str, str] | None:
+    """Parse purely spelled Indonesian/English cardinals or ordinals into (num_str, tag)."""
+    t = re.sub(r"[\s-]+", " ", (text or "").lower()).strip()
+    if not t:
+        return None
+    if t in _ORDINAL_WORDS:
+        return str(_ORDINAL_WORDS[t]), "ord"
+    m_ke = re.fullmatch(r"ke\s*(\d+)", t)
+    if m_ke:
+        return _canonical_num_token(m_ke.group(1)), "ord"
+    m_en_ord = re.fullmatch(r"(\d+)(?:st|nd|rd|th)", t)
+    if m_en_ord:
+        return _canonical_num_token(m_en_ord.group(1)), "ord"
+    if t in _CARDINAL_ONES:
+        return str(_CARDINAL_ONES[t]), ""
+    if t in _CARDINAL_TENS:
+        return str(_CARDINAL_TENS[t]), ""
+    parts = t.split()
+    if len(parts) == 2 and parts[1] == "belas" and parts[0] in _CARDINAL_ONES and 1 <= _CARDINAL_ONES[parts[0]] <= 9:
+        return str(10 + _CARDINAL_ONES[parts[0]]), ""
+    if len(parts) == 2 and parts[1] == "puluh" and parts[0] in _CARDINAL_ONES and 2 <= _CARDINAL_ONES[parts[0]] <= 9:
+        return str(10 * _CARDINAL_ONES[parts[0]]), ""
+    if (
+        len(parts) == 3
+        and parts[1] == "puluh"
+        and parts[0] in _CARDINAL_ONES
+        and parts[2] in _CARDINAL_ONES
+        and 2 <= _CARDINAL_ONES[parts[0]] <= 9
+        and 1 <= _CARDINAL_ONES[parts[2]] <= 9
+    ):
+        return str(10 * _CARDINAL_ONES[parts[0]] + _CARDINAL_ONES[parts[2]]), ""
+    if len(parts) == 2 and parts[0] in _CARDINAL_TENS and parts[1] in _CARDINAL_ONES and 1 <= _CARDINAL_ONES[parts[1]] <= 9:
+        return str(_CARDINAL_TENS[parts[0]] + _CARDINAL_ONES[parts[1]]), ""
+    return None
+
+
+def _extract_norm_forms(raw: str) -> dict[str, Any]:
+    """Normalize surface option/answer into comparable text, numeric set, and unit-tagged quantity."""
+    s = unicodedata.normalize("NFKC", str(raw or "")).strip().lower()
+    if not s:
+        return {"norm": "", "no_art": "", "nums": (), "qty": None}
+
+    s = s.replace("º", "°")
+    s_work = re.sub(r"(\d)\s*(?:°|derajat|degrees?|deg)\b", r"\1 derajat", s)
+    s_work = re.sub(r"(\d)\s*°", r"\1 derajat", s_work)
+    s_work = re.sub(r"(\d)\s*(?:%|persen|percent)\b", r"\1 %", s_work)
+    s_work = re.sub(r"(\d)\s*%", r"\1 %", s_work)
+
+    has_currency = bool(re.match(r"^(?:rp\.?|idr|\$|usd|eur)\s*\d", s_work))
+    s_nocur = re.sub(r"\b(?:rp\.?|idr|usd|eur)\s*", "", s_work).replace("$", "").strip()
+
+    # Check if the entire string represents an unambiguous numeric / currency / single-unit value
+    qty: tuple[str, str] | None = None
+    spelled = _parse_spelled_number(re.sub(r"[^\w\s-]", " ", s_nocur))
+    if spelled is not None:
+        qty = spelled
+    else:
+        m_cur_num = re.fullmatch(
+            r"(\d+(?:[.,]\d+)*)\s*(ribu|rb|thousand|juta|jt|million)?(?:\s+([a-z%]{1,20}))?",
+            s_nocur.strip(" .,:;"),
+        )
+        if m_cur_num:
+            raw_num = m_cur_num.group(1)
+            scale_tok = m_cur_num.group(2) or ""
+            unit_tok = (m_cur_num.group(3) or "").strip()
+            mult = _NUM_SCALE_WORDS.get(scale_tok, 1)
+            num_core = _canonical_num_token(raw_num, mult=mult)
+            if has_currency and not unit_tok:
+                qty = (num_core, "currency")
+            elif unit_tok == "%":
+                qty = (num_core, "pct")
+            else:
+                qty = (num_core, unit_tok)
+
+    # Extract all normalized numbers inside the expression to block near-miss numeric conflicts
+    nums: list[str] = []
+    if qty is not None:
+        nums.append(qty[0])
+    else:
+        for m_n in re.finditer(r"(\d+(?:[.,]\d+)*)(?:\s*(ribu|rb|thousand|juta|jt|million))?", s_nocur):
+            mult_i = _NUM_SCALE_WORDS.get(m_n.group(2) or "", 1)
+            nums.append(_canonical_num_token(m_n.group(1), mult=mult_i))
+        for tok in re.findall(r"[a-z]+", s_nocur):
+            if tok in _ORDINAL_WORDS:
+                nums.append(str(_ORDINAL_WORDS[tok]))
+
+    # Canonical plain text normalization (join punctuation cleanly without breaking thousand groupings)
+    txt_norm = re.sub(r"(\d)\s*%\b", r"\1 persen", s_nocur)
+    txt_norm = re.sub(r"(\d)\s*derajat\b", r"\1 derajat", txt_norm)
+    txt_norm = re.sub(r"(?<=\d)[.,](?=\d{3}\b)", "", txt_norm)
+    txt_norm = re.sub(r"[^\w\s]", " ", txt_norm)
+    txt_norm = re.sub(r"\s+", " ", txt_norm).strip()
+
+    tokens = txt_norm.split()
+    while tokens and tokens[0] in _LEADING_ARTICLES and len(tokens) > 1:
+        tokens = tokens[1:]
+    no_art = " ".join(tokens)
+
+    return {
+        "norm": txt_norm,
+        "no_art": no_art,
+        "nums": tuple(nums),
+        "qty": qty,
+    }
+
+
+def _qty_compatible(q1: tuple[str, str] | None, q2: tuple[str, str] | None) -> bool:
+    """Return True when two extracted quantities match in value and have non-conflicting units."""
+    if q1 is None or q2 is None:
+        return False
+    val1, u1 = q1
+    val2, u2 = q2
+    if val1 != val2:
+        return False
+    if u1 == u2:
+        return True
+    if u1 == "" or u2 == "":
+        # Bare integers can bridge to currency, ordinal, angle, or a single unit term cleanly
+        return True
+    return False
+
+
+def _score_candidate_vs_option(cand: str, opt: str) -> float:
+    """Score similarity in [0.0, 1.0], returning 1.00 strictly on unambiguous normalized equality."""
+    fc = _extract_norm_forms(cand)
+    fo = _extract_norm_forms(opt)
+    if not fc["norm"] or not fo["norm"]:
+        return 0.0
+    if fc["norm"] == fo["norm"] or (fc["no_art"] and fc["no_art"] == fo["no_art"]):
+        return 1.00
+    if _qty_compatible(fc["qty"], fo["qty"]):
+        return 1.00
+    if fc["nums"] and fo["nums"] and fc["nums"] != fo["nums"]:
+        return min(0.45, SequenceMatcher(None, fc["no_art"], fo["no_art"]).ratio())
+    sim = SequenceMatcher(None, fc["no_art"], fo["no_art"]).ratio()
+    return min(0.99, sim)
+
+
+def _presolve_answers_equivalent(res_a: dict[str, Any], res_b: dict[str, Any]) -> bool:
+    """Return True when two Phase-1 pre-solve results express the same canonical answer."""
+    if bool(res_a.get("option_dependent")) != bool(res_b.get("option_dependent")):
+        return False
+    if bool(res_a.get("option_dependent")) and bool(res_b.get("option_dependent")):
+        return True
+    cands_a = [str(res_a.get("canonical_answer") or "").strip(), *(res_a.get("aliases") or [])]
+    cands_b = [str(res_b.get("canonical_answer") or "").strip(), *(res_b.get("aliases") or [])]
+    cands_a = [c for c in cands_a if c]
+    cands_b = [c for c in cands_b if c]
+    for ca in cands_a:
+        for cb in cands_b:
+            if _score_candidate_vs_option(ca, cb) >= 1.00:
+                return True
+    return False
+
+
+def match_presolve_to_options(
+    presolve: PreSolveResult,
+    options: dict[str, str],
+) -> MatchResult:
+    """Deterministically map Phase-1 PreSolveResult onto clean revealed options A-D."""
+    risk_low = str(presolve.risk_reason or "").strip().lower()
+    if presolve.status != "PREDICTED":
+        return MatchResult(matched=False, reason=f"status:{presolve.status.lower()}")
+    if presolve.option_dependent:
+        return MatchResult(matched=False, reason="option_dependent")
+    if presolve.confidence_tier not in ("VERIFIED_FACT", "HIGH_LOGIC"):
+        return MatchResult(matched=False, reason=f"low_tier:{presolve.confidence_tier}")
+    if presolve.question_type == "PUN_JOKE_AMBIGUOUS" or risk_low.startswith(("riddle_pun:", "riddle_state:")):
+        return MatchResult(matched=False, reason="riddle_or_ambiguous")
+
+    clean_opts: dict[str, str] = {}
+    for ltr in ("A", "B", "C", "D"):
+        val = str((options or {}).get(ltr) or "").strip()
+        if not val:
+            return MatchResult(matched=False, reason="incomplete_ocr_options")
+        clean_opts[ltr] = val
+
+    cands: list[str] = []
+    seen_c: set[str] = set()
+    for raw_c in [presolve.canonical_answer, *(presolve.aliases or [])]:
+        c_txt = str(raw_c or "").strip()
+        c_low = c_txt.lower()
+        if c_txt and c_low not in seen_c:
+            seen_c.add(c_low)
+            cands.append(c_txt)
+    if not cands:
+        return MatchResult(matched=False, reason="empty_canonical_answer")
+
+    scores: dict[str, float] = {
+        ltr: max(_score_candidate_vs_option(cand, opt_val) for cand in cands)
+        for ltr, opt_val in clean_opts.items()
+    }
+    exact_hits = [ltr for ltr in ("A", "B", "C", "D") if scores[ltr] >= 1.00]
+    ranked = sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))
+    top_ltr, top_score = ranked[0]
+    second_score = ranked[1][1]
+
+    if len(exact_hits) == 1:
+        win_ltr = exact_hits[0]
+        return MatchResult(
+            matched=True,
+            letter=win_ltr,
+            option_text=clean_opts[win_ltr],
+            top_score=scores[win_ltr],
+            second_score=second_score,
+            matched_via="exact",
+            reason="exact_unique",
+            scores=scores,
+        )
+    if len(exact_hits) > 1:
+        return MatchResult(
+            matched=False,
+            top_score=top_score,
+            second_score=second_score,
+            reason="tie_exact",
+            scores=scores,
+        )
+    if top_score >= 0.88 and (top_score - second_score) >= 0.25:
+        return MatchResult(
+            matched=True,
+            letter=top_ltr,
+            option_text=clean_opts[top_ltr],
+            top_score=top_score,
+            second_score=second_score,
+            matched_via="fuzzy",
+            reason="fuzzy_margin",
+            scores=scores,
+        )
+    reason = "low_score" if top_score < 0.88 else "narrow_margin"
+    return MatchResult(
+        matched=False,
+        top_score=top_score,
+        second_score=second_score,
+        reason=reason,
+        scores=scores,
+    )
 
 
 def _maybe_apply_phonetic_pun_override(
@@ -771,11 +1222,42 @@ class QuizSolver:
         self.client = client
         self._cache: dict[str, dict[str, Any]] = {}
         self._cache_lock = threading.Lock()
+        self._presolve_cache: dict[str, _PreSolveCacheEntry] = {}
+        self._presolve_lock = threading.Lock()
         self._executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="quiz-llm")
+
+    @property
+    def pre_solve_cache(self) -> dict[str, _PreSolveCacheEntry]:
+        """Return thread-guarded Phase-1 Question-Only pre-solve TTL cache."""
+        return self._presolve_cache
 
     def clear_cache(self) -> None:
         with self._cache_lock:
             self._cache.clear()
+        with self._presolve_lock:
+            for entry in self._presolve_cache.values():
+                entry.cancel_all()
+            self._presolve_cache.clear()
+
+    def _prune_presolve_cache_locked(self, now: float | None = None) -> None:
+        ts_now = time.time() if now is None else now
+        expired = [
+            k
+            for k, entry in self._presolve_cache.items()
+            if (ts_now - entry.created_at) >= PRESOLVE_CACHE_TTL_SEC
+        ]
+        for k in expired:
+            old = self._presolve_cache.pop(k, None)
+            if old is not None:
+                old.cancel_all()
+
+    def _get_presolve_entry(self, profile_key: str, q_key: str) -> _PreSolveCacheEntry | None:
+        if not q_key:
+            return None
+        cache_id = f"{profile_key}:{q_key}"
+        with self._presolve_lock:
+            self._prune_presolve_cache_locked()
+            return self._presolve_cache.get(cache_id)
 
     def get_stats_snapshot(self, profile_key: str | None = None) -> dict[str, Any]:
         prof = get_profile(profile_key or DEFAULT_PROFILE)
@@ -812,6 +1294,7 @@ class QuizSolver:
         riddle_mode: str | bool = "",
         risk_reason: str = "standard",
         ocr_options: dict[str, str] | None = None,
+        presolve_en_idioms: list[str] | None = None,
     ) -> tuple[dict[str, Any] | None, str, bool]:
         """Run Cross-Provider Tri-Ensemble with Smart Arbiter Escalation, Domain-Aware Tie-Break, and Google-Stall Backup."""
         riddle_norm = str(riddle_mode or "").strip().lower()
@@ -1070,7 +1553,11 @@ class QuizSolver:
         ) -> dict[str, dict[str, Any]]:
             nonlocal pun_auto_computed, pun_auto_cached
             if not pun_auto_computed:
-                pun_auto_cached = _compute_auto_phonetic_pun(results_list, card_opts_in)
+                pun_auto_cached = _compute_auto_phonetic_pun(
+                    results_list,
+                    card_opts_in,
+                    extra_idioms=presolve_en_idioms,
+                )
                 pun_auto_computed = True
             return pun_auto_cached
 
@@ -1581,6 +2068,7 @@ class QuizSolver:
         errors: list[str],
         riddle_mode: str | bool = "",
         ocr_options: dict[str, str] | None = None,
+        presolve_en_idioms: list[str] | None = None,
     ) -> tuple[dict[str, Any] | None, str, bool]:
         """Run Eco-Smart Text-First routing (1 call standard, 2 concurrent calls risky)."""
         primary_m = prof["primary_model"]
@@ -1751,7 +2239,11 @@ class QuizSolver:
             card_opts = {**(ocr_options or {}), **(p_res.get("options") or {}), **(v_res.get("options") or {})}
             auto_scored: dict[str, dict[str, Any]] = {}
             if r_kind == "pun":
-                auto_scored = _compute_auto_phonetic_pun([p_res, v_res], card_opts)
+                auto_scored = _compute_auto_phonetic_pun(
+                    [p_res, v_res],
+                    card_opts,
+                    extra_idioms=presolve_en_idioms,
+                )
                 override_res = _maybe_apply_phonetic_pun_override([p_res, v_res], auto_scored, card_opts, p_res)
                 if override_res is not None:
                     override_res["votes"] = votes_map
@@ -2430,6 +2922,760 @@ class QuizSolver:
 
         return None, "PRIMARY", hedge_launched
 
+    def _merge_presolve_lists(
+        self,
+        winner: dict[str, Any],
+        others: list[dict[str, Any]],
+    ) -> tuple[list[str], list[str]]:
+        canonical_low = str(winner.get("canonical_answer") or "").strip().lower()
+        aliases: list[str] = []
+        seen_a = {canonical_low} if canonical_low else set()
+        idioms: list[str] = []
+        seen_i: set[str] = set()
+        for res in [winner, *others]:
+            for raw_a in (res.get("aliases") or []):
+                txt_a = str(raw_a or "").strip()
+                low_a = txt_a.lower()
+                if txt_a and low_a not in seen_a:
+                    seen_a.add(low_a)
+                    aliases.append(txt_a)
+            for raw_i in (res.get("en_idioms") or []):
+                txt_i = str(raw_i or "").strip()
+                low_i = txt_i.lower()
+                if txt_i and low_i not in seen_i:
+                    seen_i.add(low_i)
+                    idioms.append(txt_i)
+        return aliases[:6], idioms[:6]
+
+    def _presolve_eco_smart(
+        self,
+        *,
+        question_text: str,
+        prof: dict[str, Any],
+        s_mode: str,
+        t_start: float,
+        hard_deadline: float,
+        is_risky: bool,
+        risk_reason: str,
+        presearch_evidence: str | None,
+        presearch_meta: dict[str, Any] | None,
+        entry: _PreSolveCacheEntry,
+    ) -> tuple[dict[str, Any] | None, str]:
+        """Run Eco-Smart Question-Only pre-solve preserving exact roster and risk escalation."""
+        primary_m = prof["primary_model"]
+        r_kind = _riddle_kind(risk_reason)
+        risk_lower = str(risk_reason or "").strip().lower()
+        is_cipher_decode = risk_lower.startswith("cipher_decode:")
+        is_lyric_pop = risk_lower.startswith("lyric_pop:")
+        is_deep_risk = (r_kind == "pun") or is_cipher_decode or is_lyric_pop
+        riddle_verifier_m = str(prof.get("riddle_verifier_model") or "")
+        cipher_verifier_m = str(prof.get("cipher_verifier_model") or "")
+        lyric_verifier_m = str(prof.get("lyric_verifier_model") or "")
+        if r_kind == "pun" and riddle_verifier_m:
+            verifier_m = riddle_verifier_m
+        elif is_cipher_decode and cipher_verifier_m:
+            verifier_m = cipher_verifier_m
+        elif is_lyric_pop and lyric_verifier_m:
+            verifier_m = lyric_verifier_m
+        else:
+            verifier_m = str(prof.get("verifier_model") or "gemini/gemini-3.1-flash-lite")
+        hedge_m = str(prof.get("fast_hedge_model") or "gemini/gemini-3.1-flash-lite")
+        emerg_m = str(prof.get("emergency_rescue_model") or "gemini/gemini-3.5-flash")
+
+        def _usable(mid: str) -> bool:
+            in_cd, _ = is_model_in_cooldown(mid)
+            return bool(mid) and not get_model_caps(mid).disabled and not in_cd
+
+        def _role_prof(mid: str, eff_key: str, tok_key: str, def_tok: int) -> dict[str, Any]:
+            spec = get_model_spec(mid)
+            effort = prof.get(eff_key, spec.get("default_reasoning_effort"))
+            thinking_on = bool(spec.get("supports_thinking_extra_body", False)) and bool(
+                prof.get("thinking_enabled", True)
+            )
+            return {
+                **prof,
+                "thinking_enabled": thinking_on,
+                "reasoning_effort": effort,
+                "max_tokens": int(prof.get(tok_key, def_tok)),
+                "use_json_schema": bool(prof.get("use_json_schema", False)),
+                "stream": True,
+            }
+
+        p_tok_key = "deep_primary_max_tokens" if (is_deep_risk and "deep_primary_max_tokens" in prof) else "primary_max_tokens"
+        p_prof = _role_prof(primary_m, "primary_reasoning_effort", p_tok_key, 1024 if is_deep_risk else 768)
+        v_eff_k = (
+            "riddle_verifier_reasoning_effort"
+            if r_kind == "pun"
+            else ("cipher_verifier_reasoning_effort" if is_cipher_decode else ("lyric_verifier_reasoning_effort" if is_lyric_pop else "verifier_reasoning_effort"))
+        )
+        v_tok_k = (
+            "riddle_verifier_max_tokens"
+            if r_kind == "pun"
+            else ("cipher_verifier_max_tokens" if is_cipher_decode else ("lyric_verifier_max_tokens" if is_lyric_pop else "verifier_max_tokens"))
+        )
+        v_prof = _role_prof(verifier_m, v_eff_k, v_tok_k, 768)
+        h_prof = _role_prof(hedge_m, "hedge_reasoning_effort", "hedge_max_tokens", 768)
+        e_prof = _role_prof(emerg_m, "emergency_rescue_reasoning_effort", "emergency_rescue_max_tokens", 384)
+        e_prof["read_timeout_sec"] = float(prof.get("emergency_rescue_timeout_sec", 2.4))
+
+        def _submit_ps(mid: str, r_prof: dict[str, Any], fresh: bool, prog: CallProgress, c_ev: threading.Event) -> Future[dict[str, Any]]:
+            entry.register_seat(c_ev, prog)
+            return self._executor.submit(
+                self.client.complete_presolve,
+                model_id=mid,
+                question_text=question_text,
+                profile=r_prof,
+                search_mode=s_mode,
+                hard_deadline=hard_deadline,
+                fresh_connection=fresh,
+                progress=prog,
+                presearch_evidence=presearch_evidence,
+                presearch_meta=presearch_meta,
+                cancel_event=c_ev,
+                riddle_mode=r_kind,
+            )
+
+        def _format_two(p_r: dict[str, Any], v_r: dict[str, Any], p_mid: str, v_mid: str) -> tuple[dict[str, str], str]:
+            p_lbl = _seat_alias(p_mid)[:10]
+            v_lbl = _seat_alias(v_mid)[:10]
+            if p_lbl == v_lbl:
+                p_lbl, v_lbl = f"{p_lbl[:8]}1", f"{v_lbl[:8]}2"
+            pa = "?" if p_r.get("option_dependent") else str(p_r.get("canonical_answer") or "-")[:18]
+            va = "?" if v_r.get("option_dependent") else str(v_r.get("canonical_answer") or "-")[:18]
+            return {p_lbl: pa, v_lbl: va}, f"{p_lbl}:{pa} {v_lbl}:{va}"
+
+        if is_risky:
+            p_cancel, v_cancel, e_cancel = threading.Event(), threading.Event(), threading.Event()
+            p_prog, v_prog, e_prog = CallProgress(primary_m), CallProgress(verifier_m), CallProgress(emerg_m)
+            active_v = verifier_m if (_usable(verifier_m) and verifier_m != primary_m) else hedge_m
+            v_rprof = v_prof if active_v == verifier_m else h_prof
+            pending: dict[Future[dict[str, Any]], str] = {}
+            if _usable(primary_m):
+                pending[_submit_ps(primary_m, p_prof, False, p_prog, p_cancel)] = "primary"
+            if _usable(active_v) and active_v != primary_m:
+                pending[_submit_ps(active_v, v_rprof, True, v_prog, v_cancel)] = "verifier"
+            p_res: dict[str, Any] | None = None
+            v_res: dict[str, Any] | None = None
+            dual_cutoff = min(t_start + float(prof.get("dual_cutoff_sec", 6.6)), hard_deadline - 0.15)
+            partner_grace = float(prof.get("escalated_partner_grace_sec", 3.4) if active_v == "gemini/gemini-3.5-flash" else prof.get("partner_grace_sec", 2.6))
+            emerg_at = t_start + float(prof.get("risky_emergency_rescue_sec", 5.4))
+            emerg_launched = False
+            release_at: float | None = None
+
+            def _stop_all() -> None:
+                p_cancel.set()
+                v_cancel.set()
+                e_cancel.set()
+                for pr in (p_prog, v_prog, e_prog):
+                    pr.abort_stream()
+                for f_r in list(pending):
+                    f_r.cancel()
+                pending.clear()
+
+            while pending and time.time() < dual_cutoff:
+                if entry.cancel_event.is_set():
+                    _stop_all()
+                    return None, "CANCELLED"
+                now_t = time.time()
+                if release_at is not None and now_t >= release_at and (p_res is not None or v_res is not None):
+                    break
+                if (not emerg_launched) and p_res is None and v_res is None and now_t >= emerg_at and _usable(emerg_m):
+                    emerg_launched = True
+                    pending[_submit_ps(emerg_m, e_prof, True, e_prog, e_cancel)] = "emergency"
+                wait_s = max(0.01, min(0.03, dual_cutoff - now_t))
+                done, _ = wait(list(pending), timeout=wait_s, return_when=FIRST_COMPLETED)
+                for f_d in done:
+                    role = pending.pop(f_d)
+                    try:
+                        r_d = f_d.result()
+                    except Exception:
+                        continue
+                    if role == "emergency":
+                        _stop_all()
+                        return r_d, "EMERGENCY-RESCUE"
+                    if role == "primary":
+                        p_res = r_d
+                        if v_res is None and pending:
+                            release_at = min(dual_cutoff, time.time() + partner_grace)
+                    else:
+                        v_res = r_d
+                        if p_res is None and pending and release_at is None:
+                            release_at = min(dual_cutoff, time.time() + partner_grace)
+                    if p_res is not None and v_res is not None:
+                        break
+                if p_res is not None and v_res is not None:
+                    break
+
+            _stop_all()
+            if p_res is not None and v_res is not None:
+                v_map, v_str = _format_two(p_res, v_res, primary_m, active_v)
+                agree = _presolve_answers_equivalent(p_res, v_res)
+                if agree:
+                    chosen = dict(p_res)
+                    t_rk = {"LOW_GUESS": 0, "MODERATE_UNCERTAIN": 1, "HIGH_LOGIC": 2, "VERIFIED_FACT": 3}
+                    t_p = str(p_res.get("confidence_tier") or "HIGH_LOGIC")
+                    t_v = str(v_res.get("confidence_tier") or "HIGH_LOGIC")
+                    chosen["confidence_tier"] = t_p if t_rk.get(t_p, 2) <= t_rk.get(t_v, 2) else t_v
+                    al, idm = self._merge_presolve_lists(chosen, [v_res])
+                    chosen["aliases"] = al
+                    chosen["en_idioms"] = idm
+                    chosen["votes"] = v_map
+                    chosen["votes_str"] = v_str
+                    return chosen, "ECO-CONSENSUS"
+                p_rk = _EPISTEMIC_TIER_RANK.get(str(p_res.get("confidence_tier") or "HIGH_LOGIC"), 3)
+                v_rk = _EPISTEMIC_TIER_RANK.get(str(v_res.get("confidence_tier") or "HIGH_LOGIC"), 3)
+                if v_rk > p_rk or (v_rk == p_rk and (is_lyric_pop or is_cipher_decode or r_kind == "pun") and active_v == "gemini/gemini-3.5-flash"):
+                    chosen = dict(v_res)
+                    other = p_res
+                    chosen["tier_override"] = v_rk >= 4 and p_rk <= 2
+                else:
+                    chosen = dict(p_res)
+                    other = v_res
+                    chosen["tier_override"] = p_rk >= 4 and v_rk <= 2
+                al, idm = self._merge_presolve_lists(chosen, [other])
+                chosen["aliases"] = al
+                chosen["en_idioms"] = idm
+                chosen["votes"] = v_map
+                chosen["votes_str"] = v_str
+                return chosen, "ECO-VERIFY"
+            if p_res is not None:
+                return p_res, ("ECO-SOLO-FAST" if str(p_res.get("confidence_tier")) == "VERIFIED_FACT" else "ECO-SINGLE")
+            if v_res is not None:
+                return v_res, "ECO-SINGLE"
+            return None, "PRIMARY"
+
+        # Non-risky Branch B: Primary + fresh-socket Hedge + Emergency Rescue
+        p_cancel, h_cancel, e_cancel = threading.Event(), threading.Event(), threading.Event()
+        p_prog, h_prog, e_prog = CallProgress(primary_m), CallProgress(hedge_m), CallProgress(emerg_m)
+        pending_b: dict[Future[dict[str, Any]], str] = {}
+        if _usable(primary_m):
+            pending_b[_submit_ps(primary_m, p_prof, False, p_prog, p_cancel)] = "primary"
+        elif _usable(hedge_m):
+            pending_b[_submit_ps(hedge_m, h_prof, True, h_prog, h_cancel)] = "hedge"
+        hedge_at = t_start + float(prof.get("hedge_trigger_sec", 2.6))
+        hedge_grace = float(prof.get("hedge_grace_sec", 0.35))
+        emerg_at = t_start + float(prof.get("emergency_rescue_trigger_sec", 4.8))
+        hedge_launched = any(r == "hedge" for r in pending_b.values())
+        emerg_launched = False
+        hedge_res: dict[str, Any] | None = None
+        hedge_done_at = 0.0
+
+        def _abort_b() -> None:
+            p_cancel.set()
+            h_cancel.set()
+            e_cancel.set()
+            for pr in (p_prog, h_prog, e_prog):
+                pr.abort_stream()
+            for f_r in list(pending_b):
+                f_r.cancel()
+            pending_b.clear()
+
+        while pending_b and time.time() < hard_deadline:
+            if entry.cancel_event.is_set():
+                _abort_b()
+                return None, "CANCELLED"
+            now_t = time.time()
+            if hedge_res is not None and (now_t - hedge_done_at) >= hedge_grace:
+                _abort_b()
+                return hedge_res, "HEDGE-RESCUE"
+            if (not hedge_launched) and (now_t >= hedge_at or not pending_b) and _usable(hedge_m):
+                hedge_launched = True
+                pending_b[_submit_ps(hedge_m, h_prof, True, h_prog, h_cancel)] = "hedge"
+            if hedge_launched and (not emerg_launched) and hedge_res is None and now_t >= emerg_at and _usable(emerg_m):
+                if p_prog.snapshot()["bytes_received"] == 0 and h_prog.snapshot()["bytes_received"] == 0:
+                    emerg_launched = True
+                    pending_b[_submit_ps(emerg_m, e_prof, True, e_prog, e_cancel)] = "emergency"
+            wait_s = max(0.01, min(0.03, hard_deadline - now_t))
+            done, _ = wait(list(pending_b), timeout=wait_s, return_when=FIRST_COMPLETED)
+            for f_d in done:
+                role = pending_b.pop(f_d)
+                try:
+                    r_d = f_d.result()
+                except Exception:
+                    continue
+                if role == "primary":
+                    _abort_b()
+                    return r_d, "HEDGE" if hedge_launched else "ECO-SOLO"
+                if role == "hedge":
+                    hedge_res = r_d
+                    hedge_done_at = time.time()
+                else:
+                    _abort_b()
+                    return r_d, "EMERGENCY-RESCUE"
+        _abort_b()
+        if hedge_res is not None:
+            return hedge_res, "HEDGE-RESCUE"
+        return None, "PRIMARY"
+
+    def _presolve_tri_ensemble(
+        self,
+        *,
+        question_text: str,
+        prof: dict[str, Any],
+        s_mode: str,
+        t_start: float,
+        hard_deadline: float,
+        risk_reason: str,
+        presearch_evidence: str | None,
+        presearch_meta: dict[str, Any] | None,
+        entry: _PreSolveCacheEntry,
+    ) -> tuple[dict[str, Any] | None, str]:
+        """Run Pay-to-Win Question-Only Tri-Ensemble (Core Duo G3.5+Luna + Smart Arbiter Qwen4-Max)."""
+        r_kind = _riddle_kind(risk_reason)
+        risk_lower = str(risk_reason or "").strip().lower()
+        arbiter_prefixes = tuple(
+            str(p).strip().lower()
+            for p in (prof.get("arbiter_immediate_risk_prefixes") or ("lyric_pop:", "cipher_decode:", "riddle_pun:", "riddle_state:"))
+        )
+        is_high_complex = bool(r_kind) or risk_lower.startswith(arbiter_prefixes)
+        provider_priority = list(prof.get("ensemble_provider_priority") or ["alibaba", "google", "openai"])
+        ensemble_cutoff = min(t_start + float(prof.get("ensemble_cutoff_sec", ENSEMBLE_CUTOFF_SEC)), hard_deadline - 0.15)
+        raw_members = list(prof.get("ensemble_models") or [])
+        slots: list[dict[str, Any]] = []
+        for idx, member in enumerate(raw_members):
+            mid = str(member.get("model_id") or "")
+            if not mid or get_model_caps(mid).disabled:
+                continue
+            in_cd, _ = is_model_in_cooldown(mid)
+            if in_cd:
+                continue
+            spec = get_model_spec(mid)
+            effort = member.get("reasoning_effort", spec.get("default_reasoning_effort"))
+            max_tok = int(member.get("max_tokens", spec.get("default_max_tokens", 768)))
+            provider = str(member.get("provider") or spec.get("provider") or "openai").lower()
+            slots.append(
+                {
+                    "idx": idx,
+                    "model_id": mid,
+                    "code": str(member.get("code") or spec.get("provider_code") or mid[0].upper()),
+                    "provider": provider,
+                    "provider_rank": provider_priority.index(provider) if provider in provider_priority else 99,
+                    "priority": int(member.get("priority", idx + 1)),
+                    "effort": effort,
+                    "max_tokens": max_tok,
+                    "prog": CallProgress(mid),
+                    "cancel_event": threading.Event(),
+                }
+            )
+        if not slots:
+            return None, "PRIMARY"
+
+        slots_by_idx = {s["idx"]: s for s in slots}
+        arbiter_slot = next((s for s in slots if s["priority"] == 1), None) if len(slots) >= 3 else None
+        core_slots = [s for s in slots if s is not arbiter_slot]
+        pending: dict[Future[dict[str, Any]], int] = {}
+        completed: dict[int, dict[str, Any]] = {}
+        failed: dict[int, str] = {}
+        launched: set[int] = set()
+        arbiter_launched = False
+        fast_backup_launched = False
+        split_detected_at: float | None = None
+
+        def _launch(sl: dict[str, Any]) -> None:
+            entry.register_seat(sl["cancel_event"], sl["prog"])
+            m_prof = {
+                **prof,
+                "thinking_enabled": bool(sl["effort"] and str(sl["effort"]).lower() != "none"),
+                "reasoning_effort": sl["effort"],
+                "max_tokens": sl["max_tokens"],
+                "stream": True,
+                "use_json_schema": bool(prof.get("use_json_schema", False)),
+            }
+            fut = self._executor.submit(
+                self.client.complete_presolve,
+                model_id=sl["model_id"],
+                question_text=question_text,
+                profile=m_prof,
+                search_mode=s_mode,
+                hard_deadline=hard_deadline,
+                fresh_connection=True,
+                progress=sl["prog"],
+                presearch_evidence=presearch_evidence,
+                presearch_meta=presearch_meta,
+                cancel_event=sl["cancel_event"],
+                riddle_mode=r_kind,
+            )
+            pending[fut] = sl["idx"]
+            launched.add(sl["idx"])
+
+        if arbiter_slot is not None and not is_high_complex:
+            for s in core_slots:
+                _launch(s)
+        else:
+            for s in slots:
+                _launch(s)
+            arbiter_launched = arbiter_slot is not None
+
+        stall_trig = min(float(prof.get("arbiter_stall_trigger_sec", 2.6)), max(0.05, (ensemble_cutoff - t_start) * 0.45))
+        sym_backup_trig = float(prof.get("symmetric_stall_backup_sec", 3.6))
+
+        def _stop_pending() -> None:
+            for f_r, si in list(pending.items()):
+                slots_by_idx[si]["cancel_event"].set()
+                slots_by_idx[si]["prog"].abort_stream()
+                f_r.cancel()
+            pending.clear()
+
+        def _find_agreement() -> list[int]:
+            if len(completed) < 2:
+                return []
+            idxs = sorted(
+                completed.keys(),
+                key=lambda si: (slots_by_idx[si]["priority"], slots_by_idx[si]["provider_rank"], si),
+            )
+            best_group: list[int] = []
+            for base_i in idxs:
+                grp = [si for si in idxs if _presolve_answers_equivalent(completed[base_i], completed[si])]
+                if len(grp) >= 2 and len(grp) > len(best_group):
+                    best_group = grp
+            return best_group
+
+        def _finalize(win_idx: int, dec_name: str, consensus_cnt: int = 0) -> tuple[dict[str, Any], str]:
+            _stop_pending()
+            out = dict(completed[win_idx])
+            others = [res for si, res in completed.items() if si != win_idx]
+            al, idm = self._merge_presolve_lists(out, others)
+            out["aliases"] = al
+            out["en_idioms"] = idm
+            if dec_name in ("TRI-CONSENSUS", "TRI-MAJORITY") and any(bool(r.get("option_dependent")) for r in completed.values()):
+                if sum(1 for r in completed.values() if r.get("option_dependent")) >= 2:
+                    out["option_dependent"] = True
+            if dec_name == "TRI-CONSENSUS" and len(completed) >= 2:
+                t_rk = {"LOW_GUESS": 0, "MODERATE_UNCERTAIN": 1, "HIGH_LOGIC": 2, "VERIFIED_FACT": 3}
+                out["confidence_tier"] = min(
+                    (str(r.get("confidence_tier") or "HIGH_LOGIC") for r in completed.values()),
+                    key=lambda t: t_rk.get(t, 2),
+                )
+            v_dict: dict[str, str] = {}
+            v_parts: list[str] = []
+            for sl in slots:
+                si = sl["idx"]
+                if si in completed:
+                    val = "?" if completed[si].get("option_dependent") else str(completed[si].get("canonical_answer") or "-")[:14]
+                elif si in failed:
+                    val = "X"
+                else:
+                    val = "-"
+                v_dict[sl["code"]] = val
+                v_parts.append(f"{sl['code']}:{val}")
+            out["votes"] = v_dict
+            out["votes_str"] = " ".join(v_parts)
+            out["consensus_count"] = consensus_cnt
+            return out, dec_name
+
+        while pending and time.time() < ensemble_cutoff:
+            if entry.cancel_event.is_set():
+                _stop_pending()
+                return None, "CANCELLED"
+            now_t = time.time()
+            elapsed_t = now_t - t_start
+            if len(completed) >= 2 and not _find_agreement() and split_detected_at is None:
+                split_detected_at = now_t
+            if arbiter_slot is not None and not arbiter_launched and now_t < ensemble_cutoff - 0.05:
+                has_unc = any(
+                    str(r.get("confidence_tier") or "").upper() in ("MODERATE_UNCERTAIN", "LOW_GUESS")
+                    for r in completed.values()
+                )
+                if (split_detected_at is not None) or has_unc or failed or (elapsed_t >= stall_trig and len(completed) < 2):
+                    arbiter_launched = True
+                    _launch(arbiter_slot)
+            if (not fast_backup_launched) and len(completed) == 1 and elapsed_t >= sym_backup_trig and now_t < ensemble_cutoff - 0.15:
+                b_mid = str(prof.get("fast_backup_model") or "gemini/gemini-3.1-flash-lite")
+                in_cd_b, _ = is_model_in_cooldown(b_mid)
+                if not get_model_caps(b_mid).disabled and not in_cd_b and not any(s["model_id"] == b_mid for s in slots):
+                    sole_i = next(iter(completed))
+                    other_zero = all((si in failed) or (slots_by_idx[si]["prog"].snapshot()["bytes_received"] == 0) for si in launched if si != sole_i)
+                    if other_zero:
+                        fast_backup_launched = True
+                        b_idx = max(slots_by_idx.keys(), default=-1) + 1
+                        b_sl = {
+                            "idx": b_idx,
+                            "model_id": b_mid,
+                            "code": str(prof.get("fast_backup_code") or "G3.1L"),
+                            "provider": "google",
+                            "provider_rank": provider_priority.index("google") if "google" in provider_priority else 99,
+                            "priority": 4,
+                            "effort": prof.get("fast_backup_reasoning_effort", "low"),
+                            "max_tokens": int(prof.get("fast_backup_max_tokens", 512)),
+                            "prog": CallProgress(b_mid),
+                            "cancel_event": threading.Event(),
+                        }
+                        slots.append(b_sl)
+                        slots_by_idx[b_idx] = b_sl
+                        _launch(b_sl)
+            wait_s = max(0.01, min(0.03, ensemble_cutoff - now_t))
+            done, _ = wait(list(pending), timeout=wait_s, return_when=FIRST_COMPLETED)
+            for f_d in done:
+                si = pending.pop(f_d)
+                try:
+                    completed[si] = f_d.result()
+                except Exception as exc:
+                    failed[si] = str(exc)[:80]
+            grp = _find_agreement()
+            if grp:
+                is_cons = len(grp) == len(completed)
+                return _finalize(grp[0], "TRI-CONSENSUS" if is_cons else "TRI-MAJORITY", len(grp) if is_cons else 0)
+
+        _stop_pending()
+        grp = _find_agreement()
+        if grp:
+            is_cons = len(grp) == len(completed)
+            return _finalize(grp[0], "TRI-CONSENSUS" if is_cons else "TRI-MAJORITY", len(grp) if is_cons else 0)
+        if len(completed) >= 2:
+            arb_i = arbiter_slot["idx"] if arbiter_slot is not None else -1
+            if arb_i in completed:
+                win_i = min(completed.keys(), key=lambda si: (slots_by_idx[si]["priority"], slots_by_idx[si]["provider_rank"], si))
+            else:
+                win_i = min(
+                    completed.keys(),
+                    key=lambda si: (
+                        -_EPISTEMIC_TIER_RANK.get(str(completed[si].get("confidence_tier") or "HIGH_LOGIC"), 3),
+                        0 if (r_kind == "state" and slots_by_idx[si]["model_id"] == "gpt-5.6-luna") else 1,
+                        slots_by_idx[si]["priority"],
+                        slots_by_idx[si]["provider_rank"],
+                    ),
+                )
+            return _finalize(win_i, "TRI-WEIGHTED")
+        if len(completed) == 1:
+            return _finalize(next(iter(completed)), "TRI-SINGLE")
+        return None, "PRIMARY"
+
+    def _execute_presolve(
+        self,
+        *,
+        q_key: str,
+        clean_q: str,
+        prof_key: str,
+        s_mode: str,
+        presearch_evidence: str | None,
+        presearch_meta: dict[str, Any] | None,
+        entry: _PreSolveCacheEntry,
+    ) -> PreSolveResult:
+        """Worker executing profile-aware Question-Only pre-solve and populating PreSolveResult."""
+        t0 = time.time()
+        prof = get_profile(prof_key)
+        is_risky, risk_reason = classify_card_risk(clean_q)
+        routing = str(prof.get("routing") or "eco_smart")
+        hard_deadline = t0 + float(prof.get("hard_deadline_sec", 7.8))
+
+        if routing == "tri_ensemble":
+            raw_res, decision = self._presolve_tri_ensemble(
+                question_text=clean_q,
+                prof=prof,
+                s_mode=s_mode,
+                t_start=t0,
+                hard_deadline=hard_deadline,
+                risk_reason=risk_reason,
+                presearch_evidence=presearch_evidence,
+                presearch_meta=presearch_meta,
+                entry=entry,
+            )
+        else:
+            raw_res, decision = self._presolve_eco_smart(
+                question_text=clean_q,
+                prof=prof,
+                s_mode=s_mode,
+                t_start=t0,
+                hard_deadline=hard_deadline,
+                is_risky=is_risky,
+                risk_reason=risk_reason,
+                presearch_evidence=presearch_evidence,
+                presearch_meta=presearch_meta,
+                entry=entry,
+            )
+
+        if entry.cancel_event.is_set() or decision == "CANCELLED":
+            ps_cancel = PreSolveResult(
+                question_key=q_key,
+                question_text=clean_q,
+                profile_key=prof_key,
+                status="CANCELLED",
+                risk_reason=risk_reason,
+                is_risky=is_risky,
+                llm_ms=int((time.time() - t0) * 1000),
+            )
+            entry.result = ps_cancel
+            return ps_cancel
+
+        if raw_res is None:
+            ps_fail = PreSolveResult(
+                question_key=q_key,
+                question_text=clean_q,
+                profile_key=prof_key,
+                status="FAILED",
+                confidence_tier="LOW_GUESS",
+                option_dependent=True,
+                reasoning="Pre-solve tidak selesai sebelum opsi muncul.",
+                risk_reason=risk_reason,
+                is_risky=is_risky,
+                decision="FAILED",
+                confidence_pct=35,
+                needs_check=True,
+                llm_ms=int((time.time() - t0) * 1000),
+            )
+            entry.result = ps_fail
+            return ps_fail
+
+        primary_m = prof["primary_model"]
+        winning_m = str(raw_res.get("model") or primary_m)
+        flagship = set(prof.get("flagship_models") or (primary_m,))
+        is_primary_auth = (winning_m == primary_m) or (routing == "tri_ensemble" and winning_m in flagship)
+        tier_name = str(raw_res.get("confidence_tier") or "HIGH_LOGIC").strip().upper()
+        qtype = str(raw_res.get("question_type") or "FACTUAL").strip().upper()
+        conf_pct, conf_detail, needs_check, _ = calibrate_confidence(
+            tier_name=tier_name,
+            decision=decision,
+            question_type=qtype,
+            risk_reason=risk_reason,
+            is_risky=is_risky,
+            search_used=bool(raw_res.get("search_used")),
+            json_fallback=bool(raw_res.get("json_fallback")),
+            truncated_recovery=bool(raw_res.get("truncated_recovery")),
+            rescue_model_short=get_model_spec(winning_m).get("short", ""),
+            profile_routing=routing,
+            consensus_count=int(raw_res.get("consensus_count", 0)),
+            reasoning=str(raw_res.get("reasoning") or ""),
+            is_primary_authority=is_primary_auth,
+            winning_model=winning_m,
+            tier_override=bool(raw_res.get("tier_override", False)),
+        )
+        ps_ok = PreSolveResult(
+            question_key=q_key,
+            question_text=clean_q,
+            profile_key=prof_key,
+            status="PREDICTED",
+            canonical_answer=str(raw_res.get("canonical_answer") or "").strip(),
+            aliases=list(raw_res.get("aliases") or []),
+            reasoning=str(raw_res.get("reasoning") or "").strip(),
+            confidence_tier=tier_name,
+            question_type=qtype,
+            option_dependent=bool(raw_res.get("option_dependent", False)),
+            en_idioms=list(raw_res.get("en_idioms") or []),
+            risk_reason=risk_reason,
+            is_risky=is_risky,
+            model=winning_m,
+            decision=decision,
+            confidence_pct=conf_pct,
+            confidence_detail=conf_detail,
+            needs_check=needs_check,
+            votes=dict(raw_res.get("votes") or {}),
+            votes_str=str(raw_res.get("votes_str") or ""),
+            consensus_count=int(raw_res.get("consensus_count", 0)),
+            thoughts=int(raw_res.get("thoughts", 0)),
+            llm_ms=int((time.time() - t0) * 1000),
+            search_used=bool(raw_res.get("search_used")),
+            json_fallback=bool(raw_res.get("json_fallback")),
+        )
+        entry.result = ps_ok
+        print(
+            f"[PRESOLVE | {prof_key} | {decision} | Conf {conf_pct}%] {winning_m} ({ps_ok.llm_ms}ms) "
+            f"-> '{ps_ok.canonical_answer}' aliases={ps_ok.aliases}",
+            flush=True,
+        )
+        return ps_ok
+
+    def pre_solve_question(
+        self,
+        question_text: str,
+        *,
+        profile_key: str | None = None,
+        search_mode: str = DEFAULT_SEARCH_MODE,
+        wait_for_result: bool = True,
+        wait_timeout_sec: float = PRESOLVE_WAIT_TIMEOUT_SEC,
+        presearch_evidence: str | None = None,
+        presearch_meta: dict[str, Any] | None = None,
+    ) -> PreSolveResult:
+        """Speculatively pre-solve Block-1 Question during the ready phase and cache Future/result."""
+        prof_key = resolve_profile_key(profile_key)
+        s_mode = normalize_search_mode(search_mode)
+        clean_q = strip_ready_phase_lines(question_text or "")
+        q_key = normalize_question_key(clean_q) or hashlib.sha256((clean_q or "").encode("utf-8")).hexdigest()[:16]
+        cache_id = f"{prof_key}:{q_key}"
+
+        with self._presolve_lock:
+            self._prune_presolve_cache_locked()
+            if is_option_dependent_question(clean_q):
+                deferred = PreSolveResult(
+                    question_key=q_key,
+                    question_text=clean_q,
+                    profile_key=prof_key,
+                    status="DEFERRED_OPTION_DEPENDENT",
+                    confidence_tier="LOW_GUESS",
+                    option_dependent=True,
+                    reasoning="Pertanyaan memerlukan membaca opsi A-D terlebih dahulu.",
+                    confidence_pct=0,
+                    needs_check=True,
+                    decision="SKIPPED_OPTION_DEPENDENT",
+                )
+                entry = _PreSolveCacheEntry(
+                    question_key=q_key,
+                    profile_key=prof_key,
+                    created_at=time.time(),
+                    result=deferred,
+                )
+                self._presolve_cache[cache_id] = entry
+                print(f"[PRESOLVE-DEFER] {prof_key} key={q_key} option_dependent=True (0 kuota)", flush=True)
+                return deferred
+
+            existing = self._presolve_cache.get(cache_id)
+            if existing is not None and (
+                existing.result is None
+                or existing.result.status in ("PREDICTED", "DEFERRED_OPTION_DEPENDENT")
+            ):
+                if existing.result is not None:
+                    return existing.result
+                entry = existing
+                fut = existing.future
+            else:
+                if existing is not None:
+                    existing.cancel_all()
+                entry = _PreSolveCacheEntry(
+                    question_key=q_key,
+                    profile_key=prof_key,
+                    created_at=time.time(),
+                )
+                self._presolve_cache[cache_id] = entry
+                fut = self._executor.submit(
+                    self._execute_presolve,
+                    q_key=q_key,
+                    clean_q=clean_q,
+                    prof_key=prof_key,
+                    s_mode=s_mode,
+                    presearch_evidence=presearch_evidence,
+                    presearch_meta=presearch_meta,
+                    entry=entry,
+                )
+                entry.future = fut
+
+        if wait_for_result and fut is not None:
+            try:
+                return fut.result(timeout=max(0.05, float(wait_timeout_sec)))
+            except FuturesTimeoutError:
+                return PreSolveResult(
+                    question_key=q_key,
+                    question_text=clean_q,
+                    profile_key=prof_key,
+                    status="IN_FLIGHT",
+                    confidence_tier="MODERATE_UNCERTAIN",
+                    reasoning="Prediksi sedang diproses di latar belakang...",
+                    confidence_pct=0,
+                    needs_check=True,
+                    decision="IN_FLIGHT",
+                )
+        if entry.result is not None:
+            return entry.result
+        return PreSolveResult(
+            question_key=q_key,
+            question_text=clean_q,
+            profile_key=prof_key,
+            status="IN_FLIGHT",
+            confidence_tier="MODERATE_UNCERTAIN",
+            reasoning="Prediksi sedang diproses di latar belakang...",
+            confidence_pct=0,
+            needs_check=True,
+            decision="IN_FLIGHT",
+        )
+
     def solve_card_image(
         self,
         img_bytes: bytes,
@@ -2454,6 +3700,8 @@ class QuizSolver:
         raw_rgb_for_graphic: Image.Image | None = raw_card_img
         struct_q_box: tuple[int, int, int, int] | None = None
         has_graphic = False
+        ocr_meta: Any = None
+        phase_img: Any = raw_card_img if raw_card_img is not None else img_bytes
 
         if run_local_ocr_guard is _DEFAULT_RUN_LOCAL_OCR_GUARD:
             ocr_src = raw_card_img
@@ -2465,6 +3713,8 @@ class QuizSolver:
                     ocr_src = None
             if ocr_src is not None:
                 struct = extract_structured_card_ocr(ocr_src)
+                ocr_meta = struct
+                phase_img = ocr_src
                 ocr_text = struct.clean_text
                 is_spectator = struct.is_spectator
                 is_non_quiz = struct.is_non_quiz
@@ -2495,19 +3745,99 @@ class QuizSolver:
             guard_len, is_spectator, is_non_quiz, ocr_ms, ocr_text = run_local_ocr_guard(ocr_input_bytes)
             is_risky, risk_reason = classify_card_risk(ocr_text)
             ocr_question, ocr_options = extract_ocr_question_and_options(ocr_text)
+            ocr_meta = {
+                "raw_text": ocr_text,
+                "clean_text": ocr_text,
+                "question": ocr_question,
+                "options": ocr_options,
+                "is_non_quiz": is_non_quiz,
+            }
+
+        card_phase = detect_card_phase(ocr_meta, phase_img)
+
+        if source == "auto" and is_spectator and stop_on_spectator:
+            print(f"[SKIP-0KUOTA] Mode Penonton terdeteksi (Guard {ocr_ms}ms)", flush=True)
+            return {
+                "phase": "NOT_QUIZ",
+                "speak_tts": False,
+                "ignored": True,
+                "spectator": True,
+                "reason": "Mode Penonton aktif (hemat kuota)",
+                "stats": self.get_stats_snapshot(prof_key),
+            }, 200
+
+        if card_phase == "QUESTION_ONLY":
+            clean_q = strip_ready_phase_lines(ocr_question or extract_ocr_question_and_options(ocr_text)[0])
+            ps_presearch_ev: str | None = None
+            ps_presearch_meta: dict[str, Any] | None = None
+            if s_mode != "off" and (not is_option_dependent_question(clean_q)) and should_presearch(clean_q):
+                gen_q, lrc_q = extract_presearch_queries(clean_q)
+                if gen_q or lrc_q:
+                    s_budget = max(0.35, min(min(float(WEB_SEARCH_TIMEOUT_SEC), 1.5), float(prof["hard_deadline_sec"]) - 2.2))
+                    s_res = run_web_search(
+                        query=gen_q,
+                        max_results=3,
+                        timeout=s_budget,
+                        max_chars=750,
+                        lrclib_query=lrc_q or None,
+                        exact_phrase=lrc_q or None,
+                    )
+                    if s_res.get("ok") and s_res.get("summary"):
+                        ps_presearch_ev = str(s_res["summary"])
+                        ps_presearch_meta = {
+                            "query": lrc_q or gen_q,
+                            "elapsed_ms": int(s_res.get("elapsed_ms", 0)),
+                            "provider": str(s_res.get("provider", "") or ""),
+                            "diag": format_source_diag(s_res.get("source_diag") or {}),
+                            "results": s_res.get("results") or [],
+                        }
+            pre_res = self.pre_solve_question(
+                clean_q,
+                profile_key=prof_key,
+                search_mode=s_mode,
+                wait_for_result=True,
+                wait_timeout_sec=min(PRESOLVE_WAIT_TIMEOUT_SEC, max(0.2, float(prof.get("hard_deadline_sec", 7.8)) - 0.2)),
+                presearch_evidence=ps_presearch_ev,
+                presearch_meta=ps_presearch_meta,
+            )
+            return {
+                "phase": "QUESTION_ONLY",
+                "ignored": False,
+                "spectator": is_spectator,
+                "question_key": pre_res.question_key,
+                "question": pre_res.question_text or clean_q,
+                "presolve_status": pre_res.status,
+                "predicted_answer": pre_res.canonical_answer,
+                "aliases": list(pre_res.aliases),
+                "confidence": pre_res.confidence_tier,
+                "confidence_tier": pre_res.confidence_tier,
+                "confidence_pct": pre_res.confidence_pct,
+                "confidence_detail": pre_res.confidence_detail,
+                "reasoning": pre_res.reasoning,
+                "question_type": pre_res.question_type,
+                "option_dependent": pre_res.option_dependent,
+                "en_idioms": list(pre_res.en_idioms),
+                "model": pre_res.model or primary_m,
+                "decision": pre_res.decision,
+                "votes": dict(pre_res.votes),
+                "votes_str": pre_res.votes_str,
+                "needs_check": pre_res.needs_check,
+                "is_risky": pre_res.is_risky,
+                "risk_reason": pre_res.risk_reason,
+                "speak_tts": False,
+                "ocr_ms": ocr_ms,
+                "llm_ms": pre_res.llm_ms,
+                "total_sec": round(time.time() - t_start, 2),
+                "stats": self.get_stats_snapshot(prof_key),
+                "balance": self.client.get_cached_balance(),
+            }, 200
 
         if source == "auto":
-            if is_spectator and stop_on_spectator:
-                print(f"[SKIP-0KUOTA] Mode Penonton terdeteksi (Guard {ocr_ms}ms)", flush=True)
-                return {
-                    "ignored": True,
-                    "spectator": True,
-                    "reason": "Mode Penonton aktif (hemat kuota)",
-                    "stats": self.get_stats_snapshot(prof_key),
-                }, 200
-            if is_non_quiz or (has_tesseract() and guard_len < 12):
+            if card_phase == "NOT_QUIZ" or is_non_quiz or (has_tesseract() and guard_len < 12 and card_phase != "FULL_CARD"):
                 print(f"[SKIP-0KUOTA] Layar Lobby/Non-Soal (Guard {ocr_ms}ms)", flush=True)
                 return {
+                    "phase": "NOT_QUIZ",
+                    "speak_tts": False,
                     "ignored": True,
                     "spectator": False,
                     "reason": "Layar Lobby/Countdown/Transisi",
@@ -2526,6 +3856,8 @@ class QuizSolver:
                         flush=True,
                     )
                     return {
+                        "phase": "FULL_CARD",
+                        "speak_tts": True,
                         **cached["payload"],
                         "decision": "CACHE",
                         "spectator": is_spectator,
@@ -2534,6 +3866,109 @@ class QuizSolver:
                         "total_sec": round(total_dt, 2),
                         "stats": self.get_stats_snapshot(prof_key),
                     }, 200
+
+        complete_ocr = bool((ocr_question or "").strip()) and all(
+            bool(str((ocr_options or {}).get(k, "")).strip()) for k in ("A", "B", "C", "D")
+        )
+        presolve_en_idioms: list[str] | None = None
+        if (ocr_question or "").strip():
+            ps_q_key = normalize_question_key(ocr_question)
+            ps_entry = self._get_presolve_entry(prof_key, ps_q_key)
+            if ps_entry is not None:
+                ps_res: PreSolveResult | None = ps_entry.result
+                if ps_res is None and ps_entry.future is not None:
+                    try:
+                        ps_res = ps_entry.future.result(timeout=PRESOLVE_INFLIGHT_GRACE_SEC)
+                    except Exception:
+                        ps_entry.cancel_all()
+                        ps_res = None
+                        print("[PHASE2-FALLBACK] reason=inflight_timeout", flush=True)
+                if ps_res is not None:
+                    if ps_res.en_idioms:
+                        presolve_en_idioms = list(ps_res.en_idioms)
+                    if complete_ocr and (not has_graphic) and (not force_vision):
+                        ps_match = match_presolve_to_options(ps_res, ocr_options)
+                        if ps_match.matched:
+                            lang = detect_lang_profile(f"{ocr_question} {format_options_line(ocr_options)}")
+                            tts_lang = detect_tts_lang(ps_match.option_text, lang)
+                            total_dt = time.time() - t_start
+                            full_ans = f"{ps_match.letter}. {ps_match.option_text}"
+                            conf_detail_out = (
+                                f"{ps_res.confidence_detail} | Presolve-Match"
+                                if ps_res.confidence_detail
+                                else "Presolve-Match"
+                            )
+                            payload_match = {
+                                "phase": "FULL_CARD",
+                                "speak_tts": True,
+                                "answer": full_ans,
+                                "letter": ps_match.letter,
+                                "text": ps_match.option_text,
+                                "question": ocr_question,
+                                "options": dict(ocr_options),
+                                "domain": "-",
+                                "question_type": ps_res.question_type,
+                                "has_alt_interpretation": False,
+                                "alt_letter": "",
+                                "reasoning": ps_res.reasoning,
+                                "confidence_tier": ps_res.confidence_tier,
+                                "confidence_pct": ps_res.confidence_pct,
+                                "confidence_detail": conf_detail_out,
+                                "needs_check": ps_res.needs_check,
+                                "is_risky": ps_res.is_risky,
+                                "risk_reason": ps_res.risk_reason,
+                                "lang": lang,
+                                "tts_lang": tts_lang,
+                                "model": ps_res.model or primary_m,
+                                "decision": "PRESOLVE-MATCH",
+                                "votes": dict(ps_res.votes),
+                                "votes_str": ps_res.votes_str,
+                                "thoughts": ps_res.thoughts,
+                                "search_used": ps_res.search_used,
+                                "ocr_fallback": False,
+                                "truncated_recovery": False,
+                                "failover_used": False,
+                                "hedge_launched": False,
+                                "search_query": "",
+                                "search_provider": "",
+                                "spectator": is_spectator,
+                                "payload_mode": "TEXT-ONLY",
+                                "ocr_ms": ocr_ms,
+                                "llm_ms": 0,
+                                "total_sec": round(total_dt, 2),
+                                "presolve_matched": True,
+                                "matched_via": ps_match.matched_via,
+                                "match_score": round(ps_match.top_score, 3),
+                            }
+                            if ps_res.decision not in ("STREAM-PARTIAL", "LOW-CONF-FALLBACK"):
+                                with self._cache_lock:
+                                    self._cache[cache_key] = {
+                                        "answer": full_ans,
+                                        "lang": lang,
+                                        "model": payload_match["model"],
+                                        "payload": payload_match,
+                                        "ts": time.time(),
+                                    }
+                            print(
+                                f"[PRESOLVE-MATCH | TEXT-ONLY | Conf {ps_res.confidence_pct}% ({conf_detail_out}) | "
+                                f"{lang.upper()}->TTS:{tts_lang.upper()}] {payload_match['model']} "
+                                f"(total {total_dt:.2f}d | Guard {ocr_ms}ms + LLM 0ms | via={ps_match.matched_via} {ps_match.top_score:.2f})\n"
+                                f"  Q: {ocr_question}\n"
+                                f"  Opsi: {format_options_line(ocr_options)}\n"
+                                f"  -> JAWABAN: {full_ans}",
+                                flush=True,
+                            )
+                            return {
+                                **payload_match,
+                                "stats": self.get_stats_snapshot(prof_key),
+                                "balance": self.client.get_cached_balance(),
+                            }, 200
+                        ps_entry.cancel_all()
+                        print(f"[PHASE2-FALLBACK] reason={ps_match.reason or 'no_match'}", flush=True)
+                    else:
+                        ps_entry.cancel_all()
+                        fb_why = "embedded_graphic" if has_graphic else ("force_vision" if force_vision else "incomplete_ocr")
+                        print(f"[PHASE2-FALLBACK] reason={fb_why}", flush=True)
 
         # Optional OCR-triggered pre-search with strict option/phrase relevance filtering
         presearch_evidence: str | None = None
@@ -2575,9 +4010,6 @@ class QuizSolver:
         hard_deadline = llm_t_start + float(prof["hard_deadline_sec"])
 
         riddle_kind = _riddle_kind(risk_reason)
-        complete_ocr = bool((ocr_question or "").strip()) and all(
-            bool(str((ocr_options or {}).get(k, "")).strip()) for k in ("A", "B", "C", "D")
-        )
         want_text_first = (prof.get("payload_preference") == "text_first") and (not force_vision)
         if want_text_first and complete_ocr and (not has_graphic):
             payload_mode = "TEXT-ONLY"
@@ -2625,6 +4057,7 @@ class QuizSolver:
                 errors=errors,
                 riddle_mode=riddle_kind,
                 ocr_options=ocr_options,
+                presolve_en_idioms=presolve_en_idioms,
             )
         elif routing == "tri_ensemble":
             result, decision, hedge_launched = self._solve_tri_ensemble(
@@ -2643,6 +4076,7 @@ class QuizSolver:
                 riddle_mode=riddle_kind,
                 risk_reason=risk_reason,
                 ocr_options=ocr_options,
+                presolve_en_idioms=presolve_en_idioms,
             )
         else:
             raise ValueError(f"Routing profil tidak didukung: {routing!r}")
@@ -2677,6 +4111,7 @@ class QuizSolver:
             "TRI-WEIGHTED",
             "TRI-PUN-OVERRIDE",
             "TRI-SINGLE",
+            "PRESOLVE-MATCH",
         )
 
         question = result.get("question") or ocr_question or ""
@@ -2730,6 +4165,8 @@ class QuizSolver:
         llm_ms = int((time.time() - t_llm_start) * 1000)
 
         payload_out = {
+            "phase": "FULL_CARD",
+            "speak_tts": True,
             "answer": full_ans,
             "letter": letter,
             "text": body,

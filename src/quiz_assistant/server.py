@@ -154,7 +154,23 @@ def create_app(
         img_bytes = base64.b64decode(b64_img)
 
         raw_lock_ms = payload.get("lock_ms")
-        if raw_lock_ms is not None:
+        raw_lock_q_ms = payload.get("lock_q_ms")
+        raw_lock_opt_ms = payload.get("lock_opt_ms")
+        if raw_lock_q_ms is not None or raw_lock_opt_ms is not None:
+            try:
+                parts_log: list[str] = []
+                if raw_lock_q_ms is not None:
+                    parts_log.append(f"lock_q_ms={max(0, int(round(float(raw_lock_q_ms))))}ms")
+                if raw_lock_opt_ms is not None:
+                    parts_log.append(f"lock_opt_ms={max(0, int(round(float(raw_lock_opt_ms))))}ms")
+                if parts_log:
+                    print(
+                        f"[AUTO-LOCK] {' '.join(parts_log)} (target={settle_ms}ms)",
+                        flush=True,
+                    )
+            except (TypeError, ValueError):
+                pass
+        elif raw_lock_ms is not None:
             try:
                 lock_ms_int = max(0, int(round(float(raw_lock_ms))))
                 print(

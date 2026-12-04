@@ -323,6 +323,8 @@ def test_zero_leakage_prompt_audit() -> None:
     from quiz_assistant.prompts import (
         RIDDLE_PUN_USER_ADDENDUM,
         RIDDLE_STATE_USER_ADDENDUM,
+        build_presolve_system_prompt,
+        build_presolve_user_prompt,
         build_text_quiz_user_prompt,
     )
 
@@ -332,6 +334,9 @@ def test_zero_leakage_prompt_audit() -> None:
         for jm in (True, False)
         for om in (True, False)
     ]
+    prompts.append(build_presolve_system_prompt())
+    prompts.append(build_presolve_user_prompt("Pertanyaan uji?"))
+    prompts.append(build_presolve_user_prompt("Teka-teki uji?", riddle_mode="pun"))
     prompts.append(RIDDLE_PUN_USER_ADDENDUM)
     prompts.append(RIDDLE_STATE_USER_ADDENDUM)
     prompts.append(
@@ -6743,3 +6748,635 @@ def test_transition_settle_ms_clamping_server_config_and_masked_frame_stability(
     r_b2 = tracker_tr.observe(card_b, timestamp_ms=660.0)
     assert r_b2["locked"] is True and r_b2["lock_ms"] == 220
 
+
+def _make_blurry_four_pill_card() -> Image.Image:
+    """Create a 500x600 white card with 4 bordered option pills whose text is unreadable."""
+    img = Image.new("RGB", (500, 600), color=(255, 255, 255))
+    draw = ImageDraw.Draw(img)
+    draw.text((28, 80), "Apa warna daun klorofil pada tumbuhan?", fill=(30, 30, 30))
+    y_starts = [210, 290, 370, 450]
+    for y1 in y_starts:
+        y2 = y1 + 64
+        draw.rounded_rectangle([24, y1, 476, y2], radius=12, outline=(190, 190, 190), width=2)
+    return img
+
+
+def _render_question_only_screen(question: str, ready_text: str = "Siap-siap!", *, timer_sec: int = 15, chat_idx: int = 0) -> Image.Image:
+    """Render a 1080x2400 synthetic Shopee screen in Phase-1 QUESTION_ONLY state matching card geometry."""
+    import os
+    from PIL import ImageFont
+    from quiz_assistant.ocr_guard import detect_white_card_bbox
+
+    base = render_synthetic_shopee_screen(
+        {
+            "id": str(timer_sec),
+            "question": question,
+            "options": {"A": "34", "B": "36", "C": "38", "D": "40"},
+            "timer_sec": timer_sec,
+            "mode": "ACTIVE",
+        }
+    ).copy()
+    det = detect_white_card_bbox(base)
+    bx1, by1, bx2, by2 = det["bbox"]
+    cw, ch = bx2 - bx1, by2 - by1
+    draw = ImageDraw.Draw(base)
+    # Replace ONLY Block 2 (bottom ~60% options area of white card) with neutral placeholder
+    b2_y1 = by1 + int(ch * 0.45)
+    b2_y2 = by2 - int(ch * 0.04)
+    draw.rectangle([bx1 + int(cw * 0.05), b2_y1, bx2 - int(cw * 0.05), b2_y2], fill=(255, 255, 255))
+    pill_y1 = b2_y1 + int((b2_y2 - b2_y1) * 0.25)
+    pill_y2 = pill_y1 + 110
+    draw.rounded_rectangle(
+        [bx1 + int(cw * 0.14), pill_y1, bx2 - int(cw * 0.14), pill_y2],
+        radius=20,
+        fill=(241, 245, 249),
+        outline=(148, 163, 184),
+        width=4,
+    )
+    font_s = None
+    for fp in (
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    ):
+        if os.path.exists(fp):
+            font_s = ImageFont.truetype(fp, 34)
+            break
+    draw.text((bx1 + int(cw * 0.38), pill_y1 + 36), ready_text, fill=(71, 85, 105), font=font_s)
+    # Mutate scrolling viewer chat below card
+    chat_y = 1750 + (chat_idx % 3) * 90
+    draw.rectangle([48, chat_y, 1032, chat_y + 72], fill=(242, 242, 242))
+    draw.text((70, chat_y + 18), f"viewer_{chat_idx}: semangat #{timer_sec}", fill=(40, 40, 40), font=font_s)
+    return base
+
+
+def test_detect_card_phase_and_vision_fallback() -> None:
+    from quiz_assistant.ocr_guard import detect_card_phase, strip_ready_phase_lines
+
+    # 1. Ready-phase cues -> QUESTION_ONLY (strips Block-2 cue cleanly)
+    assert detect_card_phase({"question": "Apa ibu kota negara Australia?", "block2_text": "Siap-siap!", "options": {}}) == "QUESTION_ONLY"
+    assert detect_card_phase({"question": "Who invented the telephone?", "raw_text": "Who invented the telephone?\nGet ready", "options": {}}) == "QUESTION_ONLY"
+    assert detect_card_phase({"question": "Berapa hasil 25 x 4?", "raw_text": "Berapa hasil 25 x 4?\nBersiap-siap", "options": {}}) == "QUESTION_ONLY"
+    assert strip_ready_phase_lines("Berapa lama tunggu kereta ini?\nSiap-siap") == "Berapa lama tunggu kereta ini?"
+
+    # 2. Missing options without 4 pills -> QUESTION_ONLY
+    blank_no_pills = Image.new("RGB", (500, 600), color=(255, 255, 255))
+    assert detect_card_phase({"question": "Siapakah penemu lampu pijar?", "options": {}}, blank_no_pills) == "QUESTION_ONLY"
+
+    # 3. Full 4 options -> FULL_CARD
+    assert (
+        detect_card_phase(
+            {
+                "question": "Siapakah penemu lampu pijar?",
+                "options": {"A": "Tesla", "B": "Edison", "C": "Newton", "D": "Watt"},
+            },
+            blank_no_pills,
+        )
+        == "FULL_CARD"
+    )
+
+    # 4. Blurry 4-option pills card with 0 readable option text MUST remain FULL_CARD for Vision fallback
+    blurry_4_pill = _make_blurry_four_pill_card()
+    assert detect_card_phase({"question": "Apa warna daun klorofil pada tumbuhan?", "options": {}}, blurry_4_pill) == "FULL_CARD"
+    assert detect_card_phase(None, blurry_4_pill) == "FULL_CARD"
+
+    # 5. Lobby / non-quiz / placeholder -> NOT_QUIZ
+    assert detect_card_phase({"raw_text": "Kuis dimulai dalam 5 detik\nBersiap-siap"}) == "NOT_QUIZ"
+    assert detect_card_phase({"question": "Sample Quiz Card", "options": {}}) == "NOT_QUIZ"
+
+
+def test_is_option_dependent_question() -> None:
+    from quiz_assistant.ocr_guard import is_option_dependent_question
+
+    assert is_option_dependent_question("Manakah planet yang memiliki cincin paling tebal?") is True
+    assert is_option_dependent_question("Mana yang termasuk mamalia laut?") is True
+    assert is_option_dependent_question("Berikut ini adalah negara di Asia, kecuali?") is True
+    assert is_option_dependent_question("Yang bukan merupakan alat musik petik?") is True
+    assert is_option_dependent_question("Berdasarkan pilihan di atas, kota terbesar adalah?") is True
+    assert is_option_dependent_question("Which of the following is a prime number?") is True
+    assert is_option_dependent_question("All are mammals except the following:") is True
+
+    assert is_option_dependent_question("Siapakah penulis novel Laskar Pelangi?") is False
+    assert is_option_dependent_question("Berapa hasil dari 12 dikali 8?") is False
+    assert is_option_dependent_question("Apa ibu kota negara Jepang?") is False
+
+
+def test_match_presolve_to_options_and_guards() -> None:
+    from quiz_assistant.solver import PreSolveResult, match_presolve_to_options
+
+    def _ps(**over):
+        base = dict(
+            question_key="k1",
+            question_text="Pertanyaan uji?",
+            profile_key="eco_smart",
+            status="PREDICTED",
+            canonical_answer="Canberra",
+            aliases=["Kota Canberra"],
+            reasoning="Terverifikasi.",
+            confidence_tier="VERIFIED_FACT",
+            question_type="FACTUAL",
+            option_dependent=False,
+            en_idioms=[],
+            risk_reason="standard",
+        )
+        base.update(over)
+        return PreSolveResult(**base)
+
+    # 1. Exact unique match (including near-miss 1-letter distractor)
+    m1 = match_presolve_to_options(
+        _ps(canonical_answer="Sistematika", aliases=[]),
+        {"A": "Sistimatika", "B": "Sistematika", "C": "Sistematis", "D": "Sistemik"},
+    )
+    assert m1.matched is True and m1.letter == "B" and m1.matched_via == "exact"
+
+    # 2. Unit / number / currency / ordinal normalization
+    m_unit = match_presolve_to_options(
+        _ps(canonical_answer="8", aliases=["delapan"]),
+        {"A": "6 kaki", "B": "8 kaki", "C": "10 kaki", "D": "12 kaki"},
+    )
+    assert m_unit.matched is True and m_unit.letter == "B" and m_unit.top_score == 1.0
+
+    m_deg = match_presolve_to_options(
+        _ps(canonical_answer="90", aliases=["90°", "90 derajat"]),
+        {"A": "45°", "B": "60°", "C": "90 derajat", "D": "180°"},
+    )
+    assert m_deg.matched is True and m_deg.letter == "C" and m_deg.top_score == 1.0
+
+    m_cur = match_presolve_to_options(
+        _ps(canonical_answer="75000", aliases=["75 ribu"]),
+        {"A": "Rp70.000", "B": "Rp 75.000", "C": "Rp80.000", "D": "Rp95.000"},
+    )
+    assert m_cur.matched is True and m_cur.letter == "B" and m_cur.top_score == 1.0
+
+    m_ord = match_presolve_to_options(
+        _ps(canonical_answer="ke-2", aliases=["kedua"]),
+        {"A": "1", "B": "3", "C": "2", "D": "4"},
+    )
+    assert m_ord.matched is True and m_ord.letter == "C" and m_ord.top_score == 1.0
+
+    # Conflicting explicit units must NOT exact-match across different units
+    m_diff_unit = match_presolve_to_options(
+        _ps(canonical_answer="8 kaki", aliases=[]),
+        {"A": "8 meter", "B": "8 cm", "C": "8 km", "D": "8 gram"},
+    )
+    assert m_diff_unit.matched is False
+
+    # Numeric conflict guard blocks 1945 vs 1946 near-miss string similarity
+    m_year = match_presolve_to_options(
+        _ps(canonical_answer="Tahun 1946", aliases=[]),
+        {"A": "Tahun 1945", "B": "Tahun 1948", "C": "Tahun 1950", "D": "Tahun 1955"},
+    )
+    assert m_year.matched is False
+
+    # 3. Fuzzy margin acceptance (>= 0.88 and gap >= 0.25) vs narrow-margin rejection
+    m_fuzz_ok = match_presolve_to_options(
+        _ps(canonical_answer="Fotosintesis Tumbuhan", aliases=[]),
+        {"A": "Fotosintesis Tumbuhn", "B": "Respirasi", "C": "Fermentasi", "D": "Transpirasi"},
+    )
+    assert m_fuzz_ok.matched is True and m_fuzz_ok.letter == "A" and m_fuzz_ok.matched_via == "fuzzy"
+
+    m_fuzz_tight = match_presolve_to_options(
+        _ps(canonical_answer="Fotosintesis Tumbuhan", aliases=[]),
+        {"A": "Fotosintesis Tumbuhn", "B": "Fotosintesis Tumbuha", "C": "Respirasi", "D": "Fermentasi"},
+    )
+    assert m_fuzz_tight.matched is False and m_fuzz_tight.reason == "narrow_margin"
+
+    # 4. Exact tie across two compatible options rejected
+    m_tie = match_presolve_to_options(
+        _ps(canonical_answer="8", aliases=[]),
+        {"A": "8 kaki", "B": "8 meter", "C": "10", "D": "12"},
+    )
+    assert m_tie.matched is False and m_tie.reason == "tie_exact"
+
+    # 5. Mandatory fallback eligibility guards
+    opts_clean = {"A": "Canberra", "B": "Sydney", "C": "Melbourne", "D": "Perth"}
+    assert match_presolve_to_options(_ps(option_dependent=True), opts_clean).matched is False
+    assert match_presolve_to_options(_ps(confidence_tier="MODERATE_UNCERTAIN"), opts_clean).matched is False
+    assert match_presolve_to_options(_ps(confidence_tier="LOW_GUESS"), opts_clean).matched is False
+    assert match_presolve_to_options(_ps(question_type="PUN_JOKE_AMBIGUOUS"), opts_clean).matched is False
+    assert match_presolve_to_options(_ps(risk_reason="riddle_pun:teka-teki"), opts_clean).matched is False
+    assert match_presolve_to_options(_ps(risk_reason="riddle_state:masih tersisa"), opts_clean).matched is False
+    assert match_presolve_to_options(_ps(), {"A": "Canberra", "B": "Sydney", "C": "Melbourne", "D": ""}).matched is False
+
+
+def test_two_phase_end_to_end_both_profiles(monkeypatch, capsys) -> None:
+    import quiz_assistant.solver as solver_mod
+
+    for profile_key in ("eco_smart", "pay_to_win"):
+        reset_model_caps()
+        presolve_calls = {"count": 0}
+        full_calls = {"count": 0}
+
+        q_txt = "Berapa jumlah sisi pada sebuah oktagon?"
+        q_only_ocr = f"{q_txt}\nSiap-siap!"
+        full_ocr = f"Q: {q_txt}\nA. 6 sisi\nB. 8 sisi\nC. 10 sisi\nD. 12 sisi"
+
+        fake_openai = MagicMock()
+
+        def _fake_create(**kwargs):
+            msgs = str(kwargs.get("messages") or "")
+            if "pre-solver" in msgs or "Opsi A-D belum muncul" in msgs:
+                presolve_calls["count"] += 1
+                payload = json.dumps(
+                    {
+                        "canonical_answer": "8",
+                        "aliases": ["8 sisi", "delapan"],
+                        "reasoning": "Oktagon memiliki 8 sisi.",
+                        "confidence_tier": "VERIFIED_FACT",
+                        "question_type": "FACTUAL",
+                        "option_dependent": False,
+                        "en_idioms": [],
+                    }
+                )
+            else:
+                full_calls["count"] += 1
+                payload = json.dumps(
+                    {
+                        "reasoning": "Oktagon memiliki 8 sisi.",
+                        "letter": "B",
+                        "text": "8 sisi",
+                        "confidence_tier": "VERIFIED_FACT",
+                        "domain": "MATH_LOGIC",
+                        "question_type": "FACTUAL",
+                        "has_alt_interpretation": False,
+                        "alt_letter": "",
+                    }
+                )
+            return _make_fake_response(payload)
+
+        fake_openai.chat.completions.create.side_effect = _fake_create
+        client = SumoPodClient(api_key="sk-test", openai_client=fake_openai)
+        monkeypatch.setattr(client, "_build_fresh_openai", lambda read_timeout: (fake_openai, MagicMock()))
+        solver = QuizSolver(client=client)
+        try:
+            # Phase 1: QUESTION_ONLY -> speculative pre-solve, TTS silent
+            monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(q_only_ocr), False, False, 6, q_only_ocr))
+            b1, s1 = solver.solve_card_image(
+                img_bytes=_make_dummy_jpeg_bytes(),
+                source="auto",
+                profile_key=profile_key,
+                search_mode="off",
+                bypass_cache=True,
+            )
+            assert s1 == 200
+            assert b1["phase"] == "QUESTION_ONLY"
+            assert b1["presolve_status"] == "PREDICTED"
+            assert b1["predicted_answer"] == "8"
+            assert b1["speak_tts"] is False
+            if profile_key == "pay_to_win":
+                assert presolve_calls["count"] >= 2
+            else:
+                assert presolve_calls["count"] >= 1
+            assert full_calls["count"] == 0
+
+            # Phase 2: FULL_CARD -> PRESOLVE-MATCH in ~0ms LLM with 0 extra API calls!
+            pre_calls_snapshot = presolve_calls["count"]
+            monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(full_ocr), False, False, 5, full_ocr))
+            b2, s2 = solver.solve_card_image(
+                img_bytes=_make_dummy_jpeg_bytes(),
+                source="auto",
+                profile_key=profile_key,
+                search_mode="off",
+                bypass_cache=True,
+            )
+            assert s2 == 200
+            assert b2["phase"] == "FULL_CARD"
+            assert b2["decision"] == "PRESOLVE-MATCH"
+            assert b2["letter"] == "B"
+            assert b2["text"] == "8 sisi"
+            assert b2["llm_ms"] == 0
+            assert b2["speak_tts"] is True
+            assert b2["confidence_pct"] == b1["confidence_pct"]
+            assert b2["needs_check"] is b1["needs_check"]
+            assert presolve_calls["count"] == pre_calls_snapshot
+            assert full_calls["count"] == 0
+
+            # Option-dependent deferral -> 0 LLM calls in Phase 1, full solver in Phase 2
+            dep_q = "Manakah planet terdekat dengan Matahari?\nSiap-siap!"
+            dep_full = "Q: Manakah planet terdekat dengan Matahari?\nA. Venus\nB. Merkurius\nC. Mars\nD. Bumi"
+            before_dep = (presolve_calls["count"], full_calls["count"])
+            monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(dep_q), False, False, 5, dep_q))
+            bd1, sd1 = solver.solve_card_image(
+                img_bytes=_make_dummy_jpeg_bytes(),
+                source="auto",
+                profile_key=profile_key,
+                search_mode="off",
+            )
+            assert sd1 == 200
+            assert bd1["phase"] == "QUESTION_ONLY"
+            assert bd1["presolve_status"] == "DEFERRED_OPTION_DEPENDENT"
+            assert (presolve_calls["count"], full_calls["count"]) == before_dep
+
+            capsys.readouterr()
+            monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(dep_full), False, False, 5, dep_full))
+            bd2, sd2 = solver.solve_card_image(
+                img_bytes=_make_dummy_jpeg_bytes(),
+                source="auto",
+                profile_key=profile_key,
+                search_mode="off",
+                bypass_cache=True,
+            )
+            assert sd2 == 200
+            assert bd2["phase"] == "FULL_CARD"
+            assert bd2["decision"] != "PRESOLVE-MATCH"
+            assert "[PHASE2-FALLBACK] reason=status:deferred_option_dependent" in capsys.readouterr().out
+            assert full_calls["count"] >= 1
+        finally:
+            client.close()
+            reset_model_caps()
+
+    # Flask /solve telemetry check for Phase 1 & Phase 2 lock_q_ms / lock_opt_ms + riddle_pun en_idioms reuse
+    reset_model_caps()
+    fake_openai_f = MagicMock()
+    pun_q = "Apa yang dikatakan gelas paling sopan di meja?\nSiap-siap!"
+    pun_full = "Q: Apa yang dikatakan gelas paling sopan di meja?\nA. Kaca\nB. Permisi\nC. Bening\nD. Pecah"
+    q_simple = "Berapa sudut siku-siku?\nSiap-siap!"
+    q_simple_full = "Q: Berapa sudut siku-siku?\nA. 45°\nB. 60°\nC. 90°\nD. 180°"
+
+    def _flask_create(**kwargs):
+        msgs = str(kwargs.get("messages") or "")
+        if "Opsi A-D belum muncul" in msgs and "siku-siku" in msgs:
+            return _make_fake_response(
+                json.dumps(
+                    {
+                        "canonical_answer": "90",
+                        "aliases": ["90°", "90 derajat"],
+                        "reasoning": "Sudut siku-siku tepat 90 derajat.",
+                        "confidence_tier": "VERIFIED_FACT",
+                        "question_type": "MATH_LOGIC",
+                        "option_dependent": False,
+                        "en_idioms": [],
+                    }
+                )
+            )
+        if "Opsi A-D belum muncul" in msgs:
+            return _make_fake_response(
+                json.dumps(
+                    {
+                        "canonical_answer": "Permisi",
+                        "aliases": [],
+                        "reasoning": "Teka-teki plesetan.",
+                        "confidence_tier": "HIGH_LOGIC",
+                        "question_type": "PUN_JOKE_AMBIGUOUS",
+                        "option_dependent": False,
+                        "en_idioms": ["glass please", "excuse me", "thank you"],
+                    }
+                )
+            )
+        return _make_fake_response(
+            json.dumps(
+                {
+                    "reasoning": "Jawaban tepat.",
+                    "letter": "B",
+                    "text": "Permisi",
+                    "confidence_tier": "HIGH_LOGIC",
+                    "question_type": "PUN_JOKE_AMBIGUOUS",
+                    "has_alt_interpretation": True,
+                    "alt_letter": "A",
+                }
+            )
+        )
+
+    fake_openai_f.chat.completions.create.side_effect = _flask_create
+    client_f = SumoPodClient(api_key="sk-test", openai_client=fake_openai_f)
+    monkeypatch.setattr(client_f, "_build_fresh_openai", lambda read_timeout: (fake_openai_f, MagicMock()))
+    solver_f = QuizSolver(client=client_f)
+    try:
+        app, token, _ = create_app(solver=solver_f, session_token="tok2p")
+        tc = app.test_client()
+        b64 = base64.b64encode(_make_dummy_jpeg_bytes()).decode("ascii")
+
+        monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(q_simple), False, False, 5, q_simple))
+        capsys.readouterr()
+        r1 = tc.post(
+            "/solve",
+            headers={"X-Session-Token": token},
+            json={"image": f"data:image/jpeg;base64,{b64}", "source": "auto", "profile": "eco_smart", "lock_q_ms": 221},
+        )
+        assert r1.status_code == 200
+        assert r1.get_json()["phase"] == "QUESTION_ONLY"
+        assert r1.get_json()["speak_tts"] is False
+        assert "lock_q_ms=221ms" in capsys.readouterr().out
+
+        monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(q_simple_full), False, False, 5, q_simple_full))
+        r2 = tc.post(
+            "/solve",
+            headers={"X-Session-Token": token},
+            json={
+                "image": f"data:image/jpeg;base64,{b64}",
+                "source": "auto",
+                "profile": "eco_smart",
+                "lock_q_ms": 221,
+                "lock_opt_ms": 223,
+            },
+        )
+        assert r2.status_code == 200
+        j2 = r2.get_json()
+        assert j2["phase"] == "FULL_CARD" and j2["decision"] == "PRESOLVE-MATCH" and j2["letter"] == "C"
+        assert "lock_q_ms=221ms lock_opt_ms=223ms" in capsys.readouterr().out
+
+        # Riddle pun: Phase 1 MUST NOT match directly; Phase 2 runs full solver & inherits en_idioms
+        monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(pun_q), False, False, 5, pun_q))
+        rp1 = tc.post("/solve", headers={"X-Session-Token": token}, json={"image": f"data:image/jpeg;base64,{b64}", "source": "auto"})
+        assert rp1.status_code == 200 and "glass please" in rp1.get_json()["en_idioms"]
+
+        monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(pun_full), False, False, 5, pun_full))
+        rp2 = tc.post("/solve", headers={"X-Session-Token": token}, json={"image": f"data:image/jpeg;base64,{b64}", "source": "auto"})
+        assert rp2.status_code == 200 and rp2.get_json()["decision"] != "PRESOLVE-MATCH"
+    finally:
+        client_f.close()
+        reset_model_caps()
+
+
+def test_two_phase_inflight_grace_and_cancellation(monkeypatch, capsys) -> None:
+    import threading
+    import quiz_assistant.solver as solver_mod
+
+    reset_model_caps()
+    monkeypatch.setattr(solver_mod, "PRESOLVE_INFLIGHT_GRACE_SEC", 0.30)
+
+    q_txt = "Apa nama planet terbesar di tata surya?"
+    full_ocr = f"Q: {q_txt}\nA. Mars\nB. Jupiter\nC. Saturnus\nD. Bumi"
+    cancel_observed = threading.Event()
+
+    def _fast_within_grace(*, cancel_event=None, **kwargs):
+        time.sleep(0.08)
+        return {
+            "canonical_answer": "Jupiter",
+            "aliases": ["Planet Jupiter"],
+            "reasoning": "Jupiter planet terbesar.",
+            "confidence_tier": "VERIFIED_FACT",
+            "question_type": "FACTUAL",
+            "option_dependent": False,
+            "en_idioms": [],
+            "model": "gpt-5.6-luna",
+            "dt": 0.08,
+            "thoughts": 0,
+            "search_used": False,
+            "json_fallback": False,
+        }
+
+    client = SumoPodClient(api_key="sk-test", openai_client=MagicMock())
+    solver = QuizSolver(client=client)
+    try:
+        # 1. In-flight Phase 1 finishes within grace window -> PRESOLVE-MATCH (0 full LLM calls)
+        monkeypatch.setattr(client, "complete_presolve", _fast_within_grace)
+        full_mock = MagicMock()
+        monkeypatch.setattr(client, "complete_quiz", full_mock)
+
+        ps_inflight = solver.pre_solve_question(q_txt, profile_key="eco_smart", wait_for_result=False)
+        assert ps_inflight.status == "IN_FLIGHT"
+
+        monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(full_ocr), False, False, 5, full_ocr))
+        b_grace, s_grace = solver.solve_card_image(
+            img_bytes=_make_dummy_jpeg_bytes(),
+            source="auto",
+            profile_key="eco_smart",
+            bypass_cache=True,
+        )
+        assert s_grace == 200
+        assert b_grace["decision"] == "PRESOLVE-MATCH"
+        assert b_grace["letter"] == "B"
+        assert full_mock.call_count == 0
+
+        # 2. Slow Phase 1 exceeds grace -> cancelled via cancel_event + immediate full-card fallback
+        solver.clear_cache()
+
+        def _hung_presolve(*, cancel_event=None, **kwargs):
+            for _ in range(40):
+                if cancel_event is not None and cancel_event.is_set():
+                    cancel_observed.set()
+                    raise TimeoutError("cancelled by Phase 2")
+                time.sleep(0.03)
+            return {
+                "canonical_answer": "Jupiter",
+                "aliases": [],
+                "reasoning": "Late.",
+                "confidence_tier": "VERIFIED_FACT",
+                "question_type": "FACTUAL",
+                "option_dependent": False,
+                "en_idioms": [],
+                "model": "gpt-5.6-luna",
+            }
+
+        monkeypatch.setattr(client, "complete_presolve", _hung_presolve)
+        monkeypatch.setattr(
+            client,
+            "complete_quiz",
+            lambda **kwargs: {
+                "reasoning": "Jupiter planet terbesar.",
+                "letter": "B",
+                "text": "Jupiter",
+                "confidence_tier": "VERIFIED_FACT",
+                "domain": "SCIENCE_TECH",
+                "question_type": "FACTUAL",
+                "has_alt_interpretation": False,
+                "alt_letter": "",
+                "model": "gpt-5.6-luna",
+                "dt": 0.05,
+                "thoughts": 0,
+                "search_used": False,
+                "ocr_fallback": False,
+                "json_fallback": False,
+                "truncated_recovery": False,
+            },
+        )
+        ps_hung = solver.pre_solve_question(q_txt, profile_key="eco_smart", wait_for_result=False)
+        assert ps_hung.status == "IN_FLIGHT"
+
+        capsys.readouterr()
+        b_fb, s_fb = solver.solve_card_image(
+            img_bytes=_make_dummy_jpeg_bytes(),
+            source="auto",
+            profile_key="eco_smart",
+            bypass_cache=True,
+        )
+        assert s_fb == 200
+        assert b_fb["phase"] == "FULL_CARD"
+        assert b_fb["decision"] != "PRESOLVE-MATCH"
+        assert b_fb["letter"] == "B"
+        assert cancel_observed.wait(timeout=1.0) is True
+        assert "[PHASE2-FALLBACK] reason=inflight_timeout" in capsys.readouterr().out
+    finally:
+        client.close()
+        reset_model_caps()
+
+
+def test_two_phase_frontend_state_machine_and_dedup(monkeypatch) -> None:
+    from quiz_assistant.frame_stability import TwoPhaseCardStateMachine
+
+    # 1. Verify QUESTION_ONLY does NOT poison dedup when options A-D reveal 3-4 seconds later
+    fsm = TwoPhaseCardStateMachine(settle_ms=220)
+    q1_text = "Berapa jumlah provinsi di Indonesia?"
+    q1_ready_a = _render_question_only_screen(q1_text, "Siap-siap!", timer_sec=15, chat_idx=0)
+    q1_ready_b = _render_question_only_screen(q1_text, "Siap-siap!", timer_sec=14, chat_idx=1)
+    q1_ready_c = _render_question_only_screen(q1_text, "Siap-siap!", timer_sec=13, chat_idx=2)
+    q1_ready_d = _render_question_only_screen(q1_text, "Siap-siap!", timer_sec=12, chat_idx=0)
+
+    r0 = fsm.observe(q1_ready_a, timestamp_ms=0.0)
+    assert r0["trigger"] is False and r0["card_state"] == "IDLE"
+    r1 = fsm.observe(q1_ready_b, timestamp_ms=110.0)
+    assert r1["trigger"] is False and r1["reason"] == "question_settling"
+    r2 = fsm.observe(q1_ready_c, timestamp_ms=220.0)
+    assert r2["trigger"] is True and r2["trigger_phase"] == "INITIAL" and r2["lock_q_ms"] == 220
+
+    # Backend returns QUESTION_ONLY -> enters AWAITING_OPTIONS WITHOUT marking solved!
+    fsm.apply_solve_response({"phase": "QUESTION_ONLY", "presolve_status": "PREDICTED", "speak_tts": False}, timestamp_ms=300.0)
+    assert fsm.card_state == "AWAITING_OPTIONS"
+    assert fsm.last_solved_q_grid is None
+    assert fsm.last_solved_full_grid is None
+
+    # Still in Siap-siap for 3 more ticks (timer ticking + live chat scrolling) -> stays AWAITING_OPTIONS, zero re-trigger
+    for t_wait in (440.0, 1500.0, 3200.0):
+        rw = fsm.observe(q1_ready_d, timestamp_ms=t_wait)
+        assert rw["trigger"] is False and rw["reason"] == "awaiting_options_reveal"
+
+    # Options A-D reveal at t=3400ms on same Question 1 -> diverges from placeholder & locks after 220ms
+    q1_full = render_synthetic_shopee_screen(
+        {
+            "question": q1_text,
+            "options": {"A": "34", "B": "36", "C": "38", "D": "40"},
+            "timer_sec": 10,
+            "mode": "ACTIVE",
+        }
+    )
+    rf0 = fsm.observe(q1_full, timestamp_ms=3400.0)
+    assert rf0["trigger"] is False and rf0["reason"] == "options_baseline"
+    rf1 = fsm.observe(q1_full, timestamp_ms=3510.0)
+    assert rf1["trigger"] is False and rf1["reason"] == "options_settling"
+    rf2 = fsm.observe(q1_full, timestamp_ms=3620.0)
+    assert rf2["trigger"] is True and rf2["trigger_phase"] == "OPTIONS_REVEAL"
+    assert rf2["lock_q_ms"] == 220 and rf2["lock_opt_ms"] == 220
+
+    fsm.apply_solve_response({"phase": "FULL_CARD", "decision": "PRESOLVE-MATCH", "letter": "C", "speak_tts": True}, timestamp_ms=3650.0)
+    assert fsm.card_state == "SOLVED"
+    assert fsm.observe(q1_full, timestamp_ms=3760.0)["trigger"] is False
+
+    # Question 2 appears directly -> resets SOLVED -> IDLE immediately and locks Question 2
+    q2_ready = _render_question_only_screen("Siapa penemu mesin uap modern pertama kali?", "Get ready!", timer_sec=15, chat_idx=1)
+    rq2_0 = fsm.observe(q2_ready, timestamp_ms=4200.0)
+    assert rq2_0["trigger"] is False and fsm.card_state == "IDLE"
+    assert fsm.observe(q2_ready, timestamp_ms=4310.0)["trigger"] is False
+    rq2_2 = fsm.observe(q2_ready, timestamp_ms=4420.0)
+    assert rq2_2["trigger"] is True and rq2_2["trigger_phase"] == "INITIAL" and rq2_2["lock_q_ms"] == 220
+
+    # 2. Verify rendered HTML template contains dual-subregion 3-state UI symbols
+    client = SumoPodClient(api_key="sk-test", openai_client=MagicMock())
+    solver = QuizSolver(client=client)
+    try:
+        app, token, _ = create_app(solver=solver, session_token="tokui2p")
+        html_txt = app.test_client().get(f"/?t={token}").data.decode("utf-8")
+        for sym in (
+            "qInkGrid",
+            "optInkGrid",
+            "optionsPlaceholderSnapshot",
+            "AWAITING_OPTIONS",
+            "evaluateQuestionLock",
+            "evaluateOptionsRevealLock",
+            "[SIAP-SIAP | PREDIKSI]",
+            "lock_q_ms",
+            "lock_opt_ms",
+            "opt-PRESOLVE",
+        ):
+            assert sym in html_txt
+    finally:
+        client.close()
