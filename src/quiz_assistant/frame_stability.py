@@ -23,7 +23,7 @@ def _build_interior_masks() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndar
     """Build boolean masks over 96x96 cropped card (interior, questionSubRegion, optionsSubRegion, result)."""
     ys = np.arange(STABILITY_GRID_SIZE)[:, None]
     xs = np.arange(STABILITY_GRID_SIZE)[None, :]
-    in_bounds = (xs >= 4) & (xs < 92) & (ys >= 20) & (ys < 92)
+    in_bounds = (xs >= 4) & (xs < 92) & (ys >= 21) & (ys < 92)
     timer_safety_corner = (ys < 24) & (xs < 24)
     interior_mask = in_bounds & (~timer_safety_corner)
     question_mask = interior_mask & (ys < 31)
@@ -528,6 +528,16 @@ class TwoPhaseCardStateMachine:
 
     def apply_solve_response(self, response: dict[str, Any], *, timestamp_ms: float = 0.0) -> None:
         """Update card_state and dedup grids cleanly without ever wiping solved display on reveal/dedup."""
+        if response.get("phase") == "READY_NO_QUESTION":
+            # Blank ready-card (question text not rendered yet): stay calm in IDLE, never lock out the upcoming question
+            if self.card_state not in ("SOLVED", "WAITING_NEXT_QUESTION", "SPECTATOR_PAUSED"):
+                self.card_state = "IDLE"
+                self.options_placeholder_snapshot = None
+                self.last_phase1_q_grid = None
+            self._reset_q_window()
+            self._reset_opt_window()
+            return
+
         if response.get("ignored") and response.get("spectator") and (
             response.get("spectator_paused") or self.stop_on_spectator
         ):

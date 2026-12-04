@@ -41,14 +41,19 @@ from .prompts import (
     RESPONSE_FORMAT_JSON_OBJECT,
     RESPONSE_FORMAT_JSON_SCHEMA,
     RESPONSE_FORMAT_PRESOLVE_JSON_SCHEMA,
+    RESPONSE_FORMAT_WORDPLAY_SEEDS_JSON_SCHEMA,
     TIER_SCORE_MAP,
     USER_VISION_PROMPT,
     WEB_SEARCH_TOOL,
+    _normalize_riddle_mode,
     build_ocr_fallback_user_prompt,
     build_presolve_system_prompt,
     build_presolve_user_prompt,
+    build_riddle_lateral_system_prompt,
     build_system_prompt,
     build_vision_user_prompt,
+    build_wordplay_seeds_system_prompt,
+    build_wordplay_seeds_user_prompt,
 )
 from .web_search import NO_RESULTS_JSON, format_source_diag
 from .web_search import web_search as run_web_search
@@ -64,6 +69,7 @@ class ModelCapabilities:
     json_object: bool = True
     vision: bool = True
     thinking: bool = True
+    thinking_budget: bool = True
     temperature: bool = True
     top_p: bool = True
     seed: bool = True
@@ -355,7 +361,8 @@ def degrade_model_caps_on_400(
         ("json_schema", ("json_schema", "schema", "strict")),
         ("json_object", ("json_object", "response_format", "response_mime_type")),
         ("temperature", ("temperature", "only the default (1) value is supported", "unsupported_value")),
-        ("reasoning_effort", ("reasoning_effort", "effort", "reasoning", "thinking_budget")),
+        ("thinking_budget", ("thinking_budget", "enable_thinking", "budget_tokens")),
+        ("reasoning_effort", ("reasoning_effort", "effort", "reasoning")),
         ("thinking", ("thinking", "extra_body")),
     ]
 
@@ -379,6 +386,7 @@ def degrade_model_caps_on_400(
             "json_schema",
             "json_object",
             "temperature",
+            "thinking_budget",
             "reasoning_effort",
             "thinking",
             "vision",
@@ -946,12 +954,22 @@ def parse_quiz_response(raw_text: str) -> dict[str, Any]:
                 if v:
                     options[k] = v
         domain = str(parsed_obj.get("domain", "") or "").strip()
-        reasoning = _flatten_reasoning_text(parsed_obj.get("reasoning", ""))
+        raw_rsn = parsed_obj.get("reasoning")
+        if raw_rsn in (None, ""):
+            raw_rsn = parsed_obj.get("alasan", "")
+        reasoning = _flatten_reasoning_text(raw_rsn)
         tier_name, self_conf = _tier_to_score(parsed_obj.get("confidence_tier"), default="HIGH_LOGIC")
         ltr = str(parsed_obj.get("letter", "") or "").strip().upper()[:1]
         if ltr in ("A", "B", "C", "D"):
             letter = ltr
-        body = str(parsed_obj.get("text", "") or "").strip()
+        raw_body = parsed_obj.get("text")
+        if raw_body in (None, ""):
+            raw_body = parsed_obj.get("answer", "")
+        body = str(raw_body or "").strip()
+        if letter in ("A", "B", "C", "D") and body:
+            m_pref = re.match(r"^([A-D])\s*[\.\)\:\-]\s*(.+)$", body, re.I)
+            if m_pref and m_pref.group(1).upper() == letter and not str(options.get(letter, "")).startswith(body[:2]):
+                body = m_pref.group(2).strip()
         question_type = _normalize_question_type(parsed_obj.get("question_type"))
         punchline_type = _normalize_punchline_type(parsed_obj.get("punchline_type"))
         has_alt_interpretation = _parse_bool_flag(parsed_obj.get("has_alt_interpretation", False))
@@ -966,15 +984,19 @@ def parse_quiz_response(raw_text: str) -> dict[str, Any]:
         m_ltr = re.search(r'"letter"\s*:\s*"([A-Da-d])"', raw)
         if m_ltr:
             letter = m_ltr.group(1).upper()
-            m_txt = re.search(r'"text"\s*:\s*"((?:[^"\\]|\\.)*)', raw)
+            m_txt = re.search(r'"(?:text|answer)"\s*:\s*"((?:[^"\\]|\\.)*)', raw)
             body = m_txt.group(1).strip() if m_txt else ""
+            if body:
+                m_pref = re.match(r"^([A-D])\s*[\.\)\:\-]\s*(.+)$", body, re.I)
+                if m_pref and m_pref.group(1).upper() == letter:
+                    body = m_pref.group(2).strip()
             m_dom = re.search(r'"domain"\s*:\s*"([A-Z_]+)"', raw)
             if m_dom:
                 domain = m_dom.group(1).strip()
             m_q = re.search(r'"question"\s*:\s*"((?:[^"\\]|\\.)*)', raw)
             if m_q:
                 question = m_q.group(1).strip()
-            m_r = re.search(r'"reasoning"\s*:\s*"((?:[^"\\]|\\.)*)', raw)
+            m_r = re.search(r'"(?:reasoning|alasan)"\s*:\s*"((?:[^"\\]|\\.)*)', raw)
             if m_r:
                 reasoning = _flatten_reasoning_text(m_r.group(1))
             m_t = re.search(r'"confidence_tier"\s*:\s*"([A-Z_]+)"', raw)
@@ -1089,6 +1111,54 @@ def parse_presolve_response(raw_text: str) -> dict[str, Any]:
         "self_confidence": self_conf,
         "question_type": question_type,
         "option_dependent": option_dependent,
+        "en_idioms": en_idioms,
+        "parsed_json": parsed_obj is not None,
+    }
+
+
+def _normalize_seed_list(raw_val: Any, *, limit: int = 6, max_len: int = 40) -> list[str]:
+    if isinstance(raw_val, (list, tuple)):
+        candidates = [_flatten_reasoning_text(x)[:max_len] for x in raw_val[: limit + 2]]
+    elif isinstance(raw_val, str) and raw_val.strip():
+        candidates = [s.strip()[:max_len] for s in re.split(r"[,;\n]+", raw_val)]
+    else:
+        candidates = []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in candidates:
+        low = item.lower().strip()
+        if item and low not in seen:
+            seen.add(low)
+            out.append(item)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def parse_wordplay_seeds_response(raw_text: str) -> dict[str, Any]:
+    """Parse compact Phase-1 wordplay cue JSON (slang_synonyms, syllable_splits, en_idioms)."""
+    raw = _strip_markdown_fences(raw_text)
+    parsed_obj = _extract_balanced_json_object(raw)
+    slang_synonyms: list[str] = []
+    syllable_splits: list[str] = []
+    en_idioms: list[str] = []
+    if parsed_obj is not None:
+        slang_synonyms = _normalize_seed_list(parsed_obj.get("slang_synonyms"), limit=6, max_len=32)
+        syllable_splits = _normalize_seed_list(parsed_obj.get("syllable_splits"), limit=5, max_len=40)
+        en_idioms = _normalize_seed_list(parsed_obj.get("en_idioms"), limit=3, max_len=48)
+    elif raw:
+        for key_name, target_limit, max_c, dest in (
+            ("slang_synonyms", 6, 32, slang_synonyms),
+            ("syllable_splits", 5, 40, syllable_splits),
+            ("en_idioms", 3, 48, en_idioms),
+        ):
+            m_arr = re.search(rf'"{key_name}"\s*:\s*\[([^\]]*)', raw)
+            if m_arr:
+                items = re.findall(r'"((?:[^"\\]|\\.)*)"', m_arr.group(1))
+                dest.extend(_normalize_seed_list(items, limit=target_limit, max_len=max_c))
+    return {
+        "slang_synonyms": slang_synonyms,
+        "syllable_splits": syllable_splits,
         "en_idioms": en_idioms,
         "parsed_json": parsed_obj is not None,
     }
@@ -1300,12 +1370,14 @@ class SumoPodClient:
         stream: bool = True,
         text_prompt: str | None = None,
         riddle_mode: str | bool = "",
+        wordplay_seeds: dict[str, Any] | str | None = None,
     ) -> tuple[dict[str, Any], dict[str, bool], bool]:
         clean_text_prompt = (text_prompt or "").strip()
         use_text_first = bool(clean_text_prompt) and (messages_override is None)
         use_vision = (not use_text_first) and bool(b64_img) and caps.vision
         ocr_fallback = ocr_fallback_override if ocr_fallback_override is not None else False
         spec = get_model_spec(model_id)
+        r_kind = _normalize_riddle_mode(riddle_mode)
 
         want_json_schema = bool(profile.get("use_json_schema", False)) and caps.json_schema
         # Keep JSON prompt instructions enabled even if response_format degrades on HTTP 400.
@@ -1328,29 +1400,56 @@ class SumoPodClient:
                             "detail": profile.get("image_detail", "high"),
                         },
                     },
-                    {"type": "text", "text": build_vision_user_prompt(ev_text, riddle_mode=riddle_mode)},
+                    {
+                        "type": "text",
+                        "text": build_vision_user_prompt(
+                            ev_text,
+                            riddle_mode=riddle_mode,
+                            wordplay_seeds=wordplay_seeds,
+                        ),
+                    },
                 ]
             elif img_bytes is not None:
                 ocr_fallback = True
                 ocr_text = extract_high_contrast_text(img_bytes)
-                user_content = build_ocr_fallback_user_prompt(ocr_text, evidence_text=ev_text, riddle_mode=riddle_mode)
+                user_content = build_ocr_fallback_user_prompt(
+                    ocr_text,
+                    evidence_text=ev_text,
+                    riddle_mode=riddle_mode,
+                    wordplay_seeds=wordplay_seeds,
+                )
             else:
-                user_content = build_vision_user_prompt(ev_text, riddle_mode=riddle_mode)
+                user_content = build_vision_user_prompt(
+                    ev_text,
+                    riddle_mode=riddle_mode,
+                    wordplay_seeds=wordplay_seeds,
+                )
 
-            sys_prompt = build_system_prompt(
-                search_mode="off" if ev_text else search_mode,
-                json_mode=json_mode,
-                ocr_text_mode=ocr_fallback,
-            )
+            if r_kind == "joke":
+                sys_prompt = build_riddle_lateral_system_prompt(
+                    json_mode=json_mode,
+                    ocr_text_mode=ocr_fallback,
+                )
+            else:
+                sys_prompt = build_system_prompt(
+                    search_mode="off" if ev_text else search_mode,
+                    json_mode=json_mode,
+                    ocr_text_mode=ocr_fallback,
+                )
             messages = [
                 {"role": "system", "content": sys_prompt},
                 {"role": "user", "content": user_content},
             ]
 
         req_max_tokens = int(profile.get("max_tokens", caps.default_max_tokens))
-        min_floor = max(
-            caps.min_max_tokens,
-            DEFAULT_THINKING_MIN_MAX_TOKENS if is_default_thinking_model(model_id) else 0,
+        bypass_floor = bool(profile.get("bypass_thinking_floor", False))
+        min_floor = (
+            0
+            if bypass_floor
+            else max(
+                caps.min_max_tokens,
+                DEFAULT_THINKING_MIN_MAX_TOKENS if is_default_thinking_model(model_id) else 0,
+            )
         )
         if min_floor > 0 and req_max_tokens < min_floor:
             req_max_tokens = min_floor
@@ -1367,6 +1466,7 @@ class SumoPodClient:
             "json_schema": False,
             "json_object": False,
             "thinking": False,
+            "thinking_budget": False,
             "temperature": False,
             "top_p": False,
             "seed": False,
@@ -1408,6 +1508,18 @@ class SumoPodClient:
             used_features["thinking"] = True
 
         effort = profile.get("reasoning_effort")
+        tb_raw = profile.get("thinking_budget")
+        if tb_raw is not None and caps.thinking_budget:
+            tb_val = max(0, int(tb_raw))
+            if spec.get("provider") == "alibaba":
+                extra_body["enable_thinking"] = tb_val > 0
+                if tb_val > 0:
+                    extra_body["thinking_budget"] = tb_val
+                used_features["thinking_budget"] = True
+            elif spec.get("provider") == "google":
+                if tb_val == 0 and spec.get("supports_reasoning_effort") and caps.reasoning_effort and effort is None:
+                    effort = "none"
+
         if spec.get("supports_reasoning_effort") and caps.reasoning_effort:
             if effort is not None and str(effort).strip() != "":
                 kwargs["reasoning_effort"] = str(effort).strip()
@@ -1686,6 +1798,7 @@ class SumoPodClient:
         text_prompt: str | None = None,
         fail_on_vision_400: bool = False,
         riddle_mode: str | bool = "",
+        wordplay_seeds: dict[str, Any] | str | None = None,
     ) -> dict[str, Any]:
         """Invoke SumoPod streaming chat completion with 400 isolation and max-1-round search."""
         clean_text_prompt = (text_prompt or "").strip()
@@ -1727,6 +1840,7 @@ class SumoPodClient:
                 stream=stream_enabled,
                 text_prompt=clean_text_prompt or None,
                 riddle_mode=riddle_mode,
+                wordplay_seeds=wordplay_seeds,
             )
 
             t0 = time.time()
@@ -2237,6 +2351,121 @@ class SumoPodClient:
             return parsed
 
         raise RuntimeError(f"Exhausted HTTP 400 degradation retries for presolve {model_id}")
+
+    def complete_wordplay_seeds(
+        self,
+        model_id: str,
+        question_text: str,
+        profile: dict[str, Any],
+        hard_deadline: float | None = None,
+        fresh_connection: bool = True,
+        progress: CallProgress | None = None,
+        cancel_event: threading.Event | None = None,
+        riddle_mode: str | bool = "joke",
+    ) -> dict[str, Any]:
+        """Ultra-fast non-thinking Phase-1 linguistic seed extraction for jokes/puns (never guesses)."""
+        q_clean = (question_text or "").strip()
+        if not q_clean:
+            raise ValueError("Empty question_text for complete_wordplay_seeds")
+
+        timeout_cap = float(profile.get("read_timeout_sec", 2.4))
+        deadline = hard_deadline or (time.time() + timeout_cap)
+        stream_enabled = bool(profile.get("stream", False))
+        sys_prompt = build_wordplay_seeds_system_prompt()
+        user_prompt = build_wordplay_seeds_user_prompt(q_clean, riddle_mode=riddle_mode)
+        base_messages = [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
+
+        local_effort_override: str | None = profile.get("reasoning_effort", "none")
+        for _ in range(6):
+            if cancel_event is not None and cancel_event.is_set():
+                raise TimeoutError(f"Cancelled wordplay seeds {model_id}")
+            caps = get_model_caps(model_id)
+            if caps.disabled:
+                raise RuntimeError(f"Model {model_id} disabled after repeated HTTP 400 rejections")
+            if progress is not None:
+                progress.set_turn("turn1", model_id=model_id, reset_content=True)
+            remaining = deadline - time.time()
+            if remaining <= 0.25:
+                raise TimeoutError(f"Deadline reached before wordplay seeds {model_id}")
+            read_to = min(timeout_cap, max(0.5, remaining - 0.05))
+            seed_prof = {
+                **profile,
+                "thinking_enabled": False,
+                "thinking_budget": 0,
+                "reasoning_effort": local_effort_override,
+                "max_tokens": min(140, int(profile.get("max_tokens", 110))),
+                "bypass_thinking_floor": True,
+                "use_json_schema": bool(profile.get("use_json_schema", False)),
+            }
+            kwargs, used_features, _ = self._build_request_kwargs(
+                model_id=model_id,
+                caps=caps,
+                img_bytes=None,
+                b64_img=None,
+                mime_type="image/jpeg",
+                profile=seed_prof,
+                search_mode="off",
+                read_timeout=read_to,
+                remaining=remaining,
+                allow_tools=False,
+                messages_override=base_messages,
+                ocr_fallback_override=False,
+                stream=stream_enabled,
+            )
+            if used_features.get("json_schema"):
+                kwargs["response_format"] = RESPONSE_FORMAT_WORDPLAY_SEEDS_JSON_SCHEMA
+
+            t0 = time.time()
+            try:
+                parts = self._invoke_and_collect(
+                    kwargs=kwargs,
+                    model_id=model_id,
+                    fresh_connection=fresh_connection,
+                    read_timeout=read_to,
+                    deadline=deadline,
+                    progress=progress,
+                    cancel_event=cancel_event,
+                )
+            except Exception as exc:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise TimeoutError(f"Cancelled wordplay seeds {model_id}") from exc
+                status = extract_status_code(exc)
+                if status == 400:
+                    err_low = str(exc).lower()
+                    if (
+                        local_effort_override == "none"
+                        and ("none" in err_low or "reasoning_effort" in err_low or "unsupported_value" in err_low)
+                    ):
+                        local_effort_override = None
+                        if (deadline - time.time()) > 0.6:
+                            continue
+                    can_retry, degraded = degrade_model_caps_on_400(model_id, str(exc), used_features)
+                    print(
+                        f"[SEEDS-400-DEGRADE] {model_id} disabled '{degraded}' (can_retry={can_retry})",
+                        flush=True,
+                    )
+                    if can_retry and (deadline - time.time()) > 0.6:
+                        continue
+                raise
+
+            total_dt = time.time() - t0
+            parsed = parse_wordplay_seeds_response(parts["content"])
+            record_success(model_id, total_dt * 1000.0)
+            parsed.update(
+                {
+                    "model": model_id,
+                    "dt": total_dt,
+                    "in_tok": parts["in_tok"],
+                    "out_tok": parts["out_tok"],
+                    "thoughts": parts["thoughts"],
+                }
+            )
+            return parsed
+
+        raise RuntimeError(f"Exhausted HTTP 400 retries for wordplay seeds {model_id}")
 
     def fetch_balance(self, timeout: float = 3.0) -> dict[str, Any]:
         """Fetch live balance via GET /v2/user/info (balance = max_budget - spend)."""

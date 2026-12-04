@@ -77,7 +77,36 @@ NON_QUIZ_HINTS = (
 _STRONG_NON_QUIZ_HINTS = tuple(h for h in NON_QUIZ_HINTS if h != "bersiap-siap")
 
 READY_PHASE_CUE_RE = re.compile(
-    r"(?:siap[\s-]*siap|get\s*ready|bersiap|tunggu|segera\s*mulai|menunggu\s*pilihan)",
+    r"(?:siap[\s-]*siap(?:\s+pilih\s+jawaban)?|pilih\s+jawaban|get\s*ready|bersiap|tunggu|segera\s*mulai|menunggu\s*pilihan)",
+    re.I,
+)
+
+_QUIZ_CARD_CHROME_RE = re.compile(
+    r"(?:(?:de?t)?ik\s+tersisa|siap[\s-]*siap|pilih\s+jawaban|get\s*ready|"
+    r"soal\s+\d+\s*/\s*\d+|pemain\s+saat\s+ini|potensi\s+koin(?:mu)?|"
+    r"han[yv]a\s+(?:untuk\s+)?pemain\s+aktif|mode\s+penonton)",
+    re.I,
+)
+
+_CARD_BOILERPLATE_RE = re.compile(
+    r"(?:"
+    r"\b(?:de?t)?ik\s+tersisa\b"
+    r"|\bsiap[\s-]*siap(?:\s+pilih\s+jawaban)?\b"
+    r"|\bbersiap[\s-]*siap\b"
+    r"|\bget\s*ready\b"
+    r"|\bpilih\s+jawaban\b"
+    r"|\bsoal\s+\d+\s*/\s*\d+\b"
+    r"|\bpemain\s+saat\s+ini(?:\s+[\d.,]+)?\b"
+    r"|\bpotensi\s+koin(?:mu)?(?:\s+[\d.,]+)?\b"
+    r"|\bhan[yv]a\s+(?:untuk\s+)?pemain\s+aktif[^\n]*"
+    r"|\bmode\s+penonton[^\n]*"
+    r"|\bkamu\s+salah[^\n]*"
+    r"|\bterlambat\s+jawab[^\n]*"
+    r"|\btonton\s+kuis[^\n]*"
+    r"|\btonton\s+sampai\s+akhir[^\n]*"
+    r"|\bmenunggu\s+pilihan\b"
+    r"|\bsegera\s*mulai\b"
+    r")",
     re.I,
 )
 
@@ -100,11 +129,42 @@ def is_valid_ocr_crop(img: Image.Image | np.ndarray | None) -> bool:
     return bool(img.width >= MIN_OCR_CROP_W and img.height >= MIN_OCR_CROP_H)
 
 
+def _pad_white_border(gray: np.ndarray, pad: int) -> np.ndarray:
+    """Pad grayscale uint8 crop with an N-pixel solid white (255) border."""
+    if pad <= 0:
+        return np.ascontiguousarray(gray, dtype=np.uint8)
+    try:
+        import cv2  # type: ignore[import-not-found]
+
+        return np.ascontiguousarray(
+            cv2.copyMakeBorder(gray, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=255),
+            dtype=np.uint8,
+        )
+    except Exception:
+        return np.ascontiguousarray(np.pad(gray, pad_width=pad, mode="constant", constant_values=255), dtype=np.uint8)
+
+
+def _clean_foreground_specks(gray: np.ndarray, fg_mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Remove isolated 1px noise specks (<1 dark 8-neighbor) while keeping character strokes intact."""
+    p = np.pad(fg_mask.astype(np.uint8), 1, mode="constant", constant_values=0)
+    nbrs = (
+        p[:-2, :-2] + p[:-2, 1:-1] + p[:-2, 2:]
+        + p[1:-1, :-2] + p[1:-1, 2:]
+        + p[2:, :-2] + p[2:, 1:-1] + p[2:, 2:]
+    )
+    isolated = fg_mask & (nbrs == 0)
+    if not isolated.any():
+        return gray, fg_mask
+    cleaned = gray.copy()
+    cleaned[isolated] = 255
+    return cleaned, (fg_mask & (~isolated))
+
+
 def _safe_ocr_crop(
     img: Image.Image | np.ndarray | None,
     border: int = SAFE_OCR_BORDER_PX,
 ) -> np.ndarray | None:
-    """Validate min dims (>=16x12) + non-flat contrast and pad with 8px solid white border."""
+    """Shave border hairlines, reject blank/tiny-bbox crops (<0.25% ink or <14x10 fg), and pad 8px white."""
     if img is None:
         return None
     if isinstance(img, np.ndarray):
@@ -131,12 +191,35 @@ def _safe_ocr_crop(
 
     if gray.ndim != 2 or gray.shape[1] < MIN_OCR_CROP_W or gray.shape[0] < MIN_OCR_CROP_H:
         return None
+
+    # Shave a 4px inset margin from all 4 sides on larger crops to strip hairline card/button border slivers
+    gh, gw = gray.shape
+    if gh > 20 and gw > 24:
+        gray = gray[4:-4, 4:-4]
+    if gray.shape[1] < MIN_OCR_CROP_W or gray.shape[0] < MIN_OCR_CROP_H:
+        return None
     if (int(gray.max()) - int(gray.min())) < 8 or float(gray.std()) < 1.0:
         return None
-    pad = max(0, int(border))
-    if pad > 0:
-        gray = np.pad(gray, pad_width=pad, mode="constant", constant_values=255)
-    return np.ascontiguousarray(gray, dtype=np.uint8)
+
+    # Skip blank white regions (<0.25% dark foreground pixels <180) before touching Tesseract
+    fg_mask = gray < 180
+    if float(fg_mask.mean()) < 0.0025:
+        return None
+
+    gray, fg_mask = _clean_foreground_specks(gray, fg_mask)
+    if float(fg_mask.mean()) < 0.0025:
+        return None
+
+    ys, xs = np.where(fg_mask)
+    if ys.size == 0 or xs.size == 0:
+        return None
+    fg_w = int(xs.max()) - int(xs.min()) + 1
+    fg_h = int(ys.max()) - int(ys.min()) + 1
+    active_cols = int(fg_mask.any(axis=0).sum())
+    if fg_w < 14 or fg_h < 10 or active_cols < 4:
+        return None
+
+    return _pad_white_border(gray, max(0, int(border)))
 
 OPTION_DEPENDENT_QUESTION_RE = re.compile(
     r"\b(?:"
@@ -577,6 +660,30 @@ def normalize_ocr_whitespace(text: str) -> str:
     """Collapse multi-line OCR whitespace and join hyphenated line wraps without altering spaced dashes."""
     collapsed = re.sub(r"\s+", " ", text or "").strip()
     return re.sub(r"(\w)-\s+(\w)", r"\1-\2", collapsed)
+
+
+def strip_card_boilerplate(text: str) -> str:
+    """Remove Shopee card chrome (timers, ready cues, counts, spectator notices, ellipses) before validation."""
+    kept: list[str] = []
+    for raw_ln in (text or "").splitlines():
+        ln = re.sub(r"\s+", " ", raw_ln).strip()
+        if not ln:
+            continue
+        cleaned_ln = _CARD_BOILERPLATE_RE.sub(" ", ln)
+        cleaned_ln = SPECTATOR_BANNER_RE.sub(" ", cleaned_ln)
+        cleaned_ln = re.sub(r"(?:\.{2,}|…+)", " ", cleaned_ln)
+        cleaned_ln = re.sub(r"\s+", " ", cleaned_ln).strip(" \t\r\n.,;:-\u2014\u2013|()[]")
+        # Strip leading 1-2 digit timer number left before boilerplate or uppercase question text
+        cleaned_ln = re.sub(r"^\d{1,2}\s+(?=[A-Z\u00C0-\u00DF])", "", cleaned_ln).strip()
+        cleaned_ln = re.sub(r"\s+\d{1,2}$", "", cleaned_ln).strip() if not re.search(r"[A-Za-z]{2,}", cleaned_ln) else cleaned_ln
+        if not cleaned_ln:
+            continue
+        if re.fullmatch(r"[\W_\d\s]{1,6}", cleaned_ln) and len(re.findall(r"[A-Za-z\u00C0-\u00FF]{2,}", cleaned_ln)) == 0:
+            continue
+        if len(re.findall(r"[A-Za-z\u00C0-\u00FF]{2,}", cleaned_ln)) == 0 and not re.search(r"\d+\s*[x×\*\/\+\-\:÷=]\s*\d+", cleaned_ln):
+            continue
+        kept.append(cleaned_ln)
+    return normalize_ocr_whitespace(" ".join(kept))
 
 
 def strip_spectator_banner_text(text: str) -> str:
@@ -1587,6 +1694,13 @@ def _preprocess_ocr_strip(
     w, h = gray.size
     up = gray.resize((max(1, w * 3), max(1, h * 3)), Image.LANCZOS)
     arr = np.asarray(up, dtype=np.float32)
+    arr_min = float(arr.min())
+    arr_max = float(arr.max())
+    if arr_min >= 225.0 and (arr_max - arr_min) < 18.0:
+        u8 = np.full(arr.shape, 255, dtype=np.uint8)
+        padded = np.full((u8.shape[0] + 28, u8.shape[1] + 28), 255, dtype=np.uint8)
+        padded[14:-14, 14:-14] = u8
+        return Image.fromarray(padded, mode="L")
     p5 = float(np.percentile(arr, 5))
     p92 = float(np.percentile(arr, 92))
     is_dim = low_contrast_boost or ((p92 - p5) < 95.0 and p92 > 170.0)
@@ -1804,13 +1918,26 @@ def extract_structured_card_ocr(
 
 
 def is_clean_phase1_question_text(text: str) -> bool:
-    """Reject tiny OCR fragments/noise before Phase-1 pre-solve (>=3 words, >=12 chars, >=60% letters)."""
-    cleaned = strip_spectator_banner_text(strip_ready_phase_lines(text or ""))
+    """Validate Block 1 after strip_card_boilerplate (>=12 non-space chars, >=3 words>=2 letters, >=60% alpha)."""
+    cleaned = strip_card_boilerplate(text or "")
     non_space = re.sub(r"\s+", "", cleaned)
     if len(non_space) < 12:
         return False
-    words = re.findall(r"[A-Za-z\u00C0-\u00FF]+", cleaned)
+    words = re.findall(r"[A-Za-z\u00C0-\u00FF]{2,}", cleaned)
     if len(words) < 3:
+        return False
+    letter_cnt = len(re.findall(r"[A-Za-z\u00C0-\u00FF]", non_space))
+    return (letter_cnt / float(len(non_space))) >= 0.60
+
+
+def _is_math_expr_question_text(text: str) -> bool:
+    """Allow short valid arithmetic prompts (e.g. 'Berapa hasil 25 x 4?') with >=2 words + math expression."""
+    cleaned = strip_card_boilerplate(text or "")
+    non_space = re.sub(r"\s+", "", cleaned)
+    if len(non_space) < 12:
+        return False
+    words = re.findall(r"[A-Za-z\u00C0-\u00FF]{2,}", cleaned)
+    if len(words) < 2 or not re.search(r"\d+\s*[x×\*\/\+\-\:÷=]\s*\d+", cleaned):
         return False
     letter_cnt = len(re.findall(r"[A-Za-z\u00C0-\u00FF]", non_space))
     return (letter_cnt / float(len(non_space))) >= 0.60
@@ -1861,8 +1988,8 @@ def is_answer_reveal_card(
 def detect_card_phase(
     ocr_meta: StructuredCardOCR | dict[str, Any] | None,
     card_img: Image.Image | bytes | None = None,
-) -> Literal["FULL_CARD", "QUESTION_ONLY", "NOT_QUIZ"]:
-    """Classify quiz frame into FULL_CARD, QUESTION_ONLY (ready-phase), or NOT_QUIZ without breaking Vision."""
+) -> Literal["FULL_CARD", "QUESTION_ONLY", "READY_NO_QUESTION", "NOT_QUIZ"]:
+    """Classify quiz frame into FULL_CARD, QUESTION_ONLY, READY_NO_QUESTION, or NOT_QUIZ."""
     raw_text = ""
     clean_text = ""
     question = ""
@@ -1905,6 +2032,7 @@ def detect_card_phase(
 
     # Check Block 2 pill/button contours so blurry 4-option cards ALWAYS preserve Vision fallback
     has_four_option_boxes = bool(option_boxes and len(option_boxes) >= 4)
+    has_white_quiz_card = False
     if (not has_four_option_boxes) and (card_img is not None):
         try:
             if isinstance(card_img, Image.Image):
@@ -1917,6 +2045,7 @@ def detect_card_phase(
                 boxes, _ = detect_option_boxes(card_rgb)
                 if boxes is None and ch > int(cw * 1.45):
                     det = detect_white_card_bbox(card_rgb)
+                    has_white_quiz_card = bool(det.get("found"))
                     if det.get("found") and det.get("bbox"):
                         boxes, _ = detect_option_boxes(card_rgb.crop(det["bbox"]))
                 has_four_option_boxes = bool(boxes and len(boxes) >= 4)
@@ -1929,14 +2058,15 @@ def detect_card_phase(
         1 for v in options.values() if str(v or "").strip()
     )
 
-    clean_q = strip_ready_phase_lines(question)
+    clean_q_raw = strip_ready_phase_lines(question)
+    clean_q = strip_card_boilerplate(question)
     alpha_cnt = len(re.sub(r"[^A-Za-z0-9]+", "", clean_q))
     q_words = re.findall(r"[a-z]+", clean_q.lower())
     looks_like_question = (
-        ("?" in clean_q)
-        or (":" in clean_q)
-        or ("..." in clean_q)
-        or ("…" in clean_q)
+        ("?" in clean_q_raw)
+        or (":" in clean_q_raw)
+        or ("..." in clean_q_raw)
+        or ("…" in clean_q_raw)
         or bool(re.search(r"\d", clean_q))
         or any((w in ID_CUES or w in EN_CUES) for w in q_words)
         or is_option_dependent_question(clean_q)
@@ -1960,9 +2090,11 @@ def detect_card_phase(
                 block2_parts.append(ln_clean)
     block2_candidate = "\n".join(block2_parts)
 
-    combined_lower = f"{source_text}\n{block2_text}".lower()
+    combined_lower = f"{source_text}\n{block2_text}\n{question}".lower()
     has_strong_lobby = any(h in combined_lower for h in _STRONG_NON_QUIZ_HINTS)
-    if is_non_quiz and (not has_valid_q or "bersiap-siap" not in combined_lower):
+    has_ready_cue = bool(READY_PHASE_CUE_RE.search(block2_candidate) or READY_PHASE_CUE_RE.search(combined_lower))
+    has_quiz_chrome = bool(_QUIZ_CARD_CHROME_RE.search(combined_lower))
+    if is_non_quiz and (not has_valid_q or ("bersiap-siap" not in combined_lower and not has_ready_cue)):
         has_strong_lobby = True
 
     if has_strong_lobby:
@@ -1971,15 +2103,18 @@ def detect_card_phase(
     if n_valid_opts >= 4:
         return "FULL_CARD"
 
-    has_ready_cue = bool(READY_PHASE_CUE_RE.search(block2_candidate))
     if n_valid_opts >= 2 and (has_valid_q or len(clean_q) >= 4) and not has_ready_cue:
         return "FULL_CARD"
 
     if has_four_option_boxes:
         return "FULL_CARD"
 
-    if has_valid_q and is_clean_phase1_question_text(clean_q) and (has_ready_cue or (n_valid_opts < 2 and looks_like_question)):
+    q_passes_clean = is_clean_phase1_question_text(clean_q) or _is_math_expr_question_text(clean_q_raw)
+    if has_valid_q and q_passes_clean and (has_ready_cue or (n_valid_opts < 2 and looks_like_question)):
         return "QUESTION_ONLY"
+
+    if (not q_passes_clean) and (has_ready_cue or has_quiz_chrome):
+        return "READY_NO_QUESTION"
 
     return "NOT_QUIZ"
 

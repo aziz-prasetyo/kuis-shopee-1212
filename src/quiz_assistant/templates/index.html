@@ -475,6 +475,8 @@
 
     let appMode = "AUTO";
     let isSolving = false;
+    let inFlightSolve = false; // strict single-flight mutex: no 2nd automatic /solve while one is in flight
+    let readyBlankUntil = 0;
     let inFlightPhase = "";
     let inFlightSource = "";
     let inFlightIsSpectator = false;
@@ -1207,7 +1209,8 @@
       // middle Spectator lock banner (y in [31, 42)), and live chat (y>=92).
       const xMin = 4;
       const xMax = 92;
-      const yInkStart = 20;
+      // Top ~21.9% (countdown timer, 'Detik Tersisa', animated progress bar) is masked from change detection
+      const yInkStart = 21;
       const yQEnd = 31;
       const yOptStart = 42;
       const yMax = 92;
@@ -1379,6 +1382,10 @@
 
     function evaluateQuestionLock(info, dSolvedPct, lockTag) {
       const now = Date.now();
+      if (inFlightSolve || now < readyBlankUntil) {
+        resetQuestionWindow();
+        return true;
+      }
       if (!qPrevGrid || !qPrevLumaGrid) {
         qPrevGrid = info.qInkGrid;
         qPrevLumaGrid = info.qLumaGrid;
@@ -1640,10 +1647,7 @@
         }
 
         const dActiveQ = activeQuestionGrid ? gridDiff(info.qInkGrid, activeQuestionGrid) : 0;
-        if (activeQuestionGrid && dActiveQ >= 0.18) {
-          if (activeSolveCtrl && inFlightPhase === "QUESTION_ONLY") {
-            try { activeSolveCtrl.abort(); } catch {}
-          }
+        if (!inFlightSolve && activeQuestionGrid && dActiveQ >= 0.18) {
           resetCardToIdle(false);
           evaluateQuestionLock(info, dSolvedPct, lockTag);
           return;
@@ -1699,6 +1703,7 @@
     async function solveNow(source = "manual", capturedInfo = null, lockQMs = null, lockOptMs = null, triggerPhase = "MANUAL") {
       if (!streamActive || video.readyState < 2 || video.videoWidth === 0) return;
       if (source === "manual" && (isSolving || Date.now() < manualBlockedUntil)) return;
+      if (source === "auto" && inFlightSolve && !(triggerPhase === "OPTIONS_REVEAL" && inFlightPhase === "QUESTION_ONLY")) return;
       if (source === "auto" && isSolving) {
         if (triggerPhase === "OPTIONS_REVEAL" && inFlightPhase === "QUESTION_ONLY" && activeSolveCtrl) {
           try { activeSolveCtrl.abort(); } catch {}
@@ -1730,6 +1735,7 @@
 
       const reqSeq = ++activeReqSeq;
       isSolving = true;
+      inFlightSolve = true;
       inFlightPhase = triggerPhase === "INITIAL" ? "QUESTION_ONLY" : "FULL_CARD";
       inFlightSource = source;
       inFlightIsSpectator = predSpec;
@@ -1816,6 +1822,17 @@
           return;
         }
 
+        if (data.phase === "READY_NO_QUESTION") {
+          if (cardState !== "SOLVED" && cardState !== "WAITING_NEXT_QUESTION") {
+            resetCardToIdle(false);
+            setLiveStateBanner("IDLE", "Kartu siap-siap — Menunggu teks pertanyaan...");
+          }
+          lastPhase1Snapshot = null;
+          readyBlankUntil = Date.now() + 350;
+          autoStatusEl.textContent = `[#${solvedCount}/10] Kartu siap-siap — Menunggu teks pertanyaan...`;
+          return;
+        }
+
         if ((data.phase === "ANSWER_REVEAL" || data.skip === true || data.next_state === "WAITING_NEXT_QUESTION") && !data.already_solved) {
           const curLockTag = autoCardLocked ? `LOCK(${activeTopPct}-${activeBotPct}%)` : "MANUAL";
           enterWaitingNextQuestion(preCheck, curLockTag, (preCheck.resultRatio * 100).toFixed(1), data.reason || null);
@@ -1874,22 +1891,24 @@
           const lockQTag = (typeof lockQMs === 'number') ? ` lock_q=${lockQMs}ms` : "";
           resultCard.className = "result-card opt-PRESOLVE";
           letterBox.textContent = "";
-          if (psStatus === "DEFERRED_OPTION_DEPENDENT" || psStatus === "DEFERRED_RIDDLE") {
-            answerText.textContent = "Menunggu opsi A-D...";
-          } else if (predAns) {
-            answerText.textContent = `[SIAP-SIAP | PREDIKSI] ${predAns}`;
-          } else {
-            answerText.textContent = "Menyiapkan prediksi...";
-          }
+          const waitingOnly = psStatus === "SEEDS_READY" || psStatus.startsWith("DEFERRED_") || !predAns;
           confRow.style.display = "flex";
           confBadge.className = "conf-pill conf-presolve";
-          const psConf = typeof data.confidence_pct === 'number' && data.confidence_pct > 0 ? ` (${data.confidence_pct}%)` : "";
-          confBadge.textContent = `[SIAP-SIAP | PREDIKSI] ${psStatus}${psConf}`;
-          if (data.reasoning) {
-            reasoningBox.textContent = data.reasoning;
-            reasoningBox.style.display = "block";
-          } else {
+          if (waitingOnly) {
+            // Never show an empty PREDICTED (xx%) card or an AI error reason before options A-D appear
+            answerText.textContent = "Menunggu opsi A-D...";
+            confBadge.textContent = "[SIAP-SIAP] Menunggu opsi A-D...";
             reasoningBox.style.display = "none";
+          } else {
+            answerText.textContent = `[SIAP-SIAP | PREDIKSI] ${predAns}`;
+            const psConf = typeof data.confidence_pct === 'number' && data.confidence_pct > 0 ? ` (${data.confidence_pct}%)` : "";
+            confBadge.textContent = `[SIAP-SIAP | PREDIKSI] ${psStatus}${psConf}`;
+            if (data.reasoning) {
+              reasoningBox.textContent = data.reasoning;
+              reasoningBox.style.display = "block";
+            } else {
+              reasoningBox.style.display = "none";
+            }
           }
           const decTag = data.decision ? ` [${data.decision}]` : "";
           metaEl.textContent = `[FASE-1 SIAP-SIAP]${decTag} | ${elapsed}d (Guard ${data.ocr_ms}ms + LLM ${data.llm_ms}ms${lockQTag}) | ${data.model || '-'}`;
@@ -1967,6 +1986,7 @@
         clearTimeout(tid);
         if (reqSeq === activeReqSeq) {
           isSolving = false;
+          inFlightSolve = false;
           inFlightPhase = "";
           inFlightSource = "";
           inFlightIsSpectator = false;

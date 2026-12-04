@@ -112,6 +112,26 @@ RESPONSE_FORMAT_PRESOLVE_JSON_SCHEMA: dict[str, Any] = {
     },
 }
 
+WORDPLAY_SEEDS_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "slang_synonyms": {"type": "array", "items": {"type": "string"}},
+        "syllable_splits": {"type": "array", "items": {"type": "string"}},
+        "en_idioms": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["slang_synonyms", "syllable_splits", "en_idioms"],
+    "additionalProperties": False,
+}
+
+RESPONSE_FORMAT_WORDPLAY_SEEDS_JSON_SCHEMA: dict[str, Any] = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "wordplay_seeds",
+        "strict": True,
+        "schema": WORDPLAY_SEEDS_JSON_SCHEMA,
+    },
+}
+
 WEB_SEARCH_TOOL: dict[str, Any] = {
     "type": "function",
     "function": {
@@ -149,39 +169,23 @@ RIDDLE_STATE_USER_ADDENDUM = (
 )
 
 RIDDLE_PUN_USER_ADDENDUM = (
-    "[Mode Teka-Teki Plesetan — Tambahkan dua key scratchpad JSON ini SEBELUM key 'reasoning' dan 'letter', "
-    "serta sertakan key opsional \"punchline_type\": \"SYLLABLE_SYNONYM_PUN|LITERALIZED_COMPONENT|DOUBLE_MEANING|PHONETIC_PUN|LITERAL_OR_METAPHOR\":]\n"
-    '"en_idioms": [<3 frasa idiom atau slang bahasa Inggris MULTI-KATA yang umum (bukan terjemahan satu kata) '
-    "untuk mengungkapkan sifat/emosi/aksi kunci pada soal>], "
-    '"phonetic_hits": {"A": "<kecocokan bunyi atau none>", "B": "...", "C": "...", "D": "..."} '
-    "dengan mengeja pelafalan Indonesia dari kata kunci di dalam 'en_idioms' terlebih dahulu lalu memeriksa HANYA kemiripan bunyi ucapan "
-    "(homofon atau nyaris homofon) antara kata pada opsi A-D dengan kata di dalam 'en_idioms'—wajib tulis 'none' untuk makna "
-    "harfiah murni atau metafora lokasi fisik yang tidak mirip bunyinya secara lisan. "
-    "Selain itu, jalankan Uji Opsi Paling Tidak Nyambung Terlebih Dahulu (outlier option) serta Pecah Suku Kata dari 3-5 sinonim umum/gaul kata kunci soal, "
-    "makna harfiah komponen/atribut simbolik pada objek opsi, dan makna ganda/homonim bahasa Indonesia. "
-    "Aturan keputusan: jika ada opsi yang cocok bunyinya dengan kata di dalam 'en_idioms' atau membentuk plesetan Indonesia yang konkret, "
-    "pilih opsi plesetan tersebut daripada analogi fisik literal, set 'punchline_type' sesuai mekanismenya, set question_type='PUN_JOKE_AMBIGUOUS', "
-    "has_alt_interpretation=true, tulis opsi analogi literalnya di 'alt_letter', lalu tulis 'reasoning' sebagai "
-    "SATU kalimat teks biasa dalam bahasa yang SAMA dengan soal (Bahasa Indonesia jika soal berbahasa Indonesia, English jika soal berbahasa Inggris; maks 28 kata, bukan dict atau list)."
+    "[Mode Teka-Teki Plesetan (pikir <=80 kata) — Tambahkan key 'en_idioms', 'phonetic_hits', dan 'punchline_type' "
+    "(SYLLABLE_SYNONYM_PUN|LITERALIZED_COMPONENT|DOUBLE_MEANING|PHONETIC_PUN|LITERAL_OR_METAPHOR):]\n"
+    '"en_idioms": [<3 frasa idiom/slang Inggris MULTI-KATA sifat/aksi kunci soal>], '
+    '"phonetic_hits": {"A": "<cocok bunyi/none>", "B": "...", "C": "...", "D": "..."} '
+    "dengan mengeja pelafalan Indonesia kata kunci 'en_idioms' lalu cek HANYA kemiripan bunyi ucapan "
+    "(tulis 'none' untuk makna harfiah atau metafora lokasi fisik). "
+    "Cek opsi paling janggal dulu, pecah suku kata [WORDPLAY_SEEDS]/sinonim gaul, komponen harfiah, & homonim. "
+    "Pilih punchline konkret daripada analogi literal, set question_type='PUN_JOKE_AMBIGUOUS', has_alt_interpretation=true, "
+    "alt_letter=jebakan literal, dan 'reasoning' 1 kalimat bahasa soal (maks 28 kata)."
 )
 
 RIDDLE_JOKE_USER_ADDENDUM = (
-    "[Protokol Tebak-Tebakan / Plesetan Indonesia — Berpikir Lateral 4 Langkah Sebelum Memilih:]\n"
-    "1. UJI OPSI PALING TIDAK NYAMBUNG TERLEBIH DAHULU (Outlier-First Hypothesis): Pindai opsi A-D dan tandai opsi yang tampak "
-    "biasa, janggal, atau sama sekali tidak nyambung dengan arti harfiah soal. Dalam kuis tebak-tebakan Indonesia, opsi yang tampak paling masuk akal/ensiklopedis "
-    "sering merupakan JEBAKAN literal, sedangkan opsi yang paling tidak nyambung kerap menyembunyikan punchline.\n"
-    "2. PLESETAN SINONIM & PECAH SUKU KATA (Synonym Expansion + Syllable-Split): Jangan hanya menguji kata persis yang tertulis di soal. "
-    "Daftar 3-5 sinonim umum, percakapan sehari-hari, bahasa gaul, atau padanan baku bahasa Indonesia untuk kata kerja/sifat/benda kunci pada soal; "
-    "lalu pecah suku katanya atau ubah sedikit satu konsonan/vokal untuk memeriksa apakah terbentuk frasa 2 kata Indonesia konkret "
-    "(tindakan, kebiasaan, alat, atau bahan) yang langsung merujuk pada salah satu opsi.\n"
-    "3. MAKNA HARFIAH KOMPONEN & HOMONIM (Literalized Components & Double Meaning): Uji apakah salah satu opsi memiliki bagian penyusun, "
-    "bidak/atribut, simbol, atau ungkapan yang menjadi absurd ekstrem bila dimaknai secara harfiah sebagai benda fisik nyata sesuai superlatif/sifat di soal, "
-    "atau apakah ada homonim/arti kedua dalam bahasa gaul serta homofon Inggris-Indonesia (PUN-PHONETIC-AUTO).\n"
-    "4. ATURAN SELEKSI ANTI-LITERAL & KALIBRASI: Bandingkan kandidat penjelasan dengan ketat. Jika satu opsi didukung oleh punchline konkret "
-    "(pecah suku kata sinonim, makna harfiah komponen, homonim, atau plesetan bunyi), sedangkan opsi lain hanya berupa pembenaran buku teks polos atau kiasan kabur, "
-    "WAJIB PILIH opsi punchline tersebut dan tulis mekanisme persisnya dalam SATU kalimat ringkas di 'reasoning' (bahasa yang SAMA dengan soal, maks 28 kata). "
-    "Sertakan key JSON ringan \"punchline_type\": \"SYLLABLE_SYNONYM_PUN|LITERALIZED_COMPONENT|DOUBLE_MEANING|PHONETIC_PUN|LITERAL_OR_METAPHOR\", "
-    "set question_type='PUN_JOKE_AMBIGUOUS', has_alt_interpretation=true, taruh huruf jebakan literalnya di 'alt_letter', dan JANGAN memberi confidence_tier di atas 'MODERATE_UNCERTAIN' bila belum ada mekanisme punchline yang jelas."
+    "[Protokol Lateral Cepat (pikir <=80 kata):]\n"
+    "1) Cek opsi paling janggal/tak nyambung dulu (opsi buku teks sering jebakan literal).\n"
+    "2) Uji [WORDPLAY_SEEDS]/sinonim gaul+pecah suku kata ke aksi/alat/bahan tiap opsi.\n"
+    "3) Uji makna harfiah komponen/bagian, makna ganda/homonim, & bunyi EN-ID.\n"
+    "4) Pilih punchline konkret di atas jebakan literal; output JSON segera."
 )
 
 
@@ -220,10 +224,40 @@ _SEARCH_POLICY_RULES: dict[str, str] = {
 }
 
 
-def build_vision_user_prompt(evidence_text: str = "", riddle_mode: str | bool = "") -> str:
-    """Build Turn-1 Vision user prompt, optionally grounded with pre-fetched external evidence."""
+def format_wordplay_seeds_line(wordplay_seeds: dict[str, Any] | str | None) -> str:
+    """Format cached Phase-1 wordplay cues as a single compact [WORDPLAY_SEEDS] prompt line."""
+    if not wordplay_seeds:
+        return ""
+    if isinstance(wordplay_seeds, str):
+        s = " ".join(wordplay_seeds.split()).strip()
+        return f"[WORDPLAY_SEEDS] {s}" if s else ""
+    if not isinstance(wordplay_seeds, dict):
+        return ""
+    parts: list[str] = []
+    syns = [str(x).strip() for x in (wordplay_seeds.get("slang_synonyms") or []) if str(x or "").strip()][:6]
+    splits = [str(x).strip() for x in (wordplay_seeds.get("syllable_splits") or []) if str(x or "").strip()][:5]
+    idioms = [str(x).strip() for x in (wordplay_seeds.get("en_idioms") or []) if str(x or "").strip()][:3]
+    if syns:
+        parts.append("sinonim=" + ", ".join(syns))
+    if splits:
+        parts.append("pecah=" + ", ".join(splits))
+    if idioms:
+        parts.append("en=" + ", ".join(idioms))
+    return ("[WORDPLAY_SEEDS] " + " | ".join(parts)) if parts else ""
+
+
+def build_vision_user_prompt(
+    evidence_text: str = "",
+    riddle_mode: str | bool = "",
+    wordplay_seeds: dict[str, Any] | str | None = None,
+) -> str:
+    """Build Turn-1 Vision user prompt, optionally grounded with external evidence or wordplay seeds."""
     r_kind = _normalize_riddle_mode(riddle_mode)
-    base = USER_VISION_PROMPT.replace("maks 18 kata", "maks 28 kata", 1) if r_kind in ("pun", "joke") else USER_VISION_PROMPT
+    base = (
+        "Baca soal + A-D di gambar dan langsung isi JSON sesuai protokol."
+        if r_kind == "joke"
+        else (USER_VISION_PROMPT.replace("maks 18 kata", "maks 28 kata", 1) if r_kind == "pun" else USER_VISION_PROMPT)
+    )
     ev = (evidence_text or "").strip()
     parts = [base]
     if ev:
@@ -231,6 +265,9 @@ def build_vision_user_prompt(evidence_text: str = "", riddle_mode: str | bool = 
             f"[EXTERNAL VERIFICATION EVIDENCE]\n{ev}\n\n"
             "Gunakan bukti di atas untuk memverifikasi judul lagu, artis, atau fakta secara ketat; jangan mengarang."
         )
+    seeds_line = format_wordplay_seeds_line(wordplay_seeds) if r_kind in ("joke", "pun") else ""
+    if seeds_line:
+        parts.append(seeds_line)
     if r_kind == "pun":
         parts.append(RIDDLE_PUN_USER_ADDENDUM)
     elif r_kind == "joke":
@@ -245,6 +282,7 @@ def build_text_quiz_user_prompt(
     options: dict[str, str],
     evidence_text: str = "",
     riddle_mode: str | bool = "",
+    wordplay_seeds: dict[str, Any] | str | None = None,
 ) -> str:
     """Build compact Text-First user message (~70 tokens) reusing the static Reason-First system prompt."""
     r_kind = _normalize_riddle_mode(riddle_mode)
@@ -262,6 +300,9 @@ def build_text_quiz_user_prompt(
             f"[EXTERNAL VERIFICATION EVIDENCE]\n{ev}\n\n"
             "Gunakan bukti di atas untuk memverifikasi judul lagu, artis, atau fakta secara ketat; jangan mengarang."
         )
+    seeds_line = format_wordplay_seeds_line(wordplay_seeds) if r_kind in ("joke", "pun") else ""
+    if seeds_line:
+        parts.append(seeds_line)
     if r_kind == "pun":
         parts.append(RIDDLE_PUN_USER_ADDENDUM)
     elif r_kind == "joke":
@@ -275,6 +316,7 @@ def build_ocr_fallback_user_prompt(
     ocr_text: str,
     evidence_text: str = "",
     riddle_mode: str | bool = "",
+    wordplay_seeds: dict[str, Any] | str | None = None,
 ) -> str:
     """Build user prompt when falling back from multimodal vision to OCR text."""
     r_kind = _normalize_riddle_mode(riddle_mode)
@@ -286,6 +328,8 @@ def build_ocr_fallback_user_prompt(
         if ev
         else ""
     )
+    seeds_line = format_wordplay_seeds_line(wordplay_seeds) if r_kind in ("joke", "pun") else ""
+    seeds_block = f"\n\n{seeds_line}" if seeds_line else ""
     word_lim = "maks 28 kata" if r_kind in ("pun", "joke") else "maks 18 kata"
     addendum = (
         RIDDLE_PUN_USER_ADDENDUM
@@ -297,14 +341,62 @@ def build_ocr_fallback_user_prompt(
         )
     )
     riddle_block = f"\n\n{addendum}" if addendum else ""
+    if r_kind == "joke":
+        return f"Teks OCR kuis:\n```\n{clean_text}\n```{ev_block}{seeds_block}{riddle_block}"
     return (
         "Teks hasil OCR dari kartu soal kuis:\n"
         f"```\n{clean_text}\n```\n\n"
         f"Baca soal serta opsi A-D dari teks OCR tersebut, verifikasi hitungan/aturan di 'reasoning' lebih dulu ({word_lim}), "
         "lalu pastikan 'letter' dan 'text' persis sama dengan kesimpulan tersebut dalam JSON ringkas urutan Reason-First "
         f"(reasoning, letter, text, confidence_tier, domain, question_type, has_alt_interpretation, alt_letter) "
-        f"tanpa menyalin ulang soal atau daftar opsi.{ev_block}{riddle_block}"
+        f"tanpa menyalin ulang soal atau daftar opsi.{ev_block}{seeds_block}{riddle_block}"
     )
+
+
+@lru_cache(maxsize=8)
+def build_riddle_lateral_system_prompt(
+    json_mode: bool = True,
+    ocr_text_mode: bool = False,
+) -> str:
+    """Build ultra-compact (<180 tokens) lateral joke system prompt capping thinking <=80 words."""
+    del ocr_text_mode
+    if not json_mode:
+        return "Indonesian lateral-joke solver. Think <=80 bullet words, output: LETTER. OPTION TEXT."
+    return (
+        "Indonesian lateral-joke solver. Think in <=80 bullet words, then emit ONLY valid JSON:\n"
+        '{"letter":"A|B|C|D","answer":"<exact option text>",'
+        '"alasan":"<1 crisp Indonesian sentence <=20 words naming exact wordplay/literal punchline>",'
+        '"confidence_tier":"HIGH_LOGIC|MODERATE_UNCERTAIN|LOW_GUESS",'
+        '"punchline_type":"SYLLABLE_SYNONYM_PUN|LITERALIZED_COMPONENT|DOUBLE_MEANING|PHONETIC_PUN|LITERAL_OR_METAPHOR",'
+        '"question_type":"PUN_JOKE_AMBIGUOUS","has_alt_interpretation":true,"alt_letter":"<literal decoy letter or empty>"}'
+    )
+
+
+@lru_cache(maxsize=4)
+def build_wordplay_seeds_system_prompt() -> str:
+    """Build ultra-fast non-thinking Phase-1 linguistic cue extraction prompt (never guesses answer)."""
+    return (
+        "Extract compact Indonesian/English wordplay cues for the key predicate/attribute in the quiz question. "
+        "NEVER guess an answer. Output ONLY valid JSON:\n"
+        '{"slang_synonyms":["<4-6 concise everyday/colloquial/slang Indonesian synonyms & truncated slang roots>"],'
+        '"syllable_splits":["<3-5 brief syllable-split or sound-alike Indonesian decompositions of those synonyms>"],'
+        '"en_idioms":["<2-3 English translations/idioms if pun else []>"]}'
+    )
+
+
+def build_wordplay_seeds_user_prompt(
+    question_text: str,
+    riddle_mode: str | bool = "joke",
+) -> str:
+    """Build compact Phase-1 linguistic seed user prompt without guessing an option."""
+    r_kind = _normalize_riddle_mode(riddle_mode)
+    q_clean = (question_text or "").strip()
+    en_note = (
+        "Isi en_idioms dengan 2-3 idiom/terjemahan Inggris ringkas."
+        if r_kind == "pun"
+        else "Isi en_idioms bila relevan atau []."
+    )
+    return f"Soal: {q_clean}\nEkstrak blok kata kunci predikat/sifat ke JSON (jangan menebak jawaban). {en_note}"
 
 
 @lru_cache(maxsize=16)
