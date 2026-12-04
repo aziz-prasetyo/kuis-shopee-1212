@@ -27,6 +27,16 @@ Live quiz assistant for **Kuis Shopee 12.12**, powered by **SumoPod Multi-Model 
    pip install -e .
    ```
 
+## Quick Start (Local / D-Day / scrcpy)
+
+| Use Case | Command | Notes |
+| --- | --- | --- |
+| Local server (`eco_smart`) | `quiz` | Opens `http://localhost:5000/?t=...` (add `--open` to auto-open browser) |
+| Live D-Day (`pay_to_win`) | `quiz --dday` | Shortcut for `--profile pay_to_win` (3-Vendor Ensemble) |
+| Cloudflare HTTPS tunnel | `quiz --tunnel` | Public `https://...trycloudflare.com/?t=...` URL |
+| Module / wrapper fallback | `python -m quiz_assistant` | Or `python scripts/run_server.py` without editable install |
+| Windows `scrcpy` mirror | `.\scripts\scrcpy_quiz.ps1` | Supports `-Audio both\|hp\|pc`, `-Snap`, `-MaxSize 0` |
+
 ## Commands
 
 ### 1. Multi-Session Benchmark Suite (`eco_smart` & `pay_to_win`)
@@ -52,7 +62,7 @@ Open [`notebooks/colab_runner.ipynb`](notebooks/colab_runner.ipynb) (or click th
 
 ## Project Structure
 
-- `src/quiz_assistant/` — Modular package (`config.py`, `prompts.py`, `ocr_guard.py`, `sumopod_client.py`, `solver.py`, `benchmark.py`, `server.py`, `tunnel.py`, `templates/index.html`)
-- `scripts/` — CLI entrypoints (`run_benchmark.py`, `probe_cheap_smart.py`, `run_local.py`, `export_standalone_ipynb.py`)
+- `src/quiz_assistant/` — Modular package (`cli.py`, `__main__.py`, `config.py`, `prompts.py`, `ocr_guard.py`, `frame_stability.py`, `sumopod_client.py`, `solver.py`, `benchmark.py`, `server.py`, `tunnel.py`, `templates/index.html`)
+- `scripts/` — CLI entrypoints (`run_server.py`, `scrcpy_quiz.ps1`, `run_benchmark.py`, `probe_cheap_smart.py`, `run_local.py`, `export_standalone_ipynb.py`)
 - `notebooks/colab_runner.ipynb` — Thin 3-cell Google Colab runner synced from GitHub
 - `tests/test_core.py` — Unit tests for parsing, capability isolation, epistemic calibration, Text-First/Vision routing, 2-block OCR, and 2-profile validation

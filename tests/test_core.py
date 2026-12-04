@@ -7870,3 +7870,154 @@ def test_expanded_option_dependent_deferral_and_solved_dedup(monkeypatch) -> Non
     finally:
         client.close()
         reset_model_caps()
+
+
+def test_cli_arg_parsing_env_defaults_and_clamping(monkeypatch) -> None:
+    from quiz_assistant.cli import parse_cli_args
+
+    for key in ("QUIZ_DEFAULT_PROFILE", "QUIZ_SEARCH_MODE", "QUIZ_STOP_ON_SPECTATOR", "QUIZ_TRANSITION_SETTLE_MS"):
+        monkeypatch.delenv(key, raising=False)
+
+    # 1. Built-in defaults
+    d_args = parse_cli_args([], load_env=False)
+    assert d_args.profile == "eco_smart"
+    assert d_args.search == "off"
+    assert d_args.settle_ms == 220
+    assert d_args.port == 5000
+    assert d_args.host == "0.0.0.0"
+    assert d_args.tunnel is False
+    assert d_args.no_warmup is False
+    assert d_args.open is False
+
+    # 2. Env defaults from .env / environment
+    monkeypatch.setenv("QUIZ_DEFAULT_PROFILE", "pay_to_win")
+    monkeypatch.setenv("QUIZ_SEARCH_MODE", "auto")
+    monkeypatch.setenv("QUIZ_TRANSITION_SETTLE_MS", "280")
+    e_args = parse_cli_args([], load_env=False)
+    assert e_args.profile == "pay_to_win"
+    assert e_args.search == "auto"
+    assert e_args.settle_ms == 280
+
+    # 3. Explicit CLI flags & clamping
+    c_args = parse_cli_args(
+        [
+            "--dday",
+            "-s",
+            "off",
+            "--settle-ms",
+            "90",
+            "--port",
+            "5050",
+            "--host",
+            "127.0.0.1",
+            "--tunnel",
+            "--no-warmup",
+            "--open",
+        ],
+        load_env=False,
+    )
+    assert c_args.profile == "pay_to_win"
+    assert c_args.search == "off"
+    assert c_args.settle_ms == 150
+    assert c_args.port == 5050
+    assert c_args.host == "127.0.0.1"
+    assert c_args.tunnel is True
+    assert c_args.no_warmup is True
+    assert c_args.open is True
+
+    p_args = parse_cli_args(["--profile", "eco_smart", "--settle-ms", "999"], load_env=False)
+    assert p_args.profile == "eco_smart"
+    assert p_args.settle_ms == 500
+
+
+def test_cli_warmup_banner_no_leakage_and_local_url_auth(monkeypatch, capsys) -> None:
+    import socket
+    from pathlib import Path
+    from urllib.parse import urlparse
+    from quiz_assistant import cli
+
+    # 1. Warmup banner never leaks raw dicts, user emails, or API keys
+    sensitive_bal = {
+        "balance": 0.121,
+        "email": "secret@example.com",
+        "user_id": "usr_12345",
+        "api_key": "sk-secret-key",
+        "raw": {"email": "secret@example.com", "token": "sk-secret-key"},
+    }
+    banner_ok = cli.format_warmup_banner(
+        True,
+        [200, 200],
+        123,
+        sensitive_bal,
+        profile_key="eco_smart",
+        search_mode="off",
+        settle_ms=220,
+    )
+    assert banner_ok == "[WARMUP] OK (123ms) | Saldo: $0.1210 | Profile: eco_smart | Search: off | Settle: 220ms"
+    for forbidden in ("secret@example.com", "usr_12345", "sk-secret-key", "raw", "email", "api_key"):
+        assert forbidden not in banner_ok
+
+    banner_warn = cli.format_warmup_banner(
+        False,
+        ["email=secret@example.com", "TimeoutError", 502],
+        45,
+        None,
+        profile_key="pay_to_win",
+        search_mode="auto",
+        settle_ms=220,
+    )
+    assert banner_warn.startswith("[WARMUP] WARN (TimeoutError,502) (45ms) | Saldo: N/A")
+    assert "secret@example.com" not in banner_warn
+
+    # 2. Local URL token query matches server.py session auth exactly
+    fake_client = SumoPodClient(api_key="sk-test", openai_client=MagicMock())
+    solver = QuizSolver(client=fake_client)
+    try:
+        app, token, _ = create_app(solver=solver, session_token="cli_tok_99")
+        url_wild = cli.build_local_url(5050, token, host="0.0.0.0")
+        assert url_wild == "http://localhost:5050/?t=cli_tok_99"
+        parsed = urlparse(url_wild)
+        tc = app.test_client()
+        assert tc.get(f"{parsed.path}?{parsed.query}").status_code == 200
+        assert tc.get(parsed.path).status_code == 403
+        assert tc.get(f"{parsed.path}?t=wrong").status_code == 403
+    finally:
+        fake_client.close()
+
+    # 3. Busy port handling + Ctrl+C clean exit + scrcpy/wrapper artifacts check
+    monkeypatch.setattr(cli, "load_api_key", lambda allow_interactive=True: "sk-test")
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as occupied:
+        occupied.bind(("127.0.0.1", 0))
+        busy_port = occupied.getsockname()[1]
+        rc_busy = cli.main(["--host", "127.0.0.1", "--port", str(busy_port), "--no-warmup"])
+    assert rc_busy == 1
+    out_busy = capsys.readouterr().out
+    assert "--port 5050" in out_busy and "--port 0" in out_busy
+
+    class _MockApp:
+        def run(self, **kwargs):
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "create_app", lambda **kwargs: (_MockApp(), "tok_kbi", MagicMock()))
+    rc_kbi = cli.main(["--host", "127.0.0.1", "--port", "0", "--no-warmup"])
+    assert rc_kbi == 0
+    assert "[STOP] Server dihentikan." in capsys.readouterr().out
+
+    repo_root = Path(__file__).resolve().parents[1]
+    ps1_txt = (repo_root / "scripts" / "scrcpy_quiz.ps1").read_text(encoding="utf-8")
+    for tok in (
+        '-m',
+        '--max-fps=30',
+        '-b',
+        '8M',
+        '--always-on-top',
+        'Shopee-Quiz',
+        '--audio-dup',
+        '--no-audio',
+        '--window-height=980',
+        '--window-x=1470',
+        '--window-y=20',
+    ):
+        assert tok in ps1_txt
+    assert "quiz_assistant.cli" in (repo_root / "scripts" / "run_server.py").read_text(encoding="utf-8")
+    assert "main" in (repo_root / "src" / "quiz_assistant" / "__main__.py").read_text(encoding="utf-8")
