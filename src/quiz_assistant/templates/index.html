@@ -247,6 +247,26 @@
       margin-top: 6px;
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     }
+    .live-state-strip {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 11px;
+      margin-bottom: 8px;
+      border-radius: 9px;
+      border: 1px solid #334155;
+      background: #0f172a;
+      font-size: 11.5px;
+      font-weight: 700;
+      color: #cbd5e1;
+    }
+    .live-state-strip.state-idle { border-color: #334155; color: #94a3b8; }
+    .live-state-strip.state-awaiting { border-color: #06b6d4; background: #082f49; color: #67e8f9; }
+    .live-state-strip.state-solving { border-color: #3b82f6; background: #0f172a; color: #93c5fd; }
+    .live-state-strip.state-solved { border-color: #22c55e; background: #052e16; color: #86efac; }
+    .live-state-strip.state-waiting { border-color: #f59e0b; background: #2e1f05; color: #fde047; }
+    .live-state-strip.state-paused { border-color: #eab308; background: #2b2307; color: #fef08a; }
     .quota-bar {
       display: flex;
       justify-content: space-between;
@@ -319,6 +339,8 @@
       </div>
       <div id="reasoningBox"></div>
     </div>
+
+    <div id="liveStateBanner" class="live-state-strip state-idle">Siap — Hubungkan layar HP untuk mulai memantau</div>
 
     <div class="mode-bar">
       <button class="mode-btn active" id="modeAuto" onclick="setAppMode('AUTO')">1. Auto Penuh</button>
@@ -431,6 +453,7 @@
     const confBadge = document.getElementById('confBadge');
     const reasoningBox = document.getElementById('reasoningBox');
     const metaEl = document.getElementById('meta');
+    const liveStateBanner = document.getElementById('liveStateBanner');
     const balanceBadge = document.getElementById('balanceBadge');
     const clockBadge = document.getElementById('clockBadge');
     const healthBadge = document.getElementById('healthBadge');
@@ -453,6 +476,7 @@
     let appMode = "AUTO";
     let isSolving = false;
     let inFlightPhase = "";
+    let inFlightSource = "";
     let inFlightIsSpectator = false;
     let activeSolveCtrl = null;
     let activeReqSeq = 0;
@@ -472,10 +496,14 @@
     let activeBotPct = +cropBotEl.value;
     let autoCardLocked = false;
 
-    let cardState = "IDLE"; // "IDLE" | "AWAITING_OPTIONS" | "SOLVED" | "SPECTATOR_PAUSED"
+    let cardState = "IDLE"; // "IDLE" | "AWAITING_OPTIONS" | "SOLVING_PHASE2" | "SOLVED" | "WAITING_NEXT_QUESTION" | "SPECTATOR_PAUSED"
+    let revealQuestionGrid = null;
+    let cardGoneDuringWait = false;
     let lastSolvedAt = 0;
     let lastSolvedGrid = null;
     let lastSolvedQuestionGrid = null;
+    let lastSolvedOptBlueRatio = 0;
+    let lastRenderedAnswer = null;
     let activeQuestionGrid = null;
     let activeFullGridSnapshot = null;
     let optionsPlaceholderSnapshot = null;
@@ -511,12 +539,86 @@
       optStableFrames = 0;
     }
 
+    function setLiveStateBanner(state, text) {
+      if (!liveStateBanner) return;
+      const clsMap = {
+        IDLE: "state-idle",
+        AWAITING_OPTIONS: "state-awaiting",
+        SOLVING_PHASE2: "state-solving",
+        SOLVED: "state-solved",
+        WAITING_NEXT_QUESTION: "state-waiting",
+        SPECTATOR_PAUSED: "state-paused"
+      };
+      liveStateBanner.className = `live-state-strip ${clsMap[state] || "state-idle"}`;
+      if (text) liveStateBanner.textContent = text;
+    }
+
+    function renderSolvedAnswerCard(data, metaText = null) {
+      const letter = (data && data.letter) ? String(data.letter) : "";
+      const text = (data && data.text) ? String(data.text) : ((data && data.answer) ? String(data.answer) : "-");
+      const confPct = (data && typeof data.confidence_pct === 'number') ? data.confidence_pct : 80;
+      const needsCheck = Boolean(data && data.needs_check) || confPct < 70;
+
+      resultCard.className = (letter ? `result-card opt-${letter}` : "result-card") + (needsCheck ? " low-conf" : "");
+      letterBox.textContent = letter;
+      answerText.textContent = letter ? text : ((data && data.answer) ? String(data.answer) : "-");
+
+      confRow.style.display = "flex";
+      const altTag = (data && data.alt_letter) ? ` | Alt: ${data.alt_letter}` : "";
+      const typeTag = (data && data.question_type) ? ` [${data.question_type}]` : "";
+      if (needsCheck) {
+        confBadge.className = "conf-pill conf-low";
+        confBadge.textContent = `WASPADA / PERLU CEK: Keyakinan ${confPct}%${altTag}${typeTag}`;
+      } else if (confPct >= 85) {
+        confBadge.className = "conf-pill conf-high";
+        confBadge.textContent = `Keyakinan: ${confPct}% (Sangat Kuat)`;
+      } else {
+        confBadge.className = "conf-pill conf-mid";
+        confBadge.textContent = `Keyakinan: ${confPct}% (Cukup Kuat)`;
+      }
+
+      if (data && data.reasoning) {
+        reasoningBox.textContent = data.reasoning;
+        reasoningBox.style.display = "block";
+      } else {
+        reasoningBox.style.display = "none";
+      }
+      if (metaText !== null) {
+        metaEl.textContent = metaText;
+      }
+      lastRenderedAnswer = {
+        letter,
+        text,
+        answer: (data && data.answer) || (letter ? `${letter}. ${text}` : text),
+        question_key: (data && data.question_key) || "",
+        confidence_pct: confPct,
+        needs_check: needsCheck,
+        alt_letter: (data && data.alt_letter) || "",
+        question_type: (data && data.question_type) || "",
+        reasoning: (data && data.reasoning) || ""
+      };
+    }
+
+    function resetMainAnswerCardToNeutral(msg = "Sesi baru siap (0/10)") {
+      lastRenderedAnswer = null;
+      resultCard.className = "result-card";
+      letterBox.textContent = "";
+      answerText.textContent = "-";
+      confRow.style.display = "none";
+      reasoningBox.style.display = "none";
+      reasoningBox.textContent = "";
+      metaEl.textContent = msg;
+      setLiveStateBanner("IDLE", "Siap memantau soal baru...");
+    }
+
     function resetCardToIdle(clearSolved = false) {
       cardState = "IDLE";
       activeQuestionGrid = null;
       activeFullGridSnapshot = null;
       optionsPlaceholderSnapshot = null;
       lastPhase1Snapshot = null;
+      revealQuestionGrid = null;
+      cardGoneDuringWait = false;
       resultTicks = 0;
       activeRecoveryTicks = 0;
       resetQuestionWindow();
@@ -524,9 +626,39 @@
       if (clearSolved) {
         lastSolvedGrid = null;
         lastSolvedQuestionGrid = null;
+        lastSolvedOptBlueRatio = 0;
         lastLockQMs = null;
         lastLockOptMs = null;
       }
+    }
+
+    function enterWaitingNextQuestion(info = null, lockTag = "LOCK", hmPct = null, bannerText = null) {
+      if (isSolving && activeSolveCtrl && inFlightSource === "auto") {
+        inFlightPhase = "";
+        inFlightIsSpectator = false;
+        inFlightSource = "";
+        isSolving = false;
+        try { activeSolveCtrl.abort(); } catch {}
+        activeSolveCtrl = null;
+        if (streamActive) {
+          btnSolve.disabled = false;
+          btnSolve.textContent = DEFAULT_BTN_TEXT;
+        }
+      }
+      cardState = "WAITING_NEXT_QUESTION";
+      if (!revealQuestionGrid) {
+        revealQuestionGrid = lastSolvedQuestionGrid || (info && info.qInkCount >= 10 ? info.qInkGrid : null);
+      }
+      cardGoneDuringWait = false;
+      optionsPlaceholderSnapshot = null;
+      lastPhase1Snapshot = null;
+      resultTicks = 0;
+      resetQuestionWindow();
+      resetOptionsWindow();
+      const hmLabel = hmPct !== null ? ` | H/M:${hmPct}%` : "";
+      const stripMsg = bannerText || "Kunci jawaban tampil — Menunggu soal berikutnya...";
+      setLiveStateBanner("WAITING_NEXT_QUESTION", `${stripMsg}${hmLabel}`);
+      autoStatusEl.textContent = `[#${solvedCount}/10 ${lockTag}] ${stripMsg}${hmLabel}`;
     }
 
     function syncSpectatorControlUI() {
@@ -557,12 +689,15 @@
     }
 
     function renderSpectatorPausedCard(msg = "Mode Penonton dihentikan manual — klik Start Penonton untuk lanjut (Pemain Aktif tetap otomatis)") {
-      resultCard.className = "result-card opt-WARN";
-      letterBox.textContent = "";
-      answerText.textContent = "Penonton Dijeda";
-      confRow.style.display = "none";
-      reasoningBox.style.display = "none";
-      metaEl.textContent = `${msg} (0 kuota)`;
+      setLiveStateBanner("SPECTATOR_PAUSED", "Penonton Dijeda (0 kuota) — Pemain Aktif tetap otomatis");
+      if (!lastRenderedAnswer) {
+        resultCard.className = "result-card opt-WARN";
+        letterBox.textContent = "";
+        answerText.textContent = "Penonton Dijeda";
+        confRow.style.display = "none";
+        reasoningBox.style.display = "none";
+        metaEl.textContent = `${msg} (0 kuota)`;
+      }
       autoStatusEl.textContent = `[#${solvedCount}/10] PENONTON DIHENTIKAN | Pemain Aktif tetap jalan`;
     }
 
@@ -704,13 +839,7 @@
     btnNewSession.onclick = () => {
       initAudio();
       resetSession(true, appMode === 'AUTO' ? "Sesi direset (0/10) -> SIAP memantau soal..." : "Sesi direset (0/10)");
-      resultCard.className = "result-card";
-      letterBox.textContent = "";
-      answerText.textContent = "-";
-      confRow.style.display = "none";
-      reasoningBox.style.display = "none";
-      reasoningBox.textContent = "";
-      metaEl.textContent = "Sesi baru siap (0/10)";
+      resetMainAnswerCardToNeutral("Sesi baru siap (0/10)");
     };
 
     function initAudio() {
@@ -1045,6 +1174,8 @@
 
       let whiteCount = 0;
       let resultColorCount = 0;
+      let optResAreaPx = 0;
+      let optResColorCount = 0;
       let inkCount = 0;
       let qInkCount = 0;
       let optInkCount = 0;
@@ -1052,6 +1183,8 @@
       let interiorAreaPx = 0;
       let resAreaPx = 0;
       let activeBluePx = 0;
+      let optBluePx = 0;
+      let optAreaPx = 0;
       let veryDarkOptPx = 0;
       let greyOptPx = 0;
 
@@ -1102,6 +1235,12 @@
           if (inCardRoi && b > 130 && (b - r) >= 35 && (b - g) >= 5) {
             activeBluePx++;
           }
+          if (inX && isOptionsBand && y < yMax) {
+            optAreaPx++;
+            if (b > 130 && (b - r) >= 35 && (b - g) >= 5) {
+              optBluePx++;
+            }
+          }
 
           if (inInterior) {
             interiorAreaPx++;
@@ -1146,6 +1285,12 @@
             if (isStrongGreen || isStrongRed) {
               resultColorCount++;
             }
+            if (isOptionsBand) {
+              optResAreaPx++;
+              if (isStrongGreen || isStrongRed) {
+                optResColorCount++;
+              }
+            }
           }
         }
       }
@@ -1156,13 +1301,19 @@
         optLumaGrid[i] = optLumaCnt[i] > 0 ? (optLumaSum[i] / optLumaCnt[i]) : -1;
       }
 
+      const resultRatio = resAreaPx > 0 ? (resultColorCount / resAreaPx) : 0;
+      const optResultRatio = optResAreaPx > 0 ? (optResColorCount / optResAreaPx) : 0;
+      const optBlueRatio = optAreaPx > 0 ? (optBluePx / optAreaPx) : 0;
+      const isAnswerReveal = (optResultRatio >= 0.035) || (resultRatio >= 0.035);
       const isActiveVisual = (activeBluePx >= 18) || (veryDarkOptPx >= 15);
       const isSpectatorVisual = (activeBluePx < 12) && (veryDarkOptPx < 10) && (qInkCount >= 10);
 
       return {
         avgLuma: interiorAreaPx > 0 ? (totalInteriorLuma / interiorAreaPx) : 0,
         whiteRatio: interiorAreaPx > 0 ? (whiteCount / interiorAreaPx) : 0,
-        resultRatio: resAreaPx > 0 ? (resultColorCount / resAreaPx) : 0,
+        resultRatio,
+        optResultRatio,
+        optBlueRatio,
         inkCount,
         qInkCount,
         optInkCount,
@@ -1171,6 +1322,7 @@
         greyOptPx,
         isActiveVisual,
         isSpectatorVisual,
+        isAnswerReveal,
         inkGrid,
         lumaGrid,
         qInkGrid,
@@ -1189,6 +1341,27 @@
       }
       if (totalSum < 35) return 0.0;
       return diffSum / totalSum;
+    }
+
+    function minShiftedGridDiff(a, b, maxDy = 1) {
+      if (!a || !b || a.length !== b.length) return 1.0;
+      let best = gridDiff(a, b);
+      if (a.length !== 256 || maxDy <= 0) return best;
+      const shifted = new Float32Array(256);
+      for (let dy = -maxDy; dy <= maxDy; dy++) {
+        if (dy === 0) continue;
+        shifted.fill(0);
+        for (let r = 0; r < 16; r++) {
+          const srcR = r - dy;
+          if (srcR < 0 || srcR >= 16) continue;
+          for (let c = 0; c < 16; c++) {
+            shifted[r * 16 + c] = b[srcR * 16 + c];
+          }
+        }
+        const d = gridDiff(a, shifted);
+        if (d < best) best = d;
+      }
+      return best;
     }
 
     function lumaGridDiff(a, b) {
@@ -1357,24 +1530,86 @@
         return;
       }
 
-      const dSolvedQ = gridDiff(info.qInkGrid, lastSolvedQuestionGrid);
+      if (cardState === "WAITING_NEXT_QUESTION") {
+        const blueLockCleared = info.optBlueRatio <= Math.max(0.025, lastSolvedOptBlueRatio + 0.010);
+        const revealCleared = (info.optResultRatio < 0.020) && (info.resultRatio < 0.020) && blueLockCleared;
+        if (!revealCleared) {
+          resetQuestionWindow();
+          resetOptionsWindow();
+          setLiveStateBanner("WAITING_NEXT_QUESTION", `Kunci jawaban tampil — Menunggu soal berikutnya... (H/M:${resPct}%)`);
+          autoStatusEl.textContent = `[#${solvedCount}/10 ${lockTag}] Kunci jawaban tampil — Menunggu soal berikutnya... (H/M:${resPct}%)`;
+          return;
+        }
+        if (info.whiteRatio < 0.22) {
+          cardGoneDuringWait = true;
+          resetCardToIdle(false);
+          setLiveStateBanner("IDLE", "Kartu selesai — Menunggu soal berikutnya...");
+          autoStatusEl.textContent = `[#${solvedCount}/10 ${lockTag}] Kartu selesai — Menunggu soal baru...`;
+          return;
+        }
+        if (isCleanQuestion) {
+          const refQ = lastSolvedQuestionGrid || revealQuestionGrid;
+          const qDiverged = !refQ || minShiftedGridDiff(info.qInkGrid, refQ, 1) >= 0.18;
+          if (cardGoneDuringWait || qDiverged) {
+            resetCardToIdle(false);
+            setLiveStateBanner("IDLE", "Soal baru terdeteksi — Stabilisasi...");
+          } else {
+            resetQuestionWindow();
+            resetOptionsWindow();
+            setLiveStateBanner("WAITING_NEXT_QUESTION", "Selesai Dijawab — Menunggu soal berikutnya...");
+            autoStatusEl.textContent = `[#${solvedCount}/10 ${lockTag}] Selesai Dijawab — Menunggu soal baru...`;
+            return;
+          }
+        } else {
+          resetQuestionWindow();
+          resetOptionsWindow();
+          setLiveStateBanner("WAITING_NEXT_QUESTION", "Menunggu soal berikutnya...");
+          autoStatusEl.textContent = `[#${solvedCount}/10 ${lockTag}] Menunggu soal baru...`;
+          return;
+        }
+      }
+
+      const blueLockActive = (info.optBlueRatio >= 0.025 && (info.optBlueRatio - lastSolvedOptBlueRatio) >= 0.015) || (info.optBlueRatio >= 0.06);
+      if (cardState === "SOLVED" && (info.isAnswerReveal || info.optResultRatio >= 0.030 || info.resultRatio >= 0.030 || blueLockActive)) {
+        enterWaitingNextQuestion(
+          info,
+          lockTag,
+          resPct,
+          blueLockActive && info.optResultRatio < 0.030
+            ? "Selesai Dijawab — Menunggu kunci/soal berikutnya..."
+            : "Kunci jawaban tampil — Menunggu soal berikutnya..."
+        );
+        return;
+      }
+
+      if (info.isAnswerReveal) {
+        enterWaitingNextQuestion(info, lockTag, resPct);
+        return;
+      }
+
+      const dSolvedQ = minShiftedGridDiff(info.qInkGrid, lastSolvedQuestionGrid, 1);
       const dSolvedFull = gridDiff(info.inkGrid, lastSolvedGrid);
       const dSolvedPct = Math.round(dSolvedFull * 100);
 
-      // 1. State == SOLVED: wait for result screen OR immediate new-question change
+      // 1. State == SOLVED: wait for reveal/result OR genuine new question (NEVER wipe card on post-answer lock/pill shift)
       if (cardState === "SOLVED") {
         if (isResultOrBlank) {
-          resultTicks++;
-          if (resultTicks >= 2) {
-            resetCardToIdle(false);
+          if (info.whiteRatio < 0.22) {
+            resultTicks++;
+            if (resultTicks >= 2) {
+              resetCardToIdle(false);
+              setLiveStateBanner("IDLE", "Menunggu soal berikutnya...");
+            }
+          } else {
+            resultTicks = 0;
           }
-          autoStatusEl.textContent = `[#${solvedCount}/10 ${lockTag}] HASIL | H/M:${resPct}%`;
+          autoStatusEl.textContent = `[#${solvedCount}/10 ${lockTag}] TERJAWAB | H/M:${resPct}%`;
           return;
         }
         resultTicks = 0;
-        const newQuestionWhileSolved = isCleanQuestion && (
+        const newQuestionWhileSolved = isCleanQuestion && !blueLockActive && info.optResultRatio < 0.015 && info.resultRatio < 0.015 && (
           (lastSolvedQuestionGrid && dSolvedQ >= 0.18) ||
-          ((Date.now() - lastSolvedAt >= 3500) && dSolvedFull >= 0.26)
+          ((Date.now() - lastSolvedAt >= 3500) && dSolvedFull >= 0.26 && dSolvedQ >= 0.14)
         );
         if (!isSolving && newQuestionWhileSolved) {
           resetCardToIdle(false);
@@ -1382,6 +1617,7 @@
           return;
         }
         resetQuestionWindow();
+        setLiveStateBanner("SOLVED", `Terjawab — Putih:${whitePct}% Beda:${dSolvedPct}%`);
         autoStatusEl.textContent = `[#${solvedCount}/10 ${lockTag}] TERJAWAB | Putih:${whitePct}% Beda:${dSolvedPct}%`;
         return;
       }
@@ -1495,13 +1731,22 @@
       const reqSeq = ++activeReqSeq;
       isSolving = true;
       inFlightPhase = triggerPhase === "INITIAL" ? "QUESTION_ONLY" : "FULL_CARD";
+      inFlightSource = source;
       inFlightIsSpectator = predSpec;
       if (triggerPhase === "INITIAL" && preCheck.qInkGrid) {
         lastPhase1Snapshot = { qInkGrid: preCheck.qInkGrid, ts: Date.now() };
       }
       btnSolve.disabled = true;
       btnSolve.textContent = triggerPhase === "OPTIONS_REVEAL" ? "Mencocokkan Opsi..." : "Menalar...";
-      if (triggerPhase !== "OPTIONS_REVEAL") {
+      const keepSolvedDisplayVisible = Boolean(
+        lastRenderedAnswer && (source === "auto" || cardState === "SOLVED" || cardState === "WAITING_NEXT_QUESTION")
+      );
+      if (triggerPhase === "OPTIONS_REVEAL") {
+        setLiveStateBanner("SOLVING_PHASE2", "Opsi A-D terungkap — Menyelaraskan jawaban...");
+      } else if (keepSolvedDisplayVisible) {
+        setLiveStateBanner("SOLVING_PHASE2", "Memeriksa layar soal baru... (jawaban sebelumnya tetap aktif)");
+      } else {
+        setLiveStateBanner("SOLVING_PHASE2", `Menalar via ${profileSelect.options[profileSelect.selectedIndex].text}...`);
         resultCard.className = "result-card";
         letterBox.textContent = "";
         answerText.textContent = "...";
@@ -1571,17 +1816,24 @@
           return;
         }
 
+        if ((data.phase === "ANSWER_REVEAL" || data.skip === true || data.next_state === "WAITING_NEXT_QUESTION") && !data.already_solved) {
+          const curLockTag = autoCardLocked ? `LOCK(${activeTopPct}-${activeBotPct}%)` : "MANUAL";
+          enterWaitingNextQuestion(preCheck, curLockTag, (preCheck.resultRatio * 100).toFixed(1), data.reason || null);
+          return;
+        }
+
         if (data.ignored) {
           if (data.cancelled) {
-            if (!spectatorStopped) resetCardToIdle(false);
+            if (!spectatorStopped && cardState !== "SOLVED" && cardState !== "WAITING_NEXT_QUESTION") resetCardToIdle(false);
             return;
           }
-          resetCardToIdle(false);
           if (data.spectator) {
             if (data.spectator_paused || spectatorStopped) {
+              resetCardToIdle(false);
               cardState = "SPECTATOR_PAUSED";
               renderSpectatorPausedCard(data.reason || "Mode Penonton dihentikan manual");
-            } else {
+            } else if (!lastRenderedAnswer) {
+              resetCardToIdle(false);
               resultCard.className = "result-card opt-WARN";
               letterBox.textContent = "";
               answerText.textContent = "Mode Penonton";
@@ -1590,6 +1842,12 @@
               metaEl.textContent = `${data.reason} (${elapsed}d | 0 kuota)`;
             }
           } else {
+            if (!lastRenderedAnswer && cardState !== "WAITING_NEXT_QUESTION") {
+              resetCardToIdle(false);
+              setLiveStateBanner("IDLE", `Siaga 0-kuota: ${data.reason}`);
+            } else if (cardState === "WAITING_NEXT_QUESTION") {
+              setLiveStateBanner("WAITING_NEXT_QUESTION", "Menunggu soal berikutnya...");
+            }
             autoStatusEl.textContent = `[SIAGA 0-KUOTA] ${data.reason}`;
           }
           return;
@@ -1602,6 +1860,7 @@
         // Phase 1: QUESTION_ONLY -> non-blocking preview banner, silent TTS, NO dedup mark
         if (data.phase === "QUESTION_ONLY") {
           cardState = "AWAITING_OPTIONS";
+          lastRenderedAnswer = null;
           if (!activeQuestionGrid && preCheck.qInkGrid) activeQuestionGrid = preCheck.qInkGrid;
           if (!optionsPlaceholderSnapshot && preCheck.optInkGrid) {
             optionsPlaceholderSnapshot = {
@@ -1615,7 +1874,7 @@
           const lockQTag = (typeof lockQMs === 'number') ? ` lock_q=${lockQMs}ms` : "";
           resultCard.className = "result-card opt-PRESOLVE";
           letterBox.textContent = "";
-          if (psStatus === "DEFERRED_OPTION_DEPENDENT") {
+          if (psStatus === "DEFERRED_OPTION_DEPENDENT" || psStatus === "DEFERRED_RIDDLE") {
             answerText.textContent = "Menunggu opsi A-D...";
           } else if (predAns) {
             answerText.textContent = `[SIAP-SIAP | PREDIKSI] ${predAns}`;
@@ -1634,20 +1893,24 @@
           }
           const decTag = data.decision ? ` [${data.decision}]` : "";
           metaEl.textContent = `[FASE-1 SIAP-SIAP]${decTag} | ${elapsed}d (Guard ${data.ocr_ms}ms + LLM ${data.llm_ms}ms${lockQTag}) | ${data.model || '-'}`;
+          setLiveStateBanner("AWAITING_OPTIONS", `Fase-1 siap (${psStatus}) — Menunggu opsi A-D...`);
           autoStatusEl.textContent = `[#${solvedCount}/10] SIAP-SIAP -> tunggu opsi A-D (${psStatus})`;
           return;
         }
 
         if (data.already_solved) {
           const curLockTag = autoCardLocked ? `LOCK(${activeTopPct}-${activeBotPct}%)` : "MANUAL";
-          lastSolvedQuestionGrid = preCheck.qInkGrid || activeQuestionGrid;
-          lastSolvedGrid = preCheck.inkGrid || activeFullGridSnapshot;
+          lastSolvedQuestionGrid = preCheck.qInkGrid || activeQuestionGrid || lastSolvedQuestionGrid;
+          lastSolvedGrid = preCheck.inkGrid || activeFullGridSnapshot || lastSolvedGrid;
+          lastSolvedOptBlueRatio = preCheck.optBlueRatio || lastSolvedOptBlueRatio;
           lastSolvedAt = Date.now();
-          cardState = "SOLVED";
-          optionsPlaceholderSnapshot = null;
-          lastPhase1Snapshot = null;
-          metaEl.textContent = `#${solvedCount}/10 [SUDAH DIJAWAB | 0 Kuota] | ${data.answer || '-'}`;
-          autoStatusEl.textContent = `[#${solvedCount}/10 ${curLockTag}] SUDAH DIJAWAB | Penjelasan tampil (0 kuota)`;
+          if (!lastRenderedAnswer && (data.letter || data.text || data.answer)) {
+            renderSolvedAnswerCard(
+              data,
+              `#${solvedCount}/10 [SUDAH DIJAWAB | 0 Kuota] | ${data.answer || '-'}`
+            );
+          }
+          enterWaitingNextQuestion(preCheck, curLockTag, null, "Selesai Dijawab — Menunggu soal berikutnya...");
           return;
         }
 
@@ -1655,6 +1918,7 @@
         solvedCount++;
         lastSolvedQuestionGrid = preCheck.qInkGrid || activeQuestionGrid;
         lastSolvedGrid = preCheck.inkGrid || activeFullGridSnapshot;
+        lastSolvedOptBlueRatio = preCheck.optBlueRatio || 0;
         lastSolvedAt = Date.now();
         cardState = "SOLVED";
         optionsPlaceholderSnapshot = null;
@@ -1668,31 +1932,6 @@
         const confPct = typeof data.confidence_pct === 'number' ? data.confidence_pct : 80;
         const needsCheck = Boolean(data.needs_check) || confPct < 70;
 
-        resultCard.className = (letter ? `result-card opt-${letter}` : "result-card") + (needsCheck ? " low-conf" : "");
-        letterBox.textContent = letter;
-        answerText.textContent = letter ? text : data.answer;
-
-        confRow.style.display = "flex";
-        const altTag = data.alt_letter ? ` | Alt: ${data.alt_letter}` : "";
-        const typeTag = data.question_type ? ` [${data.question_type}]` : "";
-        if (needsCheck) {
-          confBadge.className = "conf-pill conf-low";
-          confBadge.textContent = `WASPADA / PERLU CEK: Keyakinan ${confPct}%${altTag}${typeTag}`;
-        } else if (confPct >= 85) {
-          confBadge.className = "conf-pill conf-high";
-          confBadge.textContent = `Keyakinan: ${confPct}% (Sangat Kuat)`;
-        } else {
-          confBadge.className = "conf-pill conf-mid";
-          confBadge.textContent = `Keyakinan: ${confPct}% (Cukup Kuat)`;
-        }
-
-        if (data.reasoning) {
-          reasoningBox.textContent = data.reasoning;
-          reasoningBox.style.display = "block";
-        } else {
-          reasoningBox.style.display = "none";
-        }
-
         const langTag = lang.toUpperCase();
         const riskTag = data.is_risky ? " [RISK]" : "";
         const specTag = data.spectator ? " [PENONTON]" : "";
@@ -1703,15 +1942,18 @@
         const thTag = data.thoughts ? ` think=${data.thoughts}` : "";
         const lockQPart = (typeof lockQMs === 'number') ? ` lock_q=${lockQMs}ms` : "";
         const lockOptPart = (typeof lockOptMs === 'number') ? ` lock_opt=${lockOptMs}ms` : "";
-        metaEl.textContent = `#${solvedCount}/10 [${langTag}]${decTag}${payloadTag}${riskTag}${webTag} | ${elapsed}d (Guard ${data.ocr_ms}ms + LLM ${data.llm_ms}ms${thTag}${lockQPart}${lockOptPart})${votesTag} | ${data.model}${specTag}`;
+        const metaSummary = `#${solvedCount}/10 [${langTag}]${decTag}${payloadTag}${riskTag}${webTag} | ${elapsed}d (Guard ${data.ocr_ms}ms + LLM ${data.llm_ms}ms${thTag}${lockQPart}${lockOptPart})${votesTag} | ${data.model}${specTag}`;
+        renderSolvedAnswerCard(data, metaSummary);
+        setLiveStateBanner("SOLVED", `#${solvedCount}/10 Terjawab (${data.decision || 'OK'}) — Menunggu kunci jawaban...`);
         if (data.speak_tts !== false) {
           speakAnswer(letter, text, ttsLang, confPct, needsCheck);
         }
         refreshBalance();
       } catch (err) {
-        if (reqSeq !== activeReqSeq || (err.name === 'AbortError' && (triggerPhase === "INITIAL" || spectatorStopped))) {
+        if (reqSeq !== activeReqSeq || (err.name === 'AbortError' && (lastRenderedAnswer || triggerPhase === "INITIAL" || spectatorStopped || cardState === "WAITING_NEXT_QUESTION" || cardState === "SOLVED"))) {
           return;
         }
+        lastRenderedAnswer = null;
         resultCard.className = "result-card opt-ERR";
         letterBox.textContent = "";
         answerText.textContent = "Error";
@@ -1726,6 +1968,7 @@
         if (reqSeq === activeReqSeq) {
           isSolving = false;
           inFlightPhase = "";
+          inFlightSource = "";
           inFlightIsSpectator = false;
           activeSolveCtrl = null;
           manualBlockedUntil = Date.now() + (appMode === 'MANUAL' ? 400 : 750);

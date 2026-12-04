@@ -642,6 +642,29 @@ DEFAULT_STOP_ON_SPECTATOR = os.getenv("QUIZ_STOP_ON_SPECTATOR", "false").strip()
     "yes",
 )
 
+
+def resolve_force_ipv4(raw_value: str | bool | None = None) -> bool:
+    """Resolve QUIZ_FORCE_IPV4 (default True on Linux/WSL2; set 0/false/off to disable)."""
+    if raw_value is None:
+        env_raw = os.getenv("QUIZ_FORCE_IPV4")
+        if env_raw is None or env_raw.strip() == "":
+            return sys.platform.startswith("linux")
+        val = env_raw.strip().lower()
+    elif isinstance(raw_value, bool):
+        return raw_value
+    else:
+        val = str(raw_value).strip().lower()
+        if not val:
+            return sys.platform.startswith("linux")
+    if val in ("0", "false", "no", "off"):
+        return False
+    if val in ("1", "true", "yes", "on"):
+        return True
+    return sys.platform.startswith("linux")
+
+
+FORCE_IPV4: bool = resolve_force_ipv4()
+
 VALID_PROFILES = ("eco_smart", "pay_to_win")
 DEFAULT_PROFILE = os.getenv("QUIZ_DEFAULT_PROFILE", "eco_smart").strip() or "eco_smart"
 if DEFAULT_PROFILE not in VALID_PROFILES:
@@ -654,6 +677,10 @@ MODEL_PROFILES: dict[str, dict[str, Any]] = {
         "payload_preference": "text_first",
         "primary_model": "gpt-5.6-luna",
         "verifier_model": "gemini/gemini-3.1-flash-lite",
+        "riddle_primary_model": "qwen4-max",
+        "riddle_primary_reasoning_effort": None,
+        "riddle_primary_max_tokens": 1536,
+        "riddle_dual_cutoff_sec": 7.0,
         "riddle_verifier_model": "gemini/gemini-3.5-flash",
         "cipher_verifier_model": "gemini/gemini-3.5-flash",
         "lyric_verifier_model": "gemini/gemini-3.5-flash",
@@ -671,6 +698,8 @@ MODEL_PROFILES: dict[str, dict[str, Any]] = {
         "verifier_max_tokens": 768,
         "riddle_verifier_reasoning_effort": "low",
         "riddle_verifier_max_tokens": 1024,
+        "riddle_joke_verifier_reasoning_effort": "medium",
+        "riddle_joke_verifier_max_tokens": 1536,
         "cipher_verifier_reasoning_effort": "low",
         "cipher_verifier_max_tokens": 1024,
         "lyric_verifier_reasoning_effort": "low",
@@ -758,7 +787,7 @@ MODEL_PROFILES: dict[str, dict[str, Any]] = {
         "ensemble_provider_priority": ["alibaba", "google", "openai"],
         "ensemble_cutoff_sec": ENSEMBLE_CUTOFF_SEC,
         "zero_result_deadline_sec": 8.0,
-        "arbiter_immediate_risk_prefixes": ("lyric_pop:", "cipher_decode:", "riddle_pun:", "riddle_state:"),
+        "arbiter_immediate_risk_prefixes": ("lyric_pop:", "cipher_decode:", "riddle_pun:", "riddle_state:", "riddle_joke:"),
         "arbiter_stall_trigger_sec": 2.6,
         "symmetric_stall_backup_sec": 3.6,
         "split_zero_byte_grace_sec": 2.2,

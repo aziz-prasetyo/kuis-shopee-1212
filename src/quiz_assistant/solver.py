@@ -23,6 +23,7 @@ from .config import (
     DEFAULT_SEARCH_MODE,
     DEFAULT_STOP_ON_SPECTATOR,
     ENSEMBLE_CUTOFF_SEC,
+    HARD_DEADLINE_SEC,
     PRIMARY_HOLD_BUFFER_SEC,
     PRIMARY_MODEL,
     VISION_MAX_LONG_EDGE,
@@ -46,6 +47,9 @@ from .ocr_guard import (
     extract_presearch_queries,
     extract_structured_card_ocr,
     has_tesseract,
+    is_answer_reveal_card,
+    is_answer_reveal_visual,
+    is_clean_phase1_question_text,
     is_option_dependent_question,
     normalize_vision_jpeg,
     question_has_embedded_graphic,
@@ -58,9 +62,9 @@ from .phonetics import find_bilingual_phonetic_pun_scored
 from .prompts import TIER_SCORE_MAP, build_text_quiz_user_prompt
 
 PRESOLVE_CACHE_TTL_SEC = 25.0
-PRESOLVE_INFLIGHT_GRACE_SEC = 0.9
+PRESOLVE_INFLIGHT_GRACE_SEC = 1.4
 PRESOLVE_WAIT_TIMEOUT_SEC = 3.2
-PRESOLVE_FUZZY_THRESHOLD = 0.85
+PRESOLVE_FUZZY_THRESHOLD = 0.80
 SOLVED_DEDUP_TTL_SEC = 20.0
 
 _DEFAULT_RUN_LOCAL_OCR_GUARD = run_local_ocr_guard
@@ -103,6 +107,46 @@ def _reasoning_detects_phonetic_pun(reasoning: str) -> bool:
     return bool(_PHONETIC_PUN_TERM_RE.search(reasoning or ""))
 
 
+_JOKE_PUNCHLINE_TERM_RE = re.compile(
+    r"(?:"
+    r"\b(?:plesetan|pelafalan|homofon|homophone|pun|wordplay|sound[\s-]?alike|phonetic|"
+    r"suku\s+kata|dipenggal|makna\s+ganda|homonim|tebak[\s-]?tebakan|"
+    r"(?:makna|tafsiran|diartikan)\s+harfiah|"
+    r"permainan\s+kata|bunyi(?:nya)?\s+(?:mirip|sama|seperti)|terdengar\s+(?:seperti|mirip)|"
+    r"kiasan|idiom|kocak|lucu|jebakan\s+literal|arti\s+kedua)\b"
+    r"|->|=>"
+    r")",
+    re.I,
+)
+
+
+def _reasoning_identifies_punchline(reasoning: str) -> bool:
+    """Return True when reasoning articulates an explicit wordplay, phonetic, or literalized-attribute punchline."""
+    return bool(_PHONETIC_PUN_TERM_RE.search(reasoning or "") or _JOKE_PUNCHLINE_TERM_RE.search(reasoning or ""))
+
+
+_CONCRETE_PUNCHLINE_TYPES = frozenset(
+    {
+        "SYLLABLE_SYNONYM_PUN",
+        "LITERALIZED_COMPONENT",
+        "DOUBLE_MEANING",
+        "PHONETIC_PUN",
+    }
+)
+
+
+def _classify_punchline_mechanism(res: dict[str, Any]) -> tuple[bool, str]:
+    """Return (is_concrete_punchline, canonical_type) using optional punchline_type or reasoning cues."""
+    pt = str(res.get("punchline_type") or "").strip().upper()
+    if pt in _CONCRETE_PUNCHLINE_TYPES:
+        return True, pt
+    if pt == "LITERAL_OR_METAPHOR":
+        return False, "LITERAL_OR_METAPHOR"
+    if _reasoning_identifies_punchline(str(res.get("reasoning") or "")):
+        return True, "INFERRED_PUNCHLINE"
+    return False, "LITERAL_OR_METAPHOR"
+
+
 def _has_concrete_work_title(reasoning: str) -> bool:
     """Return True when reasoning cites a concrete title rather than hedging with uncertainty."""
     txt = (reasoning or "").strip()
@@ -118,8 +162,10 @@ def _seat_alias(model_id: str) -> str:
 
 
 def _riddle_kind(risk_reason: str) -> str:
-    """Classify risk_reason into 'pun', 'state', or ''."""
+    """Classify risk_reason into 'pun', 'joke', 'state', or ''."""
     low = str(risk_reason or "").strip().lower()
+    if low.startswith("riddle_joke:"):
+        return "joke"
     if low.startswith("riddle_pun:") or low.startswith("riddle:"):
         return "pun"
     if low.startswith("riddle_state:"):
@@ -274,6 +320,7 @@ class _PreSolveCacheEntry:
     normalized_question: str = ""
     is_spectator: bool = False
     cancel_event: threading.Event = field(default_factory=threading.Event)
+    phase2_arrived: threading.Event = field(default_factory=threading.Event)
     future: Future[PreSolveResult] | None = None
     result: PreSolveResult | None = None
     _child_lock: threading.Lock = field(default_factory=threading.Lock)
@@ -316,22 +363,43 @@ class MatchResult:
 
 
 def normalize_question_for_match(question_text: str) -> str:
-    """Aggressively normalize OCR question text (strip ready/spectator banners, numbering, punctuation)."""
+    """Aggressively normalize OCR question text (strip timer digits, ready/spectator banners, numbering, punct)."""
     cleaned = strip_ready_phase_lines(question_text or "")
     cleaned = strip_spectator_banner_text(cleaned)
     cleaned = re.sub(
-        r"^(?:q\s*[:\-]?\s*|soal\s*\d+\s*/\s*\d+\s*[:\-]?\s*|\d{1,2}[\.\)\:\-]\s+)+",
+        r"\s*(?:siap[\s-]*siap|bersiap[\s-]*siap|get\s*ready|menunggu\s+pilihan)[!.\s]*$",
         "",
-        cleaned.strip(),
+        cleaned,
         flags=re.I,
     )
+    for _ in range(3):
+        nxt = re.sub(
+            r"^(?:q\s*[:\-]?\s*|soal\s*\d+\s*/\s*\d+\s*[:\-]?\s*|\d{1,2}[\.\)\:\-]\s+)+",
+            "",
+            cleaned.strip(),
+            flags=re.I,
+        )
+        nxt = re.sub(r"^\d{1,2}\s+(?=[A-Z\u00C0-\u00DF])", "", nxt.strip())
+        if nxt == cleaned:
+            break
+        cleaned = nxt
     cleaned = unicodedata.normalize("NFKC", cleaned).lower()
     cleaned = re.sub(r"[^\w]+", " ", cleaned).strip()
     return re.sub(r"\s+", " ", cleaned)
 
 
+def token_containment(norm_a: str, norm_b: str) -> float:
+    """Compute token subset containment |A&B| / min(|A|,|B|) when min(|A|,|B|) >= 3."""
+    tok_a = set((norm_a or "").split())
+    tok_b = set((norm_b or "").split())
+    min_len = min(len(tok_a), len(tok_b))
+    if min_len < 3:
+        return 0.0
+    return len(tok_a & tok_b) / float(min_len)
+
+
 def question_similarity(norm_a: str, norm_b: str) -> float:
-    """Compute OCR-tolerant similarity in [0.0, 1.0] with strict numeric-token conflict protection."""
+    """Compute OCR-tolerant similarity in [0.0, 1.0] using combined SequenceMatcher/Jaccard and containment."""
     a = (norm_a or "").strip()
     b = (norm_b or "").strip()
     if not a or not b:
@@ -346,7 +414,11 @@ def question_similarity(norm_a: str, norm_b: str) -> float:
     tok_a = set(a.split())
     tok_b = set(b.split())
     jaccard = (len(tok_a & tok_b) / float(len(tok_a | tok_b))) if (tok_a or tok_b) else 0.0
-    return 0.65 * seq + 0.35 * jaccard
+    combined = 0.65 * seq + 0.35 * jaccard
+    contain = token_containment(a, b)
+    if contain >= 0.85:
+        return max(combined, contain)
+    return combined
 
 
 def normalize_question_key(question_text: str) -> str:
@@ -627,7 +699,7 @@ def match_presolve_to_options(
         return MatchResult(matched=False, reason="option_dependent")
     if presolve.confidence_tier not in ("VERIFIED_FACT", "HIGH_LOGIC"):
         return MatchResult(matched=False, reason=f"low_tier:{presolve.confidence_tier}")
-    if presolve.question_type == "PUN_JOKE_AMBIGUOUS" or risk_low.startswith(("riddle_pun:", "riddle_state:")):
+    if presolve.question_type == "PUN_JOKE_AMBIGUOUS" or bool(_riddle_kind(risk_low)):
         return MatchResult(matched=False, reason="riddle_or_ambiguous")
 
     clean_opts: dict[str, str] = {}
@@ -1377,7 +1449,7 @@ class QuizSolver:
                 old.cancel_all()
 
     def _find_presolve_entry(self, profile_key: str, question_text: str) -> tuple[_PreSolveCacheEntry | None, float]:
-        """Find matching Phase-1 cache entry by exact key or fuzzy similarity >= 0.85."""
+        """Find matching Phase-1 cache entry by exact key or fuzzy similarity/containment (>= 0.80)."""
         norm_q = normalize_question_for_match(question_text)
         q_key = normalize_question_key(question_text)
         if not q_key or not norm_q:
@@ -1389,17 +1461,18 @@ class QuizSolver:
             if exact is not None and not exact.cancel_event.is_set():
                 return exact, 1.0
             best_entry: _PreSolveCacheEntry | None = None
-            best_sim = 0.0
+            highest_sim = 0.0
             for entry in self._presolve_cache.values():
                 if entry.profile_key != profile_key or entry.cancel_event.is_set():
                     continue
                 if entry.result is not None and entry.result.status in ("CANCELLED", "FAILED"):
                     continue
                 sim = question_similarity(norm_q, entry.normalized_question)
-                if sim >= PRESOLVE_FUZZY_THRESHOLD and sim > best_sim:
-                    best_sim = sim
-                    best_entry = entry
-            return best_entry, best_sim
+                if sim > highest_sim:
+                    highest_sim = sim
+                    if sim >= PRESOLVE_FUZZY_THRESHOLD:
+                        best_entry = entry
+            return best_entry, highest_sim
 
     def _find_solved_dedup(self, profile_key: str, question_text: str) -> tuple[dict[str, Any] | None, float]:
         """Look up recently solved full-card answer by fuzzy question similarity (>= 0.85, TTL 20s)."""
@@ -1483,14 +1556,15 @@ class QuizSolver:
         riddle_norm = str(riddle_mode or "").strip().lower()
         risk_lower = str(risk_reason or "").strip().lower()
         is_riddle_pun = (riddle_norm in ("pun", "true", "riddle_pun")) or risk_lower.startswith("riddle_pun:")
+        is_riddle_joke = (riddle_norm in ("joke", "riddle_joke")) or risk_lower.startswith("riddle_joke:")
         is_riddle_state = (riddle_norm in ("state", "riddle_state")) or risk_lower.startswith("riddle_state:")
-        is_riddle_risk = is_riddle_pun or is_riddle_state
-        is_deep_risk = is_riddle_pun or risk_lower.startswith(("cipher_decode:", "lyric_pop:"))
+        is_riddle_risk = is_riddle_pun or is_riddle_joke or is_riddle_state
+        is_deep_risk = is_riddle_pun or is_riddle_joke or risk_lower.startswith(("cipher_decode:", "lyric_pop:"))
         arbiter_prefixes = tuple(
             str(p).strip().lower()
             for p in (
                 prof.get("arbiter_immediate_risk_prefixes")
-                or ("lyric_pop:", "cipher_decode:", "riddle_pun:", "riddle_state:")
+                or ("lyric_pop:", "cipher_decode:", "riddle_pun:", "riddle_state:", "riddle_joke:")
             )
         )
         is_high_complexity_risk = is_riddle_risk or risk_lower.startswith(arbiter_prefixes)
@@ -1541,6 +1615,11 @@ class QuizSolver:
                 max_tok = int(member.get("max_tokens", default_mtok))
                 if is_deep_risk:
                     max_tok = max(max_tok, 1024)
+                if is_riddle_joke and "qwen4-max" in mid.lower():
+                    max_tok = max(max_tok, 1536)
+                if is_riddle_joke and "gemini-3.5-flash" in mid.lower():
+                    effort = "medium"
+                    max_tok = max(max_tok, 1536)
 
             provider = str(member.get("provider") or spec.get("provider") or "openai").lower()
             slots.append(
@@ -1854,10 +1933,27 @@ class QuizSolver:
                     si
                     for si, r in completed.items()
                     if _reasoning_detects_phonetic_pun(str(r.get("reasoning") or ""))
+                    or _classify_punchline_mechanism(r)[0]
                 ]
                 if reason_hits:
                     return min(reason_hits, key=lambda si: _priority_key(si, completed[si]))
                 return min(completed.keys(), key=lambda si: _priority_key(si, completed[si]))
+
+            if is_riddle_joke:
+                concrete_hits = [
+                    si
+                    for si, r in completed.items()
+                    if _classify_punchline_mechanism(r)[0]
+                ]
+                if concrete_hits:
+                    return min(concrete_hits, key=lambda si: _priority_key(si, completed[si]))
+                ambig_hits = [
+                    si
+                    for si, r in completed.items()
+                    if str(r.get("question_type") or "").strip().upper() == "PUN_JOKE_AMBIGUOUS"
+                ]
+                if ambig_hits:
+                    return min(ambig_hits, key=lambda si: _priority_key(si, completed[si]))
 
             if arbiter_present:
                 return min(completed.keys(), key=lambda si: _priority_key(si, completed[si]))
@@ -2267,20 +2363,28 @@ class QuizSolver:
         r_kind = _riddle_kind(risk_reason)
         if not r_kind and riddle_mode:
             rm_low = str(riddle_mode).strip().lower()
-            if riddle_mode is True or rm_low in ("pun", "riddle_pun"):
+            if rm_low in ("joke", "riddle_joke"):
+                r_kind = "joke"
+            elif riddle_mode is True or rm_low in ("pun", "riddle_pun"):
                 r_kind = "pun"
             elif rm_low in ("state", "riddle_state"):
                 r_kind = "state"
+        if r_kind:
+            is_risky = True
         riddle_verifier_m = str(prof.get("riddle_verifier_model") or "")
         cipher_verifier_m = str(prof.get("cipher_verifier_model") or "")
         lyric_verifier_m = str(prof.get("lyric_verifier_model") or "")
         is_cipher_decode_risk = str(risk_reason or "").lower().startswith("cipher_decode:")
         is_lyric_pop_risk = str(risk_reason or "").lower().startswith("lyric_pop:")
         is_math_word_risk = str(risk_reason or "").lower().startswith("math_word:")
-        is_deep_risk = (r_kind == "pun") or is_cipher_decode_risk or is_lyric_pop_risk
-        use_riddle_verifier = (r_kind == "pun") and bool(riddle_verifier_m)
+        is_deep_risk = (r_kind in ("pun", "joke")) or is_cipher_decode_risk or is_lyric_pop_risk
+        use_riddle_verifier = (r_kind in ("pun", "joke")) and bool(riddle_verifier_m)
         use_cipher_verifier = (not use_riddle_verifier) and is_cipher_decode_risk and bool(cipher_verifier_m)
         use_lyric_verifier = (not use_riddle_verifier) and (not use_cipher_verifier) and is_lyric_pop_risk and bool(lyric_verifier_m)
+        def _usable(mid: str) -> bool:
+            in_cd, _ = is_model_in_cooldown(mid)
+            return bool(mid) and not get_model_caps(mid).disabled and not in_cd
+
         verifier_m = (
             riddle_verifier_m
             if use_riddle_verifier
@@ -2290,19 +2394,22 @@ class QuizSolver:
                 else (
                     lyric_verifier_m
                     if use_lyric_verifier
-                    else (prof.get("verifier_model") or "gemini/gemini-3.1-flash-lite")
+                    else str(prof.get("verifier_model") or "gemini/gemini-3.1-flash-lite")
                 )
             )
         )
+        is_riddle_lateral = r_kind in ("joke", "pun")
+        riddle_primary_m = str(prof.get("riddle_primary_model") or "")
+        using_riddle_lateral_duo = False
+        if is_riddle_lateral and riddle_primary_m and _usable(riddle_primary_m):
+            primary_m = riddle_primary_m
+            using_riddle_lateral_duo = True
+
         hedge_m = prof.get("fast_hedge_model") or "gemini/gemini-3.1-flash-lite"
         vision_fb_m = prof.get("vision_fallback_model") or "gemini/gemini-3.1-flash-lite"
         vision_sec_fb_m = prof.get("vision_secondary_fallback_model") or "gemini/gemini-3-flash-preview"
         verifier_vis_fb = prof.get("verifier_vision_fallback") or "gemini/gemini-3.1-flash-lite"
         hedge_vis_fb = prof.get("hedge_vision_fallback") or "gemini/gemini-3.1-flash-lite"
-
-        def _usable(mid: str) -> bool:
-            in_cd, _ = is_model_in_cooldown(mid)
-            return bool(mid) and not get_model_caps(mid).disabled and not in_cd
 
         def _role_profile(
             mid: str,
@@ -2329,20 +2436,42 @@ class QuizSolver:
             }
 
         primary_tok_key = "deep_primary_max_tokens" if (is_deep_risk and "deep_primary_max_tokens" in prof) else "primary_max_tokens"
-        primary_prof = _role_profile(primary_m, "primary_reasoning_effort", primary_tok_key, 1024 if is_deep_risk else 768)
-        verifier_prof = (
-            _role_profile(verifier_m, "riddle_verifier_reasoning_effort", "riddle_verifier_max_tokens", 1024)
-            if use_riddle_verifier
-            else (
-                _role_profile(verifier_m, "cipher_verifier_reasoning_effort", "cipher_verifier_max_tokens", 1024)
-                if use_cipher_verifier
+        if using_riddle_lateral_duo:
+            primary_prof = _role_profile(
+                primary_m,
+                "riddle_primary_reasoning_effort" if "riddle_primary_reasoning_effort" in prof else None,
+                "riddle_primary_max_tokens" if r_kind == "joke" and "riddle_primary_max_tokens" in prof else primary_tok_key,
+                1536 if r_kind == "joke" else 1024,
+            )
+            if r_kind == "pun":
+                primary_prof["max_tokens"] = min(1536, max(1024, int(primary_prof.get("max_tokens", 1024))))
+        else:
+            primary_prof = _role_profile(primary_m, "primary_reasoning_effort", primary_tok_key, 1024 if is_deep_risk else 768)
+        if r_kind == "joke" and use_riddle_verifier:
+            verifier_prof = _role_profile(
+                verifier_m,
+                "riddle_joke_verifier_reasoning_effort"
+                if "riddle_joke_verifier_reasoning_effort" in prof
+                else "riddle_verifier_reasoning_effort",
+                "riddle_joke_verifier_max_tokens"
+                if "riddle_joke_verifier_max_tokens" in prof
+                else "riddle_verifier_max_tokens",
+                1536,
+            )
+        else:
+            verifier_prof = (
+                _role_profile(verifier_m, "riddle_verifier_reasoning_effort", "riddle_verifier_max_tokens", 1024)
+                if use_riddle_verifier
                 else (
-                    _role_profile(verifier_m, "lyric_verifier_reasoning_effort", "lyric_verifier_max_tokens", 1024)
-                    if use_lyric_verifier
-                    else _role_profile(verifier_m, "verifier_reasoning_effort", "verifier_max_tokens", 768)
+                    _role_profile(verifier_m, "cipher_verifier_reasoning_effort", "cipher_verifier_max_tokens", 1024)
+                    if use_cipher_verifier
+                    else (
+                        _role_profile(verifier_m, "lyric_verifier_reasoning_effort", "lyric_verifier_max_tokens", 1024)
+                        if use_lyric_verifier
+                        else _role_profile(verifier_m, "verifier_reasoning_effort", "verifier_max_tokens", 768)
+                    )
                 )
             )
-        )
         hedge_prof = _role_profile(hedge_m, "hedge_reasoning_effort", "hedge_max_tokens", 768)
 
         if payload_mode == "VISION":
@@ -2457,29 +2586,54 @@ class QuizSolver:
             pun_match_win = False
             tier_override = False
 
-            if r_kind == "pun":
+            if r_kind == "joke":
+                p_concrete, _ = _classify_punchline_mechanism(p_res)
+                v_concrete, _ = _classify_punchline_mechanism(v_res)
+                p_ambig = str(p_res.get("question_type") or "").strip().upper() == "PUN_JOKE_AMBIGUOUS"
+                v_ambig = str(v_res.get("question_type") or "").strip().upper() == "PUN_JOKE_AMBIGUOUS"
+                v_is_g35 = "gemini-3.5-flash" in str(v_mid).lower()
+                p_is_q4 = "qwen4-max" in str(p_mid).lower()
+                if p_concrete and not v_concrete:
+                    winner_role = "primary"
+                elif v_concrete and not p_concrete:
+                    winner_role = "verifier"
+                elif v_ambig and not p_ambig:
+                    winner_role = "verifier"
+                elif p_ambig and not v_ambig:
+                    winner_role = "primary"
+                elif p_rank != v_rank:
+                    winner_role = "primary" if p_rank > v_rank else "verifier"
+                    tier_override = max(p_rank, v_rank) >= 4 and min(p_rank, v_rank) <= 2
+                elif p_is_q4 or not v_is_g35:
+                    winner_role = "primary" if p_is_q4 else (prio[0] if prio else "primary")
+                else:
+                    winner_role = "verifier"
+            elif r_kind == "pun":
                 p_scan = _phonetic_scan_matches_letter(p_res) or (str(p_res.get("letter") or "").strip().upper()[:1] in auto_scored)
                 v_scan = _phonetic_scan_matches_letter(v_res) or (str(v_res.get("letter") or "").strip().upper()[:1] in auto_scored)
+                p_concrete, _ = _classify_punchline_mechanism(p_res)
+                v_concrete, _ = _classify_punchline_mechanism(v_res)
+                v_is_g35 = "gemini-3.5-flash" in str(v_mid).lower()
+                p_is_q4 = "qwen4-max" in str(p_mid).lower()
                 if p_scan and not v_scan:
                     winner_role = "primary"
                     pun_match_win = True
                 elif v_scan and not p_scan:
                     winner_role = "verifier"
                     pun_match_win = True
+                elif p_concrete and not v_concrete:
+                    winner_role = "primary"
+                elif v_concrete and not p_concrete:
+                    winner_role = "verifier"
                 elif p_rank != v_rank:
                     winner_role = "primary" if p_rank > v_rank else "verifier"
                     tier_override = max(p_rank, v_rank) >= 4 and min(p_rank, v_rank) <= 2
+                elif p_is_q4:
+                    winner_role = "primary"
+                elif v_is_g35:
+                    winner_role = "verifier"
                 else:
-                    p_pun = _reasoning_detects_phonetic_pun(str(p_res.get("reasoning") or ""))
-                    v_pun = _reasoning_detects_phonetic_pun(str(v_res.get("reasoning") or ""))
-                    if p_pun and not v_pun:
-                        winner_role = "primary"
-                    elif v_pun and not p_pun:
-                        winner_role = "verifier"
-                    elif riddle_verifier_m and v_mid == riddle_verifier_m:
-                        winner_role = "verifier"
-                    else:
-                        winner_role = prio[0] if prio else "primary"
+                    winner_role = prio[0] if prio else "primary"
             else:
                 if p_rank > v_rank:
                     winner_role = "primary"
@@ -2502,8 +2656,13 @@ class QuizSolver:
             chosen["votes_str"] = votes_str
             return chosen, "ECO-VERIFY", used_hedge
 
+        cutoff_base_sec = float(
+            prof.get("riddle_dual_cutoff_sec", 7.0)
+            if is_riddle_lateral
+            else prof.get("dual_cutoff_sec", 6.6)
+        )
         dual_cutoff = min(
-            t_start + float(prof.get("dual_cutoff_sec", 6.6)),
+            t_start + cutoff_base_sec,
             hard_deadline - float(prof.get("primary_hold_buffer_sec", PRIMARY_HOLD_BUFFER_SEC)),
         )
         zero_result_stop = min(
@@ -2512,16 +2671,20 @@ class QuizSolver:
         )
         hedge_at = t_start + float(prof.get("hedge_trigger_sec", 2.6))
         hedge_grace_sec = float(prof.get("hedge_grace_sec", 0.35))
-        emerg_m = str(prof.get("emergency_rescue_model") or "gemini/gemini-3.5-flash")
-        if payload_mode == "VISION" and not get_model_caps(emerg_m).vision:
-            emerg_m = verifier_vis_fb if get_model_caps(verifier_vis_fb).vision else vision_sec_fb_m
-        emerg_prof = _role_profile(
-            emerg_m,
-            "emergency_rescue_reasoning_effort",
-            "emergency_rescue_max_tokens",
-            384,
-        )
-        emerg_prof["read_timeout_sec"] = float(prof.get("emergency_rescue_timeout_sec", 2.4))
+        if using_riddle_lateral_duo and _usable(prof["primary_model"]):
+            emerg_m = str(prof["primary_model"])  # gpt-5.6-luna emergency fallback when Q4+G3.5 stall/error
+            emerg_prof = _role_profile(emerg_m, "primary_reasoning_effort", "deep_primary_max_tokens", 1024)
+        else:
+            emerg_m = str(prof.get("emergency_rescue_model") or "gemini/gemini-3.5-flash")
+            if payload_mode == "VISION" and not get_model_caps(emerg_m).vision:
+                emerg_m = verifier_vis_fb if get_model_caps(verifier_vis_fb).vision else vision_sec_fb_m
+            emerg_prof = _role_profile(
+                emerg_m,
+                "emergency_rescue_reasoning_effort",
+                "emergency_rescue_max_tokens",
+                384,
+            )
+            emerg_prof["read_timeout_sec"] = float(prof.get("emergency_rescue_timeout_sec", 2.4))
         early_fast_sec = float(prof.get("non_riddle_primary_fast_sec", 2.2))
         early_release_sec = float(prof.get("non_riddle_early_release_sec", 3.6))
         lyric_fast_sec = float(prof.get("lyric_primary_fast_sec", 3.0))
@@ -2595,6 +2758,11 @@ class QuizSolver:
                 if r_kind == "pun" and "riddle_pun_partner_cap_sec" in prof:
                     primary_first_cap = min(primary_first_cap, float(prof["riddle_pun_partner_cap_sec"]))
                 secondary_first_cap = float(prof.get("deep_primary_protect_cap_sec", 6.5))
+                if r_kind == "joke":
+                    joke_cap = max(primary_first_cap, float(prof.get("riddle_dual_cutoff_sec", 7.0)) - 0.2)
+                    primary_first_cap = joke_cap
+                    secondary_first_cap = joke_cap
+                    partner_grace = max(partner_grace, 3.6)
             else:
                 primary_first_cap = float(prof.get("risky_partner_cap_sec", 5.6))
                 secondary_first_cap = float(prof.get("primary_protect_cap_sec", 5.8))
@@ -3280,6 +3448,16 @@ class QuizSolver:
                     _stop_all()
                     return None, "CANCELLED"
                 now_t = time.time()
+                if (
+                    is_risky
+                    and str(risk_reason or "").lower().startswith(("math_word:", "keyword:"))
+                    and entry.phase2_arrived.is_set()
+                    and p_res is not None
+                    and v_res is None
+                    and (not bool(p_res.get("option_dependent")))
+                    and str(p_res.get("confidence_tier") or "").strip().upper() in ("VERIFIED_FACT", "HIGH_LOGIC")
+                ):
+                    break
                 if release_at is not None and now_t >= release_at and (p_res is not None or v_res is not None):
                     break
                 if (not emerg_launched) and p_res is None and v_res is None and now_t >= emerg_at and _usable(emerg_m):
@@ -3789,8 +3967,9 @@ class QuizSolver:
         presearch_evidence: str | None = None,
         presearch_meta: dict[str, Any] | None = None,
         is_spectator: bool = False,
+        allow_solved_dedup: bool = True,
     ) -> PreSolveResult:
-        """Speculatively pre-solve Block-1 Question with atomic fuzzy dedup and cancellation tracking."""
+        """Speculatively pre-solve Block-1 Question with solved-dedup, riddle deferral, and fuzzy atomic dedup."""
         prof_key = resolve_profile_key(profile_key)
         s_mode = normalize_search_mode(search_mode)
         clean_q = strip_spectator_banner_text(strip_ready_phase_lines(question_text or ""))
@@ -3798,10 +3977,44 @@ class QuizSolver:
         q_key = normalize_question_key(clean_q) or hashlib.sha256((clean_q or "").encode("utf-8")).hexdigest()[:16]
         cache_id = f"{prof_key}:{q_key}"
 
+        if allow_solved_dedup and clean_q:
+            solved_hit, solved_sim = self._find_solved_dedup(prof_key, clean_q)
+            if solved_hit is not None:
+                print(
+                    f"[PRESOLVE-SOLVED-DEDUP] {prof_key} key={q_key} ({solved_sim:.2f}) -> 0 kuota",
+                    flush=True,
+                )
+                return PreSolveResult(
+                    question_key=q_key,
+                    question_text=clean_q,
+                    profile_key=prof_key,
+                    status="ALREADY_SOLVED",
+                    canonical_answer=str(solved_hit.get("text") or solved_hit.get("answer") or ""),
+                    confidence_tier="LOW_GUESS",
+                    reasoning="Soal ini sudah dijawab sebelumnya.",
+                    confidence_pct=0,
+                    needs_check=False,
+                    decision="SOLVED-DEDUP",
+                )
+
+        if not is_clean_phase1_question_text(clean_q):
+            print(f"[PRESOLVE-NOISE-SKIP] {prof_key} key={q_key} (0 kuota)", flush=True)
+            return PreSolveResult(
+                question_key=q_key,
+                question_text=clean_q,
+                profile_key=prof_key,
+                status="SKIPPED_NOISE",
+                confidence_tier="LOW_GUESS",
+                reasoning="Fragmen teks OCR terlalu pendek untuk pre-solve.",
+                confidence_pct=0,
+                needs_check=True,
+                decision="SKIPPED_NOISE",
+            )
+
         with self._presolve_lock:
             self._prune_presolve_cache_locked()
 
-            # Atomic exact OR fuzzy (>= 0.85) in-flight / completed lookup BEFORE checking deferral/launch
+            # Atomic exact OR fuzzy (>= 0.80) in-flight / completed lookup BEFORE checking deferral/launch
             existing: _PreSolveCacheEntry | None = self._presolve_cache.get(cache_id)
             if existing is None or existing.cancel_event.is_set():
                 best_sim = 0.0
@@ -3817,7 +4030,7 @@ class QuizSolver:
 
             if existing is not None and not existing.cancel_event.is_set() and (
                 existing.result is None
-                or existing.result.status in ("PREDICTED", "DEFERRED_OPTION_DEPENDENT")
+                or existing.result.status in ("PREDICTED", "DEFERRED_OPTION_DEPENDENT", "DEFERRED_RIDDLE")
             ):
                 if is_spectator:
                     existing.is_spectator = True
@@ -3851,6 +4064,37 @@ class QuizSolver:
                 print(f"[PRESOLVE-DEFER] {prof_key} key={q_key} option_dependent=True (0 kuota)", flush=True)
                 return deferred
             else:
+                _, q_risk_reason = classify_card_risk(clean_q)
+                if _riddle_kind(q_risk_reason) in ("joke", "pun", "state"):
+                    deferred_riddle = PreSolveResult(
+                        question_key=q_key,
+                        question_text=clean_q,
+                        profile_key=prof_key,
+                        status="DEFERRED_RIDDLE",
+                        confidence_tier="LOW_GUESS",
+                        question_type="PUN_JOKE_AMBIGUOUS",
+                        option_dependent=True,
+                        is_risky=True,
+                        risk_reason=q_risk_reason,
+                        reasoning="Teka-teki/plesetan memerlukan membaca opsi A-D terlebih dahulu.",
+                        confidence_pct=0,
+                        needs_check=True,
+                        decision="SKIPPED_RIDDLE",
+                    )
+                    entry = _PreSolveCacheEntry(
+                        question_key=q_key,
+                        profile_key=prof_key,
+                        created_at=time.time(),
+                        normalized_question=norm_q,
+                        is_spectator=bool(is_spectator),
+                        result=deferred_riddle,
+                    )
+                    self._presolve_cache[cache_id] = entry
+                    print(
+                        f"[PRESOLVE-DEFER] {prof_key} key={q_key} riddle={q_risk_reason} (0 kuota)",
+                        flush=True,
+                    )
+                    return deferred_riddle
                 if existing is not None:
                     existing.cancel_all()
                 entry = _PreSolveCacheEntry(
@@ -3934,6 +4178,22 @@ class QuizSolver:
         ocr_meta: Any = None
         phase_img: Any = raw_card_img if raw_card_img is not None else img_bytes
 
+        if source == "auto" and phase_img is not None and is_answer_reveal_visual(phase_img):
+            reveal_ms = int((time.time() - t_start) * 1000)
+            print(f"[SKIP-0KUOTA] Layar Kunci Jawaban visual terdeteksi (ANSWER_REVEAL | Pre-OCR {reveal_ms}ms)", flush=True)
+            return {
+                "phase": "ANSWER_REVEAL",
+                "skip": True,
+                "ignored": True,
+                "speak_tts": False,
+                "spectator": False,
+                "next_state": "WAITING_NEXT_QUESTION",
+                "reason": "Kunci jawaban tampil — Menunggu soal berikutnya...",
+                "ocr_ms": reveal_ms,
+                "llm_ms": 0,
+                "stats": self.get_stats_snapshot(prof_key),
+            }, 200
+
         if run_local_ocr_guard is _DEFAULT_RUN_LOCAL_OCR_GUARD:
             ocr_src = raw_card_img
             if ocr_src is None and img_bytes:
@@ -3984,6 +4244,27 @@ class QuizSolver:
                 "is_non_quiz": is_non_quiz,
             }
 
+        raw_text_for_reveal = str(ocr_text or "")
+        if ocr_meta is not None and not isinstance(ocr_meta, dict) and getattr(ocr_meta, "raw_text", ""):
+            raw_text_for_reveal = str(ocr_meta.raw_text)
+        if source == "auto" and (
+            is_answer_reveal_card(None, raw_text_for_reveal)
+            or (phase_img is not None and run_local_ocr_guard is _DEFAULT_RUN_LOCAL_OCR_GUARD and is_answer_reveal_visual(phase_img))
+        ):
+            print(f"[SKIP-0KUOTA] Layar Kunci Jawaban terdeteksi (ANSWER_REVEAL | Guard {ocr_ms}ms)", flush=True)
+            return {
+                "phase": "ANSWER_REVEAL",
+                "skip": True,
+                "ignored": True,
+                "speak_tts": False,
+                "spectator": is_spectator,
+                "next_state": "WAITING_NEXT_QUESTION",
+                "reason": "Kunci jawaban tampil — Menunggu soal berikutnya...",
+                "ocr_ms": ocr_ms,
+                "llm_ms": 0,
+                "stats": self.get_stats_snapshot(prof_key),
+            }, 200
+
         card_phase = detect_card_phase(ocr_meta, phase_img)
 
         if source == "auto" and is_spectator and effective_stop_on_spectator:
@@ -4016,6 +4297,8 @@ class QuizSolver:
                     "phase": "FULL_CARD",
                     "speak_tts": False,
                     "already_solved": True,
+                    "next_state": "WAITING_NEXT_QUESTION",
+                    "question_key": dedup_payload.get("question_key") or normalize_question_key(ocr_question),
                     "decision": "SOLVED-DEDUP",
                     "spectator": is_spectator,
                     "ocr_ms": ocr_ms,
@@ -4028,7 +4311,13 @@ class QuizSolver:
             clean_q = strip_spectator_banner_text(strip_ready_phase_lines(ocr_question or extract_ocr_question_and_options(ocr_text)[0]))
             ps_presearch_ev: str | None = None
             ps_presearch_meta: dict[str, Any] | None = None
-            if s_mode != "off" and (not is_option_dependent_question(clean_q)) and should_presearch(clean_q):
+            if (
+                s_mode != "off"
+                and (not _riddle_kind(risk_reason))
+                and (not is_option_dependent_question(clean_q))
+                and is_clean_phase1_question_text(clean_q)
+                and should_presearch(clean_q)
+            ):
                 gen_q, lrc_q = extract_presearch_queries(clean_q)
                 if gen_q or lrc_q:
                     s_budget = max(0.35, min(min(float(WEB_SEARCH_TIMEOUT_SEC), 1.5), float(prof["hard_deadline_sec"]) - 2.2))
@@ -4058,7 +4347,37 @@ class QuizSolver:
                 presearch_evidence=ps_presearch_ev,
                 presearch_meta=ps_presearch_meta,
                 is_spectator=is_spectator,
+                allow_solved_dedup=(source == "auto" and not bypass_cache),
             )
+            if pre_res.status == "ALREADY_SOLVED":
+                hydrated, _ = self._find_solved_dedup(prof_key, clean_q)
+                base_hyd = dict(hydrated or {})
+                return {
+                    **base_hyd,
+                    "phase": "FULL_CARD",
+                    "speak_tts": False,
+                    "already_solved": True,
+                    "ignored": False,
+                    "next_state": "WAITING_NEXT_QUESTION",
+                    "question_key": base_hyd.get("question_key") or pre_res.question_key,
+                    "spectator": is_spectator,
+                    "decision": "SOLVED-DEDUP",
+                    "question": base_hyd.get("question") or pre_res.question_text or clean_q,
+                    "answer": base_hyd.get("answer") or pre_res.canonical_answer,
+                    "ocr_ms": ocr_ms,
+                    "llm_ms": 0,
+                    "total_sec": round(time.time() - t_start, 2),
+                    "stats": self.get_stats_snapshot(prof_key),
+                }, 200
+            if pre_res.status == "SKIPPED_NOISE":
+                return {
+                    "phase": "NOT_QUIZ",
+                    "ignored": True,
+                    "spectator": False,
+                    "speak_tts": False,
+                    "reason": "Fragmen teks OCR terlalu pendek",
+                    "stats": self.get_stats_snapshot(prof_key),
+                }, 200
             if pre_res.status == "CANCELLED":
                 return {
                     "phase": "NOT_QUIZ",
@@ -4144,13 +4463,27 @@ class QuizSolver:
         if (ocr_question or "").strip():
             ps_entry, ps_q_sim = self._find_presolve_entry(prof_key, ocr_question)
             if ps_entry is None:
-                fb_miss = "option_dependent" if is_option_dependent_question(ocr_question) else "cache_miss"
-                print(f"[PHASE2-FALLBACK] reason={fb_miss}", flush=True)
+                if is_option_dependent_question(ocr_question):
+                    print("[PHASE2-FALLBACK] reason=option_dependent", flush=True)
+                elif _riddle_kind(risk_reason):
+                    print("[PHASE2-FALLBACK] reason=riddle_guard", flush=True)
+                else:
+                    print(f"[PHASE2-FALLBACK] reason=cache_miss (best_sim={ps_q_sim:.2f})", flush=True)
             else:
                 ps_res: PreSolveResult | None = ps_entry.result
                 if ps_res is None and ps_entry.future is not None:
+                    ps_entry.phase2_arrived.set()
+                    rem_budget = max(
+                        0.0,
+                        float(prof.get("hard_deadline_sec", HARD_DEADLINE_SEC)) - (time.time() - t_start),
+                    )
+                    effective_grace = (
+                        PRESOLVE_INFLIGHT_GRACE_SEC
+                        if rem_budget >= 5.0
+                        else min(PRESOLVE_INFLIGHT_GRACE_SEC, max(0.2, min(0.9, rem_budget - 4.0)))
+                    )
                     try:
-                        ps_res = ps_entry.future.result(timeout=PRESOLVE_INFLIGHT_GRACE_SEC)
+                        ps_res = ps_entry.future.result(timeout=effective_grace)
                     except Exception:
                         ps_entry.cancel_all()
                         ps_res = None
@@ -4187,6 +4520,7 @@ class QuizSolver:
                                 "answer": full_ans,
                                 "letter": ps_match.letter,
                                 "text": ps_match.option_text,
+                                "question_key": normalize_question_key(ocr_question),
                                 "question": ocr_question,
                                 "options": dict(ocr_options),
                                 "domain": "-",
@@ -4252,13 +4586,16 @@ class QuizSolver:
                         raw_reason = str(ps_match.reason or "")
                         if (
                             raw_reason in ("option_dependent", "status:deferred_option_dependent")
-                            or ps_res.option_dependent
+                            or (ps_res.option_dependent and ps_res.status != "DEFERRED_RIDDLE")
                         ):
                             canon_reason = "option_dependent"
                         elif raw_reason.startswith("low_tier:"):
                             canon_reason = "low_tier"
-                        elif raw_reason == "riddle_or_ambiguous":
+                        elif raw_reason in ("riddle_or_ambiguous", "riddle_guard", "status:deferred_riddle") or ps_res.status == "DEFERRED_RIDDLE":
                             canon_reason = "riddle_guard"
+                            is_risky = True
+                            if not _riddle_kind(risk_reason):
+                                risk_reason = str(ps_res.risk_reason or "riddle_joke:presolve_guard")
                         elif raw_reason in ("tie_exact", "low_score", "narrow_margin", "empty_canonical_answer"):
                             canon_reason = "ambiguous_match"
                         elif raw_reason.startswith("status:cancelled"):
@@ -4267,7 +4604,10 @@ class QuizSolver:
                             canon_reason = "cache_miss"
                         else:
                             canon_reason = raw_reason or "cache_miss"
-                        print(f"[PHASE2-FALLBACK] reason={canon_reason}", flush=True)
+                        if canon_reason == "cache_miss":
+                            print(f"[PHASE2-FALLBACK] reason=cache_miss (best_sim={ps_q_sim:.2f})", flush=True)
+                        else:
+                            print(f"[PHASE2-FALLBACK] reason={canon_reason}", flush=True)
                     else:
                         ps_entry.cancel_all()
                         fb_why = "embedded_graphic" if has_graphic else ("force_vision" if force_vision else "incomplete_ocr")
@@ -4471,7 +4811,10 @@ class QuizSolver:
         winning_model = str(result.get("model") or primary_m)
         rescue_short = get_model_spec(result.get("model") or backup_m)["short"]
         flagship_models = set(prof.get("flagship_models") or (primary_m,))
-        is_primary_auth = (winning_model == primary_m) or (
+        primary_auth_set = {primary_m}
+        if prof.get("riddle_primary_model"):
+            primary_auth_set.add(str(prof["riddle_primary_model"]))
+        is_primary_auth = (winning_model in primary_auth_set) or (
             routing == "tri_ensemble" and winning_model in flagship_models
         )
         conf_pct, conf_detail, needs_check, final_alt = calibrate_confidence(
@@ -4509,6 +4852,7 @@ class QuizSolver:
             "answer": full_ans,
             "letter": letter,
             "text": body,
+            "question_key": normalize_question_key(question or ocr_question),
             "question": question,
             "options": options,
             "domain": domain,

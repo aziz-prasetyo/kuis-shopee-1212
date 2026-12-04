@@ -36,6 +36,14 @@ QUESTION_TYPE_ENUM = [
     "LYRIC_POP_CULTURE",
 ]
 
+PUNCHLINE_TYPE_ENUM = [
+    "SYLLABLE_SYNONYM_PUN",
+    "LITERALIZED_COMPONENT",
+    "DOUBLE_MEANING",
+    "PHONETIC_PUN",
+    "LITERAL_OR_METAPHOR",
+]
+
 QUIZ_JSON_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -141,27 +149,51 @@ RIDDLE_STATE_USER_ADDENDUM = (
 )
 
 RIDDLE_PUN_USER_ADDENDUM = (
-    "[Mode Teka-Teki Plesetan — Tambahkan dua key scratchpad JSON ini SEBELUM key 'reasoning' dan 'letter':]\n"
+    "[Mode Teka-Teki Plesetan — Tambahkan dua key scratchpad JSON ini SEBELUM key 'reasoning' dan 'letter', "
+    "serta sertakan key opsional \"punchline_type\": \"SYLLABLE_SYNONYM_PUN|LITERALIZED_COMPONENT|DOUBLE_MEANING|PHONETIC_PUN|LITERAL_OR_METAPHOR\":]\n"
     '"en_idioms": [<3 frasa idiom atau slang bahasa Inggris MULTI-KATA yang umum (bukan terjemahan satu kata) '
     "untuk mengungkapkan sifat/emosi/aksi kunci pada soal>], "
     '"phonetic_hits": {"A": "<kecocokan bunyi atau none>", "B": "...", "C": "...", "D": "..."} '
     "dengan mengeja pelafalan Indonesia dari kata kunci di dalam 'en_idioms' terlebih dahulu lalu memeriksa HANYA kemiripan bunyi ucapan "
     "(homofon atau nyaris homofon) antara kata pada opsi A-D dengan kata di dalam 'en_idioms'—wajib tulis 'none' untuk makna "
     "harfiah murni atau metafora lokasi fisik yang tidak mirip bunyinya secara lisan. "
-    "Aturan keputusan: jika ada opsi yang cocok bunyinya dengan kata di dalam 'en_idioms' membentuk plesetan dwibahasa/Indonesia yang cerdas, "
-    "pilih opsi plesetan tersebut daripada analogi fisik literal, set question_type='PUN_JOKE_AMBIGUOUS', "
+    "Selain itu, jalankan Uji Opsi Paling Tidak Nyambung Terlebih Dahulu (outlier option) serta Pecah Suku Kata dari 3-5 sinonim umum/gaul kata kunci soal, "
+    "makna harfiah komponen/atribut simbolik pada objek opsi, dan makna ganda/homonim bahasa Indonesia. "
+    "Aturan keputusan: jika ada opsi yang cocok bunyinya dengan kata di dalam 'en_idioms' atau membentuk plesetan Indonesia yang konkret, "
+    "pilih opsi plesetan tersebut daripada analogi fisik literal, set 'punchline_type' sesuai mekanismenya, set question_type='PUN_JOKE_AMBIGUOUS', "
     "has_alt_interpretation=true, tulis opsi analogi literalnya di 'alt_letter', lalu tulis 'reasoning' sebagai "
     "SATU kalimat teks biasa dalam bahasa yang SAMA dengan soal (Bahasa Indonesia jika soal berbahasa Indonesia, English jika soal berbahasa Inggris; maks 28 kata, bukan dict atau list)."
 )
 
+RIDDLE_JOKE_USER_ADDENDUM = (
+    "[Protokol Tebak-Tebakan / Plesetan Indonesia — Berpikir Lateral 4 Langkah Sebelum Memilih:]\n"
+    "1. UJI OPSI PALING TIDAK NYAMBUNG TERLEBIH DAHULU (Outlier-First Hypothesis): Pindai opsi A-D dan tandai opsi yang tampak "
+    "biasa, janggal, atau sama sekali tidak nyambung dengan arti harfiah soal. Dalam kuis tebak-tebakan Indonesia, opsi yang tampak paling masuk akal/ensiklopedis "
+    "sering merupakan JEBAKAN literal, sedangkan opsi yang paling tidak nyambung kerap menyembunyikan punchline.\n"
+    "2. PLESETAN SINONIM & PECAH SUKU KATA (Synonym Expansion + Syllable-Split): Jangan hanya menguji kata persis yang tertulis di soal. "
+    "Daftar 3-5 sinonim umum, percakapan sehari-hari, bahasa gaul, atau padanan baku bahasa Indonesia untuk kata kerja/sifat/benda kunci pada soal; "
+    "lalu pecah suku katanya atau ubah sedikit satu konsonan/vokal untuk memeriksa apakah terbentuk frasa 2 kata Indonesia konkret "
+    "(tindakan, kebiasaan, alat, atau bahan) yang langsung merujuk pada salah satu opsi.\n"
+    "3. MAKNA HARFIAH KOMPONEN & HOMONIM (Literalized Components & Double Meaning): Uji apakah salah satu opsi memiliki bagian penyusun, "
+    "bidak/atribut, simbol, atau ungkapan yang menjadi absurd ekstrem bila dimaknai secara harfiah sebagai benda fisik nyata sesuai superlatif/sifat di soal, "
+    "atau apakah ada homonim/arti kedua dalam bahasa gaul serta homofon Inggris-Indonesia (PUN-PHONETIC-AUTO).\n"
+    "4. ATURAN SELEKSI ANTI-LITERAL & KALIBRASI: Bandingkan kandidat penjelasan dengan ketat. Jika satu opsi didukung oleh punchline konkret "
+    "(pecah suku kata sinonim, makna harfiah komponen, homonim, atau plesetan bunyi), sedangkan opsi lain hanya berupa pembenaran buku teks polos atau kiasan kabur, "
+    "WAJIB PILIH opsi punchline tersebut dan tulis mekanisme persisnya dalam SATU kalimat ringkas di 'reasoning' (bahasa yang SAMA dengan soal, maks 28 kata). "
+    "Sertakan key JSON ringan \"punchline_type\": \"SYLLABLE_SYNONYM_PUN|LITERALIZED_COMPONENT|DOUBLE_MEANING|PHONETIC_PUN|LITERAL_OR_METAPHOR\", "
+    "set question_type='PUN_JOKE_AMBIGUOUS', has_alt_interpretation=true, taruh huruf jebakan literalnya di 'alt_letter', dan JANGAN memberi confidence_tier di atas 'MODERATE_UNCERTAIN' bila belum ada mekanisme punchline yang jelas."
+)
+
 
 def _normalize_riddle_mode(riddle_mode: str | bool | None) -> str:
-    """Normalize riddle_mode flag/tag into 'pun', 'state', or ''."""
+    """Normalize riddle_mode flag/tag into 'pun', 'joke', 'state', or ''."""
     if riddle_mode is True:
         return "pun"
     if not riddle_mode:
         return ""
     raw = str(riddle_mode).strip().lower()
+    if raw in ("joke", "riddle_joke") or raw.startswith("riddle_joke:"):
+        return "joke"
     if raw in ("pun", "riddle_pun") or raw.startswith("riddle_pun:") or raw == "riddle" or raw.startswith("riddle:"):
         return "pun"
     if raw in ("state", "riddle_state") or raw.startswith("riddle_state:"):
@@ -191,7 +223,7 @@ _SEARCH_POLICY_RULES: dict[str, str] = {
 def build_vision_user_prompt(evidence_text: str = "", riddle_mode: str | bool = "") -> str:
     """Build Turn-1 Vision user prompt, optionally grounded with pre-fetched external evidence."""
     r_kind = _normalize_riddle_mode(riddle_mode)
-    base = USER_VISION_PROMPT.replace("maks 18 kata", "maks 28 kata", 1) if r_kind == "pun" else USER_VISION_PROMPT
+    base = USER_VISION_PROMPT.replace("maks 18 kata", "maks 28 kata", 1) if r_kind in ("pun", "joke") else USER_VISION_PROMPT
     ev = (evidence_text or "").strip()
     parts = [base]
     if ev:
@@ -201,6 +233,8 @@ def build_vision_user_prompt(evidence_text: str = "", riddle_mode: str | bool = 
         )
     if r_kind == "pun":
         parts.append(RIDDLE_PUN_USER_ADDENDUM)
+    elif r_kind == "joke":
+        parts.append(RIDDLE_JOKE_USER_ADDENDUM)
     elif r_kind == "state":
         parts.append(RIDDLE_STATE_USER_ADDENDUM)
     return "\n\n".join(parts)
@@ -230,6 +264,8 @@ def build_text_quiz_user_prompt(
         )
     if r_kind == "pun":
         parts.append(RIDDLE_PUN_USER_ADDENDUM)
+    elif r_kind == "joke":
+        parts.append(RIDDLE_JOKE_USER_ADDENDUM)
     elif r_kind == "state":
         parts.append(RIDDLE_STATE_USER_ADDENDUM)
     return "\n\n".join(parts)
@@ -250,8 +286,16 @@ def build_ocr_fallback_user_prompt(
         if ev
         else ""
     )
-    word_lim = "maks 28 kata" if r_kind == "pun" else "maks 18 kata"
-    addendum = RIDDLE_PUN_USER_ADDENDUM if r_kind == "pun" else (RIDDLE_STATE_USER_ADDENDUM if r_kind == "state" else "")
+    word_lim = "maks 28 kata" if r_kind in ("pun", "joke") else "maks 18 kata"
+    addendum = (
+        RIDDLE_PUN_USER_ADDENDUM
+        if r_kind == "pun"
+        else (
+            RIDDLE_JOKE_USER_ADDENDUM
+            if r_kind == "joke"
+            else (RIDDLE_STATE_USER_ADDENDUM if r_kind == "state" else "")
+        )
+    )
     riddle_block = f"\n\n{addendum}" if addendum else ""
     return (
         "Teks hasil OCR dari kartu soal kuis:\n"

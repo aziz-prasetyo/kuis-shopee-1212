@@ -124,6 +124,7 @@ def create_app(
                     for m_id in (
                         prof.get("primary_model"),
                         prof.get("verifier_model"),
+                        prof.get("riddle_primary_model"),
                         prof.get("riddle_verifier_model"),
                         prof.get("cipher_verifier_model"),
                         prof.get("lyric_verifier_model"),

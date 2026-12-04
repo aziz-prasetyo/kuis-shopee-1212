@@ -321,6 +321,7 @@ def test_confidence_calibration() -> None:
 
 def test_zero_leakage_prompt_audit() -> None:
     from quiz_assistant.prompts import (
+        RIDDLE_JOKE_USER_ADDENDUM,
         RIDDLE_PUN_USER_ADDENDUM,
         RIDDLE_STATE_USER_ADDENDUM,
         build_presolve_system_prompt,
@@ -338,12 +339,20 @@ def test_zero_leakage_prompt_audit() -> None:
     prompts.append(build_presolve_user_prompt("Pertanyaan uji?"))
     prompts.append(build_presolve_user_prompt("Teka-teki uji?", riddle_mode="pun"))
     prompts.append(RIDDLE_PUN_USER_ADDENDUM)
+    prompts.append(RIDDLE_JOKE_USER_ADDENDUM)
     prompts.append(RIDDLE_STATE_USER_ADDENDUM)
     prompts.append(
         build_text_quiz_user_prompt(
             "Pertanyaan uji?",
             {"A": "Satu", "B": "Dua", "C": "Tiga", "D": "Empat"},
             riddle_mode="pun",
+        )
+    )
+    prompts.append(
+        build_text_quiz_user_prompt(
+            "Kategori apa yang selalu sabar menunggu?",
+            {"A": "Opsi 1", "B": "Opsi 2", "C": "Opsi 3", "D": "Opsi 4"},
+            riddle_mode="joke",
         )
     )
     prompts.append(
@@ -4429,7 +4438,7 @@ def test_riddle_pun_vs_state_scratchpad_determinism_and_stability(monkeypatch, c
         def _riddle_disagree(**kwargs):
             mid = kwargs["model_id"]
             seen_r.append((mid, dict(kwargs["profile"]), str(kwargs.get("riddle_mode") or "")))
-            if mid == "gpt-5.6-luna":
+            if mid in ("qwen4-max", "gpt-5.6-luna"):
                 return {
                     "letter": "A",
                     "text": "Batu",
@@ -4480,7 +4489,7 @@ def test_riddle_pun_vs_state_scratchpad_determinism_and_stability(monkeypatch, c
             out_r = capsys.readouterr().out
             assert s_r == 200
             models_called = {m for m, _, _ in seen_r}
-            assert models_called == {"gpt-5.6-luna", "gemini/gemini-3.5-flash"}
+            assert models_called == {"qwen4-max", "gemini/gemini-3.5-flash"}
             assert all(rm == "pun" for _, _, rm in seen_r)
             g35_prof = next(p for m, p, _ in seen_r if m == "gemini/gemini-3.5-flash")
             assert g35_prof["max_tokens"] == 1024
@@ -4492,7 +4501,7 @@ def test_riddle_pun_vs_state_scratchpad_determinism_and_stability(monkeypatch, c
             assert b_r["confidence_pct"] == 62
             assert b_r["needs_check"] is True
             assert b_r["alt_letter"] == "A"
-            assert b_r["votes_str"] == "Luna:A G3.5:B"
+            assert b_r["votes_str"] == "Q4:A G3.5:B"
         finally:
             client_r.close()
             reset_model_caps()
@@ -7174,10 +7183,12 @@ def test_two_phase_end_to_end_both_profiles(monkeypatch, capsys) -> None:
         assert j2["phase"] == "FULL_CARD" and j2["decision"] == "PRESOLVE-MATCH" and j2["letter"] == "C"
         assert "lock_q_ms=221ms lock_opt_ms=223ms" in capsys.readouterr().out
 
-        # Riddle pun: Phase 1 MUST NOT match directly; Phase 2 runs full solver & inherits en_idioms
+        # Riddle pun: Phase 1 MUST defer as DEFERRED_RIDDLE (0 LLM quota); Phase 2 escalates & runs full solver
         monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(pun_q), False, False, 5, pun_q))
         rp1 = tc.post("/solve", headers={"X-Session-Token": token}, json={"image": f"data:image/jpeg;base64,{b64}", "source": "auto"})
-        assert rp1.status_code == 200 and "glass please" in rp1.get_json()["en_idioms"]
+        assert rp1.status_code == 200
+        assert rp1.get_json()["presolve_status"] == "DEFERRED_RIDDLE"
+        assert rp1.get_json()["speak_tts"] is False
 
         monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(pun_full), False, False, 5, pun_full))
         rp2 = tc.post("/solve", headers={"X-Session-Token": token}, json={"image": f"data:image/jpeg;base64,{b64}", "source": "auto"})
@@ -8021,3 +8032,842 @@ def test_cli_warmup_banner_no_leakage_and_local_url_auth(monkeypatch, capsys) ->
         assert tok in ps1_txt
     assert "quiz_assistant.cli" in (repo_root / "scripts" / "run_server.py").read_text(encoding="utf-8")
     assert "main" in (repo_root / "src" / "quiz_assistant" / "__main__.py").read_text(encoding="utf-8")
+
+
+def _render_answer_reveal_screen(question: str, options: dict[str, str], *, timer_sec: int = 0) -> Image.Image:
+    """Render a synthetic Shopee post-answer key reveal card with strong green/red option highlights."""
+    from quiz_assistant.ocr_guard import detect_white_card_bbox
+
+    base = render_synthetic_shopee_screen(
+        {
+            "id": "REV1",
+            "question": question,
+            "options": options,
+            "timer_sec": timer_sec,
+            "mode": "ACTIVE",
+        }
+    ).copy()
+    bx1, by1, bx2, by2 = detect_white_card_bbox(base)["bbox"]
+    cw = bx2 - bx1
+    ch = by2 - by1
+    draw = ImageDraw.Draw(base)
+    # Highlight Option B (red wrong fill) and Option C (green key highlight) in Block 2 (>= 3.5% area)
+    draw.rounded_rectangle(
+        [bx1 + int(cw * 0.08), by1 + int(ch * 0.48), bx2 - int(cw * 0.08), by1 + int(ch * 0.59)],
+        radius=12,
+        fill=(220, 48, 48),
+    )
+    draw.rounded_rectangle(
+        [bx1 + int(cw * 0.08), by1 + int(ch * 0.62), bx2 - int(cw * 0.08), by1 + int(ch * 0.74)],
+        radius=12,
+        fill=(34, 175, 82),
+    )
+    return base
+
+
+def test_answer_reveal_card_and_waiting_next_question_lifecycle(monkeypatch) -> None:
+    import quiz_assistant.solver as solver_mod
+    from quiz_assistant.frame_stability import TwoPhaseCardStateMachine, analyze_masked_card_frame
+    from quiz_assistant.ocr_guard import is_answer_reveal_card
+
+    q1 = "Berapa sudut dalam segitiga sama sisi?"
+    opts1 = {"A": "45°", "B": "60°", "C": "90°", "D": "120°"}
+    clean_card = render_synthetic_shopee_screen({"id": "CLEAN1", "question": q1, "options": opts1, "mode": "ACTIVE"})
+    reveal_img = _render_answer_reveal_screen(q1, opts1)
+    q2_img = render_synthetic_shopee_screen(
+        {
+            "id": "CLEAN2",
+            "question": "Planet manakah yang paling dekat dengan Matahari?",
+            "options": {"A": "Venus", "B": "Merkurius", "C": "Bumi", "D": "Mars"},
+            "mode": "ACTIVE",
+        }
+    )
+
+    # 1. is_answer_reveal_card detects visual green/red highlight AND reveal text cues (never Spectator-only)
+    assert is_answer_reveal_card(clean_card, f"{q1}\nA. 45°\nB. 60°\nC. 90°\nD. 120°") is False
+    assert is_answer_reveal_card(clean_card, "Kamuu salah\nPenjelasan ringkas") is False
+    assert is_answer_reveal_card(reveal_img, "") is True
+    assert is_answer_reveal_card(clean_card, f"{q1}\nJawabanmu benar!\nSoal berikutnya dalam 3 detik") is True
+
+    # 2. Backend solve_card_image returns ANSWER_REVEAL BEFORE detect_card_phase (0 LLM calls) & blocks Phase-1 dedup
+    reset_model_caps()
+    llm_calls = {"count": 0}
+    fake_openai = MagicMock()
+    fake_openai.chat.completions.create.side_effect = lambda **kw: (
+        llm_calls.__setitem__("count", llm_calls["count"] + 1)
+        or _make_fake_response(
+            json.dumps(
+                {
+                    "reasoning": "Jumlah sudut segitiga 180 derajat dibagi tiga adalah 60 derajat.",
+                    "letter": "B",
+                    "text": "60°",
+                    "confidence_tier": "VERIFIED_FACT",
+                    "domain": "MATH_LOGIC",
+                    "question_type": "MATH_LOGIC",
+                    "has_alt_interpretation": False,
+                    "alt_letter": "",
+                }
+            )
+        )
+    )
+    client = SumoPodClient(api_key="sk-test", openai_client=fake_openai)
+    monkeypatch.setattr(client, "_build_fresh_openai", lambda read_timeout: (fake_openai, MagicMock()))
+    solver = QuizSolver(client=client)
+    try:
+        # Reveal text with missing options would look like QUESTION_ONLY if not guarded first!
+        reveal_ocr = f"Jawabanmu salah\n{q1}\nSoal berikutnya dalam 2 detik"
+        monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(reveal_ocr), False, False, 4, reveal_ocr))
+        r_rev, st_rev = solver.solve_card_image(
+            img_bytes=_make_dummy_jpeg_bytes(),
+            raw_card_img=reveal_img,
+            source="auto",
+            profile_key="eco_smart",
+        )
+        assert st_rev == 200
+        assert r_rev["phase"] == "ANSWER_REVEAL"
+        assert r_rev["skip"] is True
+        assert r_rev["next_state"] == "WAITING_NEXT_QUESTION"
+        assert r_rev["speak_tts"] is False
+        assert llm_calls["count"] == 0
+
+        # Solve q1 legitimately, then submit q1 again in QUESTION_ONLY -> last_solved_cache blocks Phase 1!
+        full_ocr = f"Q: {q1}\nA. 45°\nB. 60°\nC. 90°\nD. 120°"
+        monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(full_ocr), False, False, 4, full_ocr))
+        _, st_full = solver.solve_card_image(_make_dummy_jpeg_bytes(), source="auto", profile_key="eco_smart")
+        assert st_full == 200
+        solved_calls = llm_calls["count"]
+        assert solved_calls >= 1
+
+        q1_phase1_ocr = f"{q1}\nSiap-siap!"
+        monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(q1_phase1_ocr), False, False, 4, q1_phase1_ocr))
+        r_dup, st_dup = solver.solve_card_image(_make_dummy_jpeg_bytes(), source="auto", profile_key="eco_smart")
+        assert st_dup == 200
+        assert r_dup["already_solved"] is True
+        assert r_dup["speak_tts"] is False
+        assert llm_calls["count"] == solved_calls
+        ps_dup = solver.pre_solve_question(q1, profile_key="eco_smart")
+        assert ps_dup.status == "ALREADY_SOLVED"
+        assert llm_calls["count"] == solved_calls
+    finally:
+        client.close()
+        reset_model_caps()
+
+    # 3. Frontend state machine: SOLVED -> reveal -> WAITING_NEXT_QUESTION -> exits only when highlight clears & Q2 appears
+    assert analyze_masked_card_frame(reveal_img)["is_answer_reveal"] is True
+    fsm = TwoPhaseCardStateMachine(settle_ms=220)
+    assert fsm.observe(clean_card, timestamp_ms=0.0)["trigger"] is False
+    assert fsm.observe(clean_card, timestamp_ms=110.0)["trigger"] is False
+    assert fsm.observe(clean_card, timestamp_ms=220.0)["trigger"] is True
+    fsm.apply_solve_response({"phase": "FULL_CARD", "letter": "B", "speak_tts": True}, timestamp_ms=240.0)
+    assert fsm.card_state == "SOLVED"
+
+    for ts in (400.0, 1200.0, 2400.0):
+        obs_rev = fsm.observe(reveal_img, timestamp_ms=ts)
+        assert obs_rev["trigger"] is False and obs_rev["card_state"] == "WAITING_NEXT_QUESTION"
+
+    # Highlight disappears on SAME question q1 -> still stays WAITING_NEXT_QUESTION (no re-trigger!)
+    obs_same = fsm.observe(clean_card, timestamp_ms=2600.0)
+    assert obs_same["trigger"] is False and obs_same["card_state"] == "WAITING_NEXT_QUESTION"
+
+    # Q2 appears cleanly (H/M < 2.0% and question diverged) -> exits to IDLE and locks in 220ms
+    assert fsm.observe(q2_img, timestamp_ms=2800.0)["card_state"] == "IDLE"
+    assert fsm.observe(q2_img, timestamp_ms=2910.0)["trigger"] is False
+    obs_q2 = fsm.observe(q2_img, timestamp_ms=3020.0)
+    assert obs_q2["trigger"] is True and obs_q2["trigger_phase"] == "INITIAL"
+
+    # Starting mid-reveal in IDLE also enters WAITING_NEXT_QUESTION immediately
+    fsm_mid = TwoPhaseCardStateMachine(settle_ms=220)
+    assert fsm_mid.observe(reveal_img, timestamp_ms=0.0)["card_state"] == "WAITING_NEXT_QUESTION"
+
+    # Rendered HTML includes WAITING_NEXT_QUESTION state symbols
+    c_html = SumoPodClient(api_key="sk-test", openai_client=MagicMock())
+    try:
+        app_h, tok_h, _ = create_app(solver=QuizSolver(client=c_html), session_token="tokwnq")
+        html_src = app_h.test_client().get(f"/?t={tok_h}").data.decode("utf-8")
+        for sym in ("WAITING_NEXT_QUESTION", "enterWaitingNextQuestion", "optResultRatio", "ANSWER_REVEAL", "isAnswerReveal"):
+            assert sym in html_src
+    finally:
+        c_html.close()
+
+
+def test_riddle_joke_deferral_prompt_and_both_profile_escalation(monkeypatch) -> None:
+    import quiz_assistant.solver as solver_mod
+    from quiz_assistant.ocr_guard import classify_card_risk, detect_riddle_joke, is_joke_riddle
+
+    # Generic zero-leakage structural joke templates (no real benchmark/live questions)
+    joke_q = "Benda apa yang paling sabar menunggu di ujung taman?"
+    joke_full = (
+        f"Q: {joke_q}\n"
+        "A. Bangku taman\n"
+        "B. Daun kering\n"
+        "C. Jam dinding\n"
+        "D. Tiang lampu"
+    )
+    why_joke = "Mengapa benda kecil ini selalu suka diam?"
+    assert detect_riddle_joke("Profesi apa yang sering dibicarakan orang?") == "riddle_joke:profesi apa yang"
+    assert detect_riddle_joke(why_joke) is not None
+    assert detect_riddle_joke("Ilmiah planet paling panas di tata surya itu apa?") is None
+    assert is_joke_riddle("", joke_q) is True
+
+    flag, tag = classify_card_risk(f"{joke_q}\nSiap-siap!")
+    assert flag is True and (tag.startswith("riddle_joke:") or tag.startswith("riddle_pun:"))
+
+    # Verify eco_smart escalates riddle_joke: to qwen4-max + gemini-3.5-flash (medium/1536), injects Lateral Joke Protocol,
+    # and breaks disagreement tie in favor of concrete punchline_type over LITERAL_OR_METAPHOR
+    reset_model_caps()
+    seen_calls: list[dict[str, Any]] = []
+
+    def _eco_mock_complete_quiz(**kwargs):
+        mid = kwargs["model_id"]
+        seen_calls.append(
+            {
+                "model_id": mid,
+                "prompt": kwargs.get("text_prompt") or "",
+                "effort": (kwargs.get("profile") or {}).get("reasoning_effort"),
+                "max_tokens": (kwargs.get("profile") or {}).get("max_tokens"),
+            }
+        )
+        if "gemini-3.5-flash" in mid:
+            return {
+                "reasoning": "Plesetan suku kata sinonim membentuk aktivitas sehari-hari pada opsi B.",
+                "letter": "B",
+                "text": "Pilihan plesetan kedua",
+                "confidence_tier": "HIGH_LOGIC",
+                "domain": "LANGUAGE_COMMUNICATION",
+                "question_type": "PUN_JOKE_AMBIGUOUS",
+                "punchline_type": "SYLLABLE_SYNONYM_PUN",
+                "has_alt_interpretation": True,
+                "alt_letter": "A",
+                "model": mid,
+                "dt": 0.05,
+                "thoughts": 4,
+            }
+        return {
+            "reasoning": "Secara deskriptif pilihan pertama sesuai pengertian umum.",
+            "letter": "A",
+            "text": "Pilihan literal pertama",
+            "confidence_tier": "VERIFIED_FACT",
+            "domain": "GENERAL",
+            "question_type": "FACTUAL",
+            "punchline_type": "LITERAL_OR_METAPHOR",
+            "has_alt_interpretation": False,
+            "alt_letter": "",
+            "model": mid,
+            "dt": 0.04,
+            "thoughts": 0,
+        }
+
+    client_e = SumoPodClient(api_key="sk-test", openai_client=MagicMock())
+    monkeypatch.setattr(client_e, "complete_quiz", _eco_mock_complete_quiz)
+    solver_e = QuizSolver(client=client_e)
+    try:
+        # Phase 1 defers joke at 0 LLM cost
+        joke_p1 = "Profesi apa yang paling sering sibuk?\nSiap-siap!"
+        monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(joke_p1), False, False, 4, joke_p1))
+        r_p1, st_p1 = solver_e.solve_card_image(_make_dummy_jpeg_bytes(), source="auto", profile_key="eco_smart")
+        assert st_p1 == 200 and r_p1["presolve_status"] == "DEFERRED_RIDDLE"
+        assert len(seen_calls) == 0
+
+        # Phase 2 on Profesi joke: Q4 + G3.5 concurrent, medium effort & 1536 tokens, G3.5 concrete punchline wins with needs_check=True
+        prof_full = (
+            "Q: Profesi apa yang paling sering sibuk?\n"
+            "A. Pilihan literal pertama\n"
+            "B. Pilihan plesetan kedua\n"
+            "C. Pilihan netral ketiga\n"
+            "D. Pilihan netral keempat"
+        )
+        monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(prof_full), False, False, 4, prof_full))
+        r_e, st_e = solver_e.solve_card_image(_make_dummy_jpeg_bytes(), source="auto", profile_key="eco_smart", bypass_cache=True)
+        assert st_e == 200
+        assert r_e["decision"] == "ECO-VERIFY"
+        assert r_e["letter"] == "B"
+        assert r_e["needs_check"] is True
+        assert r_e["alt_letter"] == "A"
+        assert {c["model_id"] for c in seen_calls} == {"qwen4-max", "gemini/gemini-3.5-flash"}
+        assert any("qwen4-max" in c["model_id"] and c["max_tokens"] >= 1536 for c in seen_calls)
+        assert any("gemini-3.5-flash" in c["model_id"] and c["effort"] == "medium" and c["max_tokens"] >= 1536 for c in seen_calls)
+        assert any("UJI OPSI PALING TIDAK NYAMBUNG TERLEBIH DAHULU" in c["prompt"] for c in seen_calls)
+        assert any("PLESETAN SINONIM & PECAH SUKU KATA" in c["prompt"] for c in seen_calls)
+        assert any("MAKNA HARFIAH KOMPONEN & HOMONIM" in c["prompt"] for c in seen_calls)
+    finally:
+        client_e.close()
+        reset_model_caps()
+
+    # Verify pay_to_win launches full 3-vendor trio immediately (Q4 + G3.5 + Luna) on riddle_joke:
+    tri_calls: list[dict[str, Any]] = []
+
+    def _tri_mock_complete_quiz(**kwargs):
+        mid = kwargs["model_id"]
+        tri_calls.append(
+            {
+                "model_id": mid,
+                "effort": (kwargs.get("profile") or {}).get("reasoning_effort"),
+                "max_tokens": (kwargs.get("profile") or {}).get("max_tokens"),
+                "prompt": kwargs.get("text_prompt") or "",
+            }
+        )
+        if "gemini-3.5-flash" in mid:
+            return {
+                "reasoning": "Makna ganda dan plesetan bunyi menunjuk opsi B.",
+                "letter": "B",
+                "text": "Pilihan plesetan kedua",
+                "confidence_tier": "HIGH_LOGIC",
+                "question_type": "PUN_JOKE_AMBIGUOUS",
+                "has_alt_interpretation": True,
+                "alt_letter": "A",
+                "model": mid,
+                "dt": 0.04,
+            }
+        if "qwen4-max" in mid:
+            return {
+                "reasoning": "Pilihan netral ketiga menurut deskripsi umum.",
+                "letter": "C",
+                "text": "Pilihan ketiga",
+                "confidence_tier": "HIGH_LOGIC",
+                "question_type": "FACTUAL",
+                "has_alt_interpretation": False,
+                "alt_letter": "",
+                "model": mid,
+                "dt": 0.04,
+            }
+        return {
+            "reasoning": "Pilihan literal pertama sesuai buku teks.",
+            "letter": "A",
+            "text": "Pilihan literal pertama",
+            "confidence_tier": "HIGH_LOGIC",
+            "question_type": "FACTUAL",
+            "has_alt_interpretation": False,
+            "alt_letter": "",
+            "model": mid,
+            "dt": 0.04,
+        }
+
+    client_p = SumoPodClient(api_key="sk-test", openai_client=MagicMock())
+    monkeypatch.setattr(client_p, "complete_quiz", _tri_mock_complete_quiz)
+    solver_p = QuizSolver(client=client_p)
+    try:
+        prof_full = (
+            "Q: Profesi apa yang selalu ceria?\n"
+            "A. Pilihan literal pertama\n"
+            "B. Pilihan plesetan kedua\n"
+            "C. Pilihan ketiga\n"
+            "D. Pilihan keempat"
+        )
+        monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(prof_full), False, False, 4, prof_full))
+        r_p, st_p = solver_p.solve_card_image(_make_dummy_jpeg_bytes(), source="auto", profile_key="pay_to_win", bypass_cache=True)
+        assert st_p == 200
+        fired_models = {c["model_id"] for c in tri_calls}
+        assert {"qwen4-max", "gemini/gemini-3.5-flash", "gpt-5.6-luna"}.issubset(fired_models)
+        assert any("gemini-3.5-flash" in c["model_id"] and c["effort"] == "medium" and c["max_tokens"] >= 1536 for c in tri_calls)
+        assert any("Protokol Tebak-Tebakan / Plesetan Indonesia" in c["prompt"] for c in tri_calls)
+        assert r_p["letter"] == "B"
+    finally:
+        client_p.close()
+        reset_model_caps()
+
+
+def test_fuzzy_containment_cache_tiny_crop_and_phase1_noise_guards(monkeypatch, capsys) -> None:
+    import quiz_assistant.solver as solver_mod
+    from quiz_assistant.ocr_guard import (
+        detect_card_phase,
+        extract_structured_card_ocr,
+        get_ocr_engine,
+        is_clean_phase1_question_text,
+        is_valid_ocr_crop,
+    )
+    from quiz_assistant.solver import normalize_question_for_match, question_similarity
+
+    # 1. Tiny-crop Tesseract guard skips 2x36 strip cleanly without calling underlying OCR
+    tiny_2x36 = Image.new("L", (2, 36), color=255)
+    assert is_valid_ocr_crop(tiny_2x36) is False
+    assert is_valid_ocr_crop(Image.new("RGB", (40, 20), color=(255, 255, 255))) is True
+    engine = get_ocr_engine()
+    if engine.available:
+        assert engine.recognize_image(tiny_2x36) == ""
+        assert engine.recognize_batch([(tiny_2x36, 6)]) == [""]
+    tiny_struct = extract_structured_card_ocr(Image.new("RGB", (2, 36), color=(255, 255, 255)))
+    assert tiny_struct.is_non_quiz is True
+
+    # 2. Short OCR noise fragments are rejected cleanly before Phase-1 pre-solve
+    assert is_clean_phase1_question_text("14 || -- ## 88 22") is False
+    assert is_clean_phase1_question_text("ab 12 34 56!!") is False
+    assert is_clean_phase1_question_text("Keliling persegi bersisi 5 cm?") is True
+    assert detect_card_phase({"question": "14 || -- ## 88 22", "raw_text": "14 || -- ## 88 22\nSiap-siap!", "options": {}}) == "NOT_QUIZ"
+
+    # 3. Timer digits + Siap-siap normalization & containment matching (>= 0.85 containment -> PRESOLVE-MATCH)
+    n1 = normalize_question_for_match("10 Keliling persegi bersisi 5 cm? Siap-siap")
+    n2 = normalize_question_for_match("Keliling persegi bersisi 5 cm?")
+    assert n1 == n2 == "keliling persegi bersisi 5 cm"
+    assert question_similarity(n1, n2) == 1.0
+    assert question_similarity("keliling persegi panjang lima", "14 siapa tahu keliling persegi panjang lima sekarang") >= 0.85
+
+    reset_model_caps()
+    calls = {"pre": 0, "full": 0}
+    fake_openai = MagicMock()
+
+    def _fake_create(**kwargs):
+        msgs = str(kwargs.get("messages") or "")
+        if "Opsi A-D belum muncul" in msgs:
+            calls["pre"] += 1
+            return _make_fake_response(
+                json.dumps(
+                    {
+                        "canonical_answer": "20 cm",
+                        "aliases": ["20", "20 centimeter"],
+                        "reasoning": "4 x 5 cm = 20 cm.",
+                        "confidence_tier": "VERIFIED_FACT",
+                        "question_type": "MATH_LOGIC",
+                        "option_dependent": False,
+                        "en_idioms": [],
+                    }
+                )
+            )
+        calls["full"] += 1
+        return _make_fake_response(
+            json.dumps(
+                {
+                    "reasoning": "Ibu kota negara Australia adalah Canberra.",
+                    "letter": "C",
+                    "text": "Canberra",
+                    "confidence_tier": "VERIFIED_FACT",
+                    "domain": "GEOGRAPHY_HISTORY_CULTURE",
+                    "question_type": "FACTUAL",
+                    "has_alt_interpretation": False,
+                    "alt_letter": "",
+                }
+            )
+        )
+
+    fake_openai.chat.completions.create.side_effect = _fake_create
+    client = SumoPodClient(api_key="sk-test", openai_client=fake_openai)
+    monkeypatch.setattr(client, "_build_fresh_openai", lambda read_timeout: (fake_openai, MagicMock()))
+    solver = QuizSolver(client=client)
+    try:
+        q_p1 = "10 Keliling persegi bersisi 5 cm? Siap-siap"
+        monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(q_p1), False, False, 4, q_p1))
+        r1, st1 = solver.solve_card_image(_make_dummy_jpeg_bytes(), source="auto", profile_key="eco_smart")
+        assert st1 == 200 and r1["phase"] == "QUESTION_ONLY" and r1["predicted_answer"] == "20 cm"
+        assert calls["pre"] == 1 and calls["full"] == 0
+
+        q_p2 = "Q: Keliling persegi bersisi 5 cm?\nA. 10 cm\nB. 15 cm\nC. 20 cm\nD. 25 cm"
+        monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(q_p2), False, False, 4, q_p2))
+        r2, st2 = solver.solve_card_image(_make_dummy_jpeg_bytes(), source="auto", profile_key="eco_smart", bypass_cache=True)
+        assert st2 == 200 and r2["decision"] == "PRESOLVE-MATCH" and r2["letter"] == "C"
+        assert calls["full"] == 0
+
+        capsys.readouterr()
+        q_miss = "Q: Apa warna bendera negara Jepang?\nA. Biru\nB. Merah Putih\nC. Hijau\nD. Kuning"
+        monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(q_miss), False, False, 4, q_miss))
+        _, st_m = solver.solve_card_image(_make_dummy_jpeg_bytes(), source="auto", profile_key="eco_smart", bypass_cache=True)
+        assert st_m == 200
+        assert "[PHASE2-FALLBACK] reason=cache_miss (best_sim=" in capsys.readouterr().out
+    finally:
+        client.close()
+        reset_model_caps()
+
+
+def test_frontend_persistent_answer_display_and_blue_lock_waiting_state(monkeypatch) -> None:
+    from PIL import ImageDraw
+    from quiz_assistant.frame_stability import TwoPhaseCardStateMachine, analyze_masked_card_frame
+    from quiz_assistant.server import create_app
+
+    fsm = TwoPhaseCardStateMachine(settle_ms=220)
+    q1 = render_synthetic_shopee_screen(
+        {
+            "question": "Di kota mana menara terkenal itu dibangun?",
+            "options": {"A": "Kota Satu", "B": "Kota Dua", "C": "Kota Tiga", "D": "Kota Empat"},
+            "timer_sec": 10,
+            "mode": "ACTIVE",
+        }
+    )
+    assert fsm.observe(q1, timestamp_ms=0.0)["trigger"] is False
+    assert fsm.observe(q1, timestamp_ms=110.0)["trigger"] is False
+    assert fsm.observe(q1, timestamp_ms=220.0)["trigger"] is True
+
+    fsm.apply_solve_response(
+        {
+            "phase": "FULL_CARD",
+            "letter": "C",
+            "text": "Kota Tiga",
+            "answer": "C. Kota Tiga",
+            "reasoning": "Fakta sejarah bangunan.",
+            "confidence_pct": 94,
+            "speak_tts": True,
+        },
+        timestamp_ms=240.0,
+    )
+    assert fsm.card_state == "SOLVED"
+    assert fsm.last_rendered_answer is not None
+    assert fsm.last_rendered_answer["letter"] == "C"
+    assert fsm.ui_wiped_to_loading is False
+
+    # Simulated post-answer blue selection lock border/fill inside Block-2 options region -> WAITING_NEXT_QUESTION (0 /solve calls)
+    blue_lock_img = q1.copy()
+    bw, bh = blue_lock_img.size
+    draw_bl = ImageDraw.Draw(blue_lock_img)
+    draw_bl.rectangle([int(bw * 0.12), int(bh * 0.44), int(bw * 0.88), int(bh * 0.56)], fill=(30, 115, 245))
+    assert analyze_masked_card_frame(blue_lock_img)["opt_blue_ratio"] >= 0.06
+    obs_bl = fsm.observe(blue_lock_img, timestamp_ms=500.0)
+    assert obs_bl["trigger"] is False
+    assert obs_bl["card_state"] == "WAITING_NEXT_QUESTION"
+    assert obs_bl["reason"] == "post_answer_lock_or_reveal"
+    assert fsm.last_rendered_answer["answer"] == "C. Kota Tiga"
+
+    # Simulated green/red reveal after blue lock -> stays WAITING_NEXT_QUESTION with 0 triggers & answer preserved
+    rev_img = q1.copy()
+    draw_rv = ImageDraw.Draw(rev_img)
+    draw_rv.rectangle([int(bw * 0.12), int(bh * 0.44), int(bw * 0.88), int(bh * 0.56)], fill=(26, 175, 78))
+    for ts in (750.0, 1500.0):
+        obs_r = fsm.observe(rev_img, timestamp_ms=ts)
+        assert obs_r["trigger"] is False and obs_r["card_state"] == "WAITING_NEXT_QUESTION"
+
+    # Late SOLVED-DEDUP / ANSWER_REVEAL response NEVER wipes rendered answer and holds WAITING_NEXT_QUESTION
+    fsm.apply_solve_response(
+        {"phase": "FULL_CARD", "already_solved": True, "decision": "SOLVED-DEDUP", "letter": "C", "answer": "C. Kota Tiga"},
+        timestamp_ms=1600.0,
+    )
+    assert fsm.card_state == "WAITING_NEXT_QUESTION"
+    assert fsm.ui_wiped_to_loading is False
+    assert fsm.last_rendered_answer["answer"] == "C. Kota Tiga"
+
+    # Empty display receiving SOLVED-DEDUP hydrates cleanly rather than staying blank
+    fsm_empty = TwoPhaseCardStateMachine(settle_ms=220)
+    fsm_empty.apply_solve_response(
+        {"phase": "FULL_CARD", "already_solved": True, "decision": "SOLVED-DEDUP", "letter": "B", "text": "Beta", "answer": "B. Beta", "reasoning": "Cached reason."},
+        timestamp_ms=100.0,
+    )
+    assert fsm_empty.card_state == "WAITING_NEXT_QUESTION"
+    assert fsm_empty.last_rendered_answer["letter"] == "B"
+    assert fsm_empty.last_rendered_answer["reasoning"] == "Cached reason."
+
+    # Vertical pill shift (~4% height shift) while SOLVED does NOT falsely treat the same question as new
+    fsm_pill = TwoPhaseCardStateMachine(settle_ms=220)
+    assert fsm_pill.observe(q1, timestamp_ms=0.0)["trigger"] is False
+    assert fsm_pill.observe(q1, timestamp_ms=110.0)["trigger"] is False
+    assert fsm_pill.observe(q1, timestamp_ms=220.0)["trigger"] is True
+    fsm_pill.apply_solve_response({"phase": "FULL_CARD", "letter": "C", "answer": "C. Kota Tiga"}, timestamp_ms=240.0)
+    shifted = Image.new("RGB", q1.size, (255, 255, 255))
+    shift_px = max(2, int(bh * 0.02))
+    shifted.paste(q1.crop((0, shift_px, bw, bh)), (0, 0))
+    obs_shift = fsm_pill.observe(shifted, timestamp_ms=500.0)
+    assert obs_shift["trigger"] is False and obs_shift["card_state"] == "SOLVED"
+
+    # Rendered HTML keeps separated liveStateBanner, persistent answer helpers, and NO 500ms regression
+    client = SumoPodClient(api_key="sk-test", openai_client=MagicMock())
+    try:
+        app, token, _ = create_app(solver=QuizSolver(client=client), session_token="tokuipersist")
+        html_txt = app.test_client().get(f"/?t={token}").data.decode("utf-8")
+        assert "500ms" not in html_txt
+        for sym in (
+            "liveStateBanner",
+            "setLiveStateBanner",
+            "renderSolvedAnswerCard",
+            "resetMainAnswerCardToNeutral",
+            "lastRenderedAnswer",
+            "optBlueRatio",
+            "minShiftedGridDiff",
+            "keepSolvedDisplayVisible",
+        ):
+            assert sym in html_txt
+    finally:
+        client.close()
+
+
+def test_pre_ocr_reveal_short_circuit_and_end_of_round_cues(monkeypatch) -> None:
+    from PIL import ImageDraw
+    import quiz_assistant.solver as solver_mod
+    from quiz_assistant.ocr_guard import is_answer_reveal_card, is_answer_reveal_visual
+
+    clean_card = render_synthetic_shopee_screen(
+        {
+            "question": "Berapakah jumlah sudut pada bangun segitiga?",
+            "options": {"A": "2", "B": "3", "C": "4", "D": "5"},
+            "timer_sec": 8,
+            "mode": "ACTIVE",
+        }
+    )
+    reveal_img = clean_card.copy()
+    w, h = reveal_img.size
+    ImageDraw.Draw(reveal_img).rectangle([int(w * 0.12), int(h * 0.45), int(w * 0.88), int(h * 0.58)], fill=(32, 180, 82))
+
+    assert is_answer_reveal_visual(clean_card) is False
+    assert is_answer_reveal_visual(reveal_img) is True
+    assert is_answer_reveal_card(clean_card, "Hasil akhir dalam 5 detik") is True
+    assert is_answer_reveal_card(clean_card, "Jawabanmu salah\nSoal berikutnya dalam 3 detik") is True
+
+    spy_ocr = MagicMock(side_effect=AssertionError("Tesseract OCR must not be called on pixel-detected reveal"))
+    spy_llm = MagicMock(side_effect=AssertionError("LLM must not be called on reveal"))
+    monkeypatch.setattr(solver_mod, "extract_structured_card_ocr", spy_ocr)
+
+    client = SumoPodClient(api_key="sk-test", openai_client=MagicMock())
+    monkeypatch.setattr(client, "complete_quiz", spy_llm)
+    solver = solver_mod.QuizSolver(client=client)
+    try:
+        buf = io.BytesIO()
+        reveal_img.save(buf, format="JPEG", quality=92)
+        res, st = solver.solve_card_image(buf.getvalue(), source="auto", profile_key="eco_smart")
+        assert st == 200
+        assert res["phase"] == "ANSWER_REVEAL"
+        assert res["skip"] is True
+        assert res["speak_tts"] is False
+        assert res["next_state"] == "WAITING_NEXT_QUESTION"
+        assert res["llm_ms"] == 0
+        assert spy_ocr.call_count == 0
+        assert spy_llm.call_count == 0
+    finally:
+        client.close()
+
+
+def test_safe_ocr_crop_rejects_tiny_strips_and_pads_white_border() -> None:
+    import numpy as np
+    from quiz_assistant.ocr_guard import (
+        PersistentTesseract,
+        SAFE_OCR_BORDER_PX,
+        _safe_ocr_crop,
+        get_ocr_engine,
+    )
+
+    assert SAFE_OCR_BORDER_PX == 8
+    # Rejects 2x36 strip (both PIL and NumPy) and zero-variance solid crop
+    assert _safe_ocr_crop(Image.new("L", (2, 36), color=0)) is None
+    assert _safe_ocr_crop(np.zeros((36, 2), dtype=np.uint8)) is None
+    assert _safe_ocr_crop(Image.new("L", (120, 40), color=250)) is None
+
+    # Valid high-contrast crop gets 8px solid white border (255) on all 4 sides
+    valid = np.full((20, 48), 255, dtype=np.uint8)
+    valid[4:16, 8:40] = 20
+    padded = _safe_ocr_crop(valid)
+    assert padded is not None
+    assert padded.shape == (20 + 16, 48 + 16)
+    assert int(padded[:8, :].min()) == 255
+    assert int(padded[-8:, :].min()) == 255
+    assert int(padded[:, :8].min()) == 255
+    assert int(padded[:, -8:].min()) == 255
+
+    # PersistentTesseract.recognize safely ignores 2x36 strip without native error
+    pt = PersistentTesseract.__new__(PersistentTesseract)
+    pt.lock = None
+    pt.lib = None
+    pt.handle = None
+    pt._closed = True
+    assert pt.recognize(np.zeros((36, 2), dtype=np.uint8)) == ""
+    eng = get_ocr_engine()
+    if eng.available:
+        assert eng.recognize_image(Image.new("RGB", (2, 36), (10, 10, 10))) == ""
+
+
+def test_riddle_lateral_routing_eco_qwen_g35_and_punchline_tiebreak(monkeypatch) -> None:
+    import quiz_assistant.solver as solver_mod
+    from quiz_assistant.sumopod_client import parse_quiz_response
+
+    # parse_quiz_response captures optional punchline_type cleanly (JSON + partial regex fallback)
+    parsed_j = parse_quiz_response(
+        json.dumps(
+            {
+                "reasoning": "Plesetan suku kata sinonim merujuk tepat pada opsi D.",
+                "letter": "D",
+                "text": "Opsi Empat",
+                "confidence_tier": "MODERATE_UNCERTAIN",
+                "domain": "LANGUAGE_COMMUNICATION",
+                "question_type": "PUN_JOKE_AMBIGUOUS",
+                "punchline_type": "SYLLABLE_SYNONYM_PUN",
+                "has_alt_interpretation": True,
+                "alt_letter": "A",
+            }
+        )
+    )
+    assert parsed_j["punchline_type"] == "SYLLABLE_SYNONYM_PUN"
+
+    parsed_partial = parse_quiz_response(
+        '{"reasoning":"Komponen harfiah ekstrem","letter":"B","punchline_type":"LITERALIZED_COMPONENT"'
+    )
+    assert parsed_partial["punchline_type"] == "LITERALIZED_COMPONENT" and parsed_partial["letter"] == "B"
+
+    # eco_smart routes riddle_joke: to qwen4-max + gemini-3.5-flash; concrete punchline beats LITERAL_OR_METAPHOR
+    reset_model_caps()
+    q_joke = "Q: Benda apa yang paling sering sibuk setiap hari?\nA. Jawaban Buku\nB. Jawaban Plesetan\nC. Jawaban Tiga\nD. Jawaban Empat"
+    monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(q_joke), False, False, 5, q_joke))
+    fired_seats: list[str] = []
+
+    def _eco_lateral_mock(**kwargs):
+        mid = kwargs["model_id"]
+        fired_seats.append(mid)
+        if "qwen4-max" in mid:
+            return {
+                "reasoning": "Makna ganda membentuk ungkapan konkret pada opsi B.",
+                "letter": "B",
+                "text": "Jawaban Plesetan",
+                "confidence_tier": "MODERATE_UNCERTAIN",
+                "question_type": "PUN_JOKE_AMBIGUOUS",
+                "punchline_type": "DOUBLE_MEANING",
+                "has_alt_interpretation": True,
+                "alt_letter": "A",
+                "model": mid,
+            }
+        return {
+            "reasoning": "Jawaban pertama sesuai definisi umum ensiklopedia.",
+            "letter": "A",
+            "text": "Jawaban Buku",
+            "confidence_tier": "HIGH_LOGIC",
+            "question_type": "FACTUAL",
+            "punchline_type": "LITERAL_OR_METAPHOR",
+            "has_alt_interpretation": False,
+            "alt_letter": "",
+            "model": mid,
+        }
+
+    client = SumoPodClient(api_key="sk-test", openai_client=MagicMock())
+    monkeypatch.setattr(client, "complete_quiz", _eco_lateral_mock)
+    solver = solver_mod.QuizSolver(client=client)
+    try:
+        res_e, st_e = solver.solve_card_image(_make_dummy_jpeg_bytes(), source="auto", profile_key="eco_smart", bypass_cache=True)
+        assert st_e == 200
+        assert set(fired_seats) == {"qwen4-max", "gemini/gemini-3.5-flash"}
+        assert res_e["letter"] == "B"
+        assert res_e["needs_check"] is True and res_e["alt_letter"] == "A"
+
+        # If both Q4 & G3.5 fail, gpt-5.6-luna triggers cleanly as emergency rescue inside budget
+        fired_rescue: list[str] = []
+
+        def _rescue_mock(**kwargs):
+            mid = kwargs["model_id"]
+            fired_rescue.append(mid)
+            if mid in ("qwen4-max", "gemini/gemini-3.5-flash"):
+                raise RuntimeError("simulated lateral timeout")
+            return {
+                "reasoning": "Plesetan darurat opsi C.",
+                "letter": "C",
+                "text": "Jawaban Tiga",
+                "confidence_tier": "MODERATE_UNCERTAIN",
+                "question_type": "PUN_JOKE_AMBIGUOUS",
+                "model": mid,
+            }
+
+        monkeypatch.setattr(client, "complete_quiz", _rescue_mock)
+        res_rec, st_rec = solver.solve_card_image(_make_dummy_jpeg_bytes(), source="auto", profile_key="eco_smart", bypass_cache=True)
+        assert st_rec == 200
+        assert "gpt-5.6-luna" in fired_rescue
+        assert res_rec["decision"] == "EMERGENCY-RESCUE"
+        assert res_rec["letter"] == "C"
+    finally:
+        client.close()
+        reset_model_caps()
+
+
+def test_phase2_inflight_grace_1400ms_and_math_fast_handoff(monkeypatch) -> None:
+    import quiz_assistant.solver as solver_mod
+
+    assert solver_mod.PRESOLVE_INFLIGHT_GRACE_SEC == 1.4
+    reset_model_caps()
+
+    # 1. Phase-1 taking ~1.05s (<1.4s grace) hits PRESOLVE-MATCH with $0 extra complete_quiz call
+    q1 = "Berapakah hasil dari dua belas dikali tiga?"
+    full1 = f"Q: {q1}\nA. 24\nB. 36\nC. 42\nD. 48"
+    client = SumoPodClient(api_key="sk-test", openai_client=MagicMock())
+    solver = solver_mod.QuizSolver(client=client)
+    try:
+        def _slow_within_14(**kwargs):
+            time.sleep(1.05)
+            return {
+                "canonical_answer": "36",
+                "aliases": ["tiga puluh enam"],
+                "reasoning": "12 x 3 = 36.",
+                "confidence_tier": "VERIFIED_FACT",
+                "question_type": "MATH_LOGIC",
+                "option_dependent": False,
+                "en_idioms": [],
+                "model": "gpt-5.6-luna",
+                "dt": 1.05,
+                "thoughts": 0,
+            }
+
+        full_spy = MagicMock()
+        monkeypatch.setattr(client, "complete_presolve", _slow_within_14)
+        monkeypatch.setattr(client, "complete_quiz", full_spy)
+        monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(full1), False, False, 5, full1))
+
+        ps = solver.pre_solve_question(q1, profile_key="eco_smart", wait_for_result=False)
+        assert ps.status == "IN_FLIGHT"
+        res_m, st_m = solver.solve_card_image(_make_dummy_jpeg_bytes(), source="auto", profile_key="eco_smart", bypass_cache=True)
+        assert st_m == 200
+        assert res_m["decision"] == "PRESOLVE-MATCH"
+        assert res_m["letter"] == "B"
+        assert full_spy.call_count == 0
+
+        # 2. math_word: concurrent Phase 1 — fast Luna VERIFIED_FACT + lagging secondary -> cancels lagging seat when Phase 2 arrives
+        solver.clear_cache()
+        q2 = "Harga tas Rp100.000 diberi diskon 20 persen. Berapa harga akhirnya?"
+        full2 = f"Q: {q2}\nA. Rp70.000\nB. Rp80.000\nC. Rp90.000\nD. Rp85.000"
+        sec_cancelled = []
+
+        def _math_fast_primary(*, model_id="", cancel_event=None, **kwargs):
+            if "gpt-5.6-luna" in model_id:
+                time.sleep(0.05)
+                return {
+                    "canonical_answer": "Rp80.000",
+                    "aliases": ["80000"],
+                    "reasoning": "100000 - 20% = 80000.",
+                    "confidence_tier": "VERIFIED_FACT",
+                    "question_type": "MATH_LOGIC",
+                    "option_dependent": False,
+                    "en_idioms": [],
+                    "model": model_id,
+                }
+            for _ in range(30):
+                if cancel_event is not None and cancel_event.is_set():
+                    sec_cancelled.append(True)
+                    raise TimeoutError("cancelled")
+                time.sleep(0.05)
+            return {"canonical_answer": "Rp80.000", "aliases": [], "reasoning": "Late", "confidence_tier": "HIGH_LOGIC", "question_type": "MATH_LOGIC", "option_dependent": False, "en_idioms": [], "model": model_id}
+
+        monkeypatch.setattr(client, "complete_presolve", _math_fast_primary)
+        monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(full2), False, False, 5, full2))
+        t0 = time.time()
+        ps2 = solver.pre_solve_question(q2, profile_key="eco_smart", wait_for_result=False)
+        assert ps2.status == "IN_FLIGHT"
+        time.sleep(0.08)
+        res2, st2 = solver.solve_card_image(_make_dummy_jpeg_bytes(), source="auto", profile_key="eco_smart", bypass_cache=True)
+        elapsed_p2 = time.time() - t0
+        assert st2 == 200
+        assert res2["decision"] == "PRESOLVE-MATCH" and res2["letter"] == "B"
+        assert full_spy.call_count == 0
+        assert elapsed_p2 < 0.85
+        time.sleep(0.06)
+        assert len(sec_cancelled) >= 1
+    finally:
+        client.close()
+        reset_model_caps()
+
+
+def test_force_ipv4_config_and_sumopod_transport_init(monkeypatch) -> None:
+    import sys
+    from quiz_assistant.config import resolve_force_ipv4
+
+    monkeypatch.delenv("QUIZ_FORCE_IPV4", raising=False)
+    assert resolve_force_ipv4() == sys.platform.startswith("linux")
+    monkeypatch.setenv("QUIZ_FORCE_IPV4", "0")
+    assert resolve_force_ipv4() is False
+    monkeypatch.setenv("QUIZ_FORCE_IPV4", "1")
+    assert resolve_force_ipv4() is True
+
+    c_v4 = SumoPodClient(api_key="sk-test", force_ipv4=True)
+    try:
+        assert c_v4._http._transport._pool._local_address == "0.0.0.0"
+        _, fresh_v4 = c_v4._build_fresh_openai(3.0)
+        assert fresh_v4 is not None
+        assert fresh_v4._transport._pool._local_address == "0.0.0.0"
+        fresh_v4.close()
+        assert c_v4.recycle_pooled_client(reason="test ipv4 recycle") is True
+        assert c_v4._http._transport._pool._local_address == "0.0.0.0"
+    finally:
+        c_v4.close()
+
+    c_auto = SumoPodClient(api_key="sk-test", force_ipv4=False)
+    try:
+        assert c_auto._http._transport._pool._local_address is None
+        _, fresh_auto = c_auto._build_fresh_openai(3.0)
+        assert fresh_auto is not None
+        assert fresh_auto._transport._pool._local_address is None
+        fresh_auto.close()
+    finally:
+        c_auto.close()

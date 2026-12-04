@@ -21,6 +21,7 @@ from .config import (
     CIRCUIT_BREAKER_COOLDOWN_SEC,
     CONNECT_TIMEOUT_SEC,
     DEFAULT_THINKING_MIN_MAX_TOKENS,
+    FORCE_IPV4,
     HARD_DEADLINE_SEC,
     KEEPALIVE_EXPIRY_SEC,
     RATE_LIMIT_COOLDOWN_SEC,
@@ -31,9 +32,11 @@ from .config import (
     WEB_SEARCH_TIMEOUT_SEC,
     get_model_spec,
     is_default_thinking_model,
+    resolve_force_ipv4,
 )
 from .ocr_guard import extract_high_contrast_text
 from .prompts import (
+    PUNCHLINE_TYPE_ENUM,
     QUESTION_TYPE_ENUM,
     RESPONSE_FORMAT_JSON_OBJECT,
     RESPONSE_FORMAT_JSON_SCHEMA,
@@ -853,6 +856,11 @@ def _normalize_question_type(raw_qt: Any) -> str:
     return qt if qt in QUESTION_TYPE_ENUM else ""
 
 
+def _normalize_punchline_type(raw_pt: Any) -> str:
+    pt = str(raw_pt or "").strip().upper()
+    return pt if pt in PUNCHLINE_TYPE_ENUM else ""
+
+
 def _normalize_alt_letter(raw_alt: Any, main_letter: str) -> str:
     alt = str(raw_alt or "").strip().upper()[:1]
     if alt in ("A", "B", "C", "D") and alt != (main_letter or "").strip().upper():
@@ -921,6 +929,7 @@ def parse_quiz_response(raw_text: str) -> dict[str, Any]:
     letter = ""
     body = ""
     question_type = ""
+    punchline_type = ""
     has_alt_interpretation = False
     alt_letter_raw: Any = ""
     idiom_variants: list[str] = []
@@ -944,6 +953,7 @@ def parse_quiz_response(raw_text: str) -> dict[str, Any]:
             letter = ltr
         body = str(parsed_obj.get("text", "") or "").strip()
         question_type = _normalize_question_type(parsed_obj.get("question_type"))
+        punchline_type = _normalize_punchline_type(parsed_obj.get("punchline_type"))
         has_alt_interpretation = _parse_bool_flag(parsed_obj.get("has_alt_interpretation", False))
         alt_letter_raw = parsed_obj.get("alt_letter", "")
         idiom_variants = _normalize_idiom_variants(
@@ -973,6 +983,9 @@ def parse_quiz_response(raw_text: str) -> dict[str, Any]:
             m_qt = re.search(r'"question_type"\s*:\s*"([A-Z_]+)"', raw)
             if m_qt:
                 question_type = _normalize_question_type(m_qt.group(1))
+            m_pt = re.search(r'"punchline_type"\s*:\s*"([A-Z_]+)"', raw)
+            if m_pt:
+                punchline_type = _normalize_punchline_type(m_pt.group(1))
             m_ha = re.search(r'"has_alt_interpretation"\s*:\s*(true|false|"true"|"false")', raw, flags=re.I)
             if m_ha:
                 has_alt_interpretation = _parse_bool_flag(m_ha.group(1).strip('"'))
@@ -992,6 +1005,7 @@ def parse_quiz_response(raw_text: str) -> dict[str, Any]:
         "options": options,
         "domain": domain,
         "question_type": question_type,
+        "punchline_type": punchline_type,
         "has_alt_interpretation": has_alt_interpretation,
         "alt_letter": alt_letter,
         "en_idioms": idiom_variants,
@@ -1132,6 +1146,21 @@ def parse_user_info_balance(
     }
 
 
+def build_sumopod_http_transport(
+    *,
+    limits: httpx.Limits,
+    force_ipv4: bool | None = None,
+) -> httpx.HTTPTransport:
+    """Build HTTP/1.1 transport preferring IPv4 outbound sockets on WSL2/Linux to avoid IPv6 stalls."""
+    use_ipv4 = FORCE_IPV4 if force_ipv4 is None else resolve_force_ipv4(force_ipv4)
+    if use_ipv4:
+        try:
+            return httpx.HTTPTransport(http2=False, limits=limits, local_address="0.0.0.0")
+        except TypeError:
+            pass
+    return httpx.HTTPTransport(http2=False, limits=limits)
+
+
 class SumoPodClient:
     """Thread-safe SumoPod AI client using official OpenAI SDK + shared httpx keep-alive pool."""
 
@@ -1142,10 +1171,12 @@ class SumoPodClient:
         user_info_url: str = SUMOPOD_USER_INFO_URL,
         http_client: httpx.Client | None = None,
         openai_client: OpenAI | None = None,
+        force_ipv4: bool | None = None,
     ) -> None:
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
         self.user_info_url = user_info_url
+        self.force_ipv4: bool = resolve_force_ipv4(force_ipv4) if force_ipv4 is not None else resolve_force_ipv4()
         self._owns_http = http_client is None
         self._custom_openai = openai_client is not None
         self._http_lock = threading.RLock()
@@ -1168,13 +1199,14 @@ class SumoPodClient:
         self._last_balance: dict[str, Any] | None = None
 
     def _create_pooled_clients(self) -> tuple[httpx.Client, OpenAI]:
+        limits = httpx.Limits(
+            max_connections=24,
+            max_keepalive_connections=10,
+            keepalive_expiry=KEEPALIVE_EXPIRY_SEC,
+        )
+        transport = build_sumopod_http_transport(limits=limits, force_ipv4=self.force_ipv4)
         pooled_http = httpx.Client(
-            http2=False,
-            limits=httpx.Limits(
-                max_connections=24,
-                max_keepalive_connections=10,
-                keepalive_expiry=KEEPALIVE_EXPIRY_SEC,
-            ),
+            transport=transport,
             timeout=httpx.Timeout(
                 connect=CONNECT_TIMEOUT_SEC,
                 read=max(HARD_DEADLINE_SEC, 8.2),
@@ -1230,10 +1262,11 @@ class SumoPodClient:
     def _build_fresh_openai(self, read_timeout: float) -> tuple[OpenAI, httpx.Client | None]:
         if self._custom_openai:
             return self._client, None
+        limits = httpx.Limits(max_connections=2, max_keepalive_connections=0)
+        transport = build_sumopod_http_transport(limits=limits, force_ipv4=self.force_ipv4)
         fresh_http = httpx.Client(
-            http2=False,
+            transport=transport,
             headers={"Connection": "close"},
-            limits=httpx.Limits(max_connections=2, max_keepalive_connections=0),
             timeout=httpx.Timeout(
                 connect=CONNECT_TIMEOUT_SEC,
                 read=max(0.5, read_timeout),

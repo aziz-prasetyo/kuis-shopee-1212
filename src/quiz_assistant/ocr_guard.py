@@ -81,6 +81,63 @@ READY_PHASE_CUE_RE = re.compile(
     re.I,
 )
 
+ANSWER_REVEAL_TEXT_RE = re.compile(
+    r"(?:\bjawabanmu\b(?:\s+(?:benar|salah))?|\bsoal\s+berikutnya\s+dalam\b|\bhasil\s+akhir\s+dalam\b|\bjawaban\s+yang\s+benar\b)",
+    re.I,
+)
+
+MIN_OCR_CROP_W = 16
+MIN_OCR_CROP_H = 12
+SAFE_OCR_BORDER_PX = 8
+
+
+def is_valid_ocr_crop(img: Image.Image | np.ndarray | None) -> bool:
+    """Return True when crop meets minimum dimensions before invoking Tesseract."""
+    if img is None:
+        return False
+    if isinstance(img, np.ndarray):
+        return bool(img.ndim >= 2 and img.shape[1] >= MIN_OCR_CROP_W and img.shape[0] >= MIN_OCR_CROP_H)
+    return bool(img.width >= MIN_OCR_CROP_W and img.height >= MIN_OCR_CROP_H)
+
+
+def _safe_ocr_crop(
+    img: Image.Image | np.ndarray | None,
+    border: int = SAFE_OCR_BORDER_PX,
+) -> np.ndarray | None:
+    """Validate min dims (>=16x12) + non-flat contrast and pad with 8px solid white border."""
+    if img is None:
+        return None
+    if isinstance(img, np.ndarray):
+        arr = img
+        if arr.ndim == 3:
+            if arr.shape[2] >= 3:
+                arr = (
+                    0.299 * arr[:, :, 0].astype(np.float32)
+                    + 0.587 * arr[:, :, 1].astype(np.float32)
+                    + 0.114 * arr[:, :, 2].astype(np.float32)
+                ).astype(np.uint8)
+            elif arr.shape[2] == 1:
+                arr = arr[:, :, 0]
+            else:
+                return None
+        elif arr.ndim != 2:
+            return None
+        gray = np.asarray(arr, dtype=np.uint8)
+    else:
+        if not is_valid_ocr_crop(img):
+            return None
+        im_l = img if img.mode == "L" else img.convert("L")
+        gray = np.asarray(im_l, dtype=np.uint8)
+
+    if gray.ndim != 2 or gray.shape[1] < MIN_OCR_CROP_W or gray.shape[0] < MIN_OCR_CROP_H:
+        return None
+    if (int(gray.max()) - int(gray.min())) < 8 or float(gray.std()) < 1.0:
+        return None
+    pad = max(0, int(border))
+    if pad > 0:
+        gray = np.pad(gray, pad_width=pad, mode="constant", constant_values=255)
+    return np.ascontiguousarray(gray, dtype=np.uint8)
+
 OPTION_DEPENDENT_QUESTION_RE = re.compile(
     r"\b(?:"
     r"manakah"
@@ -247,8 +304,16 @@ class PersistentTesseract:
         out = self.recognize(arr).lower()
         return ("shopee" in out) or ("quiz" in out) or ("123" in out)
 
-    def recognize(self, gray_u8: np.ndarray, psm: int = 6) -> str:
-        arr = np.ascontiguousarray(gray_u8, dtype=np.uint8)
+    def recognize(self, gray_u8: np.ndarray, psm: int = 6, already_safe: bool = False) -> str:
+        if already_safe:
+            arr = np.ascontiguousarray(gray_u8, dtype=np.uint8)
+            if arr.ndim < 2 or arr.shape[1] < MIN_OCR_CROP_W or arr.shape[0] < MIN_OCR_CROP_H:
+                return ""
+        else:
+            safe = _safe_ocr_crop(gray_u8)
+            if safe is None:
+                return ""
+            arr = safe
         h, w = arr.shape
         with self.lock:
             if self._closed or not self.handle or not self.lib:
@@ -359,9 +424,22 @@ class OCRGuardEngine:
                 self._worker_pool.put(w)
         return bool(self._pool_workers)
 
-    def _recognize_cli(self, im_gray: Image.Image, timeout: float = 2.0, psm: int = 6) -> str:
+    def _recognize_cli(
+        self,
+        im_gray: Image.Image | np.ndarray,
+        timeout: float = 2.0,
+        psm: int = 6,
+        already_safe: bool = False,
+    ) -> str:
+        if already_safe:
+            pil_in = im_gray if isinstance(im_gray, Image.Image) else Image.fromarray(im_gray, mode="L")
+        else:
+            safe = _safe_ocr_crop(im_gray)
+            if safe is None:
+                return ""
+            pil_in = Image.fromarray(safe, mode="L")
         buf = io.BytesIO()
-        im_gray.save(buf, format="PNG", compress_level=0)
+        pil_in.save(buf, format="PNG", compress_level=0)
         env = dict(os.environ)
         env["OMP_THREAD_LIMIT"] = "1"
         proc = subprocess.run(
@@ -388,14 +466,16 @@ class OCRGuardEngine:
         )
         return proc.stdout.decode("utf-8", errors="ignore")
 
-    def recognize_image(self, im_gray: Image.Image, timeout: float = 1.4, psm: int = 6) -> str:
+    def recognize_image(self, im_gray: Image.Image | np.ndarray, timeout: float = 1.4, psm: int = 6) -> str:
+        safe = _safe_ocr_crop(im_gray)
+        if safe is None:
+            return ""
         self.ensure_initialized()
         if not self.available:
             return ""
         if self.fast_ocr is not None:
-            gray_u8 = np.asarray(im_gray, dtype=np.uint8)
-            return self.fast_ocr.recognize(gray_u8, psm=psm)
-        return self._recognize_cli(im_gray, timeout=timeout, psm=psm)
+            return self.fast_ocr.recognize(safe, psm=psm, already_safe=True)
+        return self._recognize_cli(safe, timeout=timeout, psm=psm, already_safe=True)
 
     def recognize_batch(self, tasks: list[tuple[Image.Image, int]], timeout: float = 2.5) -> list[str]:
         """Run OCR concurrently across up to 5 pooled workers for structured question + A-D strips."""
@@ -407,13 +487,16 @@ class OCRGuardEngine:
 
         def _run_one(item: tuple[Image.Image, int]) -> str:
             im_gray, psm = item
+            safe = _safe_ocr_crop(im_gray)
+            if safe is None:
+                return ""
             if use_pool:
                 worker = self._worker_pool.get(timeout=timeout)
                 try:
-                    return worker.recognize(np.asarray(im_gray, dtype=np.uint8), psm=psm)
+                    return worker.recognize(safe, psm=psm, already_safe=True)
                 finally:
                     self._worker_pool.put(worker)
-            return self._recognize_cli(im_gray, timeout=timeout, psm=psm)
+            return self._recognize_cli(safe, timeout=timeout, psm=psm, already_safe=True)
 
         with ThreadPoolExecutor(max_workers=n_workers) as pool:
             futs = [pool.submit(_run_one, t) for t in tasks]
@@ -694,6 +777,60 @@ _RIDDLE_PUN_CUE_RE = re.compile(
     r")\b",
     re.I,
 )
+_RIDDLE_JOKE_CATEGORY_RE = re.compile(
+    r"\b(?:pekerjaan|profesi|cabang\s+olahraga|olahraga|hewan|binatang|buah|sayur|"
+    r"benda|barang|makanan|minuman|kota|negara|kendaraan|alat|lagu|huruf)\s+apa\s+yang\b",
+    re.I,
+)
+_RIDDLE_JOKE_TRAIT_RE = re.compile(
+    r"\bapa\s+yang\s+(?:suka|sering|selalu|tidak\s+pernah|paling\s+"
+    r"(?:berat|ringan|jauh|dekat|lama|cepat|tinggi|rendah|panjang|pendek|"
+    r"besar|kecil|tajam|manis|pahit|panas|dingin|mahal|murah|kuat|sabar|"
+    r"malas|rajin|pintar|bodoh|lucu|aneh))\b",
+    re.I,
+)
+_RIDDLE_JOKE_WHY_RE = re.compile(
+    r"\b(?:kenapa|mengapa)\s+.{3,45}\b(?:selalu|tidak\s+pernah|suka)\b",
+    re.I,
+)
+_SCIENTIFIC_OR_HISTORICAL_RE = re.compile(
+    r"\b(?:ilmiah|fisika|kimia|biologi|gravitasi|atmosfer|fotosintesis|evolusi|"
+    r"planet|tata\s+surya|matahari|bumi|orbit|sejarah|perang|kemerdekaan|"
+    r"abad|tahun\s+\d{4}|presiden|kerajaan|ekonomi|inflasi|konstitusi|undang[\s-]+undang)\b",
+    re.I,
+)
+
+
+def detect_riddle_joke(question_text: str) -> str | None:
+    """Return 'riddle_joke:<cue>' on general Indonesian joke/tebak-tebakan question templates."""
+    flat = re.sub(r"\s+", " ", strip_spectator_banner_text(question_text or "")).strip()
+    if not flat:
+        return None
+    m_cat = _RIDDLE_JOKE_CATEGORY_RE.search(flat)
+    if m_cat:
+        cue = re.sub(r"\s+", " ", m_cat.group(0).lower()).strip()[:24]
+        return f"riddle_joke:{cue}"
+    if _SCIENTIFIC_OR_HISTORICAL_RE.search(flat):
+        return None
+    m_trait = _RIDDLE_JOKE_TRAIT_RE.search(flat)
+    if m_trait:
+        cue = re.sub(r"\s+", " ", m_trait.group(0).lower()).strip()[:24]
+        return f"riddle_joke:{cue}"
+    word_count = len(re.findall(r"[A-Za-z\u00C0-\u00FF0-9]+", flat))
+    if word_count <= 14:
+        m_why = _RIDDLE_JOKE_WHY_RE.search(flat)
+        if m_why:
+            cue = re.sub(r"\s+", " ", m_why.group(0).lower()).strip()[:24]
+            return f"riddle_joke:{cue}"
+    return None
+
+
+def is_joke_riddle(risk_reason: str, question_text: str = "") -> bool:
+    """Return True if card is classified or structurally shaped as a joke/wordplay riddle."""
+    low = str(risk_reason or "").strip().lower()
+    if low.startswith(("riddle_joke:", "riddle_pun:", "riddle:")):
+        return True
+    return bool(detect_riddle_joke(question_text))
 _TRIVIAL_BARE_ARITH_RE = re.compile(
     r"^(?:q\s*:\s*)?(?:berapa(?:\s+hasil(?:\s+dari)?)?|hasil(?:\s+dari)?)\s*\d+(?:[.,]\d+)?\s*[x×\*\/\+\-\:÷]\s*\d+(?:[.,]\d+)?\s*\??$",
     re.I,
@@ -718,6 +855,7 @@ def _detect_math_word_risk(question_text: str) -> str | None:
     flat = re.sub(r"\s+", " ", question_text or "").strip()
     if not flat or _TRIVIAL_BARE_ARITH_RE.match(flat):
         return None
+    flat = re.sub(r"^\s*(?:q\s*:\s*)?\d{1,2}\s+(?=[A-Z\u00C0-\u00DF])", "", flat)
     m_cue = _MATH_WORD_CUE_RE.search(flat)
     if not m_cue:
         return None
@@ -794,16 +932,27 @@ def classify_card_risk(
         combined_clean = "\n".join([q_clean] + [structured.options[k] for k in ("A", "B", "C", "D") if structured.options.get(k)]).strip()
         if not combined_clean:
             return False, "standard"
-        m_lyr = _LYRIC_POP_CUE_RE.search(re.sub(r"\s+", " ", q_clean).strip())
-        if m_lyr:
-            cue = re.sub(r"\s+", " ", m_lyr.group(0).lower()).strip()[:24]
-            return True, f"lyric_pop:{cue}"
         m_ciph = _CIPHER_DECODE_CUE_RE.search(re.sub(r"\s+", " ", q_clean).strip())
         if m_ciph:
             cue = re.sub(r"\s+", " ", m_ciph.group(0).lower()).strip()[:24]
             return True, f"cipher_decode:{cue}"
+        m_lyr = _LYRIC_POP_CUE_RE.search(re.sub(r"\s+", " ", q_clean).strip())
+        if m_lyr and not _RIDDLE_JOKE_CATEGORY_RE.search(q_clean):
+            cue = re.sub(r"\s+", " ", m_lyr.group(0).lower()).strip()[:24]
+            return True, f"lyric_pop:{cue}"
         if extract_quoted_spans(combined_clean):
             return True, "quoted-text"
+        m_pun = _RIDDLE_PUN_CUE_RE.search(q_clean)
+        if m_pun:
+            cue = re.sub(r"\s+", " ", m_pun.group(0).lower()).strip()[:24]
+            return True, f"riddle_pun:{cue}"
+        m_state = _RIDDLE_STATE_CUE_RE.search(q_clean)
+        if m_state:
+            cue = re.sub(r"\s+", " ", m_state.group(0).lower()).strip()[:24]
+            return True, f"riddle_state:{cue}"
+        joke_tag = detect_riddle_joke(q_clean)
+        if joke_tag:
+            return True, joke_tag
         m_kw = _RISK_KW_RE.search(re.sub(r"\s+", " ", combined_clean).strip())
         if m_kw:
             kw_label = re.sub(r"\s+", " ", m_kw.group(0).lower()).strip()
@@ -816,14 +965,6 @@ def classify_card_risk(
                 ratio = SequenceMatcher(None, cands[i], cands[j]).ratio()
                 if ratio >= 0.78:
                     return True, f"near-miss:{ratio:.2f}"
-        m_pun = _RIDDLE_PUN_CUE_RE.search(q_clean)
-        if m_pun:
-            cue = re.sub(r"\s+", " ", m_pun.group(0).lower()).strip()[:24]
-            return True, f"riddle_pun:{cue}"
-        m_state = _RIDDLE_STATE_CUE_RE.search(q_clean)
-        if m_state:
-            cue = re.sub(r"\s+", " ", m_state.group(0).lower()).strip()[:24]
-            return True, f"riddle_state:{cue}"
         math_tag = _detect_math_word_risk(q_clean)
         if math_tag:
             return True, math_tag
@@ -834,17 +975,34 @@ def classify_card_risk(
         return False, "standard"
 
     flat_cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    m_lyr = _LYRIC_POP_CUE_RE.search(flat_cleaned)
-    if m_lyr:
-        cue = re.sub(r"\s+", " ", m_lyr.group(0).lower()).strip()[:24]
-        return True, f"lyric_pop:{cue}"
+    q_only_lines = [
+        ln for ln in cleaned.splitlines()
+        if not re.match(r"^\s*[A-D]\s*[\.\)\:\-]\s*", ln, re.I)
+    ]
+    q_only_flat = re.sub(r"\s+", " ", " ".join(q_only_lines)).strip() or flat_cleaned
     m_ciph = _CIPHER_DECODE_CUE_RE.search(flat_cleaned)
     if m_ciph:
         cue = re.sub(r"\s+", " ", m_ciph.group(0).lower()).strip()[:24]
         return True, f"cipher_decode:{cue}"
+    m_lyr = _LYRIC_POP_CUE_RE.search(flat_cleaned)
+    if m_lyr and not _RIDDLE_JOKE_CATEGORY_RE.search(q_only_flat):
+        cue = re.sub(r"\s+", " ", m_lyr.group(0).lower()).strip()[:24]
+        return True, f"lyric_pop:{cue}"
 
     if extract_quoted_spans(cleaned):
         return True, "quoted-text"
+
+    m_pun = _RIDDLE_PUN_CUE_RE.search(q_only_flat)
+    if m_pun:
+        cue = re.sub(r"\s+", " ", m_pun.group(0).lower()).strip()[:24]
+        return True, f"riddle_pun:{cue}"
+    m_state = _RIDDLE_STATE_CUE_RE.search(q_only_flat)
+    if m_state:
+        cue = re.sub(r"\s+", " ", m_state.group(0).lower()).strip()[:24]
+        return True, f"riddle_state:{cue}"
+    joke_tag = detect_riddle_joke(q_only_flat)
+    if joke_tag:
+        return True, joke_tag
 
     m_kw = _RISK_KW_RE.search(flat_cleaned)
     if m_kw:
@@ -868,19 +1026,6 @@ def classify_card_risk(
                 if ratio >= 0.78:
                     return True, f"near-miss:{ratio:.2f}"
 
-    m_pun = _RIDDLE_PUN_CUE_RE.search(flat_cleaned)
-    if m_pun:
-        cue = re.sub(r"\s+", " ", m_pun.group(0).lower()).strip()[:24]
-        return True, f"riddle_pun:{cue}"
-    m_state = _RIDDLE_STATE_CUE_RE.search(flat_cleaned)
-    if m_state:
-        cue = re.sub(r"\s+", " ", m_state.group(0).lower()).strip()[:24]
-        return True, f"riddle_state:{cue}"
-
-    q_only_lines = [
-        ln for ln in cleaned.splitlines()
-        if not re.match(r"^\s*[A-D]\s*[\.\)\:\-]\s*", ln, re.I)
-    ]
     math_tag = _detect_math_word_risk(" ".join(q_only_lines))
     if math_tag:
         return True, math_tag
@@ -1552,28 +1697,37 @@ def extract_structured_card_ocr(
             q_crop = card_rgb.crop(q_box)
             opt_crops = {k: card_rgb.crop(text_boxes[k]) for k in ("A", "B", "C", "D")}
             is_spec_visual = bool(has_lock or card_mode == "SPECTATOR" or (dark_cnt >= 30 and 65.0 < p5 < 210.0))
-            q_pre = _preprocess_ocr_strip(q_crop, low_contrast_boost=is_spec_visual)
-            opt_pre = {
-                k: _preprocess_ocr_strip(opt_crops[k], low_contrast_boost=is_spec_visual)
-                for k in ("A", "B", "C", "D")
-            }
-            opt_psms = {
-                k: (6 if _needs_multiline_psm(opt_crops[k], ch) else 7)
-                for k in ("A", "B", "C", "D")
-            }
-            tasks = [(q_pre, 6)] + [(opt_pre[k], opt_psms[k]) for k in ("A", "B", "C", "D")]
-            raw_outs = engine.recognize_batch(tasks)
-            raw_q_txt = raw_outs[0] or ""
-            raw_opt_txts = [raw_outs[idx] or "" for idx in range(1, 5)]
+            tasks: list[tuple[Image.Image, int]] = []
+            task_slots: list[str] = []
+            q_valid = is_valid_ocr_crop(q_crop)
+            if q_valid:
+                q_pre = _preprocess_ocr_strip(q_crop, low_contrast_boost=is_spec_visual)
+                tasks.append((q_pre, 6))
+                task_slots.append("Q")
+            opt_psms: dict[str, int] = {}
+            for k in ("A", "B", "C", "D"):
+                oc = opt_crops[k]
+                if not is_valid_ocr_crop(oc):
+                    opt_psms[k] = 7
+                    continue
+                psm_k = 6 if _needs_multiline_psm(oc, ch) else 7
+                opt_psms[k] = psm_k
+                tasks.append((_preprocess_ocr_strip(oc, low_contrast_boost=is_spec_visual), psm_k))
+                task_slots.append(k)
+            raw_outs = engine.recognize_batch(tasks) if tasks else []
+            out_by_slot = {slot: (raw_outs[idx] or "") for idx, slot in enumerate(task_slots)}
+            raw_q_txt = out_by_slot.get("Q", "")
+            raw_opt_txts = [out_by_slot.get(k, "") for k in ("A", "B", "C", "D")]
             has_banner_text = bool(
                 SPECTATOR_BANNER_RE.search(raw_q_txt)
                 or any(SPECTATOR_BANNER_RE.search(t) for t in raw_opt_txts)
             )
             q_txt = strip_spectator_banner_text(raw_q_txt) or normalize_ocr_whitespace(raw_q_txt)
             opts: dict[str, str] = {}
-            for idx, k in enumerate(("A", "B", "C", "D"), start=1):
-                val = strip_spectator_banner_text(raw_outs[idx]) or normalize_ocr_whitespace(raw_outs[idx])
-                if not val:
+            for k in ("A", "B", "C", "D"):
+                raw_k = out_by_slot.get(k, "")
+                val = strip_spectator_banner_text(raw_k) or normalize_ocr_whitespace(raw_k)
+                if not val and is_valid_ocr_crop(opt_crops[k]):
                     boost_pre = _preprocess_ocr_strip(opt_crops[k], low_contrast_boost=True)
                     retry_raw = engine.recognize_image(boost_pre, psm=6 if opt_psms[k] != 6 else 7)
                     val = strip_spectator_banner_text(retry_raw) or normalize_ocr_whitespace(retry_raw)
@@ -1606,6 +1760,14 @@ def extract_structured_card_ocr(
             )
 
         # Graceful fallback for lobby/countdown/non-Shopee/question-only images without 4 option boxes
+        if not is_valid_ocr_crop(card_rgb):
+            return StructuredCardOCR(
+                is_spectator=(card_mode == "SPECTATOR"),
+                is_non_quiz=True,
+                ocr_ms=int((time.time() - t0) * 1000),
+                mode=card_mode,
+                card_bbox=card_bbox,
+            )
         pre_im, p5_f, dark_f = _prepare_ocr_grayscale(card_rgb)
         raw_text = engine.recognize_image(pre_im)
         _, text_spec, is_non_quiz = classify_ocr_text(raw_text)
@@ -1639,6 +1801,61 @@ def extract_structured_card_ocr(
         return StructuredCardOCR(
             ocr_ms=int((time.time() - t0) * 1000),
         )
+
+
+def is_clean_phase1_question_text(text: str) -> bool:
+    """Reject tiny OCR fragments/noise before Phase-1 pre-solve (>=3 words, >=12 chars, >=60% letters)."""
+    cleaned = strip_spectator_banner_text(strip_ready_phase_lines(text or ""))
+    non_space = re.sub(r"\s+", "", cleaned)
+    if len(non_space) < 12:
+        return False
+    words = re.findall(r"[A-Za-z\u00C0-\u00FF]+", cleaned)
+    if len(words) < 3:
+        return False
+    letter_cnt = len(re.findall(r"[A-Za-z\u00C0-\u00FF]", non_space))
+    return (letter_cnt / float(len(non_space))) >= 0.60
+
+
+def is_answer_reveal_visual(card_img: Image.Image | bytes | None = None) -> bool:
+    """Fast pixel-only check (<15ms, 0 Tesseract calls) for green/red Block-2 answer reveal highlights."""
+    if card_img is None:
+        return False
+    try:
+        if isinstance(card_img, Image.Image):
+            rgb = card_img if card_img.mode == "RGB" else card_img.convert("RGB")
+        else:
+            with Image.open(io.BytesIO(card_img)) as _im:
+                rgb = _im.convert("RGB")
+        w, h = rgb.size
+        if w < MIN_OCR_CROP_W or h < MIN_OCR_CROP_H:
+            return False
+        if h > int(w * 1.45):
+            det = detect_white_card_bbox(rgb)
+            if det.get("found") and det.get("bbox"):
+                rgb = rgb.crop(det["bbox"])
+        small = np.asarray(rgb.resize((96, 96), Image.BILINEAR), dtype=np.int16)
+        r = small[:, :, 0]
+        g = small[:, :, 1]
+        b = small[:, :, 2]
+        ys = np.arange(96)[:, None]
+        xs = np.arange(96)[None, :]
+        opt_band = (xs >= 4) & (xs < 92) & (ys >= 42) & (ys < 92)
+        is_strong_green = (g > 85) & ((g - r) >= 20) & ((g - b) >= 10)
+        is_strong_red = (r > 165) & ((r - g) >= 35) & ((r - b) >= 30) & (np.abs(g - b) < 35)
+        ratio = float(((is_strong_green | is_strong_red) & opt_band).sum()) / float(max(1, int(opt_band.sum())))
+        return ratio >= 0.035
+    except Exception:
+        return False
+
+
+def is_answer_reveal_card(
+    card_img: Image.Image | bytes | None = None,
+    full_text: str = "",
+) -> bool:
+    """Return True on post-answer key reveal screens via reveal text cues or green/red Block-2 highlights."""
+    if full_text and ANSWER_REVEAL_TEXT_RE.search(full_text):
+        return True
+    return is_answer_reveal_visual(card_img)
 
 
 def detect_card_phase(
@@ -1761,7 +1978,7 @@ def detect_card_phase(
     if has_four_option_boxes:
         return "FULL_CARD"
 
-    if has_valid_q and (has_ready_cue or (n_valid_opts < 2 and looks_like_question)):
+    if has_valid_q and is_clean_phase1_question_text(clean_q) and (has_ready_cue or (n_valid_opts < 2 and looks_like_question)):
         return "QUESTION_ONLY"
 
     return "NOT_QUIZ"
