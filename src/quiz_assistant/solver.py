@@ -1632,13 +1632,13 @@ class QuizSolver:
                 if is_deep_risk:
                     max_tok = max(max_tok, 1024)
                 if (is_riddle_joke or is_riddle_pun) and "qwen4-max" in mid.lower():
-                    effort = "low"
-                    max_tok = 360
-                    thinking_budget = 224
+                    effort = None
+                    max_tok = 480
+                    thinking_budget = 160
                 if (is_riddle_joke or is_riddle_pun) and "gemini-3.5-flash" in mid.lower():
                     effort = "low"
-                    max_tok = 320
-                    thinking_budget = 224
+                    max_tok = 480
+                    thinking_budget = 160
 
             provider = str(member.get("provider") or spec.get("provider") or "openai").lower()
             slots.append(
@@ -1697,14 +1697,14 @@ class QuizSolver:
         pun_auto_cached: dict[str, dict[str, Any]] = {}
         joke_hedge_res: dict[str, Any] | None = None
         joke_hedge_launched = False
-        joke_hedge_at = t_start + float(prof.get("joke_hedge_trigger_sec", 4.0))
+        joke_hedge_at = t_start + float(prof.get("joke_hedge_trigger_sec", 3.8))
 
         def _submit_slot(sl: dict[str, Any]) -> Future[dict[str, Any]]:
             if external_handle is not None:
                 external_handle.register_seat(sl["cancel_event"], sl["prog"])
             m_prof = {
                 **prof,
-                "thinking_enabled": bool(sl["effort"] and str(sl["effort"]).lower() != "none"),
+                "thinking_enabled": bool(sl.get("thinking_budget")) or (bool(sl["effort"]) and str(sl["effort"]).lower() != "none"),
                 "reasoning_effort": sl["effort"],
                 "max_tokens": sl["max_tokens"],
                 "stream": True,
@@ -1713,6 +1713,8 @@ class QuizSolver:
             if sl.get("thinking_budget") is not None:
                 m_prof["thinking_budget"] = int(sl["thinking_budget"])
                 m_prof["bypass_thinking_floor"] = True
+            else:
+                m_prof.pop("thinking_budget", None)
             submit_kw: dict[str, Any] = {
                 "model_id": sl["model_id"],
                 "img_bytes": img_bytes if payload_mode == "VISION" else None,
@@ -1721,6 +1723,7 @@ class QuizSolver:
                 "search_mode": s_mode,
                 "hard_deadline": hard_deadline,
                 "fresh_connection": True,
+                "fresh_socket": True,
                 "mime_type": mime_type,
                 "progress": sl["prog"],
                 "presearch_evidence": presearch_evidence,
@@ -2569,16 +2572,18 @@ class QuizSolver:
             low_m = str(mid or "").lower()
             if "qwen4-max" in low_m:
                 rp.update(
-                    reasoning_effort=prof.get("riddle_primary_reasoning_effort") or "low",
-                    thinking_budget=int(prof.get("riddle_primary_thinking_budget", 224)),
-                    max_tokens=int(prof.get("riddle_primary_max_tokens", 360)),
+                    thinking_enabled=True,
+                    reasoning_effort=None,
+                    thinking_budget=int(prof.get("riddle_primary_thinking_budget", 160)),
+                    max_tokens=int(prof.get("riddle_primary_max_tokens", 480)),
                     bypass_thinking_floor=True,
                 )
             elif "gemini-3.5-flash" in low_m:
                 rp.update(
-                    reasoning_effort="low",
-                    thinking_budget=int(prof.get("riddle_joke_verifier_thinking_budget", 224)),
-                    max_tokens=int(prof.get("riddle_joke_verifier_max_tokens", 320)),
+                    thinking_enabled=True,
+                    reasoning_effort=str(prof.get("riddle_joke_verifier_reasoning_effort") or "low"),
+                    thinking_budget=int(prof.get("riddle_joke_verifier_thinking_budget", 160)),
+                    max_tokens=int(prof.get("riddle_joke_verifier_max_tokens", 480)),
                     bypass_thinking_floor=True,
                 )
 
@@ -2644,6 +2649,8 @@ class QuizSolver:
                 "text_prompt": text_prompt if payload_mode == "TEXT-ONLY" else None,
                 "riddle_mode": r_kind,
             }
+            if fresh:
+                submit_kw["fresh_socket"] = True
             if wordplay_seeds:
                 submit_kw["wordplay_seeds"] = wordplay_seeds
             if fail_on_vision_400:
@@ -2865,12 +2872,15 @@ class QuizSolver:
             joke_hedge_res: dict[str, Any] | None = None
             joke_hedge_launched = False
             joke_hedge_m = str(prof.get("joke_hedge_model") or "gpt-5.6-luna")
-            joke_hedge_at = t_start + float(prof.get("joke_hedge_trigger_sec", 4.0))
+            joke_hedge_at = t_start + float(prof.get("joke_hedge_trigger_sec", 3.8))
             joke_hedge_prog = CallProgress(model_id=joke_hedge_m)
             j_cancel = threading.Event()
             joke_hedge_prof = _role_profile(joke_hedge_m, None, None, int(prof.get("joke_hedge_max_tokens", 320)))
+            joke_hedge_prof["thinking_enabled"] = False
+            joke_hedge_prof.pop("thinking_budget", None)
             joke_hedge_prof["reasoning_effort"] = prof.get("joke_hedge_reasoning_effort", "low")
             joke_hedge_prof["max_tokens"] = int(prof.get("joke_hedge_max_tokens", 320))
+            joke_hedge_prof["bypass_thinking_floor"] = True
             risky_emerg_launched = False
             risky_emerg_at = t_start + float(prof.get("risky_emergency_rescue_sec", 5.4))
             risky_hard_stop = max(zero_result_stop, hard_deadline - 0.15)

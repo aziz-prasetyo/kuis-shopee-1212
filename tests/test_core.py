@@ -1317,7 +1317,11 @@ def test_strict_two_profiles_and_invalid_profile_raises() -> None:
     assert eco["verifier_max_tokens"] == 768
     assert eco["riddle_verifier_model"] == "gemini/gemini-3.5-flash"
     assert eco["riddle_verifier_reasoning_effort"] == "low"
-    assert eco["riddle_verifier_max_tokens"] == 320
+    assert eco["riddle_verifier_max_tokens"] == 480
+    assert eco["riddle_primary_reasoning_effort"] is None
+    assert eco["riddle_primary_thinking_budget"] == 160
+    assert eco["riddle_primary_max_tokens"] == 480
+    assert eco["joke_hedge_trigger_sec"] == 3.8
     assert eco["wordplay_seeds_model"] == "gemini/gemini-3.1-flash-lite"
     assert eco["wordplay_seeds_max_tokens"] == 110
     assert eco["joke_hedge_model"] == "gpt-5.6-luna"
@@ -4495,8 +4499,8 @@ def test_riddle_pun_vs_state_scratchpad_determinism_and_stability(monkeypatch, c
             assert models_called == {"qwen4-max", "gemini/gemini-3.5-flash"}
             assert all(rm == "pun" for _, _, rm in seen_r)
             g35_prof = next(p for m, p, _ in seen_r if m == "gemini/gemini-3.5-flash")
-            assert g35_prof["max_tokens"] == 320
-            assert g35_prof["thinking_budget"] == 224
+            assert g35_prof["max_tokens"] == 480
+            assert g35_prof["thinking_budget"] == 160
             assert g35_prof["reasoning_effort"] == "low"
             assert "[PUN-SCAN G3.5]" in out_r
             assert b_r["decision"] == "ECO-VERIFY"
@@ -5020,8 +5024,8 @@ def test_relaxed_deadlines_asymmetric_grace_cipher_route_and_secondary_cap(monke
         )
         assert s_p2w == 200
         tok_by_m = dict(p2w_seen)
-        assert tok_by_m.get("qwen4-max") == 360
-        assert tok_by_m.get("gemini/gemini-3.5-flash") == 320
+        assert tok_by_m.get("qwen4-max") == 480
+        assert tok_by_m.get("gemini/gemini-3.5-flash") == 480
         assert tok_by_m.get("gpt-5.6-luna") == 1024
         assert b_p2w["decision"] == "TRI-WEIGHTED"
         assert b_p2w["letter"] == "B"
@@ -5713,7 +5717,7 @@ def test_pay_to_win_smart_arbiter_domain_tiebreak_google_backup_and_consensus_ca
     high_risk_samples = [
         ("lyric_pop:", 'Siapa penyanyi potongan lirik "Awan Senja"?\nA. Satu\nB. Dua\nC. Tiga\nD. Empat', 1024),
         ("cipher_decode:", "Jika sandi huruf digeser menjadi KLM, apa artinya?\nA. Satu\nB. Dua\nC. Tiga\nD. Empat", 1024),
-        ("riddle_pun:", "Benda apa yang paling sabar menunggu?\nA. Batu\nB. Kursi\nC. Jam\nD. Pintu", 360),
+        ("riddle_pun:", "Benda apa yang paling sabar menunggu?\nA. Batu\nB. Kursi\nC. Jam\nD. Pintu", 480),
         ("riddle_state:", "Ada 5 balon di kamar lalu 2 balon pecah, berapa yang masih tersisa?\nA. Dua\nB. Tiga\nC. Lima\nD. Tujuh", 1024),
     ]
     for prefix, ocr_sample, exp_q4_tok in high_risk_samples:
@@ -8296,8 +8300,8 @@ def test_riddle_joke_deferral_prompt_and_both_profile_escalation(monkeypatch) ->
         assert r_e["needs_check"] is True
         assert r_e["alt_letter"] == "A"
         assert {c["model_id"] for c in seen_calls} == {"qwen4-max", "gemini/gemini-3.5-flash"}
-        assert any("qwen4-max" in c["model_id"] and c["max_tokens"] == 360 for c in seen_calls)
-        assert any("gemini-3.5-flash" in c["model_id"] and c["effort"] == "low" and c["max_tokens"] == 320 for c in seen_calls)
+        assert any("qwen4-max" in c["model_id"] and c["max_tokens"] == 480 for c in seen_calls)
+        assert any("gemini-3.5-flash" in c["model_id"] and c["effort"] == "low" and c["max_tokens"] == 480 for c in seen_calls)
         assert any("paling janggal/tak nyambung dulu" in c["prompt"] for c in seen_calls)
         assert any("sinonim gaul+pecah suku kata" in c["prompt"] for c in seen_calls)
         assert any("makna harfiah komponen/bagian" in c["prompt"] for c in seen_calls)
@@ -8370,7 +8374,7 @@ def test_riddle_joke_deferral_prompt_and_both_profile_escalation(monkeypatch) ->
         assert st_p == 200
         fired_models = {c["model_id"] for c in tri_calls}
         assert {"qwen4-max", "gemini/gemini-3.5-flash", "gpt-5.6-luna"}.issubset(fired_models)
-        assert any("gemini-3.5-flash" in c["model_id"] and c["effort"] == "low" and c["max_tokens"] == 320 for c in tri_calls)
+        assert any("gemini-3.5-flash" in c["model_id"] and c["effort"] == "low" and c["max_tokens"] == 480 for c in tri_calls)
         assert any("Protokol Lateral Cepat" in c["prompt"] for c in tri_calls)
         assert r_p["letter"] == "B"
     finally:
@@ -8513,7 +8517,7 @@ def test_frontend_persistent_answer_display_and_blue_lock_waiting_state(monkeypa
     assert fsm.last_rendered_answer["letter"] == "C"
     assert fsm.ui_wiped_to_loading is False
 
-    # Simulated post-answer blue selection lock border/fill inside Block-2 options region -> WAITING_NEXT_QUESTION (0 /solve calls)
+    # Simulated blue selected-option highlight inside Block-2 options (H/M < 3.5%) -> stays strictly in SOLVED (0 /solve calls)
     blue_lock_img = q1.copy()
     bw, bh = blue_lock_img.size
     draw_bl = ImageDraw.Draw(blue_lock_img)
@@ -8521,11 +8525,11 @@ def test_frontend_persistent_answer_display_and_blue_lock_waiting_state(monkeypa
     assert analyze_masked_card_frame(blue_lock_img)["opt_blue_ratio"] >= 0.06
     obs_bl = fsm.observe(blue_lock_img, timestamp_ms=500.0)
     assert obs_bl["trigger"] is False
-    assert obs_bl["card_state"] == "WAITING_NEXT_QUESTION"
-    assert obs_bl["reason"] == "post_answer_lock_or_reveal"
+    assert obs_bl["card_state"] == "SOLVED"
+    assert obs_bl["reason"] == "option_selected_waiting_key"
     assert fsm.last_rendered_answer["answer"] == "C. Kota Tiga"
 
-    # Simulated green/red reveal after blue lock -> stays WAITING_NEXT_QUESTION with 0 triggers & answer preserved
+    # Simulated green/red reveal after blue selection -> transitions SOLVED -> WAITING_NEXT_QUESTION with 0 triggers & answer preserved
     rev_img = q1.copy()
     draw_rv = ImageDraw.Draw(rev_img)
     draw_rv.rectangle([int(bw * 0.12), int(bh * 0.44), int(bw * 0.88), int(bh * 0.56)], fill=(26, 175, 78))
@@ -9003,8 +9007,8 @@ def test_wordplay_seed_prewarm_and_compact_joke_caps(monkeypatch) -> None:
             assert quiz_calls and all("[WORDPLAY_SEEDS]" in str(c.get("text_prompt") or "") for c in quiz_calls)
             q4_c = [c for c in quiz_calls if c["model_id"] == "qwen4-max"]
             g35_c = [c for c in quiz_calls if c["model_id"] == "gemini/gemini-3.5-flash"]
-            assert q4_c and q4_c[0]["profile"]["max_tokens"] == 360 and q4_c[0]["profile"].get("thinking_budget") == 224
-            assert g35_c and g35_c[0]["profile"]["max_tokens"] == 320 and g35_c[0]["profile"].get("thinking_budget") == 224
+            assert q4_c and q4_c[0]["profile"]["max_tokens"] == 480 and q4_c[0]["profile"].get("thinking_budget") == 160
+            assert g35_c and g35_c[0]["profile"]["max_tokens"] == 480 and g35_c[0]["profile"].get("thinking_budget") == 160
 
             # riddle_state stays DEFERRED_RIDDLE with zero seed calls
             state_q = "Ada 5 balon di kamar lalu 2 balon pecah, berapa yang masih tersisa?"
@@ -9317,4 +9321,226 @@ def test_safe_ocr_crop_eliminates_tiny_and_border_hairline_strips(monkeypatch) -
         res = extract_structured_card_ocr(Image.new("RGB", (360, 640), color=(255, 255, 255)))
         assert res.question == "" and res.raw_text == ""
         assert all(w >= 16 and h >= 12 for w, h in called_dims)
+
+
+def test_blue_selection_vs_answer_key_reveal_and_pill_stillness(monkeypatch) -> None:
+    from pathlib import Path
+    from unittest.mock import MagicMock
+    from PIL import Image, ImageDraw
+    import quiz_assistant.solver as solver_mod
+    from quiz_assistant.frame_stability import TwoPhaseCardStateMachine, analyze_masked_card_frame
+    from quiz_assistant.ocr_guard import (
+        extract_ocr_question_and_options,
+        is_answer_reveal_card,
+        is_answer_reveal_visual,
+    )
+    from quiz_assistant.sumopod_client import SumoPodClient, reset_model_caps
+
+    reset_model_caps()
+    q_txt = "Pilih pernyataan berikut yang paling tepat?"
+    opts_txt = {"A": "Pilihan Alpha", "B": "Pilihan Beta", "C": "Pilihan Gamma", "D": "Pilihan Delta"}
+
+    # Active card with blue selected option (H/M < 3.5%)
+    blue_card = render_synthetic_shopee_screen(
+        {
+            "question": q_txt,
+            "options": opts_txt,
+            "timer_sec": 7,
+            "mode": "ACTIVE",
+        }
+    )
+    bw, bh = blue_card.size
+    draw = ImageDraw.Draw(blue_card)
+    draw.rectangle([int(bw * 0.12), int(bh * 0.44), int(bw * 0.88), int(bh * 0.56)], fill=(28, 120, 245))
+
+    # 1. Blue-selected card with bare "Jawabanmu" is NOT ANSWER_REVEAL
+    assert is_answer_reveal_visual(blue_card) is False
+    assert is_answer_reveal_card(blue_card, f"{q_txt}\nA. Pilihan Alpha Jawabanmu\nB. Pilihan Beta") is False
+    assert is_answer_reveal_card(blue_card, f"Pilih jawaban yang benar!\n{q_txt}") is False
+
+    # Bare "Jawabanmu" badge stripped from option text cleanly without corrupting options
+    parsed_q, parsed_opts = extract_ocr_question_and_options(
+        f"Q: {q_txt}\nA. Pilihan Alpha | Jawabanmu\nB. Pilihan Beta Jawabanmu\nC. Pilihan Gamma\nD. Pilihan Delta"
+    )
+    assert parsed_q and parsed_opts["A"] == "Pilihan Alpha" and parsed_opts["B"] == "Pilihan Beta"
+
+    # 2. Explicit post-key-reveal phrases OR green/red H/M >= 3.5% ARE ANSWER_REVEAL
+    reveal_img = _render_answer_reveal_screen(q_txt, opts_txt, timer_sec=2)
+    assert is_answer_reveal_visual(reveal_img) is True
+    assert is_answer_reveal_card(reveal_img, "") is True
+    for phrase in (
+        "Jawabanmu salah",
+        "Jawabanmu Benar!\nPenjelasan",
+        "Soal berikutnya dalam 3 detik",
+        "Hasil akhir dalam 5 detik",
+    ):
+        assert is_answer_reveal_card(blue_card, phrase) is True
+
+    # Backend solve_card_image does NOT short-circuit bare "Jawabanmu" on blue-selected active card
+    client = SumoPodClient(api_key="sk-test", openai_client=MagicMock())
+    ocr_selected = f"Q: {q_txt}\nA. Pilihan Alpha Jawabanmu\nB. Pilihan Beta\nC. Pilihan Gamma\nD. Pilihan Delta"
+    monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(ocr_selected), False, False, 5, ocr_selected))
+    monkeypatch.setattr(
+        client,
+        "complete_quiz",
+        lambda **kw: {
+            "letter": "B",
+            "text": "Pilihan Beta",
+            "answer": "B. Pilihan Beta",
+            "reasoning": "Terverifikasi opsi B.",
+            "confidence_tier": "VERIFIED_FACT",
+            "model": kw["model_id"],
+        },
+    )
+    solver = solver_mod.QuizSolver(client=client)
+    try:
+        res_sel, st_sel = solver.solve_card_image(_make_dummy_jpeg_bytes(), source="auto", profile_key="eco_smart", bypass_cache=True)
+        assert st_sel == 200 and res_sel["phase"] == "FULL_CARD" and res_sel["letter"] == "B"
+    finally:
+        client.close()
+        reset_model_caps()
+
+    # 3. Frontend state machine: blue selection stays strictly in SOLVED, Spectator top pill stays SOLVED, ONLY green/red enters WAITING_NEXT_QUESTION
+    clean_q1 = render_synthetic_shopee_screen({"question": q_txt, "options": opts_txt, "timer_sec": 10, "mode": "SPECTATOR"})
+    fsm = TwoPhaseCardStateMachine(settle_ms=220)
+    assert fsm.observe(clean_q1, timestamp_ms=0.0)["trigger"] is False
+    assert fsm.observe(clean_q1, timestamp_ms=110.0)["trigger"] is False
+    assert fsm.observe(clean_q1, timestamp_ms=220.0)["trigger"] is True
+    fsm.apply_solve_response({"phase": "FULL_CARD", "letter": "B", "answer": "B. Pilihan Beta"}, timestamp_ms=240.0)
+    assert fsm.card_state == "SOLVED"
+
+    # Top explanation banner pill shifts/appears in Spectator Mode before green/red highlight -> stays SOLVED (0 SOLVED-DEDUP calls)
+    pill_q1 = Image.new("RGB", clean_q1.size, (255, 255, 255))
+    shift_y = int(clean_q1.size[1] * 0.04)
+    pill_q1.paste(clean_q1.crop((0, shift_y, clean_q1.size[0], clean_q1.size[1])), (0, 0))
+    ImageDraw.Draw(pill_q1).rectangle([20, 45, clean_q1.size[0] - 20, 95], fill=(60, 75, 110))
+    obs_pill = fsm.observe(pill_q1, timestamp_ms=4200.0)
+    assert obs_pill["trigger"] is False and obs_pill["card_state"] == "SOLVED"
+
+    # Blue highlight in Block 2 keeps state strictly SOLVED (NOT WAITING_NEXT_QUESTION)
+    obs_blue = fsm.observe(blue_card, timestamp_ms=4500.0)
+    assert obs_blue["trigger"] is False
+    assert obs_blue["card_state"] == "SOLVED"
+    assert obs_blue["reason"] == "option_selected_waiting_key"
+
+    # Actual green/red reveal transitions SOLVED -> WAITING_NEXT_QUESTION and holds until H/M < 2.0% + new question
+    assert analyze_masked_card_frame(reveal_img)["is_answer_reveal"] is True
+    obs_rev = fsm.observe(reveal_img, timestamp_ms=5200.0)
+    assert obs_rev["trigger"] is False and obs_rev["card_state"] == "WAITING_NEXT_QUESTION"
+
+    html_txt = (Path(__file__).resolve().parents[1] / "src" / "quiz_assistant" / "templates" / "index.html").read_text(encoding="utf-8")
+    assert "Selesai dijawab — Menunggu kunci jawaban..." in html_txt
+    assert "Opsi dipilih — Menunggu kunci jawaban..." in html_txt
+    assert "Kunci jawaban tampil — Menunggu soal berikutnya..." in html_txt
+
+
+def test_dashscope_param_mutual_exclusion_starvation_guard_and_joke_hedge_fresh_socket(monkeypatch) -> None:
+    import time
+    from unittest.mock import MagicMock
+    from quiz_assistant import config as cfg
+    import quiz_assistant.solver as solver_mod
+    from quiz_assistant.sumopod_client import SumoPodClient, get_model_caps, reset_model_caps
+
+    reset_model_caps()
+    client = SumoPodClient(api_key="sk-test", openai_client=MagicMock())
+    try:
+        # 1. qwen4-max NEVER sends both reasoning_effort and thinking_budget; strips reasoning_effort & bumps max_tokens >= B + 260
+        kw_q4, used_q4, _ = client._build_request_kwargs(
+            model_id="qwen4-max",
+            caps=get_model_caps("qwen4-max"),
+            img_bytes=None,
+            b64_img=None,
+            mime_type="image/jpeg",
+            profile={
+                "thinking_enabled": True,
+                "reasoning_effort": "low",
+                "thinking_budget": 160,
+                "max_tokens": 200,
+                "bypass_thinking_floor": True,
+            },
+            search_mode="off",
+            read_timeout=5.0,
+            remaining=5.0,
+            text_prompt="Soal: contoh\nA. 1\nB. 2\nC. 3\nD. 4",
+        )
+        assert "reasoning_effort" not in kw_q4
+        assert kw_q4["extra_body"] == {"enable_thinking": True, "thinking_budget": 160}
+        assert kw_q4["max_tokens"] >= 160 + 260
+        assert used_q4["thinking_budget"] is True and used_q4["reasoning_effort"] is False
+
+        # 2. gemini/gemini-3.5-flash NEVER sends both reasoning_effort and thinking_budget; enforces starvation guard
+        kw_g35, used_g35, _ = client._build_request_kwargs(
+            model_id="gemini/gemini-3.5-flash",
+            caps=get_model_caps("gemini/gemini-3.5-flash"),
+            img_bytes=None,
+            b64_img=None,
+            mime_type="image/jpeg",
+            profile={
+                "thinking_enabled": True,
+                "reasoning_effort": "low",
+                "thinking_budget": 160,
+                "max_tokens": 180,
+                "bypass_thinking_floor": True,
+            },
+            search_mode="off",
+            read_timeout=5.0,
+            remaining=5.0,
+            text_prompt="Soal: contoh\nA. 1\nB. 2\nC. 3\nD. 4",
+        )
+        has_eb_tb = isinstance(kw_g35.get("extra_body"), dict) and ("thinking_budget" in kw_g35["extra_body"])
+        assert not ("reasoning_effort" in kw_g35 and has_eb_tb)
+        assert kw_g35["max_tokens"] >= 160 + 260
+
+        # 3. JOKE-HEDGE launches with fresh_socket=True, fresh_connection=True, reasoning_effort="low", max_tokens=320, no thinking_budget
+        joke_full = "Profesi apa yang paling sering sibuk?\nA. Satu\nB. Dua\nC. Tiga\nD. Empat"
+        monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(joke_full), False, False, 5, joke_full))
+        orig_prof = dict(cfg.MODEL_PROFILES["eco_smart"])
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "riddle_dual_cutoff_sec", 1.05)
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "joke_hedge_trigger_sec", 0.08)
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "zero_result_deadline_sec", 1.40)
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hard_deadline_sec", 1.70)
+
+        hedge_calls: list[dict[str, Any]] = []
+
+        def _stall_primary_hedge_wins(**kwargs):
+            mid = kwargs["model_id"]
+            cancel_ev = kwargs.get("cancel_event")
+            if mid in ("qwen4-max", "gemini/gemini-3.5-flash"):
+                end_t = time.time() + 1.5
+                while time.time() < end_t:
+                    if cancel_ev is not None and cancel_ev.is_set():
+                        raise RuntimeError("cancelled")
+                    time.sleep(0.02)
+                raise TimeoutError("stall")
+            hedge_calls.append(dict(kwargs))
+            return {
+                "letter": "D",
+                "text": "Empat",
+                "answer": "D. Empat",
+                "reasoning": "Makna kata mengarah ke opsi D.",
+                "confidence_tier": "HIGH_LOGIC",
+                "question_type": "PUN_JOKE_AMBIGUOUS",
+                "model": mid,
+            }
+
+        monkeypatch.setattr(client, "complete_quiz", _stall_primary_hedge_wins)
+        solver = solver_mod.QuizSolver(client=client)
+        try:
+            res_h, st_h = solver.solve_card_image(_make_dummy_jpeg_bytes(), source="auto", profile_key="eco_smart", bypass_cache=True)
+            assert st_h == 200
+            assert res_h["decision"] == "JOKE-HEDGE-RESCUE"
+            assert hedge_calls
+            hc = hedge_calls[0]
+            assert hc["model_id"] == "gpt-5.6-luna"
+            assert hc.get("fresh_socket") is True
+            assert hc.get("fresh_connection") is True
+            assert hc["profile"]["reasoning_effort"] == "low"
+            assert hc["profile"]["max_tokens"] == 320
+            assert hc["profile"].get("thinking_budget") is None
+        finally:
+            cfg.MODEL_PROFILES["eco_smart"].update(orig_prof)
+    finally:
+        client.close()
+        reset_model_caps()
+
 

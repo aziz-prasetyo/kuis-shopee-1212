@@ -463,6 +463,7 @@ class TwoPhaseCardStateMachine:
         self.last_lock_opt_ms: int | None = None
         self.options_placeholder_snapshot: dict[str, Any] | None = None
         self.last_solved_q_grid: np.ndarray | None = None
+        self.last_solved_opt_grid: np.ndarray | None = None
         self.last_solved_full_grid: np.ndarray | None = None
         self.last_solved_opt_blue_ratio: float = 0.0
         self.last_solved_at_ms: float = 0.0
@@ -522,6 +523,7 @@ class TwoPhaseCardStateMachine:
         self.stop_on_spectator = False
         self._active_recovery_ticks = 0
         self.last_solved_q_grid = None
+        self.last_solved_opt_grid = None
         self.last_solved_full_grid = None
         self.last_phase1_q_grid = None
         self.reset_for_new_question()
@@ -563,6 +565,8 @@ class TwoPhaseCardStateMachine:
             if response.get("already_solved") and self._last_locked_info is not None:
                 if self.last_solved_q_grid is None:
                     self.last_solved_q_grid = self._last_locked_info["q_ink_grid"]
+                if self.last_solved_opt_grid is None:
+                    self.last_solved_opt_grid = self._last_locked_info["opt_ink_grid"]
                 if self.last_solved_full_grid is None:
                     self.last_solved_full_grid = self._last_locked_info["ink_grid"]
                 self.last_solved_opt_blue_ratio = float(
@@ -604,6 +608,7 @@ class TwoPhaseCardStateMachine:
 
         if self._last_locked_info is not None:
             self.last_solved_q_grid = self._last_locked_info["q_ink_grid"]
+            self.last_solved_opt_grid = self._last_locked_info["opt_ink_grid"]
             self.last_solved_full_grid = self._last_locked_info["ink_grid"]
             self.last_solved_opt_blue_ratio = float(self._last_locked_info.get("opt_blue_ratio", 0.0))
         self.last_rendered_answer = {
@@ -683,8 +688,7 @@ class TwoPhaseCardStateMachine:
             }
 
         if self.card_state == "WAITING_NEXT_QUESTION":
-            blue_lock_cleared = info["opt_blue_ratio"] <= max(0.025, self.last_solved_opt_blue_ratio + 0.010)
-            reveal_cleared = (info["opt_result_ratio"] < 0.020) and (info["result_ratio"] < 0.020) and blue_lock_cleared
+            reveal_cleared = (info["opt_result_ratio"] < 0.020) and (info["result_ratio"] < 0.020)
             if not reveal_cleared:
                 self._reset_q_window()
                 self._reset_opt_window()
@@ -711,7 +715,7 @@ class TwoPhaseCardStateMachine:
                 }
             if info["is_clean_question"]:
                 ref_q = self.last_solved_q_grid if self.last_solved_q_grid is not None else self._reveal_q_grid
-                q_diverged = True if ref_q is None else (min_shifted_grid_diff(info["q_ink_grid"], ref_q, max_dy=1) >= 0.18)
+                q_diverged = True if ref_q is None else (min_shifted_grid_diff(info["q_ink_grid"], ref_q, max_dy=2) >= 0.20)
                 if self._card_gone_during_wait or q_diverged:
                     self.reset_for_new_question()
                 else:
@@ -742,33 +746,6 @@ class TwoPhaseCardStateMachine:
         blue_lock_active = (
             info["opt_blue_ratio"] >= 0.025 and (info["opt_blue_ratio"] - self.last_solved_opt_blue_ratio) >= 0.015
         ) or (info["opt_blue_ratio"] >= 0.06)
-        if self.card_state == "SOLVED" and (
-            info["is_answer_reveal"]
-            or info["opt_result_ratio"] >= 0.030
-            or info["result_ratio"] >= 0.030
-            or blue_lock_active
-        ):
-            self.card_state = "WAITING_NEXT_QUESTION"
-            if self.last_solved_q_grid is not None:
-                self._reveal_q_grid = self.last_solved_q_grid
-            elif info["q_ink_count"] >= 10:
-                self._reveal_q_grid = info["q_ink_grid"]
-            self._card_gone_during_wait = False
-            self.options_placeholder_snapshot = None
-            self.last_phase1_q_grid = None
-            self._result_ticks = 0
-            self._reset_q_window()
-            self._reset_opt_window()
-            return {
-                "trigger": False,
-                "trigger_phase": None,
-                "card_state": self.card_state,
-                "reason": "post_answer_lock_or_reveal",
-                "lock_q_ms": self.last_lock_q_ms,
-                "lock_opt_ms": self.last_lock_opt_ms,
-                "info": info,
-            }
-
         if info["is_answer_reveal"]:
             self.card_state = "WAITING_NEXT_QUESTION"
             if self.last_solved_q_grid is not None:
@@ -829,13 +806,30 @@ class TwoPhaseCardStateMachine:
         opt_ink = info["opt_ink_grid"]
         opt_luma = info["opt_luma_grid"]
         d_solved_q = min_shifted_grid_diff(q_ink, self.last_solved_q_grid, max_dy=1)
+        d_solved_opt = (
+            min_shifted_grid_diff(opt_ink, self.last_solved_opt_grid, max_dy=1)
+            if self.last_solved_opt_grid is not None
+            else 1.0
+        )
         d_solved_full = grid_diff(info["ink_grid"], self.last_solved_full_grid)
 
         if self.card_state == "SOLVED":
+            if blue_lock_active:
+                self._reset_q_window()
+                return {
+                    "trigger": False,
+                    "trigger_phase": None,
+                    "card_state": self.card_state,
+                    "reason": "option_selected_waiting_key",
+                    "lock_q_ms": self.last_lock_q_ms,
+                    "lock_opt_ms": self.last_lock_opt_ms,
+                    "info": info,
+                }
             new_q_detected = (
                 (not blue_lock_active)
                 and info["opt_result_ratio"] < 0.015
                 and info["result_ratio"] < 0.015
+                and (self.last_solved_opt_grid is None or d_solved_opt >= 0.18)
                 and (
                     (self.last_solved_q_grid is not None and d_solved_q >= 0.18)
                     or (

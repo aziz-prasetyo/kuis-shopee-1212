@@ -504,6 +504,7 @@
     let lastSolvedAt = 0;
     let lastSolvedGrid = null;
     let lastSolvedQuestionGrid = null;
+    let lastSolvedOptGrid = null;
     let lastSolvedOptBlueRatio = 0;
     let lastRenderedAnswer = null;
     let activeQuestionGrid = null;
@@ -628,6 +629,7 @@
       if (clearSolved) {
         lastSolvedGrid = null;
         lastSolvedQuestionGrid = null;
+        lastSolvedOptGrid = null;
         lastSolvedOptBlueRatio = 0;
         lastLockQMs = null;
         lastLockOptMs = null;
@@ -1538,8 +1540,7 @@
       }
 
       if (cardState === "WAITING_NEXT_QUESTION") {
-        const blueLockCleared = info.optBlueRatio <= Math.max(0.025, lastSolvedOptBlueRatio + 0.010);
-        const revealCleared = (info.optResultRatio < 0.020) && (info.resultRatio < 0.020) && blueLockCleared;
+        const revealCleared = (info.optResultRatio < 0.020) && (info.resultRatio < 0.020);
         if (!revealCleared) {
           resetQuestionWindow();
           resetOptionsWindow();
@@ -1556,50 +1557,46 @@
         }
         if (isCleanQuestion) {
           const refQ = lastSolvedQuestionGrid || revealQuestionGrid;
-          const qDiverged = !refQ || minShiftedGridDiff(info.qInkGrid, refQ, 1) >= 0.18;
+          const qDiverged = !refQ || minShiftedGridDiff(info.qInkGrid, refQ, 2) >= 0.20;
           if (cardGoneDuringWait || qDiverged) {
             resetCardToIdle(false);
             setLiveStateBanner("IDLE", "Soal baru terdeteksi — Stabilisasi...");
           } else {
             resetQuestionWindow();
             resetOptionsWindow();
-            setLiveStateBanner("WAITING_NEXT_QUESTION", "Selesai Dijawab — Menunggu soal berikutnya...");
-            autoStatusEl.textContent = `[#${solvedCount}/10 ${lockTag}] Selesai Dijawab — Menunggu soal baru...`;
+            setLiveStateBanner("WAITING_NEXT_QUESTION", "Kunci jawaban tampil — Menunggu soal berikutnya...");
+            autoStatusEl.textContent = `[#${solvedCount}/10 ${lockTag}] Kunci jawaban tampil — Menunggu soal baru...`;
             return;
           }
         } else {
           resetQuestionWindow();
           resetOptionsWindow();
-          setLiveStateBanner("WAITING_NEXT_QUESTION", "Menunggu soal berikutnya...");
+          setLiveStateBanner("WAITING_NEXT_QUESTION", "Kunci jawaban tampil — Menunggu soal berikutnya...");
           autoStatusEl.textContent = `[#${solvedCount}/10 ${lockTag}] Menunggu soal baru...`;
           return;
         }
       }
 
       const blueLockActive = (info.optBlueRatio >= 0.025 && (info.optBlueRatio - lastSolvedOptBlueRatio) >= 0.015) || (info.optBlueRatio >= 0.06);
-      if (cardState === "SOLVED" && (info.isAnswerReveal || info.optResultRatio >= 0.030 || info.resultRatio >= 0.030 || blueLockActive)) {
-        enterWaitingNextQuestion(
-          info,
-          lockTag,
-          resPct,
-          blueLockActive && info.optResultRatio < 0.030
-            ? "Selesai Dijawab — Menunggu kunci/soal berikutnya..."
-            : "Kunci jawaban tampil — Menunggu soal berikutnya..."
-        );
-        return;
-      }
-
       if (info.isAnswerReveal) {
-        enterWaitingNextQuestion(info, lockTag, resPct);
+        enterWaitingNextQuestion(info, lockTag, resPct, "Kunci jawaban tampil — Menunggu soal berikutnya...");
         return;
       }
 
       const dSolvedQ = minShiftedGridDiff(info.qInkGrid, lastSolvedQuestionGrid, 1);
+      const dSolvedOpt = lastSolvedOptGrid ? minShiftedGridDiff(info.optInkGrid, lastSolvedOptGrid, 1) : 1.0;
       const dSolvedFull = gridDiff(info.inkGrid, lastSolvedGrid);
       const dSolvedPct = Math.round(dSolvedFull * 100);
 
-      // 1. State == SOLVED: wait for reveal/result OR genuine new question (NEVER wipe card on post-answer lock/pill shift)
+      // 1. State == SOLVED: wait strictly for green/red answer key OR genuine new question (NEVER exit on blue selection or top explanation pill shift)
       if (cardState === "SOLVED") {
+        if (blueLockActive) {
+          resultTicks = 0;
+          resetQuestionWindow();
+          setLiveStateBanner("SOLVED", "Opsi dipilih — Menunggu kunci jawaban...");
+          autoStatusEl.textContent = `[#${solvedCount}/10 ${lockTag}] Opsi dipilih — Menunggu kunci jawaban...`;
+          return;
+        }
         if (isResultOrBlank) {
           if (info.whiteRatio < 0.22) {
             resultTicks++;
@@ -1609,12 +1606,14 @@
             }
           } else {
             resultTicks = 0;
+            setLiveStateBanner("SOLVED", "Selesai dijawab — Menunggu kunci jawaban...");
           }
-          autoStatusEl.textContent = `[#${solvedCount}/10 ${lockTag}] TERJAWAB | H/M:${resPct}%`;
+          autoStatusEl.textContent = `[#${solvedCount}/10 ${lockTag}] Selesai dijawab — Menunggu kunci jawaban... | H/M:${resPct}%`;
           return;
         }
         resultTicks = 0;
-        const newQuestionWhileSolved = isCleanQuestion && !blueLockActive && info.optResultRatio < 0.015 && info.resultRatio < 0.015 && (
+        const newQuestionWhileSolved = isCleanQuestion && !blueLockActive && info.optResultRatio < 0.015 && info.resultRatio < 0.015 &&
+          (!lastSolvedOptGrid || dSolvedOpt >= 0.18) && (
           (lastSolvedQuestionGrid && dSolvedQ >= 0.18) ||
           ((Date.now() - lastSolvedAt >= 3500) && dSolvedFull >= 0.26 && dSolvedQ >= 0.14)
         );
@@ -1624,8 +1623,8 @@
           return;
         }
         resetQuestionWindow();
-        setLiveStateBanner("SOLVED", `Terjawab — Putih:${whitePct}% Beda:${dSolvedPct}%`);
-        autoStatusEl.textContent = `[#${solvedCount}/10 ${lockTag}] TERJAWAB | Putih:${whitePct}% Beda:${dSolvedPct}%`;
+        setLiveStateBanner("SOLVED", "Selesai dijawab — Menunggu kunci jawaban...");
+        autoStatusEl.textContent = `[#${solvedCount}/10 ${lockTag}] Selesai dijawab — Menunggu kunci jawaban... | Putih:${whitePct}%`;
         return;
       }
 
@@ -1920,6 +1919,7 @@
         if (data.already_solved) {
           const curLockTag = autoCardLocked ? `LOCK(${activeTopPct}-${activeBotPct}%)` : "MANUAL";
           lastSolvedQuestionGrid = preCheck.qInkGrid || activeQuestionGrid || lastSolvedQuestionGrid;
+          lastSolvedOptGrid = preCheck.optInkGrid || lastSolvedOptGrid;
           lastSolvedGrid = preCheck.inkGrid || activeFullGridSnapshot || lastSolvedGrid;
           lastSolvedOptBlueRatio = preCheck.optBlueRatio || lastSolvedOptBlueRatio;
           lastSolvedAt = Date.now();
@@ -1929,13 +1929,14 @@
               `#${solvedCount}/10 [SUDAH DIJAWAB | 0 Kuota] | ${data.answer || '-'}`
             );
           }
-          enterWaitingNextQuestion(preCheck, curLockTag, null, "Selesai Dijawab — Menunggu soal berikutnya...");
+          enterWaitingNextQuestion(preCheck, curLockTag, null, "Selesai dijawab — Menunggu kunci jawaban...");
           return;
         }
 
         // Phase 2 or simultaneous FULL_CARD -> mark solved & fire TTS
         solvedCount++;
         lastSolvedQuestionGrid = preCheck.qInkGrid || activeQuestionGrid;
+        lastSolvedOptGrid = preCheck.optInkGrid || null;
         lastSolvedGrid = preCheck.inkGrid || activeFullGridSnapshot;
         lastSolvedOptBlueRatio = preCheck.optBlueRatio || 0;
         lastSolvedAt = Date.now();
@@ -1963,7 +1964,7 @@
         const lockOptPart = (typeof lockOptMs === 'number') ? ` lock_opt=${lockOptMs}ms` : "";
         const metaSummary = `#${solvedCount}/10 [${langTag}]${decTag}${payloadTag}${riskTag}${webTag} | ${elapsed}d (Guard ${data.ocr_ms}ms + LLM ${data.llm_ms}ms${thTag}${lockQPart}${lockOptPart})${votesTag} | ${data.model}${specTag}`;
         renderSolvedAnswerCard(data, metaSummary);
-        setLiveStateBanner("SOLVED", `#${solvedCount}/10 Terjawab (${data.decision || 'OK'}) — Menunggu kunci jawaban...`);
+        setLiveStateBanner("SOLVED", "Selesai dijawab — Menunggu kunci jawaban...");
         if (data.speak_tts !== false) {
           speakAnswer(letter, text, ttsLang, confPct, needsCheck);
         }

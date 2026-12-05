@@ -110,8 +110,22 @@ _CARD_BOILERPLATE_RE = re.compile(
     re.I,
 )
 
+_SELECTED_BADGE_RE = re.compile(
+    r"(?:\s*[|\-\u2014\u2013\(\[]*\s*\bjawabanmu\b(?!\s+(?:benar|salah)\b)[\]\)]*)",
+    re.I,
+)
+
+
+def _strip_selected_badge_text(text: str) -> str:
+    """Strip blue-selection badge label ('Jawabanmu') from option text without stripping Benar/Salah reveal phrases."""
+    if not text:
+        return ""
+    cleaned = _SELECTED_BADGE_RE.sub(" ", text)
+    return normalize_ocr_whitespace(cleaned).strip(" \t\r\n.,;:-|()[]")
+
+
 ANSWER_REVEAL_TEXT_RE = re.compile(
-    r"(?:\bjawabanmu\b(?:\s+(?:benar|salah))?|\bsoal\s+berikutnya\s+dalam\b|\bhasil\s+akhir\s+dalam\b|\bjawaban\s+yang\s+benar\b)",
+    r"(?:\bjawabanmu\s+(?:benar|salah)\b|\bsoal\s+berikutnya\s+dalam\b|\bhasil\s+akhir\s+dalam\b)",
     re.I,
 )
 
@@ -1155,7 +1169,7 @@ def extract_ocr_question_and_options(ocr_text: str) -> tuple[str, dict[str, str]
         if m:
             ltr_raw = m.group(1) or m.group(2) or ""
             ltr = ltr_raw.upper()[:1]
-            body = m.group(3).strip(" \t\r\n.,;:")
+            body = _strip_selected_badge_text(m.group(3))
             if ltr in ("A", "B", "C", "D") and body and ltr not in options:
                 options[ltr] = body
                 continue
@@ -1840,11 +1854,13 @@ def extract_structured_card_ocr(
             opts: dict[str, str] = {}
             for k in ("A", "B", "C", "D"):
                 raw_k = out_by_slot.get(k, "")
-                val = strip_spectator_banner_text(raw_k) or normalize_ocr_whitespace(raw_k)
+                val = _strip_selected_badge_text(strip_spectator_banner_text(raw_k) or normalize_ocr_whitespace(raw_k))
                 if not val and is_valid_ocr_crop(opt_crops[k]):
                     boost_pre = _preprocess_ocr_strip(opt_crops[k], low_contrast_boost=True)
                     retry_raw = engine.recognize_image(boost_pre, psm=6 if opt_psms[k] != 6 else 7)
-                    val = strip_spectator_banner_text(retry_raw) or normalize_ocr_whitespace(retry_raw)
+                    val = _strip_selected_badge_text(
+                        strip_spectator_banner_text(retry_raw) or normalize_ocr_whitespace(retry_raw)
+                    )
                 opts[k] = val
 
             is_spec = bool(is_spec_visual or has_banner_text)
@@ -1979,10 +1995,12 @@ def is_answer_reveal_card(
     card_img: Image.Image | bytes | None = None,
     full_text: str = "",
 ) -> bool:
-    """Return True on post-answer key reveal screens via reveal text cues or green/red Block-2 highlights."""
+    """Return True strictly on green/red visual reveal (H/M >= 3.5%) or explicit post-key-reveal phrases."""
+    if card_img is not None and is_answer_reveal_visual(card_img):
+        return True
     if full_text and ANSWER_REVEAL_TEXT_RE.search(full_text):
         return True
-    return is_answer_reveal_visual(card_img)
+    return False
 
 
 def detect_card_phase(

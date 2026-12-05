@@ -1509,21 +1509,70 @@ class SumoPodClient:
 
         effort = profile.get("reasoning_effort")
         tb_raw = profile.get("thinking_budget")
-        if tb_raw is not None and caps.thinking_budget:
-            tb_val = max(0, int(tb_raw))
-            if spec.get("provider") == "alibaba":
+        provider = str(spec.get("provider") or "").strip().lower()
+        active_thinking_budget = 0
+
+        if provider == "alibaba":
+            # DashScope rejects reasoning_effort when enable_thinking/thinking_budget is present.
+            if tb_raw is not None and caps.thinking_budget and thinking_enabled:
+                tb_val = max(0, int(tb_raw))
                 extra_body["enable_thinking"] = tb_val > 0
                 if tb_val > 0:
                     extra_body["thinking_budget"] = tb_val
-                used_features["thinking_budget"] = True
-            elif spec.get("provider") == "google":
+                    active_thinking_budget = tb_val
+                    used_features["thinking_budget"] = True
+                effort = None
+            elif (not thinking_enabled) and caps.thinking_budget:
+                extra_body["enable_thinking"] = False
+                effort = None
+            elif effort is not None and str(effort).strip() != "" and caps.thinking_budget:
+                eff_low = str(effort).strip().lower()
+                if eff_low == "none":
+                    extra_body["enable_thinking"] = False
+                else:
+                    tb_val = {"minimal": 128, "low": 160, "medium": 512, "high": 1024}.get(eff_low, 160)
+                    extra_body["enable_thinking"] = True
+                    extra_body["thinking_budget"] = tb_val
+                    active_thinking_budget = tb_val
+                    used_features["thinking_budget"] = True
+                effort = None
+        elif tb_raw is not None and caps.thinking_budget:
+            tb_val = max(0, int(tb_raw))
+            if provider == "google":
                 if tb_val == 0 and spec.get("supports_reasoning_effort") and caps.reasoning_effort and effort is None:
                     effort = "none"
+                elif tb_val > 0 and thinking_enabled:
+                    active_thinking_budget = tb_val
+                    if not (
+                        spec.get("supports_reasoning_effort")
+                        and caps.reasoning_effort
+                        and effort is not None
+                        and str(effort).strip() != ""
+                    ):
+                        extra_body["thinking_budget"] = tb_val
+                        used_features["thinking_budget"] = True
+            elif tb_val > 0 and thinking_enabled:
+                active_thinking_budget = tb_val
+                extra_body["thinking_budget"] = tb_val
+                used_features["thinking_budget"] = True
+                effort = None
 
         if spec.get("supports_reasoning_effort") and caps.reasoning_effort:
-            if effort is not None and str(effort).strip() != "":
+            if effort is not None and str(effort).strip() != "" and ("thinking_budget" not in extra_body):
                 kwargs["reasoning_effort"] = str(effort).strip()
                 used_features["reasoning_effort"] = True
+
+        # Strict mutual-exclusion guard: NEVER send reasoning_effort and thinking_budget simultaneously
+        if "thinking_budget" in extra_body:
+            kwargs.pop("reasoning_effort", None)
+            used_features["reasoning_effort"] = False
+        elif "reasoning_effort" in kwargs:
+            extra_body.pop("thinking_budget", None)
+            used_features["thinking_budget"] = False
+
+        # Starvation invariant: SumoPod/LiteLLM counts thinking_tokens + output_tokens inside max_tokens
+        if active_thinking_budget > 0 and thinking_enabled:
+            kwargs["max_tokens"] = max(int(kwargs["max_tokens"]), active_thinking_budget + 260)
 
         if extra_body:
             kwargs["extra_body"] = extra_body
@@ -1799,8 +1848,11 @@ class SumoPodClient:
         fail_on_vision_400: bool = False,
         riddle_mode: str | bool = "",
         wordplay_seeds: dict[str, Any] | str | None = None,
+        fresh_socket: bool | None = None,
     ) -> dict[str, Any]:
         """Invoke SumoPod streaming chat completion with 400 isolation and max-1-round search."""
+        if fresh_socket is not None:
+            fresh_connection = bool(fresh_socket)
         clean_text_prompt = (text_prompt or "").strip()
         if (not clean_text_prompt) and b64_img is None and img_bytes is not None:
             b64_img = base64.b64encode(img_bytes).decode("ascii")

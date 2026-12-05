@@ -376,9 +376,9 @@ def build_riddle_lateral_system_prompt(
 def build_wordplay_seeds_system_prompt() -> str:
     """Build ultra-fast non-thinking Phase-1 linguistic cue extraction prompt (never guesses answer)."""
     return (
-        "Extract compact Indonesian/English wordplay cues for the key predicate/attribute in the quiz question. "
-        "NEVER guess an answer. Output ONLY valid JSON:\n"
-        '{"slang_synonyms":["<4-6 concise everyday/colloquial/slang Indonesian synonyms & truncated slang roots>"],'
+        "Extract compact Indonesian/English wordplay cues for the question's key predicate/trait. "
+        "NEVER guess any quiz answer. Output ONLY valid JSON:\n"
+        '{"slang_synonyms":["<4-6 short spoken/colloquial Indonesian informal synonyms, everyday slang, & clipped single/two-syllable root forms>"],'
         '"syllable_splits":["<3-5 brief syllable-split or sound-alike Indonesian decompositions of those synonyms>"],'
         '"en_idioms":["<2-3 English translations/idioms if pun else []>"]}'
     )
