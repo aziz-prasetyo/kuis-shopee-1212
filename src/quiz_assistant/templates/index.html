@@ -12,38 +12,40 @@
       margin: 0;
       padding: 12px;
     }
-    .wrap { max-width: 560px; margin: 0 auto; }
+    .wrap { max-width: 600px; margin: 0 auto; }
     .topbar {
       display: flex;
       justify-content: space-between;
       align-items: center;
-      margin-bottom: 8px;
+      margin-bottom: 6px;
       font-size: 12px;
       gap: 6px;
       flex-wrap: wrap;
     }
-    .badges { display: flex; gap: 5px; align-items: center; flex-wrap: wrap; }
+    .topbar-left { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .badges { display: flex; gap: 4px; align-items: center; flex-wrap: wrap; }
     .badge {
-      padding: 3px 8px;
+      padding: 2px 7px;
       border-radius: 999px;
       background: #1e293b;
       color: #4ade80;
       font-weight: 700;
-      font-size: 11px;
+      font-size: 10.5px;
     }
     .badge.clock { color: #fbbf24; font-family: ui-monospace, monospace; }
     .badge.balance { color: #38bdf8; font-family: ui-monospace, monospace; cursor: pointer; }
+    .badge.qnum { color: #e2e8f0; background: #1e3a5f; }
     .badge.live { background: #dc2626; color: #fff; }
     .badge.err { color: #f87171; }
 
     .result-card {
       background: #111827;
       border: 2px solid #334155;
-      border-radius: 14px;
-      padding: 14px;
-      margin-bottom: 10px;
+      border-radius: 13px;
+      padding: 10px 12px 8px;
+      margin-bottom: 7px;
       text-align: center;
-      min-height: 150px;
+      min-height: 128px;
       display: flex;
       flex-direction: column;
       justify-content: center;
@@ -61,20 +63,20 @@
     .result-card.opt-ERR { border-color: #ef4444; background: #2c1010; }
     .result-card.low-conf { border-style: dashed; border-color: #facc15 !important; }
 
-    #meta { font-size: 11.5px; color: #94a3b8; margin-bottom: 6px; }
+    #meta { font-size: 11px; color: #94a3b8; margin-bottom: 5px; }
     .ans-row {
       display: flex;
       align-items: center;
       justify-content: center;
-      gap: 14px;
+      gap: 12px;
     }
     #letterBox {
       display: none;
-      min-width: 72px;
-      height: 72px;
-      line-height: 72px;
-      border-radius: 14px;
-      font-size: 44px;
+      min-width: 64px;
+      height: 64px;
+      line-height: 64px;
+      border-radius: 12px;
+      font-size: 38px;
       font-weight: 900;
       color: #fff;
       text-align: center;
@@ -85,11 +87,36 @@
     .opt-C #letterBox { display: inline-block; background: #16a34a; }
     .opt-D #letterBox { display: inline-block; background: #9333ea; }
     #answerText {
-      font-size: 27px;
+      font-size: 25px;
       font-weight: 800;
       color: #f8fafc;
       word-break: break-word;
     }
+    .backup-bar {
+      display: none;
+      margin-top: 7px;
+      padding: 6px 10px;
+      border-radius: 8px;
+      border: 1.5px solid #f59e0b;
+      background: rgba(245, 158, 11, 0.16);
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      flex-wrap: wrap;
+      font-size: 13px;
+      color: #fef08a;
+    }
+    .backup-pill {
+      padding: 2px 7px;
+      border-radius: 6px;
+      background: #b45309;
+      color: #fff;
+      font-size: 10px;
+      font-weight: 800;
+      letter-spacing: 0.4px;
+    }
+    .backup-src { font-size: 11px; color: #fde68a; opacity: 0.9; }
+    #backupText { font-weight: 800; color: #fde047; }
     .conf-row {
       margin-top: 7px;
       display: none;
@@ -121,14 +148,14 @@
     .mode-bar {
       display: grid;
       grid-template-columns: 1fr 1fr 1fr;
-      gap: 6px;
-      margin-bottom: 8px;
+      gap: 5px;
+      margin-bottom: 6px;
     }
     .mode-btn {
-      padding: 9px 6px;
-      font-size: 12px;
+      padding: 7px 6px;
+      font-size: 11.5px;
       font-weight: 700;
-      border-radius: 9px;
+      border-radius: 8px;
       background: #1e293b;
       color: #94a3b8;
       border: 1px solid #334155;
@@ -140,10 +167,15 @@
       border-color: #38bdf8;
     }
 
-    .btn-row { display: flex; gap: 7px; margin-bottom: 8px; }
+    .action-strip {
+      display: grid;
+      grid-template-columns: 1.7fr 1.15fr 0.85fr 0.75fr;
+      gap: 5px;
+      margin-bottom: 6px;
+    }
     button {
       border: none;
-      border-radius: 10px;
+      border-radius: 9px;
       font-weight: 700;
       cursor: pointer;
       color: #fff;
@@ -152,24 +184,46 @@
     button:active { transform: scale(0.99); }
     button:disabled { opacity: 0.42; cursor: not-allowed; }
 
-    #btnSolve {
-      width: 100%;
-      padding: 14px;
-      font-size: 17px;
-      background: #16a34a;
-      margin-bottom: 8px;
+    #btnSolve { padding: 10px 8px; font-size: 13px; background: #16a34a; }
+    #btnShare { padding: 10px 8px; font-size: 12px; background: #2563eb; }
+    #btnWarmup { padding: 10px 6px; font-size: 11.5px; background: #334155; }
+    #btnNewSession { padding: 10px 6px; font-size: 11.5px; background: #475569; }
+    @media (max-width: 500px) {
+      .action-strip { grid-template-columns: 1fr 1fr; }
     }
-    #btnShare { flex: 1.3; padding: 10px; font-size: 13px; background: #2563eb; }
-    #btnWarmup { flex: 1; padding: 10px; font-size: 13px; background: #334155; }
-    #btnNewSession { padding: 10px 11px; font-size: 12px; background: #475569; }
 
-    .panel {
+    .settings-drawer {
       background: #111827;
       border: 1px solid #1e293b;
-      border-radius: 12px;
-      padding: 10px 12px;
-      margin-bottom: 8px;
-      font-size: 12px;
+      border-radius: 10px;
+      margin-bottom: 7px;
+      font-size: 11.5px;
+    }
+    .settings-drawer > summary {
+      list-style: none;
+      cursor: pointer;
+      padding: 7px 11px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      font-weight: 700;
+      color: #cbd5e1;
+      user-select: none;
+    }
+    .settings-drawer > summary::-webkit-details-marker { display: none; }
+    .drawer-pills {
+      font-size: 10.5px;
+      font-weight: 600;
+      color: #38bdf8;
+      background: #0f172a;
+      border: 1px solid #1e293b;
+      padding: 2px 8px;
+      border-radius: 999px;
+    }
+    .drawer-body {
+      padding: 6px 11px 9px;
+      border-top: 1px solid #1e293b;
     }
     .controls-grid {
       display: flex;
@@ -250,14 +304,14 @@
     .live-state-strip {
       display: flex;
       align-items: center;
-      justify-content: space-between;
+      justify-content: center;
       gap: 8px;
-      padding: 6px 11px;
-      margin-bottom: 8px;
-      border-radius: 9px;
+      padding: 5px 10px;
+      margin-top: 7px;
+      border-radius: 8px;
       border: 1px solid #334155;
       background: #0f172a;
-      font-size: 11.5px;
+      font-size: 11px;
       font-weight: 700;
       color: #cbd5e1;
     }
@@ -281,50 +335,63 @@
 
     .preview-wrap {
       background: #020617;
+      border: 1px solid #1e293b;
       border-radius: 10px;
       padding: 8px;
       text-align: center;
-      min-height: 110px;
+      min-height: 160px;
       display: flex;
+      flex-direction: column;
       justify-content: center;
       align-items: center;
+      gap: 6px;
     }
     .video-stage {
       position: relative;
-      display: inline-block;
+      display: inline-flex;
+      justify-content: center;
+      align-items: center;
+      width: 100%;
       line-height: 0;
     }
-    #video {
+    #previewCanvas {
       display: block;
       max-width: 100%;
-      max-height: 230px;
-      border-radius: 6px;
+      max-height: 440px;
+      width: auto;
+      height: auto;
+      border-radius: 7px;
       background: #000;
     }
-    #cropOverlay {
-      position: absolute;
-      left: 4%;
-      right: 4%;
-      border: 2px solid #22c55e;
-      background: rgba(34, 197, 94, 0.08);
-      pointer-events: none;
-      display: none;
-      transition: top 0.08s, height 0.08s;
+    .preview-legend {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 10px;
+      font-size: 10.5px;
+      color: #94a3b8;
+      line-height: 1.2;
     }
-    #cropOverlay.manual {
-      border-color: #ef4444;
-      background: rgba(239, 68, 68, 0.08);
-    }
+    .leg-item { display: inline-flex; align-items: center; gap: 4px; }
+    .leg-dot { width: 9px; height: 9px; border-radius: 2px; display: inline-block; }
+    #video { display: none; }
+    #cropOverlay { display: none; }
   </style>
 </head>
 <body>
   <div class="wrap">
     <div class="topbar">
-      <strong>Kuis 12.12 — SumoPod Multi-Model AI</strong>
+      <div class="topbar-left">
+        <strong>Asisten Kuis 12.12</strong>
+        <span id="questionCounterBadge" class="badge qnum">Soal 0/10</span>
+      </div>
       <div class="badges">
         <span id="balanceBadge" class="badge balance" title="Klik untuk segarkan saldo SumoPod">Saldo: --</span>
-        <span id="clockBadge" class="badge clock">12:12 --:--</span>
         <span id="healthBadge" class="badge">Siap</span>
+        <span id="clockBadge" class="badge clock">12:12 --:--</span>
+        <span id="spectatorStateBadge" class="spec-badge running">Penonton: AKTIF</span>
+        <button type="button" id="btnSpectatorStop" class="btn-spec-stop" title="Hentikan paksa solving saat Mode Penonton">Stop</button>
+        <button type="button" id="btnSpectatorStart" class="btn-spec-start" title="Aktifkan kembali solving Mode Penonton" style="display:none;">Start</button>
       </div>
     </div>
 
@@ -334,85 +401,96 @@
         <span id="letterBox"></span>
         <span id="answerText">-</span>
       </div>
+      <div id="backupOptionBar" class="backup-bar">
+        <span class="backup-pill">CADANGAN</span>
+        <span id="backupText"></span>
+        <span id="backupSourceBadge" class="backup-src"></span>
+      </div>
       <div class="conf-row" id="confRow">
         <span class="conf-pill conf-high" id="confBadge">Keyakinan: -</span>
       </div>
       <div id="reasoningBox"></div>
+      <div id="liveStateBanner" class="live-state-strip state-idle">Siap — Hubungkan layar HP untuk mulai memantau</div>
     </div>
-
-    <div id="liveStateBanner" class="live-state-strip state-idle">Siap — Hubungkan layar HP untuk mulai memantau</div>
 
     <div class="mode-bar">
-      <button class="mode-btn active" id="modeAuto" onclick="setAppMode('AUTO')">1. Auto Penuh</button>
-      <button class="mode-btn" id="modeSemi" onclick="setAppMode('SEMI')">2. Semi-Auto</button>
-      <button class="mode-btn" id="modeManual" onclick="setAppMode('MANUAL')">3. Manual Penuh</button>
+      <button class="mode-btn active" id="modeAuto" onclick="setAppMode('AUTO')">1. Auto</button>
+      <button class="mode-btn" id="modeSemi" onclick="setAppMode('SEMI')">2. Semi</button>
+      <button class="mode-btn" id="modeManual" onclick="setAppMode('MANUAL')">3. Manual</button>
     </div>
 
-    <button id="btnSolve" disabled>JAWAB SEKARANG (SPASI)</button>
-
-    <div class="btn-row">
+    <div class="action-strip">
+      <button id="btnSolve" disabled>JAWAB (SPASI)</button>
       <button id="btnShare">Pilih Layar HP</button>
-      <button id="btnWarmup">Warm-up (0 Kuota)</button>
-      <button id="btnNewSession" title="Reset hitungan 0/10 & detektor">Reset 0/10</button>
+      <button id="btnWarmup">Warm-up</button>
+      <button id="btnNewSession" title="Reset hitungan 0/10 & detektor">Reset</button>
     </div>
 
-    <div class="panel">
-      <div class="controls-grid">
-        <label><input type="checkbox" id="autoCardToggle" checked> Auto-Kunci Kartu Putih (Anti-Chat)</label>
-        <div class="spectator-ctrl">
-          <span id="spectatorStateBadge" class="spec-badge running">Penonton: AKTIF</span>
-          <button type="button" id="btnSpectatorStop" class="btn-spec-stop" title="Hentikan paksa solving saat Mode Penonton (Pemain Aktif tetap jalan)">Stop Penonton</button>
-          <button type="button" id="btnSpectatorStart" class="btn-spec-start" title="Aktifkan kembali solving Mode Penonton sekarang" style="display:none;">Start Penonton</button>
+    <details id="settingsDrawer" class="settings-drawer">
+      <summary>
+        <span>Pengaturan & Kalibrasi ▾</span>
+        <span id="settingsSummaryPills" class="drawer-pills">Eco-Smart | Off | Auto-Kunci</span>
+      </summary>
+      <div class="drawer-body">
+        <div class="controls-grid">
+          <label><input type="checkbox" id="autoCardToggle" checked> Auto-Kunci Kartu Putih</label>
+        </div>
+        <div class="controls-grid">
+          <select id="profileSelect" style="flex:1.5;" title="Profil Model SumoPod">
+            {% for key, prof in profiles.items() %}
+            <option value="{{ key }}"{% if key == default_profile %} selected{% endif %}>{{ prof.label }}</option>
+            {% endfor %}
+          </select>
+          <select id="searchModeSelect" style="flex:0.8;" title="Kebijakan Web Search">
+            <option value="off"{% if default_search_mode == 'off' %} selected{% endif %}>Search: Off (Default)</option>
+            <option value="auto"{% if default_search_mode == 'auto' %} selected{% endif %}>Search: Auto</option>
+            <option value="always"{% if default_search_mode == 'always' %} selected{% endif %}>Search: Always</option>
+          </select>
+        </div>
+        <div class="controls-grid">
+          <select id="ttsMode" style="width:100%;">
+            <option value="full" selected>Suara: Huruf + Jawaban (Auto ID/EN)</option>
+            <option value="fast_letter">Suara: Super Cepat (Huruf Saja)</option>
+            <option value="off">Suara: Mati (Ding saja)</option>
+          </select>
+        </div>
+        <div id="autoStatus">AUTO PENUH (stabilisasi {{ transition_settle_ms }}ms): hubungkan layar HP dulu...</div>
+        <div class="sliders">
+          <div>
+            Batas Atas Manual: <span id="topVal">26</span>%
+            <input type="range" id="cropTop" min="10" max="45" value="26">
+          </div>
+          <div>
+            Batas Bawah Manual: <span id="botVal">69</span>%
+            <input type="range" id="cropBot" min="55" max="85" value="69">
+          </div>
+        </div>
+        <div class="quota-bar" id="quotaBar">
+          <span><strong>Soal: 0/10</strong></span>
+          <span>Luna: 0</span>
+          <span>G3.1L: 0</span>
+          <span>Sesi: --</span>
         </div>
       </div>
-      <div class="controls-grid">
-        <select id="profileSelect" style="flex:1.5;" title="Profil Model SumoPod (Eco-Smart / Pay-to-Win: D-Day 3-Vendor G3.5-Flash + GPT-5.6-Luna + Qwen4-Max)">
-          {% for key, prof in profiles.items() %}
-          <option value="{{ key }}"{% if key == default_profile %} selected{% endif %}>{{ prof.label }}</option>
-          {% endfor %}
-        </select>
-        <select id="searchModeSelect" style="flex:0.8;" title="Kebijakan Web Search">
-          <option value="off"{% if default_search_mode == 'off' %} selected{% endif %}>Search: Off (Default)</option>
-          <option value="auto"{% if default_search_mode == 'auto' %} selected{% endif %}>Search: Auto</option>
-          <option value="always"{% if default_search_mode == 'always' %} selected{% endif %}>Search: Always</option>
-        </select>
-      </div>
-      <div class="controls-grid">
-        <select id="ttsMode" style="width:100%;">
-          <option value="full" selected>Suara: Huruf + Jawaban (Auto ID/EN)</option>
-          <option value="fast_letter">Suara: Super Cepat (Huruf Saja)</option>
-          <option value="off">Suara: Mati (Ding saja)</option>
-        </select>
-      </div>
-
-      <div id="autoStatus">AUTO PENUH (stabilisasi {{ transition_settle_ms }}ms): hubungkan layar HP dulu...</div>
-
-      <div class="sliders">
-        <div>
-          Batas Atas Manual: <span id="topVal">26</span>%
-          <input type="range" id="cropTop" min="10" max="45" value="26">
-        </div>
-        <div>
-          Batas Bawah Manual: <span id="botVal">69</span>%
-          <input type="range" id="cropBot" min="55" max="85" value="69">
-        </div>
-      </div>
-
-      <div class="quota-bar" id="quotaBar">
-        <span><strong>Soal: 0/10</strong></span>
-        <span>Luna: 0</span>
-        <span>G3.1L: 0</span>
-        <span>Sesi: --</span>
-      </div>
-    </div>
+    </details>
 
     <div class="preview-wrap">
       <div class="video-stage">
         <video id="video" autoplay playsinline muted></video>
+        <canvas id="previewCanvas" width="360" height="600"></canvas>
         <div id="cropOverlay"></div>
+      </div>
+      <div class="preview-legend">
+        <span class="leg-item"><i class="leg-dot" style="background:#06b6d4;"></i>Viewport</span>
+        <span class="leg-item"><i class="leg-dot" style="background:#f59e0b;"></i>Card-Box</span>
+        <span class="leg-item"><i class="leg-dot" style="background:#94a3b8;"></i>Mask Timer</span>
+        <span class="leg-item"><i class="leg-dot" style="background:#3b82f6;"></i>Blok Soal</span>
+        <span class="leg-item"><i class="leg-dot" style="background:#a855f7;"></i>Mask Penonton</span>
+        <span class="leg-item"><i class="leg-dot" style="background:#22c55e;"></i>Blok Opsi A-D</span>
       </div>
     </div>
 
+    <canvas id="vpCanvas" width="96" height="96" style="display:none;"></canvas>
     <canvas id="scanCanvas" width="100" height="160" style="display:none;"></canvas>
     <canvas id="detectCanvas" width="96" height="96" style="display:none;"></canvas>
     <canvas id="sendCanvas" style="display:none;"></canvas>
@@ -422,6 +500,10 @@
     const SESSION_TOKEN = {{ session_token | tojson }};
 
     const video = document.getElementById('video');
+    const previewCanvas = document.getElementById('previewCanvas');
+    const pvCtx = previewCanvas.getContext('2d');
+    const vpCanvas = document.getElementById('vpCanvas');
+    const vpCtx = vpCanvas.getContext('2d', { willReadFrequently: true });
     const cropOverlay = document.getElementById('cropOverlay');
     const scanCanvas = document.getElementById('scanCanvas');
     const scCtx = scanCanvas.getContext('2d', { willReadFrequently: true });
@@ -449,6 +531,9 @@
     const resultCard = document.getElementById('resultCard');
     const letterBox = document.getElementById('letterBox');
     const answerText = document.getElementById('answerText');
+    const backupOptionBar = document.getElementById('backupOptionBar');
+    const backupText = document.getElementById('backupText');
+    const backupSourceBadge = document.getElementById('backupSourceBadge');
     const confRow = document.getElementById('confRow');
     const confBadge = document.getElementById('confBadge');
     const reasoningBox = document.getElementById('reasoningBox');
@@ -457,11 +542,14 @@
     const balanceBadge = document.getElementById('balanceBadge');
     const clockBadge = document.getElementById('clockBadge');
     const healthBadge = document.getElementById('healthBadge');
+    const questionCounterBadge = document.getElementById('questionCounterBadge');
+    const settingsSummaryPills = document.getElementById('settingsSummaryPills');
     const quotaBar = document.getElementById('quotaBar');
     const autoStatusEl = document.getElementById('autoStatus');
 
-    const DEFAULT_BTN_TEXT = "JAWAB SEKARANG (SPASI)";
+    const DEFAULT_BTN_TEXT = "JAWAB (SPASI)";
     const FETCH_TIMEOUT_MS = 8800;
+    const PHASE2_SUBMIT_COOLDOWN_MS = 1800;
     const TRANSITION_SETTLE_MS = {{ transition_settle_ms | tojson }};
     const CAPTURE_POLL_MS = {{ capture_poll_ms | tojson }};
     const EFFECTIVE_POLL_MS = {{ effective_poll_ms | tojson }};
@@ -502,6 +590,8 @@
     let revealQuestionGrid = null;
     let cardGoneDuringWait = false;
     let lastSolvedAt = 0;
+    let lastOptionsSubmittedAt = 0;
+    let activeViewport = { x: 0, y: 0, w: 0, h: 0, trimmed: false };
     let lastSolvedGrid = null;
     let lastSolvedQuestionGrid = null;
     let lastSolvedOptGrid = null;
@@ -556,6 +646,24 @@
       if (text) liveStateBanner.textContent = text;
     }
 
+    function syncSettingsSummaryPills() {
+      if (!settingsSummaryPills) return;
+      const pName = profileSelect.value === 'pay_to_win' ? 'Pay-to-Win' : 'Eco-Smart';
+      const sMap = { off: 'Off', auto: 'Auto', always: 'Always' };
+      const sName = sMap[searchModeSelect.value] || searchModeSelect.value;
+      const kName = autoCardToggle.checked ? 'Auto-Kunci' : 'Manual';
+      settingsSummaryPills.textContent = `${pName} | ${sName} | ${kName}`;
+    }
+    profileSelect.onchange = syncSettingsSummaryPills;
+    searchModeSelect.onchange = syncSettingsSummaryPills;
+    syncSettingsSummaryPills();
+
+    function updateQuestionCounterBadge() {
+      if (questionCounterBadge) {
+        questionCounterBadge.textContent = `Soal ${solvedCount}/10`;
+      }
+    }
+
     function renderSolvedAnswerCard(data, metaText = null) {
       const letter = (data && data.letter) ? String(data.letter) : "";
       const text = (data && data.text) ? String(data.text) : ((data && data.answer) ? String(data.answer) : "-");
@@ -566,8 +674,22 @@
       letterBox.textContent = letter;
       answerText.textContent = letter ? text : ((data && data.answer) ? String(data.answer) : "-");
 
+      const altLtr = (data && data.alt_letter) ? String(data.alt_letter).trim() : "";
+      const altAns = (data && data.alt_answer) ? String(data.alt_answer).trim() : "";
+      const altSrc = (data && data.alt_source) ? String(data.alt_source).trim() : "";
+      if (backupOptionBar && needsCheck && (altLtr || altAns)) {
+        const displayBackup = (altLtr && altAns && !altAns.startsWith(altLtr + "."))
+          ? `${altLtr}. ${altAns}`
+          : (altAns || altLtr);
+        backupText.textContent = displayBackup;
+        backupSourceBadge.textContent = altSrc ? `(${altSrc})` : "";
+        backupOptionBar.style.display = "flex";
+      } else if (backupOptionBar) {
+        backupOptionBar.style.display = "none";
+      }
+
       confRow.style.display = "flex";
-      const altTag = (data && data.alt_letter) ? ` | Alt: ${data.alt_letter}` : "";
+      const altTag = altLtr ? ` | Alt: ${altLtr}` : "";
       const typeTag = (data && data.question_type) ? ` [${data.question_type}]` : "";
       if (needsCheck) {
         confBadge.className = "conf-pill conf-low";
@@ -596,7 +718,9 @@
         question_key: (data && data.question_key) || "",
         confidence_pct: confPct,
         needs_check: needsCheck,
-        alt_letter: (data && data.alt_letter) || "",
+        alt_letter: altLtr,
+        alt_answer: altAns,
+        alt_source: altSrc,
         question_type: (data && data.question_type) || "",
         reasoning: (data && data.reasoning) || ""
       };
@@ -607,6 +731,7 @@
       resultCard.className = "result-card";
       letterBox.textContent = "";
       answerText.textContent = "-";
+      if (backupOptionBar) backupOptionBar.style.display = "none";
       confRow.style.display = "none";
       reasoningBox.style.display = "none";
       reasoningBox.textContent = "";
@@ -633,6 +758,7 @@
         lastSolvedOptBlueRatio = 0;
         lastLockQMs = null;
         lastLockOptMs = null;
+        lastOptionsSubmittedAt = 0;
       }
     }
 
@@ -667,7 +793,7 @@
 
     function syncSpectatorControlUI() {
       if (spectatorStopped) {
-        spectatorStateBadge.textContent = "Penonton: DIHENTIKAN";
+        spectatorStateBadge.textContent = "Penonton: STOP";
         spectatorStateBadge.className = "spec-badge paused";
         btnSpectatorStop.style.display = "none";
         btnSpectatorStart.style.display = "inline-block";
@@ -692,12 +818,13 @@
       }).catch(() => {});
     }
 
-    function renderSpectatorPausedCard(msg = "Mode Penonton dihentikan manual — klik Start Penonton untuk lanjut (Pemain Aktif tetap otomatis)") {
+    function renderSpectatorPausedCard(msg = "Mode Penonton dihentikan manual — klik Start untuk lanjut (Pemain Aktif tetap otomatis)") {
       setLiveStateBanner("SPECTATOR_PAUSED", "Penonton Dijeda (0 kuota) — Pemain Aktif tetap otomatis");
       if (!lastRenderedAnswer) {
         resultCard.className = "result-card opt-WARN";
         letterBox.textContent = "";
         answerText.textContent = "Penonton Dijeda";
+        if (backupOptionBar) backupOptionBar.style.display = "none";
         confRow.style.display = "none";
         reasoningBox.style.display = "none";
         metaEl.textContent = `${msg} (0 kuota)`;
@@ -782,6 +909,7 @@
       resetCardToIdle(true);
       if (resetCounter) {
         solvedCount = 0;
+        updateQuestionCounterBadge();
         updateQuotaUI(null, null);
       }
       if (msg) autoStatusEl.textContent = msg;
@@ -804,6 +932,7 @@
       localStorage.setItem('kuis_v7_bot', b);
       if (!autoCardToggle.checked || !autoCardLocked) {
         applyOverlayBox(t, b, false);
+        renderPreviewOverlay();
       }
     }
 
@@ -820,6 +949,7 @@
         autoCardLocked = false;
         syncManualSliders();
       }
+      syncSettingsSummaryPills();
     };
     syncManualSliders();
 
@@ -994,7 +1124,7 @@
       } finally {
         if (!silent) {
           btnWarmup.disabled = false;
-          btnWarmup.textContent = "Warm-up (0 Kuota)";
+          btnWarmup.textContent = "Warm-up";
         }
       }
     }
@@ -1049,7 +1179,9 @@
         video.srcObject = stream;
         await video.play();
         streamActive = true;
-        cropOverlay.style.display = "block";
+        cropOverlay.style.display = "none";
+        detectActivePhoneViewport();
+        renderPreviewOverlay();
         btnSolve.disabled = false;
         btnSolve.textContent = DEFAULT_BTN_TEXT;
         metaEl.textContent = "Layar terhubung. Parkir kursor mouse di luar jendela HP!";
@@ -1058,6 +1190,7 @@
         stream.getVideoTracks()[0].onended = () => {
           streamActive = false;
           currentStream = null;
+          activeViewport = { x: 0, y: 0, w: 0, h: 0, trimmed: false };
           cropOverlay.style.display = "none";
           btnSolve.disabled = true;
           metaEl.textContent = "Berbagi layar dihentikan.";
@@ -1067,9 +1200,76 @@
       }
     };
 
+    function detectActivePhoneViewport() {
+      const rawW = video.videoWidth || 0;
+      const rawH = video.videoHeight || 0;
+      if (rawW <= 0 || rawH <= 0) {
+        activeViewport = { x: 0, y: 0, w: 0, h: 0, trimmed: false };
+        return activeViewport;
+      }
+      const W = 96, H = 96;
+      vpCtx.drawImage(video, 0, 0, rawW, rawH, 0, 0, W, H);
+      const data = vpCtx.getImageData(0, 0, W, H).data;
+
+      let leftCol = -1, rightCol = -1;
+      for (let x = 0; x < W; x++) {
+        let sumL = 0, nonBlack = 0;
+        for (let y = 0; y < H; y++) {
+          const idx = (y * W + x) * 4;
+          const luma = 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
+          sumL += luma;
+          if (luma > 24) nonBlack++;
+        }
+        if ((sumL / H) > 14 || (nonBlack / H) > 0.06) {
+          if (leftCol === -1) leftCol = x;
+          rightCol = x;
+        }
+      }
+      if (leftCol === -1 || (rightCol - leftCol + 1) < Math.ceil(W * 0.15)) {
+        leftCol = 0;
+        rightCol = W - 1;
+      }
+
+      const spanW = Math.max(1, rightCol - leftCol + 1);
+      let topRow = -1, botRow = -1;
+      for (let y = 0; y < H; y++) {
+        let sumL = 0, nonBlack = 0;
+        for (let x = leftCol; x <= rightCol; x++) {
+          const idx = (y * W + x) * 4;
+          const luma = 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
+          sumL += luma;
+          if (luma > 24) nonBlack++;
+        }
+        if ((sumL / spanW) > 14 || (nonBlack / spanW) > 0.06) {
+          if (topRow === -1) topRow = y;
+          botRow = y;
+        }
+      }
+      if (topRow === -1 || (botRow - topRow + 1) < Math.ceil(H * 0.15)) {
+        topRow = 0;
+        botRow = H - 1;
+      }
+
+      const vx = Math.max(0, Math.floor((leftCol / W) * rawW));
+      const vx2 = Math.min(rawW, Math.ceil(((rightCol + 1) / W) * rawW));
+      const vy = Math.max(0, Math.floor((topRow / H) * rawH));
+      const vy2 = Math.min(rawH, Math.ceil(((botRow + 1) / H) * rawH));
+      const vw = vx2 - vx;
+      const vh = vy2 - vy;
+      if (vw < rawW * 0.15 || vh < rawH * 0.15) {
+        activeViewport = { x: 0, y: 0, w: rawW, h: rawH, trimmed: false };
+      } else {
+        const trimmed = (vx > rawW * 0.015) || (vy > rawH * 0.015) || (vw < rawW * 0.985) || (vh < rawH * 0.985);
+        activeViewport = { x: vx, y: vy, w: vw, h: vh, trimmed };
+      }
+      return activeViewport;
+    }
+
     function detectWhiteCardBounds() {
+      const vp = detectActivePhoneViewport();
+      if (!vp || vp.w <= 0 || vp.h <= 0) return { found: false };
       const W = 100, H = 160;
-      scCtx.drawImage(video, 0, 0, W, H);
+      scCtx.drawImage(video, vp.x, vp.y, vp.w, vp.h, 0, 0, W, H);
       const data = scCtx.getImageData(0, 0, W, H).data;
 
       const yMin = 24;
@@ -1162,13 +1362,92 @@
     }
 
     function getActiveCropCoords() {
-      const vw = video.videoWidth;
-      const vh = video.videoHeight;
-      const sy = Math.floor(vh * (activeTopPct / 100));
+      const vp = (activeViewport && activeViewport.w > 0 && activeViewport.h > 0)
+        ? activeViewport
+        : detectActivePhoneViewport();
+      const vw = vp.w || video.videoWidth;
+      const vh = vp.h || video.videoHeight;
+      const sy = Math.floor(vp.y + vh * (activeTopPct / 100));
       const sh = Math.max(40, Math.floor(vh * ((activeBotPct - activeTopPct) / 100)));
-      const sx = Math.floor(vw * 0.04);
+      const sx = Math.floor(vp.x + vw * 0.04);
       const sw = Math.max(40, Math.floor(vw * 0.92));
       return { vw, vh, sx, sw, sy, sh };
+    }
+
+    function _drawZoneBox(x, y, w, h, color, label, dashed = false) {
+      if (w < 8 || h < 6) return;
+      pvCtx.save();
+      pvCtx.strokeStyle = color;
+      pvCtx.lineWidth = dashed ? 1.5 : 2;
+      if (dashed) pvCtx.setLineDash([5, 4]);
+      pvCtx.strokeRect(x, y, w, h);
+      pvCtx.setLineDash([]);
+      if (label) {
+        pvCtx.font = 'bold 9.5px system-ui, sans-serif';
+        const padX = 4;
+        const tw = Math.ceil(pvCtx.measureText(label).width);
+        const lx = Math.max(2, Math.min(previewCanvas.width - tw - padX * 2 - 2, x + 2));
+        const ly = Math.max(2, y + 2);
+        pvCtx.fillStyle = 'rgba(2, 6, 23, 0.82)';
+        pvCtx.fillRect(lx, ly, tw + padX * 2, 13);
+        pvCtx.fillStyle = color;
+        pvCtx.fillText(label, lx + padX, ly + 10);
+      }
+      pvCtx.restore();
+    }
+
+    function renderPreviewOverlay(info = null) {
+      if (!streamActive || video.readyState < 2 || video.videoWidth === 0) return;
+      const vp = (activeViewport && activeViewport.w > 0) ? activeViewport : detectActivePhoneViewport();
+      if (!vp || vp.w <= 0 || vp.h <= 0) return;
+
+      const scale = Math.min(520 / vp.w, 440 / vp.h);
+      const cw = Math.max(180, Math.round(vp.w * scale));
+      const ch = Math.max(240, Math.round(vp.h * scale));
+      if (previewCanvas.width !== cw || previewCanvas.height !== ch) {
+        previewCanvas.width = cw;
+        previewCanvas.height = ch;
+      }
+      pvCtx.drawImage(video, vp.x, vp.y, vp.w, vp.h, 0, 0, cw, ch);
+
+      // 1. Active phone viewport border (#06b6d4 Cyan)
+      const vpTag = vp.trimmed ? "VIEWPORT AKTIF (AUTO-TRIM)" : "VIEWPORT AKTIF";
+      _drawZoneBox(2, 2, cw - 4, ch - 4, "#06b6d4", vpTag, false);
+
+      // 2. Locked CARD-BOX (#f59e0b Amber) inside viewport
+      const cx = Math.round(cw * 0.04);
+      const cwBox = Math.round(cw * 0.92);
+      const cy = Math.round(ch * (activeTopPct / 100));
+      const chBox = Math.max(24, Math.round(ch * ((activeBotPct - activeTopPct) / 100)));
+      _drawZoneBox(cx, cy, cwBox, chBox, "#f59e0b", autoCardLocked ? "CARD-BOX (AUTO)" : "CARD-BOX (MAN)", false);
+
+      const ix = cx + Math.round(cwBox * 0.04);
+      const iw = Math.round(cwBox * 0.88);
+      // 3. Top masked timer / info header (#94a3b8 Slate dashed)
+      const yMaskEnd = cy + Math.round(chBox * 0.219);
+      _drawZoneBox(ix, cy + 2, iw, Math.max(8, yMaskEnd - cy - 3), "#94a3b8", "MASK TIMER/INFO", true);
+
+      // 4. Question sub-block (#3b82f6 Blue)
+      const yQEnd = cy + Math.round(chBox * 0.323);
+      _drawZoneBox(ix, yMaskEnd + 1, iw, Math.max(8, yQEnd - yMaskEnd - 2), "#3b82f6", "BLOK SOAL", false);
+
+      // 5. Spectator lock banner zone (#a855f7 Purple dashed)
+      const yOptStart = cy + Math.round(chBox * 0.437);
+      _drawZoneBox(ix, yQEnd + 1, iw, Math.max(8, yOptStart - yQEnd - 2), "#a855f7", "MASK PENONTON", true);
+
+      // 6. Dynamic Options sub-block (#eab308 / #22c55e / #38bdf8 / reveal red-green)
+      const yOptEnd = cy + Math.round(chBox * 0.958);
+      const optH = Math.max(12, yOptEnd - yOptStart);
+      if (info && info.isAnswerReveal) {
+        _drawZoneBox(ix, yOptStart + 1, iw, optH, "#ef4444", "BLOK OPSI A-D (KUNCI)", false);
+        _drawZoneBox(ix + 2, yOptStart + 3, iw - 4, Math.max(6, optH - 4), "#22c55e", "", true);
+      } else if (info && (info.optBlueRatio >= 0.025 || (cardState === "SOLVED" && lastSolvedOptBlueRatio >= 0.025))) {
+        _drawZoneBox(ix, yOptStart + 1, iw, optH, "#38bdf8", "BLOK OPSI A-D (DIPILIH)", false);
+      } else if (cardState === "AWAITING_OPTIONS" || (isSolving && inFlightPhase === "QUESTION_ONLY")) {
+        _drawZoneBox(ix, yOptStart + 1, iw, optH, "#eab308", "BLOK OPSI A-D (MENUNGGU)", false);
+      } else {
+        _drawZoneBox(ix, yOptStart + 1, iw, optH, "#22c55e", "BLOK OPSI A-D", false);
+      }
     }
 
     function analyzeCardFrame() {
@@ -1442,6 +1721,14 @@
 
     function evaluateOptionsRevealLock(info, lockTag) {
       const now = Date.now();
+      if (inFlightPhase === "FULL_CARD" || (inFlightSolve && inFlightPhase !== "QUESTION_ONLY")) {
+        resetOptionsWindow();
+        return;
+      }
+      if ((now - lastOptionsSubmittedAt) < PHASE2_SUBMIT_COOLDOWN_MS) {
+        resetOptionsWindow();
+        return;
+      }
       if (!optPrevGrid || !optPrevLumaGrid) {
         optPrevGrid = info.optInkGrid;
         optPrevLumaGrid = info.optLumaGrid;
@@ -1465,6 +1752,8 @@
           syncAutoCardNow();
           const freshInfo = analyzeCardFrame();
           if (freshInfo.resultRatio >= 0.003) return;
+          if ((Date.now() - lastOptionsSubmittedAt) < PHASE2_SUBMIT_COOLDOWN_MS) return;
+          lastOptionsSubmittedAt = Date.now();
           lastLockOptMs = lockOptMs;
           activeFullGridSnapshot = freshInfo.inkGrid;
           optionsPlaceholderSnapshot = null;
@@ -1493,9 +1782,9 @@
         syncAutoCardNow();
       }
 
-      if (appMode !== 'AUTO') return;
-
       const info = analyzeCardFrame();
+      renderPreviewOverlay(info);
+      if (appMode !== 'AUTO') return;
       lastFrameWasActive = info.isActiveVisual;
       lastFrameWasSpectator = info.isSpectatorVisual;
       const whitePct = Math.round(info.whiteRatio * 100);
@@ -1702,6 +1991,11 @@
     async function solveNow(source = "manual", capturedInfo = null, lockQMs = null, lockOptMs = null, triggerPhase = "MANUAL") {
       if (!streamActive || video.readyState < 2 || video.videoWidth === 0) return;
       if (source === "manual" && (isSolving || Date.now() < manualBlockedUntil)) return;
+      if (source === "auto" && triggerPhase === "OPTIONS_REVEAL") {
+        if (inFlightPhase === "FULL_CARD") return;
+        if (!lockOptMs && (Date.now() - lastOptionsSubmittedAt) < PHASE2_SUBMIT_COOLDOWN_MS) return;
+        lastOptionsSubmittedAt = Date.now();
+      }
       if (source === "auto" && inFlightSolve && !(triggerPhase === "OPTIONS_REVEAL" && inFlightPhase === "QUESTION_ONLY")) return;
       if (source === "auto" && isSolving) {
         if (triggerPhase === "OPTIONS_REVEAL" && inFlightPhase === "QUESTION_ONLY" && activeSolveCtrl) {
@@ -1726,6 +2020,7 @@
         resultCard.className = "result-card opt-ERR";
         letterBox.textContent = "";
         answerText.textContent = "Layar Hitam";
+        if (backupOptionBar) backupOptionBar.style.display = "none";
         confRow.style.display = "none";
         reasoningBox.style.display = "none";
         metaEl.textContent = "Pastikan layar HP menyala & tidak di-minimize (0 kuota)";
@@ -1755,6 +2050,7 @@
         resultCard.className = "result-card";
         letterBox.textContent = "";
         answerText.textContent = "...";
+        if (backupOptionBar) backupOptionBar.style.display = "none";
         confRow.style.display = "none";
         reasoningBox.style.display = "none";
         reasoningBox.textContent = "";
@@ -1853,6 +2149,7 @@
               resultCard.className = "result-card opt-WARN";
               letterBox.textContent = "";
               answerText.textContent = "Mode Penonton";
+              if (backupOptionBar) backupOptionBar.style.display = "none";
               confRow.style.display = "none";
               reasoningBox.style.display = "none";
               metaEl.textContent = `${data.reason} (${elapsed}d | 0 kuota)`;
@@ -1890,6 +2187,7 @@
           const lockQTag = (typeof lockQMs === 'number') ? ` lock_q=${lockQMs}ms` : "";
           resultCard.className = "result-card opt-PRESOLVE";
           letterBox.textContent = "";
+          if (backupOptionBar) backupOptionBar.style.display = "none";
           const waitingOnly = psStatus === "SEEDS_READY" || psStatus.startsWith("DEFERRED_") || !predAns;
           confRow.style.display = "flex";
           confBadge.className = "conf-pill conf-presolve";
@@ -1935,6 +2233,7 @@
 
         // Phase 2 or simultaneous FULL_CARD -> mark solved & fire TTS
         solvedCount++;
+        updateQuestionCounterBadge();
         lastSolvedQuestionGrid = preCheck.qInkGrid || activeQuestionGrid;
         lastSolvedOptGrid = preCheck.optInkGrid || null;
         lastSolvedGrid = preCheck.inkGrid || activeFullGridSnapshot;

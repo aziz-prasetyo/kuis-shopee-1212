@@ -940,6 +940,7 @@ def parse_quiz_response(raw_text: str) -> dict[str, Any]:
     punchline_type = ""
     has_alt_interpretation = False
     alt_letter_raw: Any = ""
+    backup_letter_raw: Any = ""
     idiom_variants: list[str] = []
     phonetic_scan: dict[str, str] = {}
 
@@ -974,6 +975,7 @@ def parse_quiz_response(raw_text: str) -> dict[str, Any]:
         punchline_type = _normalize_punchline_type(parsed_obj.get("punchline_type"))
         has_alt_interpretation = _parse_bool_flag(parsed_obj.get("has_alt_interpretation", False))
         alt_letter_raw = parsed_obj.get("alt_letter", "")
+        backup_letter_raw = parsed_obj.get("backup_letter", "")
         idiom_variants = _normalize_idiom_variants(
             parsed_obj.get("en_idioms") if parsed_obj.get("en_idioms") is not None else parsed_obj.get("idiom_variants")
         )
@@ -1014,11 +1016,15 @@ def parse_quiz_response(raw_text: str) -> dict[str, Any]:
             m_alt = re.search(r'"alt_letter"\s*:\s*"([A-Da-d])"', raw)
             if m_alt:
                 alt_letter_raw = m_alt.group(1)
+            m_bkp = re.search(r'"backup_letter"\s*:\s*"([A-Da-d])"', raw)
+            if m_bkp:
+                backup_letter_raw = m_bkp.group(1)
         else:
             letter, body, _ = parse_answer_text(raw)
             tier_name, self_conf = "MODERATE_UNCERTAIN", TIER_SCORE_MAP["MODERATE_UNCERTAIN"]
 
     alt_letter = _normalize_alt_letter(alt_letter_raw, letter)
+    backup_letter = _normalize_alt_letter(backup_letter_raw, letter)
     if letter in options and not body:
         body = options[letter]
     full = f"{letter}. {body}" if (letter and body) else (letter or body or "Tidak terbaca")
@@ -1030,6 +1036,7 @@ def parse_quiz_response(raw_text: str) -> dict[str, Any]:
         "punchline_type": punchline_type,
         "has_alt_interpretation": has_alt_interpretation,
         "alt_letter": alt_letter,
+        "backup_letter": backup_letter,
         "en_idioms": idiom_variants,
         "phonetic_hits": phonetic_scan,
         "idiom_variants": idiom_variants,
@@ -1371,6 +1378,7 @@ class SumoPodClient:
         text_prompt: str | None = None,
         riddle_mode: str | bool = "",
         wordplay_seeds: dict[str, Any] | str | None = None,
+        archetype_tag: str = "",
     ) -> tuple[dict[str, Any], dict[str, bool], bool]:
         clean_text_prompt = (text_prompt or "").strip()
         use_text_first = bool(clean_text_prompt) and (messages_override is None)
@@ -1406,6 +1414,8 @@ class SumoPodClient:
                             ev_text,
                             riddle_mode=riddle_mode,
                             wordplay_seeds=wordplay_seeds,
+                            archetype_tag=archetype_tag,
+                            search_mode=("off" if ev_text else search_mode),
                         ),
                     },
                 ]
@@ -1417,12 +1427,16 @@ class SumoPodClient:
                     evidence_text=ev_text,
                     riddle_mode=riddle_mode,
                     wordplay_seeds=wordplay_seeds,
+                    archetype_tag=archetype_tag,
+                    search_mode=("off" if ev_text else search_mode),
                 )
             else:
                 user_content = build_vision_user_prompt(
                     ev_text,
                     riddle_mode=riddle_mode,
                     wordplay_seeds=wordplay_seeds,
+                    archetype_tag=archetype_tag,
+                    search_mode=("off" if ev_text else search_mode),
                 )
 
             if r_kind == "joke":
@@ -1849,6 +1863,7 @@ class SumoPodClient:
         riddle_mode: str | bool = "",
         wordplay_seeds: dict[str, Any] | str | None = None,
         fresh_socket: bool | None = None,
+        archetype_tag: str = "",
     ) -> dict[str, Any]:
         """Invoke SumoPod streaming chat completion with 400 isolation and max-1-round search."""
         if fresh_socket is not None:
@@ -1893,6 +1908,7 @@ class SumoPodClient:
                 text_prompt=clean_text_prompt or None,
                 riddle_mode=riddle_mode,
                 wordplay_seeds=wordplay_seeds,
+                archetype_tag=archetype_tag,
             )
 
             t0 = time.time()
@@ -2225,6 +2241,7 @@ class SumoPodClient:
         presearch_meta: dict[str, Any] | None = None,
         cancel_event: threading.Event | None = None,
         riddle_mode: str | bool = "",
+        archetype_tag: str = "",
     ) -> dict[str, Any]:
         """Invoke Question-Only speculative pre-solve completion reusing HTTP 400 isolation and cancellation."""
         q_clean = (question_text or "").strip()
@@ -2238,7 +2255,13 @@ class SumoPodClient:
         spec = get_model_spec(model_id)
 
         sys_prompt = build_presolve_system_prompt(search_mode=search_mode)
-        user_prompt = build_presolve_user_prompt(q_clean, evidence_text=ev_text, riddle_mode=riddle_mode)
+        user_prompt = build_presolve_user_prompt(
+            q_clean,
+            evidence_text=ev_text,
+            riddle_mode=riddle_mode,
+            archetype_tag=archetype_tag,
+            search_mode=("off" if ev_text else search_mode),
+        )
         base_messages = [
             {"role": "system", "content": sys_prompt},
             {"role": "user", "content": user_prompt},

@@ -55,6 +55,7 @@ QUIZ_JSON_SCHEMA: dict[str, Any] = {
         "question_type": {"type": "string", "enum": QUESTION_TYPE_ENUM},
         "has_alt_interpretation": {"type": "boolean"},
         "alt_letter": {"type": "string", "enum": ["", "A", "B", "C", "D"]},
+        "backup_letter": {"type": "string", "enum": ["", "A", "B", "C", "D"]},
     },
     "required": [
         "reasoning",
@@ -65,6 +66,7 @@ QUIZ_JSON_SCHEMA: dict[str, Any] = {
         "question_type",
         "has_alt_interpretation",
         "alt_letter",
+        "backup_letter",
     ],
     "additionalProperties": False,
 }
@@ -158,7 +160,7 @@ WEB_SEARCH_TOOL: dict[str, Any] = {
 USER_VISION_PROMPT = (
     "Baca soal serta opsi A-D secara teliti, verifikasi hitungan/aturan di 'reasoning' lebih dulu (maks 18 kata), "
     "lalu pastikan 'letter' dan 'text' persis sama dengan kesimpulan Anda dalam JSON Reason-First "
-    "(reasoning, letter, text, confidence_tier, domain, question_type, has_alt_interpretation, alt_letter) "
+    "(reasoning, letter, text, confidence_tier, domain, question_type, has_alt_interpretation, alt_letter, backup_letter) "
     "tanpa menyalin ulang soal/opsi."
 )
 
@@ -188,6 +190,28 @@ RIDDLE_JOKE_USER_ADDENDUM = (
     "4) Pilih punchline konkret di atas jebakan literal; output JSON segera."
 )
 
+STRING_COUNT_PUZZLE_ADDENDUM = (
+    "[Aturan Hitung Karakter/Huruf]: Eja persis setiap huruf atau karakter target yang diminta langsung dari teks "
+    "asli soal (perhatikan ejaan baku serta pembedaan huruf kapital/kecil bila disebut), hitung satu per satu "
+    "secara eksak di 'reasoning' sebelum memilih A-D."
+)
+
+TRICK_LOGIC_ADDENDUM = (
+    "[Aturan Logika Premis Ketat]: Evaluasi kondisi fisik, biologis, atau urutan posisi persis pada saat yang "
+    "disebutkan dalam soal apa adanya; tolak asumsi kebiasaan bila premis soal memberi batas yang tegas."
+)
+
+NICHE_TRIVIA_ADDENDUM = (
+    "[Aturan Fakta Spesifik/Lokal]: Utamakan verifikasi dari [EXTERNAL VERIFICATION EVIDENCE] bila tersedia. "
+    "Jika tidak ada bukti eksternal yang meyakinkan atau ragu, JANGAN pilih VERIFIED_FACT—set confidence_tier="
+    "'MODERATE_UNCERTAIN' atau 'LOW_GUESS', has_alt_interpretation=true, dan isi 'backup_letter' (!= letter)."
+)
+
+NICHE_TRIVIA_OFFLINE_NOTE = (
+    " Karena pencarian web dimatikan (mode offline), wajib kalibrasi rendah (MODERATE_UNCERTAIN/LOW_GUESS) "
+    "jika fakta spesifik lokal tidak 100% pasti dan isi 'backup_letter'."
+)
+
 
 def _normalize_riddle_mode(riddle_mode: str | bool | None) -> str:
     """Normalize riddle_mode flag/tag into 'pun', 'joke', 'state', or ''."""
@@ -203,6 +227,54 @@ def _normalize_riddle_mode(riddle_mode: str | bool | None) -> str:
     if raw in ("state", "riddle_state") or raw.startswith("riddle_state:"):
         return "state"
     return ""
+
+
+def _normalize_archetype_kind(riddle_mode: str | bool = "", archetype_tag: str = "") -> str:
+    """Normalize zero-leakage structural archetype tag into concise addendum category."""
+    for src in (archetype_tag, riddle_mode):
+        raw = str(src or "").strip().lower()
+        if not raw or raw in ("true", "false"):
+            continue
+        if raw.startswith("string_count_puzzle:") or raw == "string_count_puzzle":
+            return "string_count"
+        if raw.startswith("trick_logic:") or raw == "trick_logic":
+            return "trick_logic"
+        if raw.startswith("niche_local_trivia:") or raw == "niche_local_trivia":
+            return "niche_trivia"
+    return ""
+
+
+def _append_archetype_addenda(
+    parts: list[str],
+    *,
+    riddle_mode: str | bool = "",
+    archetype_tag: str = "",
+    wordplay_seeds: dict[str, Any] | str | None = None,
+    has_evidence: bool = False,
+    search_mode: str = "auto",
+) -> None:
+    """Append compact riddle and structural archetype verification addenda uniformly."""
+    r_kind = _normalize_riddle_mode(riddle_mode)
+    seeds_line = format_wordplay_seeds_line(wordplay_seeds) if r_kind in ("joke", "pun") else ""
+    if seeds_line:
+        parts.append(seeds_line)
+    if r_kind == "pun":
+        parts.append(RIDDLE_PUN_USER_ADDENDUM)
+    elif r_kind == "joke":
+        parts.append(RIDDLE_JOKE_USER_ADDENDUM)
+    elif r_kind == "state":
+        parts.append(RIDDLE_STATE_USER_ADDENDUM)
+
+    arch = _normalize_archetype_kind(riddle_mode, archetype_tag)
+    if arch == "string_count":
+        parts.append(STRING_COUNT_PUZZLE_ADDENDUM)
+    elif arch == "trick_logic":
+        parts.append(TRICK_LOGIC_ADDENDUM)
+    elif arch == "niche_trivia":
+        note = NICHE_TRIVIA_ADDENDUM + (
+            NICHE_TRIVIA_OFFLINE_NOTE if (search_mode == "off" and not has_evidence) else ""
+        )
+        parts.append(note)
 
 _SEARCH_POLICY_RULES: dict[str, str] = {
     "auto": (
@@ -250,8 +322,10 @@ def build_vision_user_prompt(
     evidence_text: str = "",
     riddle_mode: str | bool = "",
     wordplay_seeds: dict[str, Any] | str | None = None,
+    archetype_tag: str = "",
+    search_mode: str = "auto",
 ) -> str:
-    """Build Turn-1 Vision user prompt, optionally grounded with external evidence or wordplay seeds."""
+    """Build Turn-1 Vision user prompt, optionally grounded with external evidence or archetype cues."""
     r_kind = _normalize_riddle_mode(riddle_mode)
     base = (
         "Baca soal + A-D di gambar dan langsung isi JSON sesuai protokol."
@@ -265,15 +339,14 @@ def build_vision_user_prompt(
             f"[EXTERNAL VERIFICATION EVIDENCE]\n{ev}\n\n"
             "Gunakan bukti di atas untuk memverifikasi judul lagu, artis, atau fakta secara ketat; jangan mengarang."
         )
-    seeds_line = format_wordplay_seeds_line(wordplay_seeds) if r_kind in ("joke", "pun") else ""
-    if seeds_line:
-        parts.append(seeds_line)
-    if r_kind == "pun":
-        parts.append(RIDDLE_PUN_USER_ADDENDUM)
-    elif r_kind == "joke":
-        parts.append(RIDDLE_JOKE_USER_ADDENDUM)
-    elif r_kind == "state":
-        parts.append(RIDDLE_STATE_USER_ADDENDUM)
+    _append_archetype_addenda(
+        parts,
+        riddle_mode=riddle_mode,
+        archetype_tag=archetype_tag,
+        wordplay_seeds=wordplay_seeds,
+        has_evidence=bool(ev),
+        search_mode=search_mode,
+    )
     return "\n\n".join(parts)
 
 
@@ -283,9 +356,10 @@ def build_text_quiz_user_prompt(
     evidence_text: str = "",
     riddle_mode: str | bool = "",
     wordplay_seeds: dict[str, Any] | str | None = None,
+    archetype_tag: str = "",
+    search_mode: str = "auto",
 ) -> str:
     """Build compact Text-First user message (~70 tokens) reusing the static Reason-First system prompt."""
-    r_kind = _normalize_riddle_mode(riddle_mode)
     base = (
         f"Soal: {(question or '').strip()}\n"
         f"A. {str(options.get('A', '') or '').strip()}\n"
@@ -300,15 +374,14 @@ def build_text_quiz_user_prompt(
             f"[EXTERNAL VERIFICATION EVIDENCE]\n{ev}\n\n"
             "Gunakan bukti di atas untuk memverifikasi judul lagu, artis, atau fakta secara ketat; jangan mengarang."
         )
-    seeds_line = format_wordplay_seeds_line(wordplay_seeds) if r_kind in ("joke", "pun") else ""
-    if seeds_line:
-        parts.append(seeds_line)
-    if r_kind == "pun":
-        parts.append(RIDDLE_PUN_USER_ADDENDUM)
-    elif r_kind == "joke":
-        parts.append(RIDDLE_JOKE_USER_ADDENDUM)
-    elif r_kind == "state":
-        parts.append(RIDDLE_STATE_USER_ADDENDUM)
+    _append_archetype_addenda(
+        parts,
+        riddle_mode=riddle_mode,
+        archetype_tag=archetype_tag,
+        wordplay_seeds=wordplay_seeds,
+        has_evidence=bool(ev),
+        search_mode=search_mode,
+    )
     return "\n\n".join(parts)
 
 
@@ -317,40 +390,39 @@ def build_ocr_fallback_user_prompt(
     evidence_text: str = "",
     riddle_mode: str | bool = "",
     wordplay_seeds: dict[str, Any] | str | None = None,
+    archetype_tag: str = "",
+    search_mode: str = "auto",
 ) -> str:
     """Build user prompt when falling back from multimodal vision to OCR text."""
     r_kind = _normalize_riddle_mode(riddle_mode)
     clean_text = (ocr_text or "").strip() or "(teks OCR kosong)"
     ev = (evidence_text or "").strip()
-    ev_block = (
-        f"\n\n[EXTERNAL VERIFICATION EVIDENCE]\n{ev}\n\n"
-        "Gunakan bukti di atas untuk memverifikasi judul lagu, artis, atau fakta secara ketat; jangan mengarang."
-        if ev
-        else ""
-    )
-    seeds_line = format_wordplay_seeds_line(wordplay_seeds) if r_kind in ("joke", "pun") else ""
-    seeds_block = f"\n\n{seeds_line}" if seeds_line else ""
     word_lim = "maks 28 kata" if r_kind in ("pun", "joke") else "maks 18 kata"
-    addendum = (
-        RIDDLE_PUN_USER_ADDENDUM
-        if r_kind == "pun"
-        else (
-            RIDDLE_JOKE_USER_ADDENDUM
-            if r_kind == "joke"
-            else (RIDDLE_STATE_USER_ADDENDUM if r_kind == "state" else "")
-        )
-    )
-    riddle_block = f"\n\n{addendum}" if addendum else ""
     if r_kind == "joke":
-        return f"Teks OCR kuis:\n```\n{clean_text}\n```{ev_block}{seeds_block}{riddle_block}"
-    return (
-        "Teks hasil OCR dari kartu soal kuis:\n"
-        f"```\n{clean_text}\n```\n\n"
-        f"Baca soal serta opsi A-D dari teks OCR tersebut, verifikasi hitungan/aturan di 'reasoning' lebih dulu ({word_lim}), "
-        "lalu pastikan 'letter' dan 'text' persis sama dengan kesimpulan tersebut dalam JSON ringkas urutan Reason-First "
-        f"(reasoning, letter, text, confidence_tier, domain, question_type, has_alt_interpretation, alt_letter) "
-        f"tanpa menyalin ulang soal atau daftar opsi.{ev_block}{seeds_block}{riddle_block}"
+        parts = [f"Teks OCR kuis:\n```\n{clean_text}\n```"]
+    else:
+        parts = [
+            "Teks hasil OCR dari kartu soal kuis:\n"
+            f"```\n{clean_text}\n```\n\n"
+            f"Baca soal serta opsi A-D dari teks OCR tersebut, verifikasi hitungan/aturan di 'reasoning' lebih dulu ({word_lim}), "
+            "lalu pastikan 'letter' dan 'text' persis sama dengan kesimpulan tersebut dalam JSON ringkas urutan Reason-First "
+            "(reasoning, letter, text, confidence_tier, domain, question_type, has_alt_interpretation, alt_letter, backup_letter) "
+            "tanpa menyalin ulang soal atau daftar opsi."
+        ]
+    if ev:
+        parts.append(
+            f"[EXTERNAL VERIFICATION EVIDENCE]\n{ev}\n\n"
+            "Gunakan bukti di atas untuk memverifikasi judul lagu, artis, atau fakta secara ketat; jangan mengarang."
+        )
+    _append_archetype_addenda(
+        parts,
+        riddle_mode=riddle_mode,
+        archetype_tag=archetype_tag,
+        wordplay_seeds=wordplay_seeds,
+        has_evidence=bool(ev),
+        search_mode=search_mode,
     )
+    return "\n\n".join(parts)
 
 
 @lru_cache(maxsize=8)
@@ -368,7 +440,8 @@ def build_riddle_lateral_system_prompt(
         '"alasan":"<1 crisp Indonesian sentence <=20 words naming exact wordplay/literal punchline>",'
         '"confidence_tier":"HIGH_LOGIC|MODERATE_UNCERTAIN|LOW_GUESS",'
         '"punchline_type":"SYLLABLE_SYNONYM_PUN|LITERALIZED_COMPONENT|DOUBLE_MEANING|PHONETIC_PUN|LITERAL_OR_METAPHOR",'
-        '"question_type":"PUN_JOKE_AMBIGUOUS","has_alt_interpretation":true,"alt_letter":"<literal decoy letter or empty>"}'
+        '"question_type":"PUN_JOKE_AMBIGUOUS","has_alt_interpretation":true,"alt_letter":"<literal decoy letter or empty>",'
+        '"backup_letter":"<second strongest option != letter or empty>"}'
     )
 
 
@@ -423,7 +496,8 @@ def build_system_prompt(
         '{"reasoning": "<1 crisp sentence MAX 18 words in the SAME language as the question verifying the rule/calc/pun first>", '
         '"letter": "A|B|C|D", "text": "<exact option text matching the reasoning conclusion without translating>", '
         f'"confidence_tier": "{"|".join(CONFIDENCE_TIERS)}", "domain": "{"|".join(DOMAIN_ENUM)}", '
-        f'"question_type": "{"|".join(QUESTION_TYPE_ENUM)}", "has_alt_interpretation": false, "alt_letter": ""}}. '
+        f'"question_type": "{"|".join(QUESTION_TYPE_ENUM)}", "has_alt_interpretation": false, "alt_letter": "", '
+        '"backup_letter": "<strongest backup option != letter whenever unsure or competing, else empty>"}. '
         "Return ONLY the valid JSON object (no markdown fences) and do NOT include 'question' or 'options' fields."
         if json_mode
         else "5. COMPACT OUTPUT: Output STRICTLY one line: LETTER. EXACT OPTION TEXT."
@@ -464,7 +538,8 @@ def build_system_prompt(
         "artist names, or facts, and NEVER write vague circular excuses. When `[EXTERNAL VERIFICATION EVIDENCE]` is present in the user message, "
         "ground facts strictly in it. For songs, lyrics, quotes, films, or pop-culture trivia, set question_type='LYRIC_POP_CULTURE' and select "
         "'VERIFIED_FACT' ONLY if 100% certain of the exact real title/creator; if uncertain, set confidence_tier to 'MODERATE_UNCERTAIN' or "
-        "'LOW_GUESS', set has_alt_interpretation=true, and state 'Tidak yakin / perlu cek layar'. Reserve 'HIGH_LOGIC' for solid multi-step deductions.\n"
+        "'LOW_GUESS', set has_alt_interpretation=true, fill 'backup_letter' (!= letter), and state 'Tidak yakin / perlu cek layar'. "
+        "NEVER use VERIFIED_FACT for local/niche pop-culture or campaign trivia if uncertain or unverified offline. Reserve 'HIGH_LOGIC' for solid multi-step deductions.\n"
         f"{output_rule}\n"
         f"{search_rule}"
     )
@@ -504,6 +579,8 @@ def build_presolve_user_prompt(
     question_text: str,
     evidence_text: str = "",
     riddle_mode: str | bool = "",
+    archetype_tag: str = "",
+    search_mode: str = "auto",
 ) -> str:
     """Build compact Question-Only pre-solve user prompt without exposing benchmark examples."""
     r_kind = _normalize_riddle_mode(riddle_mode)
@@ -525,5 +602,16 @@ def build_presolve_user_prompt(
             "[Catatan Kondisi Fisik Langsung]: Evaluasi keadaan fisik saat ini secara harfiah jika tidak ada durasi lanjutan "
             "dan set question_type='PUN_JOKE_AMBIGUOUS' jika ada potensi tafsiran ganda."
         )
+    else:
+        arch = _normalize_archetype_kind(riddle_mode, archetype_tag)
+        if arch == "string_count":
+            parts.append(STRING_COUNT_PUZZLE_ADDENDUM)
+        elif arch == "trick_logic":
+            parts.append(TRICK_LOGIC_ADDENDUM)
+        elif arch == "niche_trivia":
+            note = NICHE_TRIVIA_ADDENDUM + (
+                NICHE_TRIVIA_OFFLINE_NOTE if (search_mode == "off" and not ev) else ""
+            )
+            parts.append(note)
     parts.append("Keluarkan HANYA objek JSON pre-solve yang valid.")
     return "\n\n".join(parts)

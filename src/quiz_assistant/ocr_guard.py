@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 import hashlib
 import io
+import math
 import os
 import queue
 import re
@@ -804,13 +805,13 @@ def extract_quoted_spans(text: str) -> list[str]:
 
 
 def should_presearch(ocr_text: str) -> bool:
-    """Zero-leakage detector: trigger 1-turn pre-search only on quotes >= 10 chars or general media/fact cues."""
+    """Zero-leakage detector: trigger 1-turn pre-search on quotes >= 10 chars, media/fact cues, or platform/icon trivia."""
     txt = (ocr_text or "").strip()
     if not txt:
         return False
     if extract_quoted_spans(txt):
         return True
-    return bool(_PRESEARCH_KW_RE.search(txt))
+    return bool(_PRESEARCH_KW_RE.search(txt) or _NICHE_LOCAL_TRIVIA_RE.search(txt))
 
 
 def extract_ocr_options(ocr_text: str) -> list[str]:
@@ -914,6 +915,34 @@ _RIDDLE_JOKE_WHY_RE = re.compile(
     r"\b(?:kenapa|mengapa)\s+.{3,45}\b(?:selalu|tidak\s+pernah|suka)\b",
     re.I,
 )
+_RIDDLE_JOKE_START_RE = re.compile(
+    r"^(?:pekerjaan|profesi|cabang\s+olahraga|olahraga|hewan|binatang|buah|sayur|"
+    r"benda|barang|makanan|minuman|kota|negara|kendaraan|alat|huruf)\s+yang\s+"
+    r"(?:selalu|sering|suka|tidak\s+pernah|paling\s+"
+    r"(?:berat|ringan|jauh|dekat|siap|lama|cepat|tinggi|rendah|"
+    r"besar|kecil|manis|pahit|kuat|sabar|malas|rajin|lucu|aneh))\b",
+    re.I,
+)
+_STRING_COUNT_PUZZLE_RE = re.compile(
+    r"(?:\bberapa\s+(?:banyak\s+)?(?:jumlah\s+)?(?:huruf|abjad|angka|vokal|konsonan|suku\s+kata|karakter|kata)\b"
+    r"|\bhuruf\s+(?:apa|keberapa|vokal|konsonan)\b"
+    r"|\b(?:dibalik|kebalikan\s+(?:kata|huruf)|anagram|palindrom|susun\s+ulang\s+huruf)\b)",
+    re.I,
+)
+_TRICK_LOGIC_RE = re.compile(
+    r"(?:\b(?:tiap|setiap)\s+[A-Za-z\u00C0-\u00FF]{2,24}\s+(?:ada|memiliki|melihat|berhadapan|di\s+depan|di\s+belakang)\b"
+    r"|\bmenyalip\s+(?:posisi|urutan|juara)\b"
+    r"|\bditulis\s+dari\s+(?:jumlah|urutan)\s+(?:terbanyak|terbesar|terkecil|tersedikit)\b"
+    r"|\b(?:anak|adik|kakak)\s+dari\b[^?\n]{0,30}\b(?:bukan|siapa)\b"
+    r"|\bberapa\s+(?:kali|banyak)\b[^?\n]{0,35}\b(?:saling\s+berjabat|bersalaman|berpapasan|melewati)\b)",
+    re.I,
+)
+_NICHE_LOCAL_TRIVIA_RE = re.compile(
+    r"(?:\b(?:ikon|logo|maskot|fitur|halaman|bagian|menu|misi|tab|tombol|slogan|tagline|singkatan|kepanjangan|julukan|tema\s+resmi)\b"
+    r"|\bsebelum\s+(?:berbentuk|bernama|diganti|berubah|resmi)\b"
+    r"|\bpertama\s+kali\s+(?:mengudara|dirilis|diluncurkan|diresmikan|dibuka|diperkenalkan)\b)",
+    re.I,
+)
 _SCIENTIFIC_OR_HISTORICAL_RE = re.compile(
     r"\b(?:ilmiah|fisika|kimia|biologi|gravitasi|atmosfer|fotosintesis|evolusi|"
     r"planet|tata\s+surya|matahari|bumi|orbit|sejarah|perang|kemerdekaan|"
@@ -927,19 +956,24 @@ def detect_riddle_joke(question_text: str) -> str | None:
     flat = re.sub(r"\s+", " ", strip_spectator_banner_text(question_text or "")).strip()
     if not flat:
         return None
-    m_cat = _RIDDLE_JOKE_CATEGORY_RE.search(flat)
+    flat_clean = re.sub(r"^(?:q\s*[:\-]?\s*|\d{1,2}\s+)", "", flat, flags=re.I).strip()
+    m_cat = _RIDDLE_JOKE_CATEGORY_RE.search(flat_clean)
     if m_cat:
         cue = re.sub(r"\s+", " ", m_cat.group(0).lower()).strip()[:24]
         return f"riddle_joke:{cue}"
-    if _SCIENTIFIC_OR_HISTORICAL_RE.search(flat):
+    m_start = _RIDDLE_JOKE_START_RE.search(flat_clean)
+    if m_start:
+        cue = re.sub(r"\s+", " ", m_start.group(0).lower()).strip()[:24]
+        return f"riddle_joke:{cue}"
+    if _SCIENTIFIC_OR_HISTORICAL_RE.search(flat_clean):
         return None
-    m_trait = _RIDDLE_JOKE_TRAIT_RE.search(flat)
+    m_trait = _RIDDLE_JOKE_TRAIT_RE.search(flat_clean)
     if m_trait:
         cue = re.sub(r"\s+", " ", m_trait.group(0).lower()).strip()[:24]
         return f"riddle_joke:{cue}"
-    word_count = len(re.findall(r"[A-Za-z\u00C0-\u00FF0-9]+", flat))
+    word_count = len(re.findall(r"[A-Za-z\u00C0-\u00FF0-9]+", flat_clean))
     if word_count <= 14:
-        m_why = _RIDDLE_JOKE_WHY_RE.search(flat)
+        m_why = _RIDDLE_JOKE_WHY_RE.search(flat_clean)
         if m_why:
             cue = re.sub(r"\s+", " ", m_why.group(0).lower()).strip()[:24]
             return f"riddle_joke:{cue}"
@@ -1061,8 +1095,10 @@ def classify_card_risk(
         if m_lyr and not _RIDDLE_JOKE_CATEGORY_RE.search(q_clean):
             cue = re.sub(r"\s+", " ", m_lyr.group(0).lower()).strip()[:24]
             return True, f"lyric_pop:{cue}"
-        if extract_quoted_spans(combined_clean):
-            return True, "quoted-text"
+        m_str = _STRING_COUNT_PUZZLE_RE.search(q_clean)
+        if m_str:
+            cue = re.sub(r"\s+", " ", m_str.group(0).lower()).strip()[:24]
+            return True, f"string_count_puzzle:{cue}"
         m_pun = _RIDDLE_PUN_CUE_RE.search(q_clean)
         if m_pun:
             cue = re.sub(r"\s+", " ", m_pun.group(0).lower()).strip()[:24]
@@ -1074,6 +1110,16 @@ def classify_card_risk(
         joke_tag = detect_riddle_joke(q_clean)
         if joke_tag:
             return True, joke_tag
+        m_trick = _TRICK_LOGIC_RE.search(q_clean)
+        if m_trick:
+            cue = re.sub(r"\s+", " ", m_trick.group(0).lower()).strip()[:24]
+            return True, f"trick_logic:{cue}"
+        if extract_quoted_spans(combined_clean):
+            return True, "quoted-text"
+        m_niche = _NICHE_LOCAL_TRIVIA_RE.search(q_clean)
+        if m_niche:
+            cue = re.sub(r"\s+", " ", m_niche.group(0).lower()).strip()[:24]
+            return True, f"niche_local_trivia:{cue}"
         m_kw = _RISK_KW_RE.search(re.sub(r"\s+", " ", combined_clean).strip())
         if m_kw:
             kw_label = re.sub(r"\s+", " ", m_kw.group(0).lower()).strip()
@@ -1109,9 +1155,10 @@ def classify_card_risk(
     if m_lyr and not _RIDDLE_JOKE_CATEGORY_RE.search(q_only_flat):
         cue = re.sub(r"\s+", " ", m_lyr.group(0).lower()).strip()[:24]
         return True, f"lyric_pop:{cue}"
-
-    if extract_quoted_spans(cleaned):
-        return True, "quoted-text"
+    m_str = _STRING_COUNT_PUZZLE_RE.search(q_only_flat)
+    if m_str:
+        cue = re.sub(r"\s+", " ", m_str.group(0).lower()).strip()[:24]
+        return True, f"string_count_puzzle:{cue}"
 
     m_pun = _RIDDLE_PUN_CUE_RE.search(q_only_flat)
     if m_pun:
@@ -1124,6 +1171,18 @@ def classify_card_risk(
     joke_tag = detect_riddle_joke(q_only_flat)
     if joke_tag:
         return True, joke_tag
+    m_trick = _TRICK_LOGIC_RE.search(q_only_flat)
+    if m_trick:
+        cue = re.sub(r"\s+", " ", m_trick.group(0).lower()).strip()[:24]
+        return True, f"trick_logic:{cue}"
+
+    if extract_quoted_spans(cleaned):
+        return True, "quoted-text"
+
+    m_niche = _NICHE_LOCAL_TRIVIA_RE.search(q_only_flat)
+    if m_niche:
+        cue = re.sub(r"\s+", " ", m_niche.group(0).lower()).strip()[:24]
+        return True, f"niche_local_trivia:{cue}"
 
     m_kw = _RISK_KW_RE.search(flat_cleaned)
     if m_kw:
@@ -1216,19 +1275,106 @@ def extract_presearch_queries(ocr_text: str) -> tuple[str, str]:
     return general_query.strip(), lrclib_query.strip()
 
 
-def detect_white_card_bbox(pil_img: Image.Image) -> dict[str, Any]:
-    """Deterministic white-card bounding-box detector (<15ms, Pillow + NumPy)."""
+def detect_active_phone_viewport(
+    img_or_bytes: Image.Image | bytes,
+) -> tuple[tuple[int, int, int, int], bool]:
+    """Detect tight active non-black phone viewport (vx, vy, vw, vh) removing black sidebars/letterboxes."""
+    if isinstance(img_or_bytes, Image.Image):
+        rgb = img_or_bytes if img_or_bytes.mode == "RGB" else img_or_bytes.convert("RGB")
+    else:
+        with Image.open(io.BytesIO(img_or_bytes)) as _im:
+            rgb = _im.convert("RGB")
+    w, h = rgb.size
+    if w < 32 or h < 32:
+        return (0, 0, w, h), False
+
+    arr = np.asarray(rgb, dtype=np.uint8)
+    sx = max(1, w // 240)
+    sy = max(1, h // 240)
+    sub = arr[::sy, ::sx]
+    sub_f = sub.astype(np.float32, copy=False)
+    luma = 0.299 * sub_f[:, :, 0] + 0.587 * sub_f[:, :, 1] + 0.114 * sub_f[:, :, 2]
+    non_black = (luma > 16.0) | (sub.max(axis=2) > 22)
+
+    col_active = (luma.mean(axis=0) > 14.0) | (non_black.mean(axis=0) > 0.06)
+    row_active = (luma.mean(axis=1) > 14.0) | (non_black.mean(axis=1) > 0.06)
+    cx = np.where(col_active)[0]
+    ry = np.where(row_active)[0]
+    if cx.size == 0 or ry.size == 0:
+        return (0, 0, w, h), False
+
+    vx1 = max(0, int(cx[0]) * sx)
+    vx2 = min(w, (int(cx[-1]) + 1) * sx)
+    vy1 = max(0, int(ry[0]) * sy)
+    vy2 = min(h, (int(ry[-1]) + 1) * sy)
+
+    def _is_active_col(px_x: int) -> bool:
+        col = arr[:, px_x]
+        cf = col.astype(np.float32, copy=False)
+        cl = 0.299 * cf[:, 0] + 0.587 * cf[:, 1] + 0.114 * cf[:, 2]
+        return bool(cl.mean() > 14.0 or ((cl > 16.0) | (col.max(axis=1) > 22)).mean() > 0.06)
+
+    def _is_active_row(px_y: int) -> bool:
+        row = arr[px_y, vx1:vx2]
+        if row.size == 0:
+            return False
+        rf = row.astype(np.float32, copy=False)
+        rl = 0.299 * rf[:, 0] + 0.587 * rf[:, 1] + 0.114 * rf[:, 2]
+        return bool(rl.mean() > 14.0 or ((rl > 16.0) | (row.max(axis=1) > 22)).mean() > 0.06)
+
+    for px_x in range(max(0, vx1 - sx), min(vx2, vx1 + sx + 1)):
+        if _is_active_col(px_x):
+            vx1 = px_x
+            break
+    for px_x in range(min(w - 1, vx2 + sx), max(vx1, vx2 - sx - 1) - 1, -1):
+        if _is_active_col(px_x):
+            vx2 = px_x + 1
+            break
+    for px_y in range(max(0, vy1 - sy), min(vy2, vy1 + sy + 1)):
+        if _is_active_row(px_y):
+            vy1 = px_y
+            break
+    for px_y in range(min(h - 1, vy2 + sy), max(vy1, vy2 - sy - 1) - 1, -1):
+        if _is_active_row(px_y):
+            vy2 = px_y + 1
+            break
+
+    vw = vx2 - vx1
+    vh = vy2 - vy1
+    if vw <= 0 or vh <= 0 or (vw * vh) < int(0.15 * w * h):
+        return (0, 0, w, h), False
+    if vx1 <= 2 and vy1 <= 2 and vx2 >= (w - 2) and vy2 >= (h - 2):
+        return (0, 0, w, h), False
+    return (vx1, vy1, vw, vh), True
+
+
+def crop_to_active_phone_viewport(
+    pil_img: Image.Image,
+) -> tuple[Image.Image, tuple[int, int, int, int], bool]:
+    """Crop PIL RGB image to its active non-black phone viewport (vx, vy, vw, vh)."""
     rgb = pil_img if pil_img.mode == "RGB" else pil_img.convert("RGB")
+    (vx, vy, vw, vh), trimmed = detect_active_phone_viewport(rgb)
+    if not trimmed:
+        return rgb, (vx, vy, vw, vh), False
+    return rgb.crop((vx, vy, vx + vw, vy + vh)), (vx, vy, vw, vh), True
+
+
+def detect_white_card_bbox(pil_img: Image.Image) -> dict[str, Any]:
+    """Deterministic white-card bounding-box detector (<15ms, Pillow + NumPy) immune to black bars."""
+    raw_rgb = pil_img if pil_img.mode == "RGB" else pil_img.convert("RGB")
+    rgb, (vp_x, vp_y, _, _), vp_trimmed = crop_to_active_phone_viewport(raw_rgb)
     w, h = rgb.size
     if w < 80 or h < 120:
+        ow, oh = raw_rgb.size
         return {
             "found": False,
-            "bbox": (0, 0, w, h),
+            "bbox": (0, 0, ow, oh),
             "top_pct": 0,
             "bot_pct": 100,
             "mode": "ACTIVE",
             "p5_luma": 0.0,
             "tag": "FULL",
+            "viewport_trimmed": vp_trimmed,
         }
 
     arr = np.asarray(rgb, dtype=np.uint8)
@@ -1309,7 +1455,7 @@ def detect_white_card_bbox(pil_img: Image.Image) -> dict[str, Any]:
         bot_pct = min(100, int(round((y2 / float(h)) * 100.0)))
         return {
             "found": True,
-            "bbox": (x1, y1, x2, y2),
+            "bbox": (x1 + vp_x, y1 + vp_y, x2 + vp_x, y2 + vp_y),
             "top_pct": top_pct,
             "bot_pct": bot_pct,
             "mode": mode,
@@ -1326,7 +1472,7 @@ def detect_white_card_bbox(pil_img: Image.Image) -> dict[str, Any]:
     mode = "SPECTATOR" if (dark_cnt >= 30 and p5 > 65.0) else "ACTIVE"
     return {
         "found": False,
-        "bbox": (bx1, by1, bx2, by2),
+        "bbox": (bx1 + vp_x, by1 + vp_y, bx2 + vp_x, by2 + vp_y),
         "top_pct": 26,
         "bot_pct": 69,
         "mode": mode,
@@ -1702,11 +1848,16 @@ def _preprocess_ocr_strip(
     crop_rgb: Image.Image,
     *,
     low_contrast_boost: bool = False,
+    is_option: bool = False,
 ) -> Image.Image:
-    """Upscale 3x Lanczos, adaptive local contrast enhancement on dim Spectator text, + 14px white pad."""
+    """Upscale (2x+ bicubic >=44px on Block-2 options, 3x Lanczos otherwise), adaptive contrast boost, + 14px pad."""
     gray = crop_rgb.convert("L")
     w, h = gray.size
-    up = gray.resize((max(1, w * 3), max(1, h * 3)), Image.LANCZOS)
+    if is_option:
+        scale = max(3 if h < 64 else 2, math.ceil(44.0 / max(1, h)))
+        up = gray.resize((max(1, w * scale), max(44, h * scale)), Image.BICUBIC)
+    else:
+        up = gray.resize((max(1, w * 3), max(1, h * 3)), Image.LANCZOS)
     arr = np.asarray(up, dtype=np.float32)
     arr_min = float(arr.min())
     arr_max = float(arr.max())
@@ -1793,6 +1944,7 @@ def extract_structured_card_ocr(
             with Image.open(io.BytesIO(img_or_bytes)) as im:
                 src_rgb = im.convert("RGB")
 
+        src_rgb, _, _ = crop_to_active_phone_viewport(src_rgb)
         w, h = src_rgb.size
         card_bbox: tuple[int, int, int, int] = (0, 0, w, h)
         card_mode = str(mode_hint or "").strip().upper()
@@ -1840,7 +1992,7 @@ def extract_structured_card_ocr(
                     continue
                 psm_k = 6 if _needs_multiline_psm(oc, ch) else 7
                 opt_psms[k] = psm_k
-                tasks.append((_preprocess_ocr_strip(oc, low_contrast_boost=is_spec_visual), psm_k))
+                tasks.append((_preprocess_ocr_strip(oc, low_contrast_boost=is_spec_visual, is_option=True), psm_k))
                 task_slots.append(k)
             raw_outs = engine.recognize_batch(tasks) if tasks else []
             out_by_slot = {slot: (raw_outs[idx] or "") for idx, slot in enumerate(task_slots)}
@@ -1856,7 +2008,7 @@ def extract_structured_card_ocr(
                 raw_k = out_by_slot.get(k, "")
                 val = _strip_selected_badge_text(strip_spectator_banner_text(raw_k) or normalize_ocr_whitespace(raw_k))
                 if not val and is_valid_ocr_crop(opt_crops[k]):
-                    boost_pre = _preprocess_ocr_strip(opt_crops[k], low_contrast_boost=True)
+                    boost_pre = _preprocess_ocr_strip(opt_crops[k], low_contrast_boost=True, is_option=True)
                     retry_raw = engine.recognize_image(boost_pre, psm=6 if opt_psms[k] != 6 else 7)
                     val = _strip_selected_badge_text(
                         strip_spectator_banner_text(retry_raw) or normalize_ocr_whitespace(retry_raw)
@@ -1969,6 +2121,7 @@ def is_answer_reveal_visual(card_img: Image.Image | bytes | None = None) -> bool
         else:
             with Image.open(io.BytesIO(card_img)) as _im:
                 rgb = _im.convert("RGB")
+        rgb, _, _ = crop_to_active_phone_viewport(rgb)
         w, h = rgb.size
         if w < MIN_OCR_CROP_W or h < MIN_OCR_CROP_H:
             return False
@@ -2058,6 +2211,7 @@ def detect_card_phase(
             else:
                 with Image.open(io.BytesIO(card_img)) as _im:
                     card_rgb = _im.convert("RGB")
+            card_rgb, _, _ = crop_to_active_phone_viewport(card_rgb)
             cw, ch = card_rgb.size
             if cw >= 80 and ch >= 120:
                 boxes, _ = detect_option_boxes(card_rgb)
@@ -2153,6 +2307,7 @@ def run_local_ocr_guard(img_bytes: bytes) -> tuple[int, bool, bool, int, str]:
     try:
         with Image.open(io.BytesIO(img_bytes)) as src_im:
             raw_rgb = src_im.convert("RGB")
+        raw_rgb, _, _ = crop_to_active_phone_viewport(raw_rgb)
         pre_im, p5, dark_cnt = _prepare_ocr_grayscale(raw_rgb)
         raw_text = _recognize_with_optional_psm(engine, pre_im, psm=6)
         _, text_spectator, is_non_quiz = classify_ocr_text(raw_text)
@@ -2188,6 +2343,7 @@ def extract_high_contrast_text(img_bytes: bytes) -> str:
     try:
         with Image.open(io.BytesIO(img_bytes)) as src_im:
             raw_rgb = src_im.convert("RGB")
+        raw_rgb, _, _ = crop_to_active_phone_viewport(raw_rgb)
         pre_im, _, _ = _prepare_ocr_grayscale(raw_rgb)
         raw_text = engine.recognize_image(pre_im, timeout=2.0)
         cleaned = strip_ocr_ui_chrome(raw_text)
@@ -2197,9 +2353,11 @@ def extract_high_contrast_text(img_bytes: bytes) -> str:
 
 
 def compute_visual_cache_key(img_bytes: bytes) -> str:
-    """Compute perceptual dHash over the question body (ignoring top 24% timer area)."""
+    """Compute perceptual dHash over the question body inside the active phone viewport."""
     try:
-        im = Image.open(io.BytesIO(img_bytes)).convert("L")
+        with Image.open(io.BytesIO(img_bytes)) as _im:
+            rgb, _, _ = crop_to_active_phone_viewport(_im.convert("RGB"))
+        im = rgb.convert("L")
         w, h = im.size
         body = im.crop((int(w * 0.04), int(h * 0.24), int(w * 0.96), int(h * 0.96)))
         small = np.asarray(body.resize((17, 16), Image.BILINEAR), dtype=np.int16)

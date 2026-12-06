@@ -1403,7 +1403,9 @@ def test_strict_two_profiles_and_invalid_profile_raises() -> None:
     assert p2w["single_zero_byte_release_sec"] == 5.4
     assert p2w["complex_single_zero_byte_release_sec"] == 6.2
     assert p2w["fast_backup_model"] == "gemini/gemini-3.1-flash-lite"
-    assert p2w["fast_backup_max_tokens"] == 512
+    assert p2w["fast_backup_thinking_budget"] == 0
+    assert p2w["fast_backup_max_tokens"] == 280
+    assert "trick_logic:" in p2w["arbiter_immediate_risk_prefixes"]
     assert p2w["hard_deadline_sec"] == 8.2
     assert p2w["read_timeout_sec"] == 8.0
 
@@ -1752,6 +1754,7 @@ def test_reason_first_schema_and_partial_extraction() -> None:
         "question_type",
         "has_alt_interpretation",
         "alt_letter",
+        "backup_letter",
     ]
     assert QUIZ_JSON_SCHEMA["required"] == [
         "reasoning",
@@ -1762,6 +1765,7 @@ def test_reason_first_schema_and_partial_extraction() -> None:
         "question_type",
         "has_alt_interpretation",
         "alt_letter",
+        "backup_letter",
     ]
     assert "question" not in QUIZ_JSON_SCHEMA["properties"]
     assert "options" not in QUIZ_JSON_SCHEMA["properties"]
@@ -3396,13 +3400,13 @@ def test_eco_smart_solo_hedge_verify_and_risky_dual_routing(monkeypatch) -> None
             search_mode="off",
             bypass_cache=True,
         )
-        assert calls_esc == ["gpt-5.6-luna", "gemini/gemini-3.1-flash-lite"]
+        assert calls_esc == ["gpt-5.6-luna", "gemini/gemini-3.5-flash"]
         assert body_e["decision"] == "ECO-VERIFY"
         assert body_e["letter"] == "B"  # Tier-First: VERIFIED_FACT Seat #2 overrides MODERATE_UNCERTAIN Luna
         assert body_e["alt_letter"] == "A"
         assert body_e["confidence_pct"] == 76
         assert body_e["needs_check"] is True
-        assert body_e["votes_str"] == "Luna:A G3.1L:B"
+        assert body_e["votes_str"] == "Luna:A G3.5:B"
     finally:
         client_esc.close()
 
@@ -6347,7 +6351,8 @@ def test_pay_to_win_smart_arbiter_domain_tiebreak_google_backup_and_consensus_ca
         assert time.time() - t0_sb1 < 1.0
         assert "[TRI-BACKUP-FAST]" in out_sb1
         assert sb_backup_calls
-        assert int(sb_backup_calls[0]["profile"]["max_tokens"]) == 512
+        assert int(sb_backup_calls[0]["profile"]["max_tokens"]) == 280
+        assert int(sb_backup_calls[0]["profile"]["thinking_budget"]) == 0
         assert sb_backup_calls[0].get("fresh_connection") is True
         assert b_sb1["decision"] == "TRI-CONSENSUS"
         assert b_sb1["letter"] == "B"
@@ -8773,17 +8778,17 @@ def test_riddle_lateral_routing_eco_qwen_g35_and_punchline_tiebreak(monkeypatch)
 def test_phase2_inflight_grace_1400ms_and_math_fast_handoff(monkeypatch) -> None:
     import quiz_assistant.solver as solver_mod
 
-    assert solver_mod.PRESOLVE_INFLIGHT_GRACE_SEC == 1.4
+    assert solver_mod.PRESOLVE_INFLIGHT_GRACE_SEC == 0.85
     reset_model_caps()
 
-    # 1. Phase-1 taking ~1.05s (<1.4s grace) hits PRESOLVE-MATCH with $0 extra complete_quiz call
+    # 1. Phase-1 taking ~0.55s (<0.85s grace) hits PRESOLVE-MATCH with $0 extra complete_quiz call
     q1 = "Berapakah hasil dari dua belas dikali tiga?"
     full1 = f"Q: {q1}\nA. 24\nB. 36\nC. 42\nD. 48"
     client = SumoPodClient(api_key="sk-test", openai_client=MagicMock())
     solver = solver_mod.QuizSolver(client=client)
     try:
-        def _slow_within_14(**kwargs):
-            time.sleep(1.05)
+        def _slow_within_grace(**kwargs):
+            time.sleep(0.55)
             return {
                 "canonical_answer": "36",
                 "aliases": ["tiga puluh enam"],
@@ -8793,12 +8798,12 @@ def test_phase2_inflight_grace_1400ms_and_math_fast_handoff(monkeypatch) -> None
                 "option_dependent": False,
                 "en_idioms": [],
                 "model": "gpt-5.6-luna",
-                "dt": 1.05,
+                "dt": 0.55,
                 "thoughts": 0,
             }
 
         full_spy = MagicMock()
-        monkeypatch.setattr(client, "complete_presolve", _slow_within_14)
+        monkeypatch.setattr(client, "complete_presolve", _slow_within_grace)
         monkeypatch.setattr(client, "complete_quiz", full_spy)
         monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(full1), False, False, 5, full1))
 
@@ -9542,5 +9547,442 @@ def test_dashscope_param_mutual_exclusion_starvation_guard_and_joke_hedge_fresh_
     finally:
         client.close()
         reset_model_caps()
+
+
+def test_black_bar_auto_trim_pillarbox_letterbox_and_ui_hook() -> None:
+    from pathlib import Path
+    from PIL import Image
+    from quiz_assistant import ocr_guard as og
+
+    base_item = {
+        "id": "BB01",
+        "style": "active",
+        "question": "Planet ke-3 dalam tata surya kita?",
+        "options": {"A": "Venus", "B": "Bumi", "C": "Mars", "D": "Merkurius"},
+    }
+    phone_scr = render_synthetic_shopee_screen(base_item)  # 450x800 phone portrait
+
+    # 1. Wide 16:9 canvas with dark-gray sidebars (pillarbox) + black top/bottom letterbox
+    canvas = Image.new("RGB", (960, 540), color=(8, 8, 10))
+    scaled_phone = phone_scr.resize((270, 480), Image.BICUBIC)
+    canvas.paste(scaled_phone, (345, 30))
+
+    vp_box, is_trimmed = og.detect_active_phone_viewport(canvas)
+    assert is_trimmed is True
+    vx, vy, vw, vh = vp_box
+    assert 330 <= vx <= 360 and 250 <= vw <= 290
+    assert 20 <= vy <= 40 and 460 <= vh <= 500
+
+    cropped, ret_box, was_cropped = og.crop_to_active_phone_viewport(canvas)
+    assert was_cropped is True and ret_box == vp_box
+    assert 240 <= cropped.size[0] <= 300 and 450 <= cropped.size[1] <= 510
+
+    det_p = og.detect_white_card_bbox(canvas)
+    assert det_p["bbox"][2] - det_p["bbox"][0] > 180
+
+    # 2. Pure dark frame <15% area falls back cleanly to full frame
+    dark_full = Image.new("RGB", (400, 700), color=(4, 4, 4))
+    fb_box, fb_trim = og.detect_active_phone_viewport(dark_full)
+    assert fb_trim is False
+    assert fb_box == (0, 0, 400, 700)
+
+    # 3. Frontend contains viewport auto-trim before JPEG encoding
+    html_src = (Path(__file__).resolve().parents[1] / "src" / "quiz_assistant" / "templates" / "index.html").read_text(encoding="utf-8")
+    assert "detectActivePhoneViewport" in html_src
+    assert "activeViewport" in html_src
+
+
+def test_backup_letter_parsing_opsi_cadangan_and_overlay_ui() -> None:
+    from pathlib import Path
+    from quiz_assistant.sumopod_client import parse_quiz_response
+    import quiz_assistant.solver as solver_mod
+
+    # 1. Parse backup_letter cleanly from strict JSON and truncated regex fallback
+    j_str = (
+        '{"reasoning":"Kedua opsi mirip.","letter":"C","text":"Benda Tiga",'
+        '"confidence_tier":"MODERATE_UNCERTAIN","domain":"GENERAL_KNOWLEDGE",'
+        '"question_type":"FACTUAL","has_alt_interpretation":true,"alt_letter":"","backup_letter":"B"}'
+    )
+    p1 = parse_quiz_response(j_str)
+    assert p1["letter"] == "C" and p1["backup_letter"] == "B"
+
+    # Never allow backup_letter == letter
+    j_same = j_str.replace('"backup_letter":"B"', '"backup_letter":"C"')
+    assert parse_quiz_response(j_same)["backup_letter"] == ""
+
+    trunc_raw = '{"reasoning":"Masih ragu","letter":"A","text":"Satu","backup_letter":"D"'
+    p_trunc = parse_quiz_response(trunc_raw)
+    assert p_trunc["letter"] == "A" and p_trunc["backup_letter"] == "D"
+
+    # 2. Backend populates alt_answer + alt_source whenever needs_check=True
+    opts = {"A": "Pilihan Satu", "B": "Pilihan Dua", "C": "Pilihan Tiga", "D": "Pilihan Empat"}
+    ltr_v, ans_v, src_v = solver_mod._resolve_backup_fields(
+        "C", opts, True, votes={"Q4": "C", "G3.5": "B", "Luna": "C"}
+    )
+    assert ltr_v == "B" and ans_v == "Pilihan Dua" and "Vote G3.5" in src_v
+
+    ltr_b, ans_b, src_b = solver_mod._resolve_backup_fields(
+        "A", opts, True, votes={"Luna": "A"}, model_backup="D"
+    )
+    assert ltr_b == "D" and ans_b == "Pilihan Empat" and src_b != ""
+
+    ltr_f, ans_f, src_f = solver_mod._resolve_backup_fields("A", opts, True, votes={"Luna": "A"})
+    assert ltr_f in ("B", "C", "D") and bool(ans_f) and src_f == "Opsi ke-2"
+
+    # 3. Compact cockpit UI, collapsed settingsDrawer, backupOptionBar, and 6-color overlay exist
+    html_src = (Path(__file__).resolve().parents[1] / "src" / "quiz_assistant" / "templates" / "index.html").read_text(encoding="utf-8")
+    assert 'id="backupOptionBar"' in html_src
+    assert 'id="settingsDrawer" class="settings-drawer"' in html_src
+    assert '<details id="settingsDrawer" class="settings-drawer" open' not in html_src
+    assert 'id="previewCanvas"' in html_src
+    for color_hex in ("#06b6d4", "#f59e0b", "#94a3b8", "#3b82f6", "#a855f7", "#22c55e", "#eab308", "#38bdf8"):
+        assert color_hex in html_src
+
+
+def test_novel_archetypes_detection_routing_presearch_and_zero_leakage(monkeypatch) -> None:
+    from quiz_assistant.ocr_guard import classify_card_risk, should_presearch
+    from quiz_assistant.prompts import (
+        NICHE_TRIVIA_ADDENDUM,
+        STRING_COUNT_PUZZLE_ADDENDUM,
+        TRICK_LOGIC_ADDENDUM,
+        build_text_quiz_user_prompt,
+    )
+    from quiz_assistant import config as cfg
+    from quiz_assistant.sumopod_client import SumoPodClient, reset_model_caps
+    import quiz_assistant.solver as solver_mod
+
+    # 1. Zero-leakage abstract synthetic detectors + addenda
+    r_sc, tag_sc = classify_card_risk("Ada berapa huruf konsonan pada kata 'MERDEKA'?\nA. 2\nB. 3\nC. 4\nD. 5")
+    assert r_sc is True and tag_sc.startswith("string_count_puzzle:")
+
+    r_tr, tag_tr = classify_card_risk("Di ruangan ada 5 orang, berapa kali mereka saling bersalaman sekali?\nA. 5\nB. 10\nC. 15\nD. 20")
+    assert r_tr is True and tag_tr.startswith("trick_logic:")
+
+    r_nt, tag_nt = classify_card_risk("Apa slogan resmi acara komunitas kota Alpha tahun 2026?\nA. Satu\nB. Dua\nC. Tiga\nD. Empat")
+    assert r_nt is True and tag_nt.startswith("niche_local_trivia:")
+    assert should_presearch("Apa slogan resmi acara komunitas kota Alpha?\nA. Satu\nB. Dua\nC. Tiga\nD. Empat") is True
+
+    # Prompts inject verification addenda cleanly & offline humility rule on niche_local_trivia:
+    p_sc = build_text_quiz_user_prompt("Berapa jumlah huruf vokal pada kata 'MERDEKA'?", {"A": "2", "B": "3", "C": "4", "D": "5"}, archetype_tag=tag_sc, search_mode="off")
+    assert STRING_COUNT_PUZZLE_ADDENDUM[:20] in p_sc
+    p_nt_off = build_text_quiz_user_prompt("Program komunitas kota Alpha?", {"A": "Satu", "B": "Dua", "C": "Tiga", "D": "Empat"}, archetype_tag=tag_nt, search_mode="off")
+    assert NICHE_TRIVIA_ADDENDUM[:20] in p_nt_off and "offline" in p_nt_off.lower()
+    p_tr = build_text_quiz_user_prompt("Premis jebakan logika?", {"A": "A", "B": "B", "C": "C", "D": "D"}, archetype_tag=tag_tr, search_mode="off")
+    assert TRICK_LOGIC_ADDENDUM[:20] in p_tr
+
+    # 2. eco_smart routes string_count_puzzle: & trick_logic: to Luna + G3.5-Flash concurrently
+    reset_model_caps()
+    client = SumoPodClient(api_key="sk-test", openai_client=MagicMock())
+    seen_models: list[str] = []
+    sc_card = "Berapa banyak huruf vokal pada kata 'NUSANTARA'?\nA. 2\nB. 3\nC. 4\nD. 5"
+    monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(sc_card), False, False, 5, sc_card))
+
+    def _sc_duo(**kwargs):
+        seen_models.append(kwargs["model_id"])
+        return {
+            "letter": "C",
+            "text": "4",
+            "answer": "C. 4",
+            "reasoning": "U, A, A, A berjumlah empat huruf.",
+            "confidence_tier": "HIGH_LOGIC",
+            "question_type": "DEDUCTIVE_LOGIC",
+            "has_alt_interpretation": False,
+            "alt_letter": "",
+            "backup_letter": "",
+            "model": kwargs["model_id"],
+        }
+
+    monkeypatch.setattr(client, "complete_quiz", _sc_duo)
+    solver = solver_mod.QuizSolver(client=client)
+    try:
+        res_sc, st_sc = solver.solve_card_image(_make_dummy_jpeg_bytes(), source="manual", profile_key="eco_smart", search_mode="off", bypass_cache=True)
+        assert st_sc == 200
+        assert set(seen_models) == {"gpt-5.6-luna", "gemini/gemini-3.5-flash"}
+        assert res_sc["letter"] == "C"
+    finally:
+        client.close()
+        reset_model_caps()
+
+
+def test_eco_smart_zero_overhead_and_adaptive_escalate(monkeypatch) -> None:
+    from quiz_assistant.sumopod_client import SumoPodClient, reset_model_caps
+    import quiz_assistant.solver as solver_mod
+
+    reset_model_caps()
+    std_q = "Berapa jumlah planet utama di tata surya?\nA. 7\nB. 8\nC. 9\nD. 10"
+    monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(std_q), False, False, 5, std_q))
+    client = SumoPodClient(api_key="sk-test", openai_client=MagicMock())
+    calls: list[dict] = []
+
+    # 1. Confident standard -> 1 single ECO-SOLO call, 0 overhead
+    def _solo_confident(**kwargs):
+        calls.append(kwargs)
+        return {
+            "letter": "B",
+            "text": "8",
+            "answer": "B. 8",
+            "reasoning": "Ada 8 planet utama.",
+            "confidence_tier": "VERIFIED_FACT",
+            "question_type": "FACTUAL",
+            "has_alt_interpretation": False,
+            "alt_letter": "",
+            "backup_letter": "",
+            "model": kwargs["model_id"],
+        }
+
+    monkeypatch.setattr(client, "complete_quiz", _solo_confident)
+    solver = solver_mod.QuizSolver(client=client)
+    try:
+        res1, st1 = solver.solve_card_image(_make_dummy_jpeg_bytes(), source="manual", profile_key="eco_smart", search_mode="off", bypass_cache=True)
+        assert st1 == 200 and res1["decision"] == "ECO-SOLO"
+        assert len(calls) == 1 and calls[0]["model_id"] == "gpt-5.6-luna"
+
+        # 2. Fast uncertain Luna -> [ECO-ADAPTIVE-ESCALATE] to gemini/gemini-3.5-flash (tb=160, max_tokens=480)
+        calls.clear()
+
+        def _uncertain_adaptive(**kwargs):
+            calls.append(kwargs)
+            if kwargs["model_id"] == "gpt-5.6-luna":
+                return {
+                    "letter": "A",
+                    "text": "7",
+                    "answer": "A. 7",
+                    "reasoning": "Tidak yakin antara 7 atau 8.",
+                    "confidence_tier": "LOW_GUESS",
+                    "question_type": "FACTUAL",
+                    "has_alt_interpretation": True,
+                    "alt_letter": "B",
+                    "backup_letter": "B",
+                    "model": "gpt-5.6-luna",
+                }
+            return {
+                "letter": "B",
+                "text": "8",
+                "answer": "B. 8",
+                "reasoning": "Delapan planet terverifikasi.",
+                "confidence_tier": "VERIFIED_FACT",
+                "question_type": "FACTUAL",
+                "has_alt_interpretation": False,
+                "alt_letter": "",
+                "backup_letter": "",
+                "model": "gemini/gemini-3.5-flash",
+            }
+
+        monkeypatch.setattr(client, "complete_quiz", _uncertain_adaptive)
+        res2, st2 = solver.solve_card_image(_make_dummy_jpeg_bytes(), source="manual", profile_key="eco_smart", search_mode="off", bypass_cache=True)
+        assert st2 == 200
+        assert len(calls) == 2
+        assert calls[1]["model_id"] == "gemini/gemini-3.5-flash"
+        assert calls[1]["profile"]["thinking_budget"] == 160
+        assert calls[1]["profile"]["max_tokens"] == 480
+        assert res2["letter"] == "B" and bool(res2.get("alt_answer"))
+    finally:
+        client.close()
+        reset_model_caps()
+
+
+def test_presolve_excludes_q4_eco_hedge_and_phase2_cancels_active(monkeypatch, capsys) -> None:
+    from pathlib import Path
+    from quiz_assistant.sumopod_client import SumoPodClient, reset_model_caps
+    import quiz_assistant.solver as solver_mod
+
+    reset_model_caps()
+    client = SumoPodClient(api_key="sk-test", openai_client=MagicMock())
+    solver = solver_mod.QuizSolver(client=client)
+    try:
+        # 1. pay_to_win Phase-1 NEVER launches qwen4-max, uses G3.5 (tb=96) + Luna
+        p1_models: list[str] = []
+        p1_profiles: dict[str, dict] = {}
+
+        def _p2w_p1(**kwargs):
+            mid = kwargs["model_id"]
+            p1_models.append(mid)
+            p1_profiles[mid] = dict(kwargs["profile"])
+            return {
+                "canonical_answer": "42",
+                "aliases": ["empat puluh dua"],
+                "reasoning": "Tepat 42.",
+                "confidence_tier": "VERIFIED_FACT",
+                "question_type": "MATH_LOGIC",
+                "option_dependent": False,
+                "en_idioms": [],
+                "model": mid,
+            }
+
+        monkeypatch.setattr(client, "complete_presolve", _p2w_p1)
+        ps_p2w = solver.pre_solve_question("Hasil dari enam dikali tujuh?", profile_key="pay_to_win", wait_for_result=True)
+        assert ps_p2w.status == "PREDICTED"
+        assert "qwen4-max" not in p1_models
+        assert set(p1_models) == {"gemini/gemini-3.5-flash", "gpt-5.6-luna"}
+        assert p1_profiles["gemini/gemini-3.5-flash"].get("thinking_budget") == 96
+
+        # 2. Phase-2 fallback cancels active Phase-1 jobs & suppresses post-cancel logs
+        cancelled_flags: list[bool] = []
+        solver.clear_cache()
+
+        def _slow_presolve(**kwargs):
+            c_ev = kwargs.get("cancel_event")
+            for _ in range(40):
+                if c_ev is not None and c_ev.is_set():
+                    cancelled_flags.append(True)
+                    raise TimeoutError("cancelled")
+                time.sleep(0.02)
+            return {"canonical_answer": "Late", "aliases": [], "reasoning": "Late", "confidence_tier": "HIGH_LOGIC", "question_type": "FACTUAL", "option_dependent": False, "en_idioms": [], "model": kwargs["model_id"]}
+
+        monkeypatch.setattr(client, "complete_presolve", _slow_presolve)
+        solver.pre_solve_question("Soal A sementara belum ada opsi?", profile_key="pay_to_win", wait_for_result=False)
+
+        card_b = "Pertanyaan B yang benar-benar berbeda?\nA. Satu\nB. Dua\nC. Tiga\nD. Empat"
+        monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(card_b), False, False, 5, card_b))
+        monkeypatch.setattr(client, "complete_quiz", lambda **kw: {"letter": "A", "text": "Satu", "answer": "A. Satu", "reasoning": "Satu benar.", "confidence_tier": "VERIFIED_FACT", "question_type": "FACTUAL", "has_alt_interpretation": False, "alt_letter": "", "backup_letter": "", "model": kw["model_id"]})
+        capsys.readouterr()
+        _, st_fb = solver.solve_card_image(_make_dummy_jpeg_bytes(), source="auto", profile_key="pay_to_win", bypass_cache=True)
+        assert st_fb == 200
+        time.sleep(0.06)
+        assert len(cancelled_flags) >= 1
+        assert "[PRESOLVE | pay_to_win" not in capsys.readouterr().out
+
+        # 3. Single-flight lock against duplicate Phase-2 lock_opt_ms fetches in templates/index.html
+        html_src = (Path(__file__).resolve().parents[1] / "src" / "quiz_assistant" / "templates" / "index.html").read_text(encoding="utf-8")
+        assert "lastOptionsSubmittedAt" in html_src
+        assert "PHASE2_SUBMIT_COOLDOWN_MS" in html_src
+    finally:
+        client.close()
+        reset_model_caps()
+
+
+def test_pay_to_win_stall_rescue_fires_with_partial_bytes_and_grace_cap(monkeypatch, capsys) -> None:
+    from quiz_assistant import config as cfg
+    from quiz_assistant.sumopod_client import SumoPodClient, reset_model_caps
+    import quiz_assistant.solver as solver_mod
+
+    reset_model_caps()
+    p2w_prof = cfg.MODEL_PROFILES["pay_to_win"]
+    monkeypatch.setitem(p2w_prof, "arbiter_stall_trigger_sec", 0.06)
+    monkeypatch.setitem(p2w_prof, "symmetric_stall_backup_sec", 0.12)
+    monkeypatch.setitem(p2w_prof, "ensemble_cutoff_sec", 2.0)
+    monkeypatch.setitem(p2w_prof, "hard_deadline_sec", 2.4)
+
+    q_std = "Apa zat penyusun utama atmosfer Bumi?\nA. Oksigen\nB. Nitrogen\nC. Karbon\nD. Argon"
+    monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(q_std), False, False, 5, q_std))
+    client = SumoPodClient(api_key="sk-test", openai_client=MagicMock())
+    backup_seen: list[dict] = []
+
+    def _partial_bytes_stall(**kwargs):
+        mid = kwargs["model_id"]
+        prog = kwargs.get("progress")
+        if mid == "gpt-5.6-luna":
+            time.sleep(0.02)
+            return {
+                "letter": "B",
+                "text": "Nitrogen",
+                "answer": "B. Nitrogen",
+                "reasoning": "Kemungkinan Nitrogen.",
+                "confidence_tier": "MODERATE_UNCERTAIN",
+                "question_type": "FACTUAL",
+                "has_alt_interpretation": False,
+                "alt_letter": "",
+                "backup_letter": "A",
+                "model": mid,
+            }
+        if mid == "gemini/gemini-3.1-flash-lite":
+            backup_seen.append(kwargs)
+            time.sleep(0.02)
+            return {
+                "letter": "B",
+                "text": "Nitrogen",
+                "answer": "B. Nitrogen",
+                "reasoning": "Atmosfer didominasi nitrogen sekitar 78%.",
+                "confidence_tier": "VERIFIED_FACT",
+                "question_type": "FACTUAL",
+                "has_alt_interpretation": False,
+                "alt_letter": "",
+                "backup_letter": "",
+                "model": mid,
+            }
+        # Simulate slow G3.5 & Q4 emitting partial thinking bytes > 0 without completing!
+        if prog is not None:
+            prog.append_reasoning("thinking token stream...")
+        time.sleep(1.8)
+        raise TimeoutError("thinking stall")
+
+    monkeypatch.setattr(client, "complete_quiz", _partial_bytes_stall)
+    solver = solver_mod.QuizSolver(client=client)
+    try:
+        capsys.readouterr()
+        t0 = time.time()
+        res, st = solver.solve_card_image(_make_dummy_jpeg_bytes(), source="manual", profile_key="pay_to_win", search_mode="off", bypass_cache=True)
+        dt = time.time() - t0
+        out = capsys.readouterr().out
+        assert st == 200
+        assert dt < 0.8
+        assert "[TRI-BACKUP-FAST]" in out
+        assert backup_seen
+        assert backup_seen[0].get("fresh_socket") is True
+        assert int(backup_seen[0]["profile"]["thinking_budget"]) == 0
+        assert int(backup_seen[0]["profile"]["max_tokens"]) == 280
+        assert res["letter"] == "B"
+    finally:
+        client.close()
+        reset_model_caps()
+
+
+def test_block2_bicubic_upscale_and_token_overlap_presolve_match() -> None:
+    from PIL import Image
+    import quiz_assistant.ocr_guard as og
+    from quiz_assistant.solver import PreSolveResult, match_presolve_to_options
+
+    # 1. Block-2 option strip uses bicubic upscale >= 44px while preserving Question Lanczos
+    opt_small = Image.new("RGB", (120, 20), color=(255, 255, 255))
+    pre_opt = og._preprocess_ocr_strip(opt_small, is_option=True)
+    # 20 * 3 + 28px white padding = 88px (unpadded >= 44px)
+    assert pre_opt.size[1] >= 44 + 28
+
+    # 2. Secondary distinctive-content-token PRESOLVE-MATCH rescues minor OCR garbling when top>=0.65 & margin>=0.28
+    ps_ok = PreSolveResult(
+        question_key="qtok",
+        question_text="Proses biologis pembentukan molekul kompleks di laboratorium adalah?",
+        profile_key="pay_to_win",
+        status="PREDICTED",
+        canonical_answer="Sintesis protein",
+        aliases=[],
+        confidence_tier="VERIFIED_FACT",
+        question_type="FACTUAL",
+    )
+    opts_garbled = {
+        "A": "Stabilitas pasar",
+        "B": "Xq zzz sintesis protein",
+        "C": "Kualitas bahan baku",
+        "D": "Jalur distribusi",
+    }
+    m = match_presolve_to_options(ps_ok, opts_garbled)
+    assert m.matched is True
+    assert m.letter == "B"
+    assert m.matched_via == "token"
+    assert m.top_score >= 0.65
+    assert (m.top_score - m.second_score) >= 0.28
+
+
+def test_tunnel_banner_and_429_progressive_backoff(capsys) -> None:
+    import quiz_assistant.tunnel as tunnel_mod
+
+    # 1. Progressive jittered backoff on Cloudflare 429 / Tunnelstore failure
+    d0, h1 = tunnel_mod._next_retry_delay("failed to unmarshal response 429 Too Many Requests", 0)
+    d1, h2 = tunnel_mod._next_retry_delay("ERR Tunnelstore request failed 429", h1)
+    d2, h3 = tunnel_mod._next_retry_delay("ERR Tunnelstore request failed 429", h2)
+    assert 3.0 <= d0 <= 4.0 and h1 == 1
+    assert 6.0 <= d1 <= 7.0 and h2 == 2
+    assert 10.0 <= d2 <= 11.0 and h3 == 3
+
+    d_norm, h_same = tunnel_mod._next_retry_delay("normal exit without rate limit", 1)
+    assert d_norm == 3.0 and h_same == 1
+
+    # 2. Startup banner displays SUMOPOD MULTI-MODEL AI & active profile (never legacy name)
+    from pathlib import Path
+    t_src = (Path(__file__).resolve().parents[1] / "src" / "quiz_assistant" / "tunnel.py").read_text(encoding="utf-8")
+    assert "ASISTEN KUIS 12.12 — SUMOPOD MULTI-MODEL AI" in t_src
+    assert "DEEPSEEK V4.1" not in t_src
+    assert "Profil Aktif:" in t_src
+
 
 

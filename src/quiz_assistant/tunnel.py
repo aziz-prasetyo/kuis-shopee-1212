@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import platform
+import random
 import re
 import shutil
 import socket
@@ -71,6 +72,24 @@ def _start_tunnel_once(
     return proc, log_f, url
 
 
+_RATE_LIMIT_RE = re.compile(r"(?:\b429\b|Tunnelstore request failed)", re.I)
+_BACKOFF_STEPS_SEC = (3, 6, 10)
+
+
+def _read_log_tail(log_path: str, lines: int = 8) -> str:
+    """Return the last N lines of a tunnel log file safely."""
+    with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
+        return "\n".join(f.read().splitlines()[-lines:])
+
+
+def _next_retry_delay(tail: str, rate_limit_hits: int) -> tuple[float, int]:
+    """Compute retry delay, applying progressive jittered backoff on Cloudflare 429 rate limits."""
+    if _RATE_LIMIT_RE.search(tail):
+        base = _BACKOFF_STEPS_SEC[min(rate_limit_hits, len(_BACKOFF_STEPS_SEC) - 1)]
+        return float(base) + random.uniform(0.0, 1.0), rate_limit_hits + 1
+    return 3.0, rate_limit_hits
+
+
 def run_cloudflare_tunnel(
     port: int,
     session_token: str,
@@ -84,6 +103,7 @@ def run_cloudflare_tunnel(
     time.sleep(0.3)
 
     tunnel_proc: subprocess.Popen[bytes] | None = None
+    rate_limit_hits = 0
     try:
         attempt = 0
         while True:
@@ -96,27 +116,29 @@ def run_cloudflare_tunnel(
                 if code is None:
                     tunnel_proc.terminate()
                 log_file.close()
-                with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
-                    tail = "\n".join(f.read().splitlines()[-8:])
+                tail = _read_log_tail(log_path)
                 print(f"[TUNNEL] Gagal start (proto={proto}, exit={code}). Log:\n{tail}\n", flush=True)
                 if attempt >= max_attempts:
                     print(f"[TUNNEL] Berhenti setelah {max_attempts} kali gagal.", flush=True)
                     break
-                time.sleep(3)
+                delay, rate_limit_hits = _next_retry_delay(tail, rate_limit_hits)
+                print(f"[TUNNEL] Mencoba ulang dalam {delay:.1f} detik...", flush=True)
+                time.sleep(delay)
                 continue
 
             time.sleep(2)
             if tunnel_proc.poll() is not None:
                 code = tunnel_proc.poll()
                 log_file.close()
-                with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
-                    tail = "\n".join(f.read().splitlines()[-8:])
+                tail = _read_log_tail(log_path)
                 print(f"[TUNNEL] Putus sesaat setelah aktif (proto={proto}, exit={code}). Retry...\n{tail}\n", flush=True)
                 if attempt >= max_attempts:
                     break
-                time.sleep(3)
+                delay, rate_limit_hits = _next_retry_delay(tail, rate_limit_hits)
+                time.sleep(delay)
                 continue
 
+            rate_limit_hits = 0
             host = urlparse(public_url).hostname
             if host:
                 for _ in range(8):
@@ -128,21 +150,21 @@ def run_cloudflare_tunnel(
 
             secure_link = f"{public_url}/?t={session_token}"
             print("\n============================================================", flush=True)
-            print(f"ASISTEN KUIS 12.12 — DEEPSEEK V4.1 FLASH (PROTO: {proto.upper()} | AKTIF)", flush=True)
-            print(f"Profil Default: {profile_label}", flush=True)
+            print(f"ASISTEN KUIS 12.12 — SUMOPOD MULTI-MODEL AI (PROTO: {proto.upper()} | AKTIF)", flush=True)
+            print(f"Profil Aktif: {profile_label} | Protokol: {proto.upper()}", flush=True)
             print(f"Buka link aman ini:\n{secure_link}", flush=True)
             print("============================================================\n", flush=True)
 
             exit_code = tunnel_proc.wait()
             log_file.close()
-            with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
-                tail = "\n".join(f.read().splitlines()[-8:])
+            tail = _read_log_tail(log_path)
             print(f"[TUNNEL] Terputus mendadak (exit={exit_code}). Log terakhir:\n{tail}", flush=True)
             if attempt >= max_attempts:
                 print("[TUNNEL] Batas restart otomatis tercapai.", flush=True)
                 break
-            print("[TUNNEL] Memulai ulang tunnel dalam 3 detik...", flush=True)
-            time.sleep(3)
+            delay, rate_limit_hits = _next_retry_delay(tail, rate_limit_hits)
+            print(f"[TUNNEL] Memulai ulang tunnel dalam {delay:.1f} detik...", flush=True)
+            time.sleep(delay)
     except KeyboardInterrupt:
         if tunnel_proc and tunnel_proc.poll() is None:
             tunnel_proc.terminate()
