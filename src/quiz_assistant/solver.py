@@ -37,6 +37,7 @@ from .config import (
 )
 from .ocr_guard import (
     classify_card_risk,
+    classify_non_quiz_screen,
     compute_visual_cache_key,
     detect_card_phase,
     detect_lang_profile,
@@ -62,7 +63,7 @@ from .ocr_guard import (
 from .phonetics import find_bilingual_phonetic_pun_scored
 from .prompts import TIER_SCORE_MAP, build_text_quiz_user_prompt
 
-PRESOLVE_CACHE_TTL_SEC = 25.0
+PRESOLVE_CACHE_TTL_SEC = 16.0
 PRESOLVE_INFLIGHT_GRACE_SEC = 0.85
 PRESOLVE_WAIT_TIMEOUT_SEC = 3.2
 PRESOLVE_FUZZY_THRESHOLD = 0.80
@@ -1677,10 +1678,31 @@ class QuizSolver:
                     best_payload = dict(item["payload"])
             return best_payload, best_sim
 
+    def _purge_presolve_for_question(self, profile_key: str, question_text: str) -> int:
+        """Purge and cancel matching presolve entries once a question is definitively solved."""
+        norm_q = normalize_question_for_match(question_text)
+        if not norm_q:
+            return 0
+        removed = 0
+        with self._presolve_lock:
+            to_drop: list[str] = []
+            for key, entry in self._presolve_cache.items():
+                if entry.profile_key != profile_key:
+                    continue
+                if entry.normalized_question == norm_q or question_similarity(norm_q, entry.normalized_question) >= PRESOLVE_FUZZY_THRESHOLD:
+                    to_drop.append(key)
+            for key in to_drop:
+                entry = self._presolve_cache.pop(key, None)
+                if entry is not None:
+                    entry.cancel_all()
+                    removed += 1
+        return removed
+
     def _record_solved_dedup(self, profile_key: str, question_text: str, payload_out: dict[str, Any]) -> None:
         norm_q = normalize_question_for_match(question_text)
         if not norm_q:
             return
+        self._purge_presolve_for_question(profile_key, question_text)
         now = time.time()
         with self._cache_lock:
             self._last_solved_cache[f"{profile_key}:{norm_q}"] = {
@@ -1860,9 +1882,6 @@ class QuizSolver:
         split_detected_at: float | None = None
         pun_auto_computed = False
         pun_auto_cached: dict[str, dict[str, Any]] = {}
-        joke_hedge_res: dict[str, Any] | None = None
-        joke_hedge_launched = False
-        joke_hedge_at = t_start + float(prof.get("joke_hedge_trigger_sec", 3.8))
 
         def _submit_slot(sl: dict[str, Any]) -> Future[dict[str, Any]]:
             if external_handle is not None:
@@ -2138,14 +2157,6 @@ class QuizSolver:
                     return min(reason_hits, key=lambda si: _priority_key(si, completed[si]))
                 return min(completed.keys(), key=lambda si: _priority_key(si, completed[si]))
 
-            def _break_joke_tie(cand_idxs: list[int]) -> int:
-                if joke_hedge_res is not None:
-                    h_ltr = str(joke_hedge_res.get("letter") or "").strip().upper()[:1]
-                    for si in sorted(cand_idxs, key=lambda i: _priority_key(i, completed[i])):
-                        if str(completed[si].get("letter") or "").strip().upper()[:1] == h_ltr:
-                            return si
-                return min(cand_idxs, key=lambda si: _priority_key(si, completed[si]))
-
             if is_riddle_joke:
                 concrete_hits = [
                     si
@@ -2153,19 +2164,17 @@ class QuizSolver:
                     if _classify_punchline_mechanism(r)[0]
                 ]
                 if concrete_hits:
-                    return _break_joke_tie(concrete_hits)
+                    return min(concrete_hits, key=lambda si: _priority_key(si, completed[si]))
                 ambig_hits = [
                     si
                     for si, r in completed.items()
                     if str(r.get("question_type") or "").strip().upper() == "PUN_JOKE_AMBIGUOUS"
                 ]
                 if ambig_hits:
-                    return _break_joke_tie(ambig_hits)
-                return _break_joke_tie(list(completed.keys()))
+                    return min(ambig_hits, key=lambda si: _priority_key(si, completed[si]))
+                return min(completed.keys(), key=lambda si: _priority_key(si, completed[si]))
 
             if arbiter_present:
-                if is_riddle_pun:
-                    return _break_joke_tie(list(completed.keys()))
                 return min(completed.keys(), key=lambda si: _priority_key(si, completed[si]))
 
             tier_ranks = {
@@ -2196,43 +2205,8 @@ class QuizSolver:
                 )
             return min(top_idxs, key=lambda si: _priority_key(si, completed[si]))
 
-        def _maybe_launch_joke_hedge(now_h: float) -> None:
-            nonlocal joke_hedge_launched
-            if joke_hedge_launched or not (is_riddle_pun or is_riddle_joke) or completed:
-                return
-            if now_h < joke_hedge_at or (ensemble_cutoff - now_h) < 0.8:
-                return
-            h_mid = str(prof.get("joke_hedge_model") or "gpt-5.6-luna")
-            if get_model_caps(h_mid).disabled or is_model_in_cooldown(h_mid)[0]:
-                return
-            joke_hedge_launched = True
-            h_idx = max(slots_by_idx.keys(), default=-1) + 1
-            h_slot: dict[str, Any] = {
-                "idx": h_idx,
-                "model_id": h_mid,
-                "label": "Luna-Hedge",
-                "provider": "openai",
-                "code": "LunaH",
-                "provider_rank": 99,
-                "priority": 9,
-                "effort": prof.get("joke_hedge_reasoning_effort", "low"),
-                "max_tokens": int(prof.get("joke_hedge_max_tokens", 320)),
-                "thinking_budget": None,
-                "vision_fallback_model": "",
-                "vis_fb_attempted": True,
-                "prog": CallProgress(model_id=h_mid),
-                "cancel_event": threading.Event(),
-                "is_joke_hedge": True,
-            }
-            slots_by_idx[h_idx] = h_slot
-            print(
-                f"[JOKE-HEDGE] 0 votes at t={now_h - t_start:.2f}s -> launching safety hedge {h_mid} (low effort)",
-                flush=True,
-            )
-            _launch_slot(h_slot)
-
         def _consume_done(done_futs: set[Future[dict[str, Any]]]) -> None:
-            nonlocal joke_hedge_res, first_vote_at
+            nonlocal first_vote_at
             ordered = sorted(
                 done_futs,
                 key=lambda f: (slots_by_idx[pending[f]]["priority"], slots_by_idx[pending[f]]["provider_rank"], slots_by_idx[pending[f]]["idx"]),
@@ -2251,8 +2225,6 @@ class QuizSolver:
                         f"[CONCURRENT-DROP {sl['code']}] {type(exc).__name__}: {str(exc)[:100]} (t={time.time() - t_start:.2f}s)",
                         flush=True,
                     )
-                    if sl.get("is_joke_hedge"):
-                        continue
                     vis_fb_mid = str(sl.get("vision_fallback_model") or "")
                     if (
                         payload_mode == "VISION"
@@ -2281,11 +2253,6 @@ class QuizSolver:
                         record_transient_error(mid, status_code=status, error_msg=str(exc))
                     continue
 
-                if sl.get("is_joke_hedge"):
-                    if res.get("letter") in ("A", "B", "C", "D"):
-                        joke_hedge_res = res
-                        print(f"[JOKE-HEDGE-READY] safety hedge finished (t={time.time() - t_start:.2f}s)", flush=True)
-                    continue
                 if res.get("letter") in ("A", "B", "C", "D"):
                     completed[si] = res
                     now_done = time.time() - t_start
@@ -2400,7 +2367,6 @@ class QuizSolver:
                 return None, "CANCELLED", False
             now_t = time.time()
             elapsed_t = now_t - t_start
-            _maybe_launch_joke_hedge(now_t)
 
             distinct_letters = {
                 str(r.get("letter") or "")
@@ -2551,11 +2517,12 @@ class QuizSolver:
                 )
 
         # Phase 2 (Zero-Result Cutoff Guard): if 0 models completed by ensemble_cutoff, wait up to zero_result_stop
-        while pending and len(completed) == 0 and joke_hedge_res is None and time.time() < zero_result_stop:
+        while pending and len(completed) == 0 and time.time() < zero_result_stop:
             if external_handle is not None and external_handle.cancel_event.is_set():
                 _cancel_pending("Cancelled by user", allow_salvage=False)
                 return None, "CANCELLED", False
-            _maybe_launch_joke_hedge(time.time())
+            if not fast_backup_launched and (time.time() - t_start) >= symmetric_backup_trigger:
+                _maybe_launch_fast_backup(time.time() - t_start)
             wait_slice = max(0.01, min(0.03, zero_result_stop - time.time()))
             done, _ = wait(list(pending), timeout=wait_slice, return_when=FIRST_COMPLETED)
             if done:
@@ -2582,11 +2549,6 @@ class QuizSolver:
         if len(completed) == 1:
             win_idx = next(iter(completed.keys()))
             return _finalize_result(completed[win_idx], "TRI-SINGLE", cancelled)
-
-        if joke_hedge_res is not None:
-            print("[JOKE-HEDGE-RESCUE] all primary seats missed cutoff -> using safety hedge result", flush=True)
-            hedge_out, hedge_dec, _ = _finalize_result(joke_hedge_res, "JOKE-HEDGE-RESCUE", cancelled)
-            return hedge_out, hedge_dec, True
 
         # Zero-ERR fallback: scan all ensemble stream buffers in priority order
         partials: list[tuple[int, dict[str, Any]]] = []
@@ -2977,7 +2939,17 @@ class QuizSolver:
         )
         hedge_at = t_start + float(prof.get("hedge_trigger_sec", 2.6))
         hedge_grace_sec = float(prof.get("hedge_grace_sec", 0.35))
-        if using_riddle_lateral_duo and _usable(prof["primary_model"]):
+        if r_kind in ("joke", "pun"):
+            emerg_m = str(prof.get("fast_backup_model") or "gemini/gemini-3.1-flash-lite")
+            if payload_mode == "VISION" and not get_model_caps(emerg_m).vision:
+                emerg_m = vision_sec_fb_m
+            emerg_prof = _role_profile(emerg_m, None, "fast_backup_max_tokens", 280)
+            emerg_prof["thinking_enabled"] = False
+            emerg_prof["thinking_budget"] = 0
+            emerg_prof["reasoning_effort"] = None
+            emerg_prof["max_tokens"] = int(prof.get("fast_backup_max_tokens", 280))
+            emerg_prof["bypass_thinking_floor"] = True
+        elif using_riddle_lateral_duo and _usable(prof["primary_model"]):
             emerg_m = str(prof["primary_model"])  # gpt-5.6-luna emergency fallback when Q4+G3.5 stall/error
             emerg_prof = _role_profile(emerg_m, "primary_reasoning_effort", "deep_primary_max_tokens", 1024)
         else:
@@ -3042,20 +3014,14 @@ class QuizSolver:
 
             p_res: dict[str, Any] | None = None
             v_res: dict[str, Any] | None = None
-            joke_hedge_res: dict[str, Any] | None = None
-            joke_hedge_launched = False
-            joke_hedge_m = str(prof.get("joke_hedge_model") or "gpt-5.6-luna")
-            joke_hedge_at = t_start + float(prof.get("joke_hedge_trigger_sec", 3.8))
-            joke_hedge_prog = CallProgress(model_id=joke_hedge_m)
-            j_cancel = threading.Event()
-            joke_hedge_prof = _role_profile(joke_hedge_m, None, None, int(prof.get("joke_hedge_max_tokens", 320)))
-            joke_hedge_prof["thinking_enabled"] = False
-            joke_hedge_prof.pop("thinking_budget", None)
-            joke_hedge_prof["reasoning_effort"] = prof.get("joke_hedge_reasoning_effort", "low")
-            joke_hedge_prof["max_tokens"] = int(prof.get("joke_hedge_max_tokens", 320))
-            joke_hedge_prof["bypass_thinking_floor"] = True
+            emergency_res: dict[str, Any] | None = None
             risky_emerg_launched = False
-            risky_emerg_at = t_start + float(prof.get("risky_emergency_rescue_sec", 5.4))
+            risky_emerg_sec = (
+                float(prof.get("fast_backup_trigger_sec", 3.6))
+                if r_kind in ("joke", "pun")
+                else float(prof.get("risky_emergency_rescue_sec", 5.4))
+            )
+            risky_emerg_at = t_start + risky_emerg_sec
             risky_hard_stop = max(zero_result_stop, hard_deadline - 0.15)
             early_release_at: float | None = None
             early_release_decision: str = "ECO-SINGLE"
@@ -3093,8 +3059,6 @@ class QuizSolver:
                         mid_d, prog_d, cancel_d = active_p_model, active_p_prog, p_cancel
                     elif role_d == "verifier":
                         mid_d, prog_d, cancel_d = active_v_model, v_prog, v_cancel
-                    elif role_d == "jokehedge":
-                        mid_d, prog_d, cancel_d = joke_hedge_m, joke_hedge_prog, j_cancel
                     else:
                         mid_d, prog_d, cancel_d = emerg_m, emerg_prog, e_cancel
                     snap_d = prog_d.snapshot()
@@ -3129,15 +3093,13 @@ class QuizSolver:
                 pending.clear()
 
             def _handle_risky_done(done_futs: set[Future[dict[str, Any]]]) -> tuple[dict[str, Any], str, bool] | None:
-                nonlocal p_res, v_res, early_release_at, early_release_decision, early_release_reason, vision_fb_attempted, active_p_model, active_p_prog, joke_hedge_res
+                nonlocal p_res, v_res, emergency_res, early_release_at, early_release_decision, early_release_reason, vision_fb_attempted, active_p_model, active_p_prog
                 for fut in done_futs:
                     role = pending.pop(fut)
                     if role == "primary":
                         mid = active_p_model
                     elif role == "verifier":
                         mid = active_v_model
-                    elif role == "jokehedge":
-                        mid = joke_hedge_m
                     else:
                         mid = emerg_m
                     alias = _seat_alias(mid)
@@ -3180,14 +3142,10 @@ class QuizSolver:
                             flush=True,
                         )
                         continue
-                    if role == "jokehedge":
-                        joke_hedge_res = res
-                        print(
-                            f"[JOKE-HEDGE-READY {alias}] safety hedge finished (t={time.time() - t_start:.2f}s)",
-                            flush=True,
-                        )
-                        continue
                     if role == "emergency":
+                        if r_kind in ("joke", "pun") and any(r in ("primary", "verifier") for r in pending.values()) and time.time() < dual_cutoff:
+                            emergency_res = res
+                            continue
                         _drop_pending_partners("Emergency rescue completed", allow_salvage=False)
                         return res, "EMERGENCY-RESCUE", False
                     if r_kind == "pun":
@@ -3258,26 +3216,9 @@ class QuizSolver:
                         )
                 return None
 
-            def _maybe_launch_joke_hedge(now_t: float) -> None:
-                nonlocal joke_hedge_launched
-                if joke_hedge_launched or r_kind not in ("joke", "pun"):
-                    return
-                if p_res is not None or v_res is not None or now_t < joke_hedge_at:
-                    return
-                if joke_hedge_m in (active_p_model, active_v_model) or not _usable(joke_hedge_m):
-                    return
-                if (dual_cutoff - now_t) < 0.8:
-                    return
-                joke_hedge_launched = True
-                print(
-                    f"[JOKE-HEDGE] 0 votes at t={now_t - t_start:.2f}s -> launching safety hedge {joke_hedge_m} (low effort)",
-                    flush=True,
-                )
-                pending[_submit(joke_hedge_m, joke_hedge_prof, True, joke_hedge_prog, j_cancel)] = "jokehedge"
-
             def _maybe_launch_risky_emergency(now_t: float) -> None:
                 nonlocal risky_emerg_launched
-                if risky_emerg_launched or joke_hedge_launched or p_res is not None or v_res is not None:
+                if risky_emerg_launched or p_res is not None or v_res is not None:
                     return
                 if not _usable(emerg_m) or (risky_hard_stop - now_t) < 0.8:
                     return
@@ -3285,11 +3226,14 @@ class QuizSolver:
                     active_p_prog.snapshot()["bytes_received"] == 0
                     and v_prog.snapshot()["bytes_received"] == 0
                 )
-                if (now_t >= risky_emerg_at and both_zero_bytes) or (not pending):
+                joke_stall_trigger = (r_kind in ("joke", "pun")) and now_t >= risky_emerg_at
+                if joke_stall_trigger or (now_t >= risky_emerg_at and both_zero_bytes) or (not pending):
                     risky_emerg_launched = True
+                    p_b = active_p_prog.snapshot()["bytes_received"]
+                    v_b = v_prog.snapshot()["bytes_received"]
                     print(
-                        f"[RISKY-RESCUE] 0 votes at t={now_t - t_start:.2f}s (bytes=0/0) -> "
-                        f"firing fresh emergency rescue ({emerg_m})",
+                        f"[RISKY-RESCUE] 0 votes at t={now_t - t_start:.2f}s (bytes={p_b}/{v_b}) -> "
+                        f"firing fresh fast backup ({emerg_m})",
                         flush=True,
                     )
                     pending[_submit(emerg_m, emerg_prof, True, emerg_prog, e_cancel)] = "emergency"
@@ -3320,7 +3264,6 @@ class QuizSolver:
                         flush=True,
                     )
                     return survivor, early_release_decision, False
-                _maybe_launch_joke_hedge(now)
                 _maybe_launch_risky_emergency(now)
                 if not pending:
                     break
@@ -3336,21 +3279,18 @@ class QuizSolver:
 
             # Fix 1 (Zero-Result Cutoff Guard): if 0 models finished by dual_cutoff, wait up to zero_result_stop / risky_hard_stop
             guard_stop = risky_hard_stop if risky_emerg_launched else zero_result_stop
-            if p_res is None and v_res is None and (pending or not risky_emerg_launched) and time.time() < guard_stop:
+            if emergency_res is None and p_res is None and v_res is None and (pending or not risky_emerg_launched) and time.time() < guard_stop:
                 print(
                     f"[ECO-ZERO-GUARD] 0 model selesai di {dual_cutoff - t_start:.2f}s -> "
                     f"tunggu hingga {guard_stop - t_start:.2f}s",
                     flush=True,
                 )
-                while p_res is None and v_res is None and time.time() < guard_stop:
+                while emergency_res is None and p_res is None and v_res is None and time.time() < guard_stop:
                     if external_handle is not None and external_handle.cancel_event.is_set():
                         _drop_pending_partners("Cancelled by user", allow_salvage=False)
                         return None, "CANCELLED", False
                     now_z = time.time()
-                    _maybe_launch_joke_hedge(now_z)
                     _maybe_launch_risky_emergency(now_z)
-                    if joke_hedge_res is not None:
-                        break
                     if not pending:
                         break
                     guard_stop = max(guard_stop, risky_hard_stop if risky_emerg_launched else zero_result_stop)
@@ -3375,9 +3315,8 @@ class QuizSolver:
                 return p_res, "ECO-SINGLE", False
             if v_res is not None:
                 return v_res, "ECO-SINGLE", False
-            if joke_hedge_res is not None:
-                print("[JOKE-HEDGE-RESCUE] Q4+G3.5 both missed cutoff -> using safety hedge result", flush=True)
-                return joke_hedge_res, "JOKE-HEDGE-RESCUE", True
+            if emergency_res is not None:
+                return emergency_res, "EMERGENCY-RESCUE", False
 
             for snap_src, mid in (
                 (active_p_prog.snapshot(), active_p_model),
@@ -4852,6 +4791,29 @@ class QuizSolver:
         raw_text_for_reveal = str(ocr_text or "")
         if ocr_meta is not None and not isinstance(ocr_meta, dict) and getattr(ocr_meta, "raw_text", ""):
             raw_text_for_reveal = str(ocr_meta.raw_text)
+        session_phase = classify_non_quiz_screen(raw_text_for_reveal) or (
+            str(getattr(ocr_meta, "session_phase", "") or "")
+            if (ocr_meta is not None and not isinstance(ocr_meta, dict))
+            else ""
+        )
+        if source == "auto" and session_phase in ("PRE_QUIZ_LOBBY", "POST_QUIZ_ENDED"):
+            reason_msg = (
+                "Layar lobi — kuis belum dimulai."
+                if session_phase == "PRE_QUIZ_LOBBY"
+                else "Sesi kuis telah berakhir."
+            )
+            print(f"[SKIP-0KUOTA] {session_phase} terdeteksi (Guard {ocr_ms}ms)", flush=True)
+            return {
+                "phase": session_phase,
+                "skip": True,
+                "ignored": True,
+                "speak_tts": False,
+                "spectator": False,
+                "reason": reason_msg,
+                "ocr_ms": ocr_ms,
+                "llm_ms": 0,
+                "stats": self.get_stats_snapshot(prof_key),
+            }, 200
         if source == "auto" and (
             is_answer_reveal_card(None, raw_text_for_reveal)
             or (phase_img is not None and run_local_ocr_guard is _DEFAULT_RUN_LOCAL_OCR_GUARD and is_answer_reveal_visual(phase_img))
@@ -5452,7 +5414,9 @@ class QuizSolver:
         has_alt = bool(result.get("has_alt_interpretation", False))
         raw_alt = str(result.get("alt_letter") or "").strip().upper()[:1]
         sec_letter = str(result.get("secondary_letter") or "").strip().upper()[:1]
-        reasoning = result.get("reasoning") or ""
+        reasoning = str(result.get("reasoning") or "").strip()
+        if reasoning and re.fullmatch(r"[A-Da-d][\.\)\:\-]?", reasoning):
+            reasoning = "Respons terpotong sebelum penjelasan lengkap — cek opsi di layar."
         letter = result["letter"]
         body = result.get("text") or ""
         if letter in options and not body:

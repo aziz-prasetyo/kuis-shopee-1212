@@ -1,4 +1,4 @@
-"""Cloudflare Quick Tunnel launcher with HTTP/2 -> QUIC fallback and auto-recovery."""
+"""Cloudflare Quick Tunnel launcher with QUIC -> HTTP/2 fallback and auto-recovery."""
 
 from __future__ import annotations
 
@@ -14,6 +14,8 @@ from typing import Any
 from urllib.parse import urlparse
 
 import httpx
+
+from .config import MODEL_PROFILES, resolve_profile_key
 
 
 def ensure_cloudflared(binary_path: str = "cloudflared") -> str:
@@ -93,11 +95,19 @@ def _next_retry_delay(tail: str, rate_limit_hits: int) -> tuple[float, int]:
 def run_cloudflare_tunnel(
     port: int,
     session_token: str,
-    profile_label: str,
+    profile_label: str = "",
     max_attempts: int = 4,
     log_path: str = "cloudflared.log",
+    *,
+    default_profile: str = "",
 ) -> None:
-    """Launch Cloudflare Quick Tunnel with HTTP/2 primary and auto-recovery."""
+    """Launch Cloudflare Quick Tunnel with QUIC primary, HTTP/2 fallback, and auto-recovery."""
+    resolved_key = resolve_profile_key(default_profile) if default_profile else ""
+    effective_label = (
+        str(MODEL_PROFILES[resolved_key]["label"])
+        if resolved_key
+        else (profile_label or str(MODEL_PROFILES[resolve_profile_key(None)]["label"]))
+    )
     binary = ensure_cloudflared()
     subprocess.run(["pkill", "-x", "cloudflared"], stderr=subprocess.DEVNULL)
     time.sleep(0.3)
@@ -108,7 +118,7 @@ def run_cloudflare_tunnel(
         attempt = 0
         while True:
             attempt += 1
-            proto = "http2" if attempt % 2 == 1 else "quic"
+            proto = "quic" if attempt % 2 == 1 else "http2"
             tunnel_proc, log_file, public_url = _start_tunnel_once(binary, port, proto, log_path)
 
             if not public_url or tunnel_proc.poll() is not None:
@@ -149,9 +159,10 @@ def run_cloudflare_tunnel(
                         time.sleep(1)
 
             secure_link = f"{public_url}/?t={session_token}"
+            prof_tag = f" [{resolved_key}]" if resolved_key else ""
             print("\n============================================================", flush=True)
             print(f"ASISTEN KUIS 12.12 — SUMOPOD MULTI-MODEL AI (PROTO: {proto.upper()} | AKTIF)", flush=True)
-            print(f"Profil Aktif: {profile_label} | Protokol: {proto.upper()}", flush=True)
+            print(f"Profil Aktif: {effective_label}{prof_tag} | Protokol: {proto.upper()}", flush=True)
             print(f"Buka link aman ini:\n{secure_link}", flush=True)
             print("============================================================\n", flush=True)
 

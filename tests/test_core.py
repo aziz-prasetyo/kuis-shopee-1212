@@ -8767,7 +8767,7 @@ def test_riddle_lateral_routing_eco_qwen_g35_and_punchline_tiebreak(monkeypatch)
         monkeypatch.setattr(client, "complete_quiz", _rescue_mock)
         res_rec, st_rec = solver.solve_card_image(_make_dummy_jpeg_bytes(), source="auto", profile_key="eco_smart", bypass_cache=True)
         assert st_rec == 200
-        assert "gpt-5.6-luna" in fired_rescue
+        assert "gemini/gemini-3.1-flash-lite" in fired_rescue
         assert res_rec["decision"] == "EMERGENCY-RESCUE"
         assert res_rec["letter"] == "C"
     finally:
@@ -9034,7 +9034,7 @@ def test_joke_safety_hedge_at_4s_rescue_and_authority_preference(monkeypatch) ->
     from quiz_assistant.sumopod_client import SumoPodClient, reset_model_caps
 
     joke_full = (
-        "Hewan apa yang paling sering lupa jalan pulang?\n"
+        "Tebak istilah kata dengan makna ganda berikut?\n"
         "A. Opsi Satu\nB. Opsi Dua\nC. Opsi Tiga\nD. Opsi Empat"
     )
     monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(joke_full), False, False, 5, joke_full))
@@ -9043,24 +9043,25 @@ def test_joke_safety_hedge_at_4s_rescue_and_authority_preference(monkeypatch) ->
         reset_model_caps()
         orig_prof = dict(cfg.MODEL_PROFILES[prof_key])
         monkeypatch.setitem(cfg.MODEL_PROFILES[prof_key], "riddle_dual_cutoff_sec", 1.05)
-        monkeypatch.setitem(cfg.MODEL_PROFILES[prof_key], "joke_hedge_trigger_sec", 0.08)
+        monkeypatch.setitem(cfg.MODEL_PROFILES[prof_key], "fast_backup_trigger_sec", 0.08)
+        monkeypatch.setitem(cfg.MODEL_PROFILES[prof_key], "symmetric_stall_backup_sec", 0.08)
         monkeypatch.setitem(cfg.MODEL_PROFILES[prof_key], "zero_result_deadline_sec", 1.40)
         monkeypatch.setitem(cfg.MODEL_PROFILES[prof_key], "hard_deadline_sec", 1.70)
 
-        hedge_seen: list[dict[str, Any]] = []
+        backup_seen: list[dict[str, Any]] = []
         client = SumoPodClient(api_key="sk-test", openai_client=MagicMock())
 
-        def _stalled_q4_g35_fast_hedge(**kwargs):
+        def _stalled_q4_g35_fast_backup(**kwargs):
             mid = kwargs["model_id"]
             cancel_ev = kwargs.get("cancel_event")
-            if mid in ("qwen4-max", "gemini/gemini-3.5-flash"):
+            if mid in ("qwen4-max", "gemini/gemini-3.5-flash", "gpt-5.6-luna"):
                 deadline = time.time() + 1.5
                 while time.time() < deadline:
                     if cancel_ev is not None and cancel_ev.is_set():
                         raise RuntimeError("cancelled")
                     time.sleep(0.02)
                 raise TimeoutError("simulated stall")
-            hedge_seen.append(dict(kwargs))
+            backup_seen.append(dict(kwargs))
             return {
                 "letter": "C",
                 "text": "Opsi Tiga",
@@ -9071,7 +9072,7 @@ def test_joke_safety_hedge_at_4s_rescue_and_authority_preference(monkeypatch) ->
                 "model": mid,
             }
 
-        monkeypatch.setattr(client, "complete_quiz", _stalled_q4_g35_fast_hedge)
+        monkeypatch.setattr(client, "complete_quiz", _stalled_q4_g35_fast_backup)
         solver = solver_mod.QuizSolver(client=client)
         try:
             res, status = solver.solve_card_image(
@@ -9082,20 +9083,20 @@ def test_joke_safety_hedge_at_4s_rescue_and_authority_preference(monkeypatch) ->
             )
             assert status == 200
             if prof_key == "eco_smart":
-                assert res["decision"] == "JOKE-HEDGE-RESCUE"
-                assert hedge_seen[0]["profile"]["reasoning_effort"] == "low"
-                assert hedge_seen[0]["profile"]["max_tokens"] == 320
+                assert res["decision"] == "EMERGENCY-RESCUE"
             else:
-                assert res["decision"] in ("JOKE-HEDGE-RESCUE", "TRI-SINGLE")
+                assert res["decision"] in ("TRI-SINGLE", "EMERGENCY-RESCUE")
             assert res["letter"] == "C"
-            assert res["confidence_pct"] <= 68
+            assert res["confidence_pct"] <= 72
             assert res["needs_check"] is True
-            assert len(hedge_seen) == 1
-            assert hedge_seen[0]["model_id"] == "gpt-5.6-luna"
+            assert len(backup_seen) == 1
+            assert backup_seen[0]["model_id"] == "gemini/gemini-3.1-flash-lite"
+            assert backup_seen[0]["profile"].get("thinking_budget") == 0
+            assert backup_seen[0]["profile"]["max_tokens"] == 280
 
-            # Verify G3.5/Q4 preference is preserved when G3.5 completes before cutoff alongside hedge
+            # Verify G3.5/Q4 preference is preserved when G3.5 completes before cutoff alongside backup
             if prof_key == "eco_smart":
-                def _g35_beats_hedge(**kwargs):
+                def _g35_beats_backup(**kwargs):
                     mid = kwargs["model_id"]
                     cancel_ev = kwargs.get("cancel_event")
                     if mid == "qwen4-max":
@@ -9127,7 +9128,7 @@ def test_joke_safety_hedge_at_4s_rescue_and_authority_preference(monkeypatch) ->
                         "model": mid,
                     }
 
-                monkeypatch.setattr(client, "complete_quiz", _g35_beats_hedge)
+                monkeypatch.setattr(client, "complete_quiz", _g35_beats_backup)
                 res_pref, st_pref = solver.solve_card_image(
                     _make_dummy_jpeg_bytes(),
                     source="auto",
@@ -9136,7 +9137,7 @@ def test_joke_safety_hedge_at_4s_rescue_and_authority_preference(monkeypatch) ->
                 )
                 assert st_pref == 200
                 assert res_pref["letter"] == "B"
-                assert res_pref["decision"] != "JOKE-HEDGE-RESCUE"
+                assert res_pref["decision"] != "EMERGENCY-RESCUE"
         finally:
             cfg.MODEL_PROFILES[prof_key].update(orig_prof)
             client.close()
@@ -9496,18 +9497,18 @@ def test_dashscope_param_mutual_exclusion_starvation_guard_and_joke_hedge_fresh_
         assert not ("reasoning_effort" in kw_g35 and has_eb_tb)
         assert kw_g35["max_tokens"] >= 160 + 260
 
-        # 3. JOKE-HEDGE launches with fresh_socket=True, fresh_connection=True, reasoning_effort="low", max_tokens=320, no thinking_budget
-        joke_full = "Profesi apa yang paling sering sibuk?\nA. Satu\nB. Dua\nC. Tiga\nD. Empat"
+        # 3. Single fast G3.1L joke backup launches with fresh_socket=True, fresh_connection=True, thinking_budget=0, max_tokens=280
+        joke_full = "Tebak makna istilah kata ganda berikut ini?\nA. Satu\nB. Dua\nC. Tiga\nD. Empat"
         monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(joke_full), False, False, 5, joke_full))
         orig_prof = dict(cfg.MODEL_PROFILES["eco_smart"])
         monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "riddle_dual_cutoff_sec", 1.05)
-        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "joke_hedge_trigger_sec", 0.08)
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "fast_backup_trigger_sec", 0.08)
         monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "zero_result_deadline_sec", 1.40)
         monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hard_deadline_sec", 1.70)
 
         hedge_calls: list[dict[str, Any]] = []
 
-        def _stall_primary_hedge_wins(**kwargs):
+        def _stall_primary_backup_wins(**kwargs):
             mid = kwargs["model_id"]
             cancel_ev = kwargs.get("cancel_event")
             if mid in ("qwen4-max", "gemini/gemini-3.5-flash"):
@@ -9528,20 +9529,20 @@ def test_dashscope_param_mutual_exclusion_starvation_guard_and_joke_hedge_fresh_
                 "model": mid,
             }
 
-        monkeypatch.setattr(client, "complete_quiz", _stall_primary_hedge_wins)
+        monkeypatch.setattr(client, "complete_quiz", _stall_primary_backup_wins)
         solver = solver_mod.QuizSolver(client=client)
         try:
             res_h, st_h = solver.solve_card_image(_make_dummy_jpeg_bytes(), source="auto", profile_key="eco_smart", bypass_cache=True)
             assert st_h == 200
-            assert res_h["decision"] == "JOKE-HEDGE-RESCUE"
-            assert hedge_calls
+            assert res_h["decision"] == "EMERGENCY-RESCUE"
+            assert len(hedge_calls) == 1
             hc = hedge_calls[0]
-            assert hc["model_id"] == "gpt-5.6-luna"
+            assert hc["model_id"] == "gemini/gemini-3.1-flash-lite"
             assert hc.get("fresh_socket") is True
             assert hc.get("fresh_connection") is True
-            assert hc["profile"]["reasoning_effort"] == "low"
-            assert hc["profile"]["max_tokens"] == 320
-            assert hc["profile"].get("thinking_budget") is None
+            assert hc["profile"].get("reasoning_effort") is None
+            assert hc["profile"]["thinking_budget"] == 0
+            assert hc["profile"]["max_tokens"] == 280
         finally:
             cfg.MODEL_PROFILES["eco_smart"].update(orig_prof)
     finally:
@@ -9983,6 +9984,298 @@ def test_tunnel_banner_and_429_progressive_backoff(capsys) -> None:
     assert "ASISTEN KUIS 12.12 — SUMOPOD MULTI-MODEL AI" in t_src
     assert "DEEPSEEK V4.1" not in t_src
     assert "Profil Aktif:" in t_src
+
+
+def test_session_lifecycle_pre_quiz_lobby_and_post_quiz_ended(monkeypatch) -> None:
+    import io
+    from pathlib import Path
+    from unittest.mock import MagicMock
+    from PIL import Image, ImageDraw
+    import quiz_assistant.ocr_guard as og
+    import quiz_assistant.solver as solver_mod
+    from quiz_assistant.sumopod_client import SumoPodClient
+
+    # 1. classify_non_quiz_screen detects PRE_QUIZ_LOBBY & POST_QUIZ_ENDED accurately
+    assert og.classify_non_quiz_screen("RP120JT Kuis akan dimulai dalam 00:00:07 Bagikan ke temanmu") == "PRE_QUIZ_LOBBY"
+    assert og.classify_non_quiz_screen("Selamat! Kamu memenangkan hadiah total kuis telah berakhir") == "POST_QUIZ_ENDED"
+    assert og.classify_non_quiz_screen("Planet terdekat dari Matahari adalah?\nA. Merkurius\nB. Venus") == ""
+
+    # 2. Red lobby countdown banner WITHOUT a tall white card must never trigger visual ANSWER_REVEAL
+    lobby_img = Image.new("RGB", (360, 640), color=(240, 110, 20))
+    dr = ImageDraw.Draw(lobby_img)
+    dr.rectangle((60, 180, 300, 220), fill=(220, 35, 35))  # red 00:00:07 countdown pill
+    assert og.detect_white_card_bbox(lobby_img)["found"] is False
+    assert og.is_answer_reveal_visual(lobby_img) is False
+    assert og.is_answer_reveal_card(lobby_img, "Kuis akan dimulai dalam 00:00:07 Jawaban benar") is False
+
+    # 3. Backend /solve short-circuits PRE_QUIZ_LOBBY & POST_QUIZ_ENDED with 0 LLM calls
+    client = SumoPodClient(api_key="sk-test", openai_client=MagicMock())
+    llm_calls: list[str] = []
+    monkeypatch.setattr(client, "complete_quiz", lambda **kw: llm_calls.append(kw["model_id"]) or {})
+    solver = solver_mod.QuizSolver(client=client)
+    buf = io.BytesIO()
+    lobby_img.save(buf, format="JPEG")
+    try:
+        monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (40, False, True, 5, "Kuis akan dimulai dalam 00:00:07"))
+        res_lobby, st_lobby = solver.solve_card_image(buf.getvalue(), source="auto", profile_key="eco_smart")
+        assert st_lobby == 200
+        assert res_lobby["phase"] == "PRE_QUIZ_LOBBY"
+        assert res_lobby["skip"] is True
+        assert llm_calls == []
+
+        monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (36, False, True, 5, "Selamat kamu memenangkan kuis telah berakhir"))
+        res_end, st_end = solver.solve_card_image(buf.getvalue(), source="auto", profile_key="eco_smart")
+        assert st_end == 200
+        assert res_end["phase"] == "POST_QUIZ_ENDED"
+        assert res_end["skip"] is True
+        assert llm_calls == []
+    finally:
+        client.close()
+
+    # 4. Frontend enforces explicit sessionState overlay gating
+    html = (Path(__file__).resolve().parents[1] / "src" / "quiz_assistant" / "templates" / "index.html").read_text(encoding="utf-8")
+    assert 'let sessionState = "PRE_QUIZ_LOBBY"' in html
+    assert 'if (sessionState !== "QUIZ_ACTIVE")' in html
+    assert "KUIS BELUM DIMULAI — LOBI" in html
+    assert "SESI KUIS SELESAI" in html
+
+
+def test_dynamic_card_snapping_hm_scoping_and_antistall_watchdogs() -> None:
+    from pathlib import Path
+    from unittest.mock import MagicMock
+    from PIL import Image, ImageDraw
+    import quiz_assistant.ocr_guard as og
+    import quiz_assistant.solver as solver_mod
+    from quiz_assistant.sumopod_client import SumoPodClient
+
+    # 1. detect_white_card_bbox rejects upper status pills (<12%) and short (<26%) cards, snaps tall cards (27%-56%)
+    short_lobby = Image.new("RGB", (360, 640), color=(240, 110, 20))
+    ImageDraw.Draw(short_lobby).rectangle((30, 180, 330, 290), fill=(255, 255, 255))  # 17% height (<26%)
+    assert og.detect_white_card_bbox(short_lobby)["found"] is False
+
+    tall_card = Image.new("RGB", (360, 640), color=(240, 110, 20))
+    ImageDraw.Draw(tall_card).rectangle((25, 160, 335, 450), fill=(255, 255, 255))  # ~45% height, ~86% width
+    det_tall = og.detect_white_card_bbox(tall_card)
+    assert det_tall["found"] is True
+
+    # 2. Presolve cache TTL <= 16s and _record_solved_dedup purges matching solved presolve entries
+    assert solver_mod.PRESOLVE_CACHE_TTL_SEC == 16.0
+    client = SumoPodClient(api_key="sk-test", openai_client=MagicMock())
+    solver = solver_mod.QuizSolver(client=client)
+    try:
+        ev = __import__("threading").Event()
+        ps_entry = solver_mod._PreSolveCacheEntry(
+            question_key="eco_smart:normq",
+            normalized_question="ibu kota negara jepang adalah?",
+            profile_key="eco_smart",
+            created_at=100.0,
+            cancel_event=ev,
+        )
+        solver._presolve_cache["eco_smart:normq"] = ps_entry
+        solver._record_solved_dedup("eco_smart", "Ibu kota negara Jepang adalah?", {"letter": "A"})
+        assert ev.is_set()
+        assert "eco_smart:normq" not in solver._presolve_cache
+    finally:
+        client.close()
+
+    # 3. Frontend enforces H/M strictly inside options band + 6.5s/8.5s/220ms anti-stall watchdogs
+    html = (Path(__file__).resolve().parents[1] / "src" / "quiz_assistant" / "templates" / "index.html").read_text(encoding="utf-8")
+    assert "if (inResult && isOptionsBand)" in html
+    assert 'const isAnswerReveal = (sessionState === "QUIZ_ACTIVE") && (optResultRatio >= 0.035);' in html
+    assert "const softRevealCleared = (waitElapsed >= 6500)" in html
+    assert "const tallNonRevealWatchdog = (waitElapsed >= 8500)" in html
+    assert "const directSolvedEscape = solvedNewCardSince > 0 && (Date.now() - solvedNewCardSince) >= 220;" in html
+
+
+def test_waitress_quic_tunnel_and_binary_webp_solve(monkeypatch) -> None:
+    import importlib
+    import io
+    import json
+    from pathlib import Path
+    from unittest.mock import MagicMock
+    from PIL import Image
+    import quiz_assistant.server as server_mod
+    import quiz_assistant.solver as solver_mod
+    import quiz_assistant.tunnel as tunnel_mod
+    from quiz_assistant.sumopod_client import SumoPodClient
+
+    root = Path(__file__).resolve().parents[1]
+    assert "waitress>=3.0.0" in (root / "pyproject.toml").read_text(encoding="utf-8")
+    assert "waitress>=3.0.0" in (root / "requirements.txt").read_text(encoding="utf-8")
+    assert importlib.util.find_spec("waitress") is not None
+
+    # Tunnel QUIC-first protocol selection & exact profile banner
+    t_src = (root / "src" / "quiz_assistant" / "tunnel.py").read_text(encoding="utf-8")
+    assert 'proto = "quic" if attempt % 2 == 1 else "http2"' in t_src
+    assert 'default_profile: str = ""' in t_src
+
+    # Flask /solve handles BOTH multipart binary WebP upload AND legacy Base64 JSON cleanly
+    client = SumoPodClient(api_key="sk-test", openai_client=MagicMock())
+    solver = solver_mod.QuizSolver(client=client)
+    monkeypatch.setattr(
+        solver,
+        "solve_card_image",
+        lambda img_bytes=b"", **kw: (
+            {
+                "phase": "FULL_CARD",
+                "letter": "A",
+                "text": "Pilihan A",
+                "answer": "A. Pilihan A",
+                "reasoning": "Uji binary upload berhasil.",
+                "confidence_pct": 92,
+                "size_bytes": len(img_bytes),
+                "source": kw.get("source"),
+            },
+            200,
+        ),
+    )
+    app, tok, _ = server_mod.create_app(solver=solver)
+    assert app.json.compact is True
+    test_client = app.test_client()
+    img = Image.new("RGB", (320, 320), color=(255, 255, 255))
+    webp_buf = io.BytesIO()
+    img.save(webp_buf, format="WEBP", quality=74)
+    webp_buf.seek(0)
+    try:
+        # 1) Multipart binary WebP
+        resp_bin = test_client.post(
+            "/solve",
+            headers={"X-Session-Token": tok},
+            data={
+                "image": (webp_buf, "card.webp", "image/webp"),
+                "meta": json.dumps({"source": "auto", "profile": "eco_smart"}),
+            },
+            content_type="multipart/form-data",
+        )
+        assert resp_bin.status_code == 200
+        d_bin = resp_bin.get_json()
+        assert d_bin["letter"] == "A"
+        assert d_bin["size_bytes"] > 0
+
+        # 2) Legacy Base64 JSON still works identically
+        jpg_buf = io.BytesIO()
+        img.save(jpg_buf, format="JPEG")
+        import base64
+        b64_str = "data:image/jpeg;base64," + base64.b64encode(jpg_buf.getvalue()).decode("ascii")
+        resp_json = test_client.post(
+            "/solve",
+            headers={"X-Session-Token": tok},
+            json={"image": b64_str, "source": "manual", "profile": "eco_smart"},
+        )
+        assert resp_json.status_code == 200
+        assert resp_json.get_json()["letter"] == "A"
+    finally:
+        client.close()
+
+    html = (root / "src" / "quiz_assistant" / "templates" / "index.html").read_text(encoding="utf-8")
+    assert "'image/webp', 0.74" in html
+    assert "new FormData()" in html
+
+
+def test_client_keepalive_heartbeat_and_pool() -> None:
+    from quiz_assistant.sumopod_client import SumoPodClient
+
+    client = SumoPodClient(
+        api_key="sk-test",
+        enable_keepalive_heartbeat=True,
+        keepalive_interval_sec=25.0,
+        keepalive_idle_sec=22.0,
+    )
+    try:
+        assert client.keepalive_interval_sec == 25.0
+        assert client.keepalive_idle_sec == 22.0
+        started = client.start_keepalive_heartbeat()
+        assert started is True
+        assert client._keepalive_thread is not None
+        assert client._keepalive_thread.is_alive() is True
+    finally:
+        client.close()
+    assert client._keepalive_stop.is_set() is True
+
+
+def test_fast_parallel_ocr_and_repeated_badge_strip() -> None:
+    import quiz_assistant.ocr_guard as og
+
+    # Strips repeated option letter badge prefix without corrupting real Indonesian option words
+    assert og._strip_repeated_option_badge("A", "A Bunga Matahari") == "Bunga Matahari"
+    assert og._strip_repeated_option_badge("B", "B. Benda Padat") == "Benda Padat"
+    assert og._strip_repeated_option_badge("C", "c) Candi") == "Candi"
+    assert og._strip_repeated_option_badge("A", "Air Minum") == "Air Minum"
+    assert og._strip_repeated_option_badge("B", "Bola Basket") == "Bola Basket"
+    assert og._strip_repeated_option_badge("C", "Candi Prambanan") == "Candi Prambanan"
+    assert og._strip_repeated_option_badge("D", "Domba Garut") == "Domba Garut"
+
+    eng = og.OCRGuardEngine()
+    assert eng._batch_executor._max_workers == 2
+
+
+def test_g35_thinking_budget_and_joke_max_tokens_floor() -> None:
+    from unittest.mock import MagicMock
+    from quiz_assistant.sumopod_client import SumoPodClient, get_model_caps
+
+    client = SumoPodClient(api_key="sk-test", openai_client=MagicMock())
+    try:
+        kw_joke, _, _ = client._build_request_kwargs(
+            model_id="gemini/gemini-3.5-flash",
+            caps=get_model_caps("gemini/gemini-3.5-flash"),
+            img_bytes=None,
+            b64_img=None,
+            mime_type="image/jpeg",
+            profile={
+                "reasoning_effort": "low",
+                "thinking_budget": 160,
+                "max_tokens": 300,
+                "bypass_thinking_floor": True,
+            },
+            search_mode="off",
+            read_timeout=5.0,
+            remaining=5.0,
+            text_prompt="Soal contoh?",
+            archetype_tag="riddle_joke:makna",
+        )
+        assert kw_joke["extra_body"]["thinking_budget"] == 160
+        assert "reasoning_effort" not in kw_joke
+        assert kw_joke["max_tokens"] >= 512
+    finally:
+        client.close()
+
+
+def test_sanitize_single_letter_reasoning(monkeypatch) -> None:
+    from unittest.mock import MagicMock
+    import quiz_assistant.solver as solver_mod
+    from quiz_assistant.sumopod_client import SumoPodClient, parse_quiz_response
+
+    parsed = parse_quiz_response('{"letter":"A","text":"Satu","reasoning":"A","confidence_tier":"LOW_GUESS"}')
+    assert parsed["reasoning"].strip().upper() != "A"
+    assert len(parsed["reasoning"]) > 5
+
+    client = SumoPodClient(api_key="sk-test", openai_client=MagicMock())
+    monkeypatch.setattr(
+        solver_mod,
+        "run_local_ocr_guard",
+        lambda b: (48, False, False, 5, "Pertanyaan uji logika netral?\nA. Satu\nB. Dua\nC. Tiga\nD. Empat"),
+    )
+    monkeypatch.setattr(
+        client,
+        "complete_quiz",
+        lambda **kw: {
+            "letter": "B",
+            "text": "Dua",
+            "answer": "B. Dua",
+            "reasoning": "B",
+            "confidence_tier": "MODERATE_UNCERTAIN",
+            "model": kw["model_id"],
+        },
+    )
+    solver = solver_mod.QuizSolver(client=client)
+    try:
+        res, st = solver.solve_card_image(_make_dummy_jpeg_bytes(), source="manual", profile_key="eco_smart", bypass_cache=True)
+        assert st == 200
+        assert res["reasoning"].strip().upper() != "B"
+        assert len(res["reasoning"]) > 5
+    finally:
+        client.close()
+
 
 
 

@@ -321,6 +321,8 @@
     .live-state-strip.state-solved { border-color: #22c55e; background: #052e16; color: #86efac; }
     .live-state-strip.state-waiting { border-color: #f59e0b; background: #2e1f05; color: #fde047; }
     .live-state-strip.state-paused { border-color: #eab308; background: #2b2307; color: #fef08a; }
+    .live-state-strip.state-lobby { border-color: #06b6d4; background: #082f49; color: #67e8f9; }
+    .live-state-strip.state-ended { border-color: #a855f7; background: #2e1065; color: #e9d5ff; }
     .quota-bar {
       display: flex;
       justify-content: space-between;
@@ -586,7 +588,27 @@
     let activeBotPct = +cropBotEl.value;
     let autoCardLocked = false;
 
+    let sessionState = "PRE_QUIZ_LOBBY"; // "PRE_QUIZ_LOBBY" | "QUIZ_ACTIVE" | "POST_QUIZ_ENDED"
     let cardState = "IDLE"; // "IDLE" | "AWAITING_OPTIONS" | "SOLVING_PHASE2" | "SOLVED" | "WAITING_NEXT_QUESTION" | "SPECTATOR_PAUSED"
+    let cardLayout = {
+      found: false,
+      topPct: 26,
+      botPct: 69,
+      leftPct: 4,
+      rightPct: 96,
+      splitPct: 38,
+      maskEndPct: 15,
+      hasSpectatorPill: false,
+      specPillTopPct: 0,
+      specPillBotPct: 0,
+      optStartPct: 42,
+      optEndPct: 97
+    };
+    let waitingEnteredAt = 0;
+    let waitingCardGoneSince = 0;
+    let quizCardGoneSince = 0;
+    let solvedNewCardSince = 0;
+    let lastPreviewDrawAt = 0;
     let revealQuestionGrid = null;
     let cardGoneDuringWait = false;
     let lastSolvedAt = 0;
@@ -636,6 +658,9 @@
       if (!liveStateBanner) return;
       const clsMap = {
         IDLE: "state-idle",
+        PRE_QUIZ_LOBBY: "state-lobby",
+        QUIZ_ACTIVE: "state-idle",
+        POST_QUIZ_ENDED: "state-ended",
         AWAITING_OPTIONS: "state-awaiting",
         SOLVING_PHASE2: "state-solving",
         SOLVED: "state-solved",
@@ -776,6 +801,9 @@
         }
       }
       cardState = "WAITING_NEXT_QUESTION";
+      waitingEnteredAt = Date.now();
+      waitingCardGoneSince = 0;
+      solvedNewCardSince = 0;
       if (!revealQuestionGrid) {
         revealQuestionGrid = lastSolvedQuestionGrid || (info && info.qInkCount >= 10 ? info.qInkGrid : null);
       }
@@ -907,12 +935,18 @@
 
     function resetSession(resetCounter = false, msg = null) {
       resetCardToIdle(true);
+      waitingEnteredAt = 0;
+      waitingCardGoneSince = 0;
+      quizCardGoneSince = 0;
+      solvedNewCardSince = 0;
       if (resetCounter) {
         solvedCount = 0;
+        sessionState = "PRE_QUIZ_LOBBY";
         updateQuestionCounterBadge();
         updateQuotaUI(null, null);
       }
       if (msg) autoStatusEl.textContent = msg;
+      renderPreviewOverlay(null, true);
     }
 
     function applyOverlayBox(topPct, botPct, isAuto) {
@@ -932,7 +966,7 @@
       localStorage.setItem('kuis_v7_bot', b);
       if (!autoCardToggle.checked || !autoCardLocked) {
         applyOverlayBox(t, b, false);
-        renderPreviewOverlay();
+        renderPreviewOverlay(null, true);
       }
     }
 
@@ -1180,8 +1214,9 @@
         await video.play();
         streamActive = true;
         cropOverlay.style.display = "none";
+        sessionState = "PRE_QUIZ_LOBBY";
         detectActivePhoneViewport();
-        renderPreviewOverlay();
+        renderPreviewOverlay(null, true);
         btnSolve.disabled = false;
         btnSolve.textContent = DEFAULT_BTN_TEXT;
         metaEl.textContent = "Layar terhubung. Parkir kursor mouse di luar jendela HP!";
@@ -1267,22 +1302,32 @@
 
     function detectWhiteCardBounds() {
       const vp = detectActivePhoneViewport();
-      if (!vp || vp.w <= 0 || vp.h <= 0) return { found: false };
+      if (!vp || vp.w <= 0 || vp.h <= 0) {
+        cardLayout.found = false;
+        return { found: false };
+      }
       const W = 100, H = 160;
       scCtx.drawImage(video, vp.x, vp.y, vp.w, vp.h, 0, 0, W, H);
       const data = scCtx.getImageData(0, 0, W, H).data;
 
-      const yMin = 24;
-      const yMax = 124;
+      // Restrict card vertical scan strictly inside 18%..82% of trimmed viewport
+      // (ignores top timer/LIVE status pills < 12% and bottom Shopee share/chat bar).
+      const yMin = Math.ceil(H * 0.18);
+      const yMax = Math.floor(H * 0.82);
       const rowFlags = new Uint8Array(H);
       const marginFlags = new Uint8Array(H);
+      const rowLeft = new Uint8Array(H);
+      const rowRight = new Uint8Array(H);
 
       for (let y = yMin; y <= yMax; y++) {
         let leftWhite = 0;
         let rightWhite = 0;
-        let bgCount = 0;
+        let firstCardX = -1;
+        let lastCardX = -1;
+        let cardLikePx = 0;
+        let blueBtnPx = 0;
 
-        for (let x = 5; x <= 94; x++) {
+        for (let x = 2; x <= 97; x++) {
           const idx = (y * W + x) * 4;
           const r = data[idx], g = data[idx + 1], b = data[idx + 2];
           const maxC = r > g ? (r > b ? r : b) : (g > b ? g : b);
@@ -1290,20 +1335,38 @@
           const chroma = maxC - minC;
           const luma = 0.299 * r + 0.587 * g + 0.114 * b;
 
-          const isOrangeBg = (r > 185 && (r - b) > 60);
-          const isBlueBg = (b > 170 && (b - r) > 55);
-          if (isOrangeBg || isBlueBg) {
-            bgCount++;
-          } else if (luma > 195 && chroma < 45) {
-            if (x <= 15) leftWhite++;
-            if (x >= 84) rightWhite++;
+          const isOrangeBg = (r > 185 && g > 75 && (r - b) > 60);
+          const isBlueBg = (b > 155 && (b - r) > 45 && (b - g) > 15);
+          const isWhiteSurface = (luma >= 198 && chroma < 42);
+          const isCardInterior = (!isOrangeBg && !isBlueBg) && (
+            isWhiteSurface ||
+            (luma < 198 && chroma < 45) ||
+            (g > 85 && (g - r) >= 20) ||
+            (r > 165 && g <= 85 && (r - g) >= 35)
+          );
+
+          if (isBlueBg && x >= 15 && x <= 84) blueBtnPx++;
+          if (isWhiteSurface) {
+            if (x <= 18) leftWhite++;
+            if (x >= 81) rightWhite++;
+            if (firstCardX === -1) firstCardX = x;
+            lastCardX = x;
+          }
+          if (isCardInterior && x >= 3 && x <= 96) {
+            cardLikePx++;
           }
         }
 
-        const hasMargins = (leftWhite >= 2 && rightWhite >= 2);
-        if (hasMargins) marginFlags[y] = 1;
-        if (hasMargins && (bgCount / 90) < 0.48) {
-          rowFlags[y] = 1;
+        const spanX = (firstCardX !== -1 && lastCardX > firstCardX) ? (lastCardX - firstCardX + 1) : 0;
+        const hasMargins = (leftWhite >= 2 && rightWhite >= 2 && spanX >= 78);
+        if (hasMargins) {
+          marginFlags[y] = 1;
+          rowLeft[y] = firstCardX;
+          rowRight[y] = lastCardX;
+          const whiteRowRatio = cardLikePx / Math.max(1, spanX);
+          if (whiteRowRatio >= 0.68 && (blueBtnPx / Math.max(1, spanX)) < 0.35) {
+            rowFlags[y] = 1;
+          }
         }
       }
 
@@ -1337,11 +1400,102 @@
         }
       }
 
-      if (bestLen >= 42) {
-        const topPct = Math.max(16, Math.floor((bestStart / H) * 100));
-        const botPct = Math.min(77, Math.ceil(((bestStart + bestLen) / H) * 100));
-        return { found: true, topPct, botPct };
+      const minCardRows = Math.ceil(H * 0.27); // >= 27% (rejects < 26% short lobby cards)
+      const maxCardRows = Math.floor(H * 0.56); // <= 56%
+      if (bestLen >= minCardRows && bestLen <= maxCardRows) {
+        const leftVals = [];
+        const rightVals = [];
+        for (let y = bestStart; y < bestStart + bestLen; y++) {
+          if (marginFlags[y] === 1) {
+            leftVals.push(rowLeft[y]);
+            rightVals.push(rowRight[y]);
+          }
+        }
+        leftVals.sort((a, b) => a - b);
+        rightVals.sort((a, b) => a - b);
+        const snapL = leftVals.length ? leftVals[Math.floor(leftVals.length * 0.25)] : 4;
+        const snapR = rightVals.length ? rightVals[Math.floor(rightVals.length * 0.75)] : 96;
+        const leftPct = Math.max(2, Math.min(18, snapL - 1));
+        const rightPct = Math.min(98, Math.max(82, snapR + 1));
+
+        // Analyze card interior for dynamic MASK TIMER, BLOK SOAL splitY, and optional MASK PENONTON pill
+        let specStartRel = -1, specEndRel = -1, curSpecStart = -1, curSpecLen = 0;
+        let firstGreyOptRel = -1;
+        const qGapRows = [];
+        for (let y = bestStart; y < bestStart + bestLen; y++) {
+          const yRel = (y - bestStart) / Math.max(1, bestLen);
+          let pillLightGrey = 0, specGrey = 0, darkInk = 0;
+          const x0 = Math.max(leftPct + 3, 8);
+          const x1 = Math.min(rightPct - 3, 92);
+          const innerW = Math.max(1, x1 - x0 + 1);
+          for (let x = x0; x <= x1; x++) {
+            const idx = (y * W + x) * 4;
+            const r = data[idx], g = data[idx + 1], b = data[idx + 2];
+            const chroma = Math.max(r, g, b) - Math.min(r, g, b);
+            const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+            if (chroma < 20 && luma >= 216 && luma <= 246) {
+              pillLightGrey++;
+              if (luma <= 242) specGrey++;
+            } else if (chroma < 45 && luma < 175) {
+              darkInk++;
+            }
+          }
+          const greyRatio = pillLightGrey / innerW;
+          const specRatio = specGrey / innerW;
+          if (yRel >= 0.27 && yRel <= 0.56) {
+            if (specRatio >= 0.52 && firstGreyOptRel < 0) {
+              if (curSpecStart === -1) curSpecStart = yRel;
+              curSpecLen++;
+              if (curSpecLen >= 2 && specEndRel < 0) {
+                specStartRel = curSpecStart;
+                specEndRel = yRel;
+              }
+            } else {
+              curSpecStart = -1;
+              curSpecLen = 0;
+            }
+            if (greyRatio >= 0.62 && yRel >= 0.31 && firstGreyOptRel < 0) {
+              firstGreyOptRel = yRel;
+            }
+            if ((darkInk / innerW) < 0.025 && yRel >= 0.30 && yRel <= 0.55) {
+              qGapRows.push(yRel);
+            }
+          }
+        }
+
+        let splitPct = 38;
+        if (firstGreyOptRel > 0) {
+          splitPct = Math.round(firstGreyOptRel * 100);
+        } else if (qGapRows.length > 0) {
+          splitPct = Math.round(qGapRows[qGapRows.length - 1] * 100);
+        }
+        splitPct = Math.max(30, Math.min(55, splitPct));
+
+        const specHeightRel = (specStartRel > 0 && specEndRel > specStartRel) ? (specEndRel - specStartRel) : 0;
+        const hasSpectatorPill = specHeightRel >= 0.045 && specHeightRel <= 0.11 && specStartRel < 0.52;
+        const specPillTopPct = hasSpectatorPill ? Math.max(25, Math.round(specStartRel * 100)) : 0;
+        const specPillBotPct = hasSpectatorPill ? Math.min(57, Math.max(specPillTopPct + 5, Math.round(specEndRel * 100))) : 0;
+        const optStartPct = hasSpectatorPill ? Math.max(splitPct, specPillBotPct) : Math.min(57, splitPct + 1);
+
+        const topPct = Math.max(18, Math.floor((bestStart / H) * 100));
+        const botPct = Math.min(82, Math.ceil(((bestStart + bestLen) / H) * 100));
+        cardLayout = {
+          found: true,
+          topPct,
+          botPct,
+          leftPct,
+          rightPct,
+          splitPct,
+          maskEndPct: 15,
+          hasSpectatorPill,
+          specPillTopPct,
+          specPillBotPct,
+          optStartPct,
+          optEndPct: 97
+        };
+        return { found: true, topPct, botPct, leftPct, rightPct };
       }
+      cardLayout.found = false;
       return { found: false };
     }
 
@@ -1369,84 +1523,122 @@
       const vh = vp.h || video.videoHeight;
       const sy = Math.floor(vp.y + vh * (activeTopPct / 100));
       const sh = Math.max(40, Math.floor(vh * ((activeBotPct - activeTopPct) / 100)));
-      const sx = Math.floor(vp.x + vw * 0.04);
-      const sw = Math.max(40, Math.floor(vw * 0.92));
+      const useDynX = autoCardLocked && cardLayout.found;
+      const lx = useDynX ? (cardLayout.leftPct / 100) : 0.04;
+      const rx = useDynX ? (cardLayout.rightPct / 100) : 0.96;
+      const sx = Math.floor(vp.x + vw * lx);
+      const sw = Math.max(40, Math.floor(vw * Math.max(0.5, rx - lx)));
       return { vw, vh, sx, sw, sy, sh };
     }
 
-    function _drawZoneBox(x, y, w, h, color, label, dashed = false) {
-      if (w < 8 || h < 6) return;
+    function _drawZoneBox(x, y, w, h, color, label, dashed = false, badgeMinY = 2) {
+      if (w < 8 || h < 6) return badgeMinY;
       pvCtx.save();
       pvCtx.strokeStyle = color;
       pvCtx.lineWidth = dashed ? 1.5 : 2;
       if (dashed) pvCtx.setLineDash([5, 4]);
       pvCtx.strokeRect(x, y, w, h);
       pvCtx.setLineDash([]);
+      let nextMinY = badgeMinY;
       if (label) {
-        pvCtx.font = 'bold 9.5px system-ui, sans-serif';
+        pvCtx.font = 'bold 9px system-ui, sans-serif';
         const padX = 4;
         const tw = Math.ceil(pvCtx.measureText(label).width);
         const lx = Math.max(2, Math.min(previewCanvas.width - tw - padX * 2 - 2, x + 2));
-        const ly = Math.max(2, y + 2);
-        pvCtx.fillStyle = 'rgba(2, 6, 23, 0.82)';
+        const ly = Math.max(badgeMinY, Math.max(2, y + 2));
+        pvCtx.fillStyle = 'rgba(2, 6, 23, 0.85)';
         pvCtx.fillRect(lx, ly, tw + padX * 2, 13);
         pvCtx.fillStyle = color;
         pvCtx.fillText(label, lx + padX, ly + 10);
+        nextMinY = ly + 15;
       }
       pvCtx.restore();
+      return nextMinY;
     }
 
-    function renderPreviewOverlay(info = null) {
+    function renderPreviewOverlay(info = null, forceDraw = false) {
       if (!streamActive || video.readyState < 2 || video.videoWidth === 0) return;
+      const nowDraw = Date.now();
+      if (!forceDraw && (nowDraw - lastPreviewDrawAt) < 95) return;
+      lastPreviewDrawAt = nowDraw;
+
       const vp = (activeViewport && activeViewport.w > 0) ? activeViewport : detectActivePhoneViewport();
       if (!vp || vp.w <= 0 || vp.h <= 0) return;
 
-      const scale = Math.min(520 / vp.w, 440 / vp.h);
-      const cw = Math.max(180, Math.round(vp.w * scale));
-      const ch = Math.max(240, Math.round(vp.h * scale));
+      // Throttle preview canvas resolution to <= 240px wide so CV loop stays snappy
+      const scale = Math.min(240 / vp.w, 420 / vp.h);
+      const cw = Math.max(140, Math.round(vp.w * scale));
+      const ch = Math.max(200, Math.round(vp.h * scale));
       if (previewCanvas.width !== cw || previewCanvas.height !== ch) {
         previewCanvas.width = cw;
         previewCanvas.height = ch;
       }
       pvCtx.drawImage(video, vp.x, vp.y, vp.w, vp.h, 0, 0, cw, ch);
 
-      // 1. Active phone viewport border (#06b6d4 Cyan)
+      // 1. Active phone viewport border (#06b6d4 Cyan) — ALWAYS shown
       const vpTag = vp.trimmed ? "VIEWPORT AKTIF (AUTO-TRIM)" : "VIEWPORT AKTIF";
-      _drawZoneBox(2, 2, cw - 4, ch - 4, "#06b6d4", vpTag, false);
+      _drawZoneBox(2, 2, cw - 4, ch - 4, "#06b6d4", vpTag, false, 2);
 
-      // 2. Locked CARD-BOX (#f59e0b Amber) inside viewport
-      const cx = Math.round(cw * 0.04);
-      const cwBox = Math.round(cw * 0.92);
+      // In PRE_QUIZ_LOBBY or POST_QUIZ_ENDED, hide card & internal boxes completely and show clean status pill
+      if (sessionState !== "QUIZ_ACTIVE") {
+        const pillMsg = sessionState === "POST_QUIZ_ENDED" ? "SESI KUIS SELESAI" : "KUIS BELUM DIMULAI — LOBI";
+        pvCtx.save();
+        pvCtx.font = 'bold 10px system-ui, sans-serif';
+        const tw = Math.ceil(pvCtx.measureText(pillMsg).width);
+        const px = Math.max(6, Math.round((cw - tw - 14) / 2));
+        pvCtx.fillStyle = sessionState === "POST_QUIZ_ENDED" ? 'rgba(88, 28, 135, 0.90)' : 'rgba(8, 47, 73, 0.90)';
+        pvCtx.fillRect(px, 22, tw + 14, 17);
+        pvCtx.strokeStyle = sessionState === "POST_QUIZ_ENDED" ? '#a855f7' : '#06b6d4';
+        pvCtx.lineWidth = 1;
+        pvCtx.strokeRect(px, 22, tw + 14, 17);
+        pvCtx.fillStyle = '#f8fafc';
+        pvCtx.fillText(pillMsg, px + 7, 34);
+        pvCtx.restore();
+        return;
+      }
+
+      // 2. Dynamically contoured CARD-BOX (#f59e0b Amber) inside viewport
+      const lxFrac = (autoCardLocked && cardLayout.found) ? (cardLayout.leftPct / 100) : 0.04;
+      const rxFrac = (autoCardLocked && cardLayout.found) ? (cardLayout.rightPct / 100) : 0.96;
+      const cx = Math.round(cw * lxFrac);
+      const cwBox = Math.max(40, Math.round(cw * (rxFrac - lxFrac)));
       const cy = Math.round(ch * (activeTopPct / 100));
       const chBox = Math.max(24, Math.round(ch * ((activeBotPct - activeTopPct) / 100)));
-      _drawZoneBox(cx, cy, cwBox, chBox, "#f59e0b", autoCardLocked ? "CARD-BOX (AUTO)" : "CARD-BOX (MAN)", false);
+      let nextBadgeY = _drawZoneBox(cx, cy, cwBox, chBox, "#f59e0b", autoCardLocked ? "CARD-BOX (AUTO)" : "CARD-BOX (MAN)", false, cy + 2);
 
       const ix = cx + Math.round(cwBox * 0.04);
-      const iw = Math.round(cwBox * 0.88);
-      // 3. Top masked timer / info header (#94a3b8 Slate dashed)
-      const yMaskEnd = cy + Math.round(chBox * 0.219);
-      _drawZoneBox(ix, cy + 2, iw, Math.max(8, yMaskEnd - cy - 3), "#94a3b8", "MASK TIMER/INFO", true);
+      const iw = Math.round(cwBox * 0.92);
+      // 3. Top masked timer / info header (0..15%, #94a3b8 Slate dashed)
+      const maskFrac = (cardLayout.found ? cardLayout.maskEndPct : 15) / 100;
+      const yMaskEnd = cy + Math.round(chBox * maskFrac);
+      nextBadgeY = _drawZoneBox(ix, cy + 2, iw, Math.max(6, yMaskEnd - cy - 3), "#94a3b8", "MASK TIMER/INFO", true, Math.max(cy + 2, nextBadgeY));
 
-      // 4. Question sub-block (#3b82f6 Blue)
-      const yQEnd = cy + Math.round(chBox * 0.323);
-      _drawZoneBox(ix, yMaskEnd + 1, iw, Math.max(8, yQEnd - yMaskEnd - 2), "#3b82f6", "BLOK SOAL", false);
+      // 4. Question sub-block (15%..splitY, #3b82f6 Blue)
+      const splitFrac = (cardLayout.found ? cardLayout.splitPct : 38) / 100;
+      const yQEnd = cy + Math.round(chBox * splitFrac);
+      nextBadgeY = _drawZoneBox(ix, yMaskEnd + 1, iw, Math.max(8, yQEnd - yMaskEnd - 2), "#3b82f6", "BLOK SOAL", false, Math.max(yMaskEnd + 2, nextBadgeY));
 
-      // 5. Spectator lock banner zone (#a855f7 Purple dashed)
-      const yOptStart = cy + Math.round(chBox * 0.437);
-      _drawZoneBox(ix, yQEnd + 1, iw, Math.max(8, yOptStart - yQEnd - 2), "#a855f7", "MASK PENONTON", true);
+      // 5. Optional Spectator lock pill (#a855f7 Purple dashed) — rendered ONLY when grey lock pill detected
+      let yOptStart = cy + Math.round(chBox * ((cardLayout.found ? cardLayout.optStartPct : 39) / 100));
+      if (cardLayout.found && cardLayout.hasSpectatorPill) {
+        const ySpecTop = cy + Math.round(chBox * (cardLayout.specPillTopPct / 100));
+        const ySpecBot = cy + Math.round(chBox * (cardLayout.specPillBotPct / 100));
+        nextBadgeY = _drawZoneBox(ix, ySpecTop, iw, Math.max(6, ySpecBot - ySpecTop), "#a855f7", "MASK PENONTON", true, Math.max(ySpecTop, nextBadgeY));
+        yOptStart = Math.max(yOptStart, ySpecBot + 1);
+      }
 
-      // 6. Dynamic Options sub-block (#eab308 / #22c55e / #38bdf8 / reveal red-green)
-      const yOptEnd = cy + Math.round(chBox * 0.958);
+      // 6. Dynamic Options sub-block (optStart..97%, #22c55e / #38bdf8 / #eab308 / reveal red-green)
+      const yOptEnd = cy + Math.round(chBox * 0.97);
       const optH = Math.max(12, yOptEnd - yOptStart);
       if (info && info.isAnswerReveal) {
-        _drawZoneBox(ix, yOptStart + 1, iw, optH, "#ef4444", "BLOK OPSI A-D (KUNCI)", false);
-        _drawZoneBox(ix + 2, yOptStart + 3, iw - 4, Math.max(6, optH - 4), "#22c55e", "", true);
+        _drawZoneBox(ix, yOptStart + 1, iw, optH, "#ef4444", "BLOK OPSI A-D (KUNCI)", false, Math.max(yOptStart + 2, nextBadgeY));
+        _drawZoneBox(ix + 2, yOptStart + 3, iw - 4, Math.max(6, optH - 4), "#22c55e", "", true, yOptStart + 4);
       } else if (info && (info.optBlueRatio >= 0.025 || (cardState === "SOLVED" && lastSolvedOptBlueRatio >= 0.025))) {
-        _drawZoneBox(ix, yOptStart + 1, iw, optH, "#38bdf8", "BLOK OPSI A-D (DIPILIH)", false);
+        _drawZoneBox(ix, yOptStart + 1, iw, optH, "#38bdf8", "BLOK OPSI A-D (DIPILIH)", false, Math.max(yOptStart + 2, nextBadgeY));
       } else if (cardState === "AWAITING_OPTIONS" || (isSolving && inFlightPhase === "QUESTION_ONLY")) {
-        _drawZoneBox(ix, yOptStart + 1, iw, optH, "#eab308", "BLOK OPSI A-D (MENUNGGU)", false);
+        _drawZoneBox(ix, yOptStart + 1, iw, optH, "#eab308", "BLOK OPSI A-D (MENUNGGU)", false, Math.max(yOptStart + 2, nextBadgeY));
       } else {
-        _drawZoneBox(ix, yOptStart + 1, iw, optH, "#22c55e", "BLOK OPSI A-D", false);
+        _drawZoneBox(ix, yOptStart + 1, iw, optH, "#22c55e", "BLOK OPSI A-D", false, Math.max(yOptStart + 2, nextBadgeY));
       }
     }
 
@@ -1486,16 +1678,18 @@
       const optLumaCnt = new Uint16Array(16 * 16);
       const optLumaGrid = new Float32Array(16 * 16);
 
-      // Masked interior: excludes top header/timer/post-answer reveal banner (y<20),
-      // middle Spectator lock banner (y in [31, 42)), and live chat (y>=92).
+      // Masked interior: excludes top header/timer (y < 21), optional Spectator lock pill, and live chat (y >= 93).
       const xMin = 4;
       const xMax = 92;
-      // Top ~21.9% (countdown timer, 'Detik Tersisa', animated progress bar) is masked from change detection
+      // Top header ('Detik Tersisa', timer, progress bar) masked from change detection
       const yInkStart = 21;
-      const yQEnd = 31;
-      const yOptStart = 42;
-      const yMax = 92;
-      const yResultStart = 25;
+      const dynSplitPx = cardLayout.found ? Math.round(96 * (cardLayout.splitPct / 100)) : 36;
+      const yQEnd = Math.max(yInkStart + 5, Math.min(54, dynSplitPx));
+      const yOptStart = (cardLayout.found && cardLayout.hasSpectatorPill)
+        ? Math.max(yQEnd + 2, Math.min(58, Math.round(96 * (cardLayout.specPillBotPct / 100))))
+        : (yQEnd + 1);
+      const yMax = 93;
+      const yResultStart = yOptStart;
 
       for (let y = 0; y < 96; y++) {
         const cellY = Math.floor(y / 6);
@@ -1562,18 +1756,14 @@
             }
           }
 
-          if (inResult) {
+          if (inResult && isOptionsBand) {
             resAreaPx++;
+            optResAreaPx++;
             const isStrongGreen = (g > 85 && (g - r) >= 20 && (g - b) >= 10);
             const isStrongRed = (r > 165 && (r - g) >= 35 && (r - b) >= 30 && Math.abs(g - b) < 35);
             if (isStrongGreen || isStrongRed) {
               resultColorCount++;
-            }
-            if (isOptionsBand) {
-              optResAreaPx++;
-              if (isStrongGreen || isStrongRed) {
-                optResColorCount++;
-              }
+              optResColorCount++;
             }
           }
         }
@@ -1588,7 +1778,8 @@
       const resultRatio = resAreaPx > 0 ? (resultColorCount / resAreaPx) : 0;
       const optResultRatio = optResAreaPx > 0 ? (optResColorCount / optResAreaPx) : 0;
       const optBlueRatio = optAreaPx > 0 ? (optBluePx / optAreaPx) : 0;
-      const isAnswerReveal = (optResultRatio >= 0.035) || (resultRatio >= 0.035);
+      // Only treat green/red inside BLOK OPSI A-D as reveal when QUIZ_ACTIVE (never fire on pre-quiz/post-quiz screens)
+      const isAnswerReveal = (sessionState === "QUIZ_ACTIVE") && (optResultRatio >= 0.035);
       const isActiveVisual = (activeBluePx >= 18) || (veryDarkOptPx >= 15);
       const isSpectatorVisual = (activeBluePx < 12) && (veryDarkOptPx < 10) && (qInkCount >= 10);
 
@@ -1800,6 +1991,51 @@
 
       const isResultOrBlank = (info.resultRatio >= 0.004) || (info.whiteRatio < 0.22);
       const isCleanQuestion = (info.whiteRatio >= 0.32) && (info.resultRatio < 0.003) && (info.inkCount >= 16) && (info.inkCount <= 3800) && (info.inkCount >= 24 || info.qInkCount >= 10);
+      const hasTallCard = autoCardToggle.checked ? Boolean(cardLayout.found) : (info.whiteRatio >= 0.32 && info.inkCount >= 16);
+
+      // Top-level Session Lifecycle Guard: PRE_QUIZ_LOBBY & POST_QUIZ_ENDED (0 auto requests)
+      if (sessionState === "PRE_QUIZ_LOBBY") {
+        if (hasTallCard && isCleanQuestion) {
+          sessionState = "QUIZ_ACTIVE";
+          quizCardGoneSince = 0;
+          renderPreviewOverlay(info, true);
+        } else {
+          resetQuestionWindow();
+          resetOptionsWindow();
+          setLiveStateBanner("PRE_QUIZ_LOBBY", "KUIS BELUM DIMULAI — LOBI");
+          autoStatusEl.textContent = "KUIS BELUM DIMULAI — LOBI | 0 request";
+          return;
+        }
+      } else if (sessionState === "POST_QUIZ_ENDED") {
+        if (hasTallCard && isCleanQuestion) {
+          solvedCount = 0;
+          updateQuestionCounterBadge();
+          sessionState = "QUIZ_ACTIVE";
+          quizCardGoneSince = 0;
+          resetCardToIdle(true);
+          renderPreviewOverlay(info, true);
+        } else {
+          resetQuestionWindow();
+          resetOptionsWindow();
+          setLiveStateBanner("POST_QUIZ_ENDED", "Sesi kuis selesai — Menunggu ronde baru");
+          autoStatusEl.textContent = "SESI KUIS SELESAI | 0 request";
+          return;
+        }
+      } else if (solvedCount >= 10 && cardState !== "AWAITING_OPTIONS" && !isSolving) {
+        if (!hasTallCard && info.whiteRatio < 0.22) {
+          if (quizCardGoneSince === 0) quizCardGoneSince = Date.now();
+          if ((Date.now() - quizCardGoneSince) >= 1500) {
+            sessionState = "POST_QUIZ_ENDED";
+            resetCardToIdle(false);
+            renderPreviewOverlay(info, true);
+            setLiveStateBanner("POST_QUIZ_ENDED", "Sesi kuis 10/10 selesai!");
+            autoStatusEl.textContent = "SESI KUIS SELESAI (10/10) | 0 request";
+            return;
+          }
+        } else {
+          quizCardGoneSince = 0;
+        }
+      }
 
       if (cardState === "SPECTATOR_PAUSED") {
         if (!spectatorStopped) {
@@ -1829,7 +2065,25 @@
       }
 
       if (cardState === "WAITING_NEXT_QUESTION") {
-        const revealCleared = (info.optResultRatio < 0.020) && (info.resultRatio < 0.020);
+        const nowW = Date.now();
+        const waitElapsed = waitingEnteredAt > 0 ? (nowW - waitingEnteredAt) : 0;
+        const cardAbsentNow = (info.whiteRatio < 0.22) || !hasTallCard;
+        if (cardAbsentNow) {
+          if (waitingCardGoneSince === 0) waitingCardGoneSince = nowW;
+          if ((nowW - waitingCardGoneSince) >= 220) {
+            cardGoneDuringWait = true;
+            resetCardToIdle(false);
+            setLiveStateBanner("IDLE", "Kartu selesai — Menunggu soal berikutnya...");
+            autoStatusEl.textContent = `[#${solvedCount}/10 ${lockTag}] Kartu selesai — Menunggu soal baru...`;
+            return;
+          }
+        } else {
+          waitingCardGoneSince = 0;
+        }
+
+        const softRevealCleared = (waitElapsed >= 6500) && (info.optResultRatio < 0.028) && (info.resultRatio < 0.028);
+        const tallNonRevealWatchdog = (waitElapsed >= 8500) && hasTallCard && !info.isAnswerReveal;
+        const revealCleared = ((info.optResultRatio < 0.020) && (info.resultRatio < 0.020)) || softRevealCleared || tallNonRevealWatchdog;
         if (!revealCleared) {
           resetQuestionWindow();
           resetOptionsWindow();
@@ -1837,17 +2091,10 @@
           autoStatusEl.textContent = `[#${solvedCount}/10 ${lockTag}] Kunci jawaban tampil — Menunggu soal berikutnya... (H/M:${resPct}%)`;
           return;
         }
-        if (info.whiteRatio < 0.22) {
-          cardGoneDuringWait = true;
-          resetCardToIdle(false);
-          setLiveStateBanner("IDLE", "Kartu selesai — Menunggu soal berikutnya...");
-          autoStatusEl.textContent = `[#${solvedCount}/10 ${lockTag}] Kartu selesai — Menunggu soal baru...`;
-          return;
-        }
-        if (isCleanQuestion) {
+        if (isCleanQuestion || tallNonRevealWatchdog) {
           const refQ = lastSolvedQuestionGrid || revealQuestionGrid;
           const qDiverged = !refQ || minShiftedGridDiff(info.qInkGrid, refQ, 2) >= 0.20;
-          if (cardGoneDuringWait || qDiverged) {
+          if (cardGoneDuringWait || qDiverged || softRevealCleared || tallNonRevealWatchdog) {
             resetCardToIdle(false);
             setLiveStateBanner("IDLE", "Soal baru terdeteksi — Stabilisasi...");
           } else {
@@ -1901,12 +2148,21 @@
           return;
         }
         resultTicks = 0;
-        const newQuestionWhileSolved = isCleanQuestion && !blueLockActive && info.optResultRatio < 0.015 && info.resultRatio < 0.015 &&
+        const refSolvedQ = lastSolvedQuestionGrid || revealQuestionGrid;
+        const directQDiverged = Boolean(refSolvedQ) && (minShiftedGridDiff(info.qInkGrid, refSolvedQ, 2) >= 0.20);
+        if (isCleanQuestion && !blueLockActive && info.optResultRatio < 0.025 && directQDiverged) {
+          if (solvedNewCardSince === 0) solvedNewCardSince = Date.now();
+        } else {
+          solvedNewCardSince = 0;
+        }
+        const directSolvedEscape = solvedNewCardSince > 0 && (Date.now() - solvedNewCardSince) >= 220;
+        const newQuestionWhileSolved = directSolvedEscape || (isCleanQuestion && !blueLockActive && info.optResultRatio < 0.015 && info.resultRatio < 0.015 &&
           (!lastSolvedOptGrid || dSolvedOpt >= 0.18) && (
           (lastSolvedQuestionGrid && dSolvedQ >= 0.18) ||
           ((Date.now() - lastSolvedAt >= 3500) && dSolvedFull >= 0.26 && dSolvedQ >= 0.14)
-        );
+        ));
         if (!isSolving && newQuestionWhileSolved) {
+          solvedNewCardSince = 0;
           resetCardToIdle(false);
           evaluateQuestionLock(info, dSolvedPct, lockTag);
           return;
@@ -2073,31 +2329,63 @@
       const tid = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
 
       try {
-        const { sx, sw, sy, sh } = getActiveCropCoords();
+        const vp = (activeViewport && activeViewport.w > 0 && activeViewport.h > 0)
+          ? activeViewport
+          : detectActivePhoneViewport();
+        const vw = vp.w || video.videoWidth;
+        const vh = vp.h || video.videoHeight;
+        let sx, sy, sw, sh;
+        if (autoCardLocked && cardLayout.found) {
+          // Smart padded crop around contoured white card (+-8% margin)
+          const padTop = Math.max(12, activeTopPct - 4);
+          const padBot = Math.min(84, activeBotPct + 4);
+          const padL = Math.max(0, cardLayout.leftPct - 2);
+          const padR = Math.min(100, cardLayout.rightPct + 2);
+          sx = Math.floor(vp.x + vw * (padL / 100));
+          sw = Math.max(40, Math.floor(vw * ((padR - padL) / 100)));
+          sy = Math.floor(vp.y + vh * (padTop / 100));
+          sh = Math.max(40, Math.floor(vh * ((padBot - padTop) / 100)));
+        } else {
+          // 14%..82% active viewport crop
+          sx = Math.floor(vp.x + vw * 0.02);
+          sw = Math.max(40, Math.floor(vw * 0.96));
+          sy = Math.floor(vp.y + vh * 0.14);
+          sh = Math.max(40, Math.floor(vh * 0.68));
+        }
         const longEdge = Math.max(sw, sh);
-        const scale = longEdge > 1280 ? (1280 / longEdge) : (longEdge < 544 ? (544 / longEdge) : 1.0);
+        const scale = longEdge > 520 ? (520 / longEdge) : 1.0;
         sendCanvas.width = Math.max(1, Math.floor(sw * scale));
         sendCanvas.height = Math.max(1, Math.floor(sh * scale));
         sCtx.drawImage(video, sx, sy, sw, sh, 0, 0, sendCanvas.width, sendCanvas.height);
 
-        const dataUrl = sendCanvas.toDataURL('image/jpeg', 0.94);
+        const imgBlob = await new Promise((resolve) => {
+          sendCanvas.toBlob((wb) => {
+            if (wb && wb.type === 'image/webp' && wb.size > 0) {
+              resolve(wb);
+            } else {
+              sendCanvas.toBlob((jb) => resolve(jb), 'image/jpeg', 0.76);
+            }
+          }, 'image/webp', 0.74);
+        });
+        const formData = new FormData();
+        const ext = (imgBlob && imgBlob.type === 'image/webp') ? 'card.webp' : 'card.jpg';
+        formData.append('image', imgBlob, ext);
+        formData.append('meta', JSON.stringify({
+          source,
+          profile: profileSelect.value,
+          search_mode: searchModeSelect.value,
+          stop_on_spectator: spectatorStopped,
+          lock_ms: lockOptMs !== null ? lockOptMs : lockQMs,
+          lock_q_ms: lockQMs,
+          lock_opt_ms: lockOptMs
+        }));
 
         const res = await fetch('/solve', {
           method: 'POST',
           headers: {
-            'Content-Type': 'application/json',
             'X-Session-Token': SESSION_TOKEN
           },
-          body: JSON.stringify({
-            image: dataUrl,
-            source,
-            profile: profileSelect.value,
-            search_mode: searchModeSelect.value,
-            stop_on_spectator: spectatorStopped,
-            lock_ms: lockOptMs !== null ? lockOptMs : lockQMs,
-            lock_q_ms: lockQMs,
-            lock_opt_ms: lockOptMs
-          }),
+          body: formData,
           cache: 'no-store',
           signal: ctrl.signal
         });
@@ -2114,6 +2402,15 @@
           resetCardToIdle(false);
           cardState = "SPECTATOR_PAUSED";
           renderSpectatorPausedCard("Mode Penonton dihentikan manual");
+          return;
+        }
+
+        if (data.phase === "PRE_QUIZ_LOBBY" || data.phase === "POST_QUIZ_ENDED") {
+          sessionState = data.phase;
+          resetCardToIdle(false);
+          renderPreviewOverlay(preCheck, true);
+          setLiveStateBanner(data.phase, data.reason || (data.phase === "PRE_QUIZ_LOBBY" ? "KUIS BELUM DIMULAI — LOBI" : "SESI KUIS SELESAI"));
+          autoStatusEl.textContent = `${data.phase} | 0 kuota`;
           return;
         }
 
@@ -2232,6 +2529,8 @@
         }
 
         // Phase 2 or simultaneous FULL_CARD -> mark solved & fire TTS
+        sessionState = "QUIZ_ACTIVE";
+        quizCardGoneSince = 0;
         solvedCount++;
         updateQuestionCounterBadge();
         lastSolvedQuestionGrid = preCheck.qInkGrid || activeQuestionGrid;

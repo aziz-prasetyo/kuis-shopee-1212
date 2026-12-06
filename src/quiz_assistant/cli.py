@@ -27,7 +27,7 @@ from .config import (
     resolve_profile_key,
     resolve_transition_settle_ms,
 )
-from .server import create_app
+from .server import create_app, serve_app
 from .solver import QuizSolver
 from .sumopod_client import SumoPodClient
 from .tunnel import run_cloudflare_tunnel
@@ -309,7 +309,7 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.tunnel:
             threading.Thread(
-                target=lambda: app.run(host="127.0.0.1", port=port, threaded=True, use_reloader=False),
+                target=lambda: serve_app(app, host="127.0.0.1", port=port),
                 daemon=True,
             ).start()
             if args.open:
@@ -319,6 +319,7 @@ def main(argv: list[str] | None = None) -> int:
                     port=port,
                     session_token=token,
                     profile_label=prof_label,
+                    default_profile=args.profile,
                 )
             except KeyboardInterrupt:
                 print("\n[STOP] Server & tunnel dihentikan.", flush=True)
@@ -327,7 +328,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.open:
             threading.Timer(0.4, open_browser_best_effort, args=(local_url,)).start()
         try:
-            app.run(host=bind_host, port=port, threaded=True, use_reloader=False)
+            serve_app(app, host=bind_host, port=port)
         except KeyboardInterrupt:
             print("\n[STOP] Server dihentikan.", flush=True)
         except OSError as exc:

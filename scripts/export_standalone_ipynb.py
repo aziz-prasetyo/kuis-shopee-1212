@@ -25,7 +25,7 @@ def build_standalone_notebook() -> dict:
         "from getpass import getpass\n"
         "from pathlib import Path\n\n"
         "subprocess.check_call([sys.executable, '-m', 'pip', 'install', '-q', "
-        "'openai>=1.50.0', 'httpx>=0.27.0', 'flask>=3.0.0', 'pillow>=10.0.0', 'numpy>=1.24.0', 'python-dotenv>=1.0.0', 'ddgs>=7.0.0'])\n"
+        "'openai>=1.50.0', 'httpx>=0.27.0', 'flask>=3.0.0', 'waitress>=3.0.0', 'pillow>=10.0.0', 'numpy>=1.24.0', 'python-dotenv>=1.0.0', 'ddgs>=7.0.0'])\n"
         "subprocess.run('apt-get update -qq && apt-get install -y -qq tesseract-ocr tesseract-ocr-ind tesseract-ocr-eng', "
         "shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n\n"
         f"EMBEDDED_FILES = {json.dumps(embedded_files, indent=2)}\n"
@@ -61,7 +61,7 @@ def build_standalone_notebook() -> dict:
         "from quiz_assistant.config import DEFAULT_PROFILE, DEFAULT_SEARCH_MODE, MODEL_PROFILES, load_api_key\n"
         "from quiz_assistant.sumopod_client import SumoPodClient\n"
         "from quiz_assistant.solver import QuizSolver\n"
-        "from quiz_assistant.server import create_app\n"
+        "from quiz_assistant.server import create_app, serve_app\n"
         "from quiz_assistant.tunnel import run_cloudflare_tunnel\n\n"
         "client = SumoPodClient(api_key=load_api_key())\n"
         "solver = QuizSolver(client=client)\n"
@@ -69,8 +69,8 @@ def build_standalone_notebook() -> dict:
         "with socket.socket() as s:\n"
         "    s.bind(('127.0.0.1', 0))\n"
         "    port = s.getsockname()[1]\n"
-        "threading.Thread(target=lambda: app.run(host='127.0.0.1', port=port, threaded=True, use_reloader=False), daemon=True).start()\n"
-        "run_cloudflare_tunnel(port=port, session_token=token, profile_label=MODEL_PROFILES[DEFAULT_PROFILE]['label'])\n"
+        "threading.Thread(target=lambda: serve_app(app, host='127.0.0.1', port=port, threads=8), daemon=True).start()\n"
+        "run_cloudflare_tunnel(port=port, session_token=token, default_profile=DEFAULT_PROFILE)\n"
     )
 
     def _cell(src: str) -> dict:

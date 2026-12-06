@@ -125,6 +125,52 @@ def _strip_selected_badge_text(text: str) -> str:
     return normalize_ocr_whitespace(cleaned).strip(" \t\r\n.,;:-|()[]")
 
 
+def _strip_repeated_option_badge(letter: str, text: str) -> str:
+    """Strip repeated leading option badge letter (e.g. 'A Sunflowers', 'Cc 30km', 'B Catur') safely."""
+    ltr = str(letter or "").strip().upper()[:1]
+    s = (text or "").strip()
+    if ltr not in ("A", "B", "C", "D") or not s:
+        return s
+    m = re.match(rf"^\s*(?:{ltr}{{1,2}}|{ltr}[\.\)\:\-])\s+", s, flags=re.I)
+    if m:
+        rem = s[m.end():].strip()
+        if len(rem) >= 1:
+            return rem
+    return s
+
+
+_PRE_QUIZ_LOBBY_RE = re.compile(
+    r"(?:\b(?:sesi|kuis)\s+(?:akan\s+)?dimulai\s+dalam\b"
+    r"|\btotal\s+hadiah\s+sesi\s+berikutnya\b"
+    r"|\bmain\s+kuis\s+tiap\b"
+    r"|\bmenunggu\s+kuis\s+dimulai\b)",
+    re.I,
+)
+_POST_QUIZ_ENDED_RE = re.compile(
+    r"(?:\bkuis\s+(?:telah\s+)?(?:selesai|berakhir)\b"
+    r"|\bselamat[!.,]?\s+kamu\s+(?:memenangkan|menang|mendapatkan)\b"
+    r"|\btotal\s+koin\s+yang\s+kamu\s+dapatkan\b"
+    r"|\bhasil\s+akhir\s+kuis\b"
+    r"|\bsampai\s+jumpa\s+di\s+sesi\b)",
+    re.I,
+)
+
+
+def classify_non_quiz_screen(full_text: str) -> Literal["PRE_QUIZ_LOBBY", "POST_QUIZ_ENDED", ""]:
+    """Distinguish Pre-Quiz Lobby countdown screens and Post-Quiz Summary screens without leakage."""
+    txt = normalize_ocr_whitespace(full_text or "")
+    if not txt:
+        return ""
+    _, opts = extract_ocr_question_and_options(full_text or "")
+    if len(opts) >= 2:
+        return ""
+    if _POST_QUIZ_ENDED_RE.search(txt):
+        return "POST_QUIZ_ENDED"
+    if _PRE_QUIZ_LOBBY_RE.search(txt) and not re.search(r"\bsoal\s+\d+\s*/\s*\d+\b", txt, re.I):
+        return "PRE_QUIZ_LOBBY"
+    return ""
+
+
 ANSWER_REVEAL_TEXT_RE = re.compile(
     r"(?:\bjawabanmu\s+(?:benar|salah)\b|\bsoal\s+berikutnya\s+dalam\b|\bhasil\s+akhir\s+dalam\b)",
     re.I,
@@ -467,6 +513,7 @@ class OCRGuardEngine:
         self._worker_pool: queue.Queue[PersistentTesseract] = queue.Queue()
         self._pool_workers: list[PersistentTesseract] = []
         self._pool_size = 5
+        self._batch_executor = ThreadPoolExecutor(max_workers=2)
 
     def ensure_initialized(self) -> None:
         if self._initialized:
@@ -576,11 +623,11 @@ class OCRGuardEngine:
         return self._recognize_cli(safe, timeout=timeout, psm=psm, already_safe=True)
 
     def recognize_batch(self, tasks: list[tuple[Image.Image, int]], timeout: float = 2.5) -> list[str]:
-        """Run OCR concurrently across up to 5 pooled workers for structured question + A-D strips."""
+        """Run OCR concurrently using persistent dual-worker pool for ultra-low guard latency."""
         self.ensure_initialized()
         if not self.available or not tasks:
             return [""] * len(tasks)
-        n_workers = min(self._pool_size, len(tasks))
+        n_workers = min(2, len(tasks))
         use_pool = (self.fast_ocr is not None) and self._ensure_pool(n_workers)
 
         def _run_one(item: tuple[Image.Image, int]) -> str:
@@ -596,9 +643,8 @@ class OCRGuardEngine:
                     self._worker_pool.put(worker)
             return self._recognize_cli(safe, timeout=timeout, psm=psm, already_safe=True)
 
-        with ThreadPoolExecutor(max_workers=n_workers) as pool:
-            futs = [pool.submit(_run_one, t) for t in tasks]
-            return [f.result(timeout=timeout + 0.5) for f in futs]
+        futs = [self._batch_executor.submit(_run_one, t) for t in tasks]
+        return [f.result(timeout=timeout + 0.5) for f in futs]
 
 
 _OCR_ENGINE = OCRGuardEngine()
@@ -1064,6 +1110,7 @@ class StructuredCardOCR:
     mode: str = "ACTIVE"
     card_bbox: tuple[int, int, int, int] | None = None
     raw_text: str = ""
+    session_phase: str = ""
 
 
 def classify_card_risk(
@@ -1228,7 +1275,7 @@ def extract_ocr_question_and_options(ocr_text: str) -> tuple[str, dict[str, str]
         if m:
             ltr_raw = m.group(1) or m.group(2) or ""
             ltr = ltr_raw.upper()[:1]
-            body = _strip_selected_badge_text(m.group(3))
+            body = _strip_repeated_option_badge(ltr, _strip_selected_badge_text(m.group(3)))
             if ltr in ("A", "B", "C", "D") and body and ltr not in options:
                 options[ltr] = body
                 continue
@@ -1382,8 +1429,8 @@ def detect_white_card_bbox(pil_img: Image.Image) -> dict[str, Any]:
     sub_all = arr[::step, ::step]
     sh, sw = sub_all.shape[:2]
 
-    y1_s = max(0, int(sh * 0.16))
-    y2_s = min(sh, int(sh * 0.78))
+    y1_s = max(0, int(sh * 0.18))
+    y2_s = min(sh, int(sh * 0.82))
     band = sub_all[y1_s:y2_s, :]
     if band.size == 0:
         bx1, by1, bx2, by2 = int(w * 0.04), int(h * 0.26), int(w * 0.96), int(h * 0.69)
@@ -1399,20 +1446,21 @@ def detect_white_card_bbox(pil_img: Image.Image) -> dict[str, Any]:
 
     mn = band.min(axis=2)
     mx = band.max(axis=2)
-    is_w = (mn >= 218) & ((mx - mn) <= 28)
+    is_w = (mn >= 218) & ((mx - mn) <= 32)
 
-    cx1_s = max(0, int(sw * 0.10))
-    cx2_s = min(sw, int(sw * 0.90))
+    cx1_s = max(0, int(sw * 0.12))
+    cx2_s = min(sw, int(sw * 0.88))
     cov = is_w[:, cx1_s:cx2_s].mean(axis=1)
-    core = cov >= 0.72
+    core = cov >= 0.68
 
-    # Side margins keep internal card rows (question text, progress bar, lock banner, option outlines) contiguous,
-    # while orange outer background rejection blocks false bridges between banners.
+    # Side margins keep internal card rows (question text, blue progress bar, lock banner, green/red reveal rows)
+    # contiguous, while true orange outer background rejection (g_c > 80) blocks false bridges outside the card.
     lm = is_w[:, int(sw * 0.06) : max(int(sw * 0.06) + 1, int(sw * 0.10))].mean(axis=1) >= 0.50
     rm = is_w[:, int(sw * 0.90) : max(int(sw * 0.90) + 1, int(sw * 0.94))].mean(axis=1) >= 0.50
     r_c = band[:, cx1_s:cx2_s, 0].astype(np.int16)
+    g_c = band[:, cx1_s:cx2_s, 1].astype(np.int16)
     b_c = band[:, cx1_s:cx2_s, 2].astype(np.int16)
-    is_orange = (r_c > 180) & ((r_c - b_c) > 55)
+    is_orange = (r_c > 180) & (g_c > 80) & ((r_c - b_c) > 55)
     not_orange = is_orange.mean(axis=1) < 0.25
     in_card = core | (lm & rm & not_orange)
 
@@ -1433,7 +1481,11 @@ def detect_white_card_bbox(pil_img: Image.Image) -> dict[str, Any]:
     if cur is not None and float(core[cur:].mean()) >= 0.35:
         spans.append((cur, len(closed)))
 
-    valid = [(a + y1_s, b + y1_s, (b - a) / float(sh)) for a, b in spans if ((b - a) / float(sh)) >= 0.26]
+    valid = [
+        (a + y1_s, b + y1_s, (b - a) / float(sh))
+        for a, b in spans
+        if 0.27 <= ((b - a) / float(sh)) <= 0.56
+    ]
     if valid:
         sy1_s, sy2_s, _ = max(valid, key=lambda x: x[2])
         span_w = is_w[sy1_s - y1_s : sy2_s - y1_s, :]
@@ -1441,27 +1493,28 @@ def detect_white_card_bbox(pil_img: Image.Image) -> dict[str, Any]:
         xs = np.where(col_cov >= 0.50)[0]
         x1 = max(0, int(xs[0]) * step - 4) if xs.size else int(w * 0.04)
         x2 = min(w, (int(xs[-1]) + 1) * step + 4) if xs.size else int(w * 0.96)
-        y1 = max(0, sy1_s * step - 4)
-        y2 = min(h, sy2_s * step + 4)
-        ch = max(1, y2 - y1)
-        cw = max(1, x2 - x1)
-        opt_patch = arr[
-            y1 + int(ch * 0.42) : max(y1 + int(ch * 0.42) + 1, y2 - int(ch * 0.03)),
-            x1 + int(cw * 0.06) : max(x1 + int(cw * 0.06) + 1, x2 - int(cw * 0.06)),
-        ]
-        p5, dark_cnt = _measure_patch_dark_p5(opt_patch)
-        mode = "SPECTATOR" if (dark_cnt >= 30 and p5 > 65.0) else "ACTIVE"
-        top_pct = max(0, int(round((y1 / float(h)) * 100.0)))
-        bot_pct = min(100, int(round((y2 / float(h)) * 100.0)))
-        return {
-            "found": True,
-            "bbox": (x1 + vp_x, y1 + vp_y, x2 + vp_x, y2 + vp_y),
-            "top_pct": top_pct,
-            "bot_pct": bot_pct,
-            "mode": mode,
-            "p5_luma": round(p5, 1),
-            "tag": f"CARD-BOX({top_pct}-{bot_pct}%) mode={mode}",
-        }
+        if (x2 - x1) >= int(w * 0.76):
+            y1 = max(0, sy1_s * step - 4)
+            y2 = min(h, sy2_s * step + 4)
+            ch = max(1, y2 - y1)
+            cw = max(1, x2 - x1)
+            opt_patch = arr[
+                y1 + int(ch * 0.42) : max(y1 + int(ch * 0.42) + 1, y2 - int(ch * 0.03)),
+                x1 + int(cw * 0.06) : max(x1 + int(cw * 0.06) + 1, x2 - int(cw * 0.06)),
+            ]
+            p5, dark_cnt = _measure_patch_dark_p5(opt_patch)
+            mode = "SPECTATOR" if (dark_cnt >= 30 and p5 > 65.0) else "ACTIVE"
+            top_pct = max(0, int(round((y1 / float(h)) * 100.0)))
+            bot_pct = min(100, int(round((y2 / float(h)) * 100.0)))
+            return {
+                "found": True,
+                "bbox": (x1 + vp_x, y1 + vp_y, x2 + vp_x, y2 + vp_y),
+                "top_pct": top_pct,
+                "bot_pct": bot_pct,
+                "mode": mode,
+                "p5_luma": round(p5, 1),
+                "tag": f"CARD-BOX({top_pct}-{bot_pct}%) mode={mode}",
+            }
 
     bx1, by1, bx2, by2 = int(w * 0.04), int(h * 0.26), int(w * 0.96), int(h * 0.69)
     opt_patch = arr[
@@ -1945,6 +1998,9 @@ def extract_structured_card_ocr(
                 src_rgb = im.convert("RGB")
 
         src_rgb, _, _ = crop_to_active_phone_viewport(src_rgb)
+        if src_rgb.width > 560:
+            nh = max(1, int(round(src_rgb.height * (560.0 / float(src_rgb.width)))))
+            src_rgb = src_rgb.resize((560, nh), Image.BILINEAR)
         w, h = src_rgb.size
         card_bbox: tuple[int, int, int, int] = (0, 0, w, h)
         card_mode = str(mode_hint or "").strip().upper()
@@ -1977,6 +2033,13 @@ def extract_structured_card_ocr(
             q_crop = card_rgb.crop(q_box)
             opt_crops = {k: card_rgb.crop(text_boxes[k]) for k in ("A", "B", "C", "D")}
             is_spec_visual = bool(has_lock or card_mode == "SPECTATOR" or (dark_cnt >= 30 and 65.0 < p5 < 210.0))
+
+            b2_x1 = min(b[0] for b in opt_boxes.values())
+            b2_y1 = opt_boxes["A"][1]
+            b2_x2 = max(b[2] for b in opt_boxes.values())
+            b2_y2 = opt_boxes["D"][3]
+            b2_crop = card_rgb.crop((b2_x1, b2_y1, b2_x2, b2_y2))
+
             tasks: list[tuple[Image.Image, int]] = []
             task_slots: list[str] = []
             q_valid = is_valid_ocr_crop(q_crop)
@@ -1984,41 +2047,67 @@ def extract_structured_card_ocr(
                 q_pre = _preprocess_ocr_strip(q_crop, low_contrast_boost=is_spec_visual)
                 tasks.append((q_pre, 6))
                 task_slots.append("Q")
-            opt_psms: dict[str, int] = {}
-            for k in ("A", "B", "C", "D"):
-                oc = opt_crops[k]
-                if not is_valid_ocr_crop(oc):
-                    opt_psms[k] = 7
-                    continue
-                psm_k = 6 if _needs_multiline_psm(oc, ch) else 7
-                opt_psms[k] = psm_k
-                tasks.append((_preprocess_ocr_strip(oc, low_contrast_boost=is_spec_visual, is_option=True), psm_k))
-                task_slots.append(k)
+            if is_valid_ocr_crop(b2_crop):
+                b2_pre = _preprocess_ocr_strip(b2_crop, low_contrast_boost=is_spec_visual, is_option=True)
+                tasks.append((b2_pre, 6))
+                task_slots.append("B2")
             raw_outs = engine.recognize_batch(tasks) if tasks else []
             out_by_slot = {slot: (raw_outs[idx] or "") for idx, slot in enumerate(task_slots)}
             raw_q_txt = out_by_slot.get("Q", "")
-            raw_opt_txts = [out_by_slot.get(k, "") for k in ("A", "B", "C", "D")]
+            raw_b2_txt = out_by_slot.get("B2", "")
+
+            _, opts = extract_ocr_question_and_options(raw_b2_txt)
+            # Targeted parallel re-OCR ONLY on missing or garbled individual option lines
+            missing_keys = [
+                k for k in ("A", "B", "C", "D")
+                if not opts.get(k) or not re.search(r"[A-Za-z0-9]", str(opts.get(k) or ""))
+            ]
+            if missing_keys:
+                miss_tasks: list[tuple[Image.Image, int]] = []
+                miss_slots: list[str] = []
+                opt_psms: dict[str, int] = {}
+                for k in missing_keys:
+                    oc = opt_crops[k]
+                    if not is_valid_ocr_crop(oc):
+                        opt_psms[k] = 7
+                        continue
+                    psm_k = 6 if _needs_multiline_psm(oc, ch) else 7
+                    opt_psms[k] = psm_k
+                    miss_tasks.append((_preprocess_ocr_strip(oc, low_contrast_boost=is_spec_visual, is_option=True), psm_k))
+                    miss_slots.append(k)
+                miss_outs = engine.recognize_batch(miss_tasks) if miss_tasks else []
+                for idx_m, k_m in enumerate(miss_slots):
+                    raw_k = miss_outs[idx_m] or ""
+                    val = _strip_repeated_option_badge(
+                        k_m,
+                        _strip_selected_badge_text(strip_spectator_banner_text(raw_k) or normalize_ocr_whitespace(raw_k)),
+                    )
+                    if not val and is_valid_ocr_crop(opt_crops[k_m]):
+                        boost_pre = _preprocess_ocr_strip(opt_crops[k_m], low_contrast_boost=True, is_option=True)
+                        retry_raw = engine.recognize_image(boost_pre, psm=6 if opt_psms[k_m] != 6 else 7)
+                        val = _strip_repeated_option_badge(
+                            k_m,
+                            _strip_selected_badge_text(strip_spectator_banner_text(retry_raw) or normalize_ocr_whitespace(retry_raw)),
+                        )
+                    if val:
+                        opts[k_m] = val
+                    else:
+                        opts.setdefault(k_m, "")
+            for k in ("A", "B", "C", "D"):
+                opts[k] = _strip_repeated_option_badge(k, opts.get(k, ""))
+
+            raw_opt_txts = [opts.get(k, "") for k in ("A", "B", "C", "D")]
             has_banner_text = bool(
                 SPECTATOR_BANNER_RE.search(raw_q_txt)
+                or SPECTATOR_BANNER_RE.search(raw_b2_txt)
                 or any(SPECTATOR_BANNER_RE.search(t) for t in raw_opt_txts)
             )
             q_txt = strip_spectator_banner_text(raw_q_txt) or normalize_ocr_whitespace(raw_q_txt)
-            opts: dict[str, str] = {}
-            for k in ("A", "B", "C", "D"):
-                raw_k = out_by_slot.get(k, "")
-                val = _strip_selected_badge_text(strip_spectator_banner_text(raw_k) or normalize_ocr_whitespace(raw_k))
-                if not val and is_valid_ocr_crop(opt_crops[k]):
-                    boost_pre = _preprocess_ocr_strip(opt_crops[k], low_contrast_boost=True, is_option=True)
-                    retry_raw = engine.recognize_image(boost_pre, psm=6 if opt_psms[k] != 6 else 7)
-                    val = _strip_selected_badge_text(
-                        strip_spectator_banner_text(retry_raw) or normalize_ocr_whitespace(retry_raw)
-                    )
-                opts[k] = val
-
             is_spec = bool(is_spec_visual or has_banner_text)
             lines = [f"Q: {q_txt}"] + [f"{k}. {opts[k]}" for k in ("A", "B", "C", "D") if opts.get(k)]
             clean_text = "\n".join(lines).strip()
             _, _, is_non_quiz = classify_ocr_text(clean_text)
+            session_phase = classify_non_quiz_screen(f"{raw_q_txt}\n{raw_b2_txt}\n{clean_text}")
             if has_lock or has_banner_text or re.search(r"detik tersisa|hanya .*pemain aktif", q_txt, re.I):
                 q_txt = strip_spectator_banner_text(strip_ocr_ui_chrome(q_txt))
                 lines = [f"Q: {q_txt}"] + [f"{k}. {opts[k]}" for k in ("A", "B", "C", "D") if opts.get(k)]
@@ -2039,6 +2128,7 @@ def extract_structured_card_ocr(
                 mode=card_mode,
                 card_bbox=card_bbox,
                 raw_text=clean_text,
+                session_phase=session_phase,
             )
 
         # Graceful fallback for lobby/countdown/non-Shopee/question-only images without 4 option boxes
@@ -2078,6 +2168,7 @@ def extract_structured_card_ocr(
             mode=card_mode,
             card_bbox=card_bbox,
             raw_text=raw_text,
+            session_phase=classify_non_quiz_screen(raw_text),
         )
     except Exception:
         return StructuredCardOCR(
@@ -2127,7 +2218,9 @@ def is_answer_reveal_visual(card_img: Image.Image | bytes | None = None) -> bool
             return False
         if h > int(w * 1.45):
             det = detect_white_card_bbox(rgb)
-            if det.get("found") and det.get("bbox"):
+            if not det.get("found"):
+                return False
+            if det.get("bbox"):
                 rgb = rgb.crop(det["bbox"])
         small = np.asarray(rgb.resize((96, 96), Image.BILINEAR), dtype=np.int16)
         r = small[:, :, 0]
@@ -2149,6 +2242,8 @@ def is_answer_reveal_card(
     full_text: str = "",
 ) -> bool:
     """Return True strictly on green/red visual reveal (H/M >= 3.5%) or explicit post-key-reveal phrases."""
+    if full_text and classify_non_quiz_screen(full_text):
+        return False
     if card_img is not None and is_answer_reveal_visual(card_img):
         return True
     if full_text and ANSWER_REVEAL_TEXT_RE.search(full_text):

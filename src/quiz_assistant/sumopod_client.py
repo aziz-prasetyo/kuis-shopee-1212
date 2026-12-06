@@ -1025,6 +1025,8 @@ def parse_quiz_response(raw_text: str) -> dict[str, Any]:
 
     alt_letter = _normalize_alt_letter(alt_letter_raw, letter)
     backup_letter = _normalize_alt_letter(backup_letter_raw, letter)
+    if reasoning and re.fullmatch(r"[A-Da-d][\.\)\:\-]?", reasoning.strip()):
+        reasoning = "Respons terpotong sebelum penjelasan lengkap — cek opsi di layar."
     if letter in options and not body:
         body = options[letter]
     full = f"{letter}. {body}" if (letter and body) else (letter or body or "Tidak terbaca")
@@ -1249,6 +1251,9 @@ class SumoPodClient:
         http_client: httpx.Client | None = None,
         openai_client: OpenAI | None = None,
         force_ipv4: bool | None = None,
+        enable_keepalive_heartbeat: bool = True,
+        keepalive_interval_sec: float = 25.0,
+        keepalive_idle_sec: float = 22.0,
     ) -> None:
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
@@ -1256,6 +1261,12 @@ class SumoPodClient:
         self.force_ipv4: bool = resolve_force_ipv4(force_ipv4) if force_ipv4 is not None else resolve_force_ipv4()
         self._owns_http = http_client is None
         self._custom_openai = openai_client is not None
+        self.enable_keepalive_heartbeat = bool(enable_keepalive_heartbeat)
+        self.keepalive_interval_sec = max(1.0, float(keepalive_interval_sec))
+        self.keepalive_idle_sec = max(1.0, float(keepalive_idle_sec))
+        self._last_http_activity_ts = time.time()
+        self._keepalive_stop = threading.Event()
+        self._keepalive_thread: threading.Thread | None = None
         self._http_lock = threading.RLock()
         self._pool_recycles = 0
         self._retired_httpx: list[httpx.Client] = []
@@ -1325,7 +1336,47 @@ class SumoPodClient:
         )
         return True
 
+    def _touch_activity(self) -> None:
+        self._last_http_activity_ts = time.time()
+
+    def start_keepalive_heartbeat(self) -> bool:
+        """Start daemon keep-alive pool refresher (pings once per interval when idle >= idle_sec)."""
+        if (not self.enable_keepalive_heartbeat) or (not self._owns_http) or self._custom_openai:
+            return False
+        with self._http_lock:
+            if self._keepalive_thread is not None and self._keepalive_thread.is_alive():
+                return True
+            if self._keepalive_stop.is_set():
+                self._keepalive_stop.clear()
+
+            def _loop() -> None:
+                while not self._keepalive_stop.wait(self.keepalive_interval_sec):
+                    idle_dt = time.time() - self._last_http_activity_ts
+                    if idle_dt < self.keepalive_idle_sec:
+                        continue
+                    try:
+                        self._touch_activity()
+                        self._http.get(
+                            self.user_info_url,
+                            headers={"Authorization": f"Bearer {self.api_key}"},
+                            timeout=httpx.Timeout(connect=CONNECT_TIMEOUT_SEC, read=4.0, write=2.0, pool=1.5),
+                        )
+                    except Exception:
+                        pass
+
+            th = threading.Thread(target=_loop, name="sumopod-keepalive", daemon=True)
+            self._keepalive_thread = th
+            th.start()
+            return True
+
     def close(self) -> None:
+        self._keepalive_stop.set()
+        th = getattr(self, "_keepalive_thread", None)
+        if th is not None and th.is_alive():
+            try:
+                th.join(timeout=0.15)
+            except Exception:
+                pass
         if self._owns_http:
             with self._http_lock:
                 to_close = [self._http] + list(self._retired_httpx)
@@ -1557,14 +1608,10 @@ class SumoPodClient:
                     effort = "none"
                 elif tb_val > 0 and thinking_enabled:
                     active_thinking_budget = tb_val
-                    if not (
-                        spec.get("supports_reasoning_effort")
-                        and caps.reasoning_effort
-                        and effort is not None
-                        and str(effort).strip() != ""
-                    ):
-                        extra_body["thinking_budget"] = tb_val
-                        used_features["thinking_budget"] = True
+                    # Enforce explicit capped thinking budget instead of uncapped reasoning_effort='low'
+                    extra_body["thinking_budget"] = tb_val
+                    used_features["thinking_budget"] = True
+                    effort = None
             elif tb_val > 0 and thinking_enabled:
                 active_thinking_budget = tb_val
                 extra_body["thinking_budget"] = tb_val
@@ -1586,7 +1633,8 @@ class SumoPodClient:
 
         # Starvation invariant: SumoPod/LiteLLM counts thinking_tokens + output_tokens inside max_tokens
         if active_thinking_budget > 0 and thinking_enabled:
-            kwargs["max_tokens"] = max(int(kwargs["max_tokens"]), active_thinking_budget + 260)
+            floor_min = 512 if (r_kind in ("joke", "pun") or active_thinking_budget >= 160) else 0
+            kwargs["max_tokens"] = max(int(kwargs["max_tokens"]), active_thinking_budget + 320, floor_min)
 
         if extra_body:
             kwargs["extra_body"] = extra_body
@@ -2544,6 +2592,7 @@ class SumoPodClient:
 
     def fetch_balance(self, timeout: float = 3.0) -> dict[str, Any]:
         """Fetch live balance via GET /v2/user/info (balance = max_budget - spend)."""
+        self._touch_activity()
         headers = {"Authorization": f"Bearer {self.api_key}"}
         resp = self._http.get(self.user_info_url, headers=headers, timeout=timeout)
         resp.raise_for_status()
@@ -2561,7 +2610,9 @@ class SumoPodClient:
             return dict(self._last_balance) if self._last_balance else None
 
     def warmup_pool(self, concurrency: int = 3) -> tuple[bool, list[int | str], int, dict[str, Any] | None]:
-        """Warm TLS keep-alive sockets with 0 LLM token usage and refresh balance without raising."""
+        """Warm 3 concurrent HTTP/1.1 TLS keep-alive sockets with 0 LLM tokens and start idle refresher."""
+        self._touch_activity()
+        self.start_keepalive_heartbeat()
         t0 = time.time()
 
         def _ping() -> int | str:

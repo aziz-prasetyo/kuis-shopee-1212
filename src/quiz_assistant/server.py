@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import base64
+import io
+import json
 import logging
 import secrets
 from typing import Any
 
 import flask.cli
 from flask import Flask, Response, jsonify, render_template, request
+from PIL import Image
 
 from .config import (
     BACKUP_MODEL,
@@ -28,6 +31,51 @@ from .sumopod_client import SumoPodClient, get_model_caps
 
 flask.cli.show_server_banner = lambda *args: None
 logging.getLogger("werkzeug").setLevel(logging.ERROR)
+
+
+def _decode_binary_image(raw_bytes: bytes) -> Image.Image | None:
+    """Decode raw binary WebP/JPEG bytes directly via cv2 (when available) or Pillow with zero Base64 tax."""
+    if not raw_bytes:
+        return None
+    try:
+        import cv2  # type: ignore[import-not-found]
+        import numpy as np
+
+        arr = np.frombuffer(raw_bytes, np.uint8)
+        bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if bgr is not None and bgr.size > 0:
+            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+            return Image.fromarray(rgb, mode="RGB")
+    except Exception:
+        pass
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as im:
+            return im.convert("RGB")
+    except Exception:
+        return None
+
+
+def serve_app(app: Flask, host: str, port: int, threads: int = 8) -> None:
+    """Run Flask app via multi-threaded Waitress WSGI (graceful Werkzeug fallback if absent)."""
+    if not callable(app) and hasattr(app, "run"):
+        app.run(host=host, port=int(port), threaded=True, use_reloader=False)
+        return
+    try:
+        from waitress import serve as _waitress_serve
+
+        _waitress_serve(
+            app,
+            host=host,
+            port=int(port),
+            threads=max(4, int(threads)),
+            channel_timeout=30,
+            cleanup_interval=15,
+            _quiet=True,
+        )
+        return
+    except ImportError:
+        pass
+    app.run(host=host, port=int(port), threaded=True, use_reloader=False)
 
 
 def create_app(
@@ -56,6 +104,9 @@ def create_app(
 
     token = session_token or secrets.token_urlsafe(16)
     app = Flask(__name__, template_folder="templates")
+    app.json.compact = True
+    app.json.sort_keys = False
+    solver.client.start_keepalive_heartbeat()
 
     def _is_authorized() -> bool:
         return (
@@ -200,13 +251,53 @@ def create_app(
     def solve() -> tuple[Any, int]:
         if not _is_authorized():
             return jsonify({"error": "unauthorized"}), 403
-        payload = request.get_json(silent=True) or {}
-        if "image" not in payload:
-            return jsonify({"error": "Data gambar kosong"}), 400
 
-        raw_image = str(payload["image"])
-        b64_img = raw_image.split(",", 1)[1] if "," in raw_image else raw_image
-        img_bytes = base64.b64decode(b64_img)
+        img_bytes = b""
+        raw_card_img: Image.Image | None = None
+        mime_type = "image/jpeg"
+        payload: dict[str, Any] = {}
+
+        if "image" in request.files:
+            file_obj = request.files["image"]
+            img_bytes = file_obj.read()
+            mime_type = str(file_obj.mimetype or "image/webp")
+            meta_raw = request.form.get("meta") or ""
+            if meta_raw:
+                try:
+                    parsed_meta = json.loads(meta_raw)
+                    if isinstance(parsed_meta, dict):
+                        payload.update(parsed_meta)
+                except Exception:
+                    pass
+            for k in ("source", "profile", "search_mode", "stop_on_spectator", "lock_ms", "lock_q_ms", "lock_opt_ms", "force_vision"):
+                if k in request.form and k not in payload:
+                    payload[k] = request.form.get(k)
+            if not img_bytes:
+                return jsonify({"error": "Data gambar kosong"}), 400
+            raw_card_img = _decode_binary_image(img_bytes)
+        elif str(request.content_type or "").lower().startswith("image/"):
+            mime_type = str(request.content_type).split(";", 1)[0].strip().lower() or "image/webp"
+            img_bytes = request.get_data() or b""
+            hdr_meta = request.headers.get("X-Quiz-Meta") or ""
+            if hdr_meta:
+                try:
+                    parsed_hdr = json.loads(hdr_meta)
+                    if isinstance(parsed_hdr, dict):
+                        payload.update(parsed_hdr)
+                except Exception:
+                    pass
+            if not img_bytes:
+                return jsonify({"error": "Data gambar kosong"}), 400
+            raw_card_img = _decode_binary_image(img_bytes)
+        else:
+            payload = request.get_json(silent=True) or {}
+            if "image" not in payload:
+                return jsonify({"error": "Data gambar kosong"}), 400
+            raw_image = str(payload["image"])
+            if raw_image.startswith("data:") and ";" in raw_image:
+                mime_type = raw_image[5:].split(";", 1)[0].strip() or "image/jpeg"
+            b64_img = raw_image.split(",", 1)[1] if "," in raw_image else raw_image
+            img_bytes = base64.b64decode(b64_img)
 
         raw_lock_ms = payload.get("lock_ms")
         raw_lock_q_ms = payload.get("lock_q_ms")
@@ -236,16 +327,27 @@ def create_app(
                 pass
 
         raw_stop_spec = payload.get("stop_on_spectator")
-        stop_spec_arg = None if raw_stop_spec is None else bool(raw_stop_spec)
+        if isinstance(raw_stop_spec, str):
+            stop_spec_arg: bool | None = raw_stop_spec.strip().lower() in ("1", "true", "yes")
+        else:
+            stop_spec_arg = None if raw_stop_spec is None else bool(raw_stop_spec)
+        force_vis_raw = payload.get("force_vision", False)
+        force_vis = (
+            force_vis_raw.strip().lower() in ("1", "true", "yes")
+            if isinstance(force_vis_raw, str)
+            else bool(force_vis_raw)
+        )
         try:
             body, status = solver.solve_card_image(
                 img_bytes=img_bytes,
-                source=payload.get("source", "manual"),
+                source=str(payload.get("source", "manual")),
                 profile_key=payload.get("profile", default_profile),
                 search_mode=payload.get("search_mode", default_search_mode),
                 stop_on_spectator=stop_spec_arg,
-                bypass_cache=(payload.get("source", "manual") != "auto"),
-                force_vision=bool(payload.get("force_vision", False)),
+                bypass_cache=(str(payload.get("source", "manual")) != "auto"),
+                mime_type=mime_type,
+                raw_card_img=raw_card_img,
+                force_vision=force_vis,
             )
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
