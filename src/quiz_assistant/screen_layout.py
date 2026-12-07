@@ -17,7 +17,7 @@ CardMode = Literal["ACTIVE", "SPECTATOR"]
 
 @dataclass(frozen=True)
 class SubBlockBounds:
-    """Normalized sub-block boundaries inside the snapped Shopee white quiz card."""
+    """Normalized zero-gap flex-stack sub-block boundaries inside snapped Shopee white quiz card."""
 
     mask_timer_bottom_frac: float
     question_first_ink_frac: float | None
@@ -30,6 +30,9 @@ class SubBlockBounds:
     has_visible_options: bool
     is_answer_reveal: bool
     opt_blue_ratio: float
+    blok_soal_top_frac: float = 0.0
+    blok_soal_bot_frac: float = 0.0
+    option_a_top_frac: float = 0.0
 
 
 def _to_rgb(img_or_bytes: Image.Image | bytes) -> Image.Image:
@@ -548,7 +551,7 @@ def detect_option_boxes(
     gray = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
     bg_luma = float(np.median(gray[:, int(w * 0.02) : max(int(w * 0.02) + 1, int(w * 0.04))]))
 
-    min_top_frac = cal.spectator_opt_top_min if is_spectator_hint is True else cal.active_opt_top_min
+    min_top_frac = max(0.390, cal.spectator_opt_top_min) if is_spectator_hint is True else max(0.340, cal.active_opt_top_min)
     max_top_frac = cal.active_opt_top_max if is_spectator_hint is False else cal.spectator_opt_top_max
     def_top_frac = 0.406 if is_spectator_hint is True else 0.355
     def_pitch = cal.spectator_pitch_default if is_spectator_hint is True else cal.active_pitch_default
@@ -687,13 +690,62 @@ def detect_option_boxes(
     return opt_boxes, text_boxes
 
 
+def detect_spectator_lock_pill(
+    card_rgb: Image.Image,
+    opt_a_y1: int | None = None,
+    cal: LayoutCalibration = LAYOUT_CALIBRATION,
+) -> tuple[int, int] | None:
+    """Detect exact [pill_top_y, pill_bot_y] of Spectator horizontal neutral-grey lock banner."""
+    rgb = card_rgb if card_rgb.mode == "RGB" else card_rgb.convert("RGB")
+    arr = np.asarray(rgb, dtype=np.uint8)
+    h, w = arr.shape[:2]
+    if w < 60 or h < 80:
+        return None
+    gray = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
+    bg_luma = float(np.median(gray[:, int(w * 0.02) : max(int(w * 0.02) + 1, int(w * 0.04))]))
+
+    scan_top = int(round(h * cal.spec_pill_scan_y0))
+    scan_bot = int(round(h * cal.spec_pill_scan_y1))
+    if opt_a_y1 is not None:
+        scan_top = max(int(h * 0.18), max(scan_top, opt_a_y1 - int(round(h * cal.spec_pill_top_offset_min))))
+        scan_bot = min(scan_bot, opt_a_y1 - max(1, int(round(h * cal.spec_pill_min_gap_above_opt))))
+    if scan_bot <= scan_top + 6:
+        return None
+
+    x0, x1 = int(w * 0.08), max(int(w * 0.08) + 1, int(w * 0.92))
+    band_g = gray[scan_top:scan_bot, x0:x1]
+    band_rgb = arr[scan_top:scan_bot, x0:x1].astype(np.int16)
+    band_chr = band_rgb.max(axis=2) - band_rgb.min(axis=2)
+    is_banner_row = ((band_g <= min(244.0, bg_luma - 4.0)) & (band_chr <= 24)).mean(axis=1) >= 0.70
+
+    runs: list[tuple[int, int]] = []
+    cur: int | None = None
+    for i, flg in enumerate(is_banner_row):
+        if flg and cur is None:
+            cur = i
+        elif (not flg) and cur is not None:
+            runs.append((scan_top + cur, scan_top + i))
+            cur = None
+    if cur is not None:
+        runs.append((scan_top + cur, scan_bot))
+
+    for by1, by2 in reversed(runs):
+        bh_pct = (by2 - by1) / float(h)
+        patch_g = gray[by1:by2, x0:x1]
+        p75_luma = float(np.percentile(patch_g, 75))
+        med_luma = float(np.median(patch_g))
+        if 0.030 <= bh_pct <= 0.11 and 202.0 <= p75_luma <= 244.0 and 160.0 <= med_luma <= 244.0:
+            return by1, by2
+    return None
+
+
 def detect_question_box(
     card_rgb: Image.Image,
     option_boxes: dict[str, tuple[int, int, int, int]],
     is_spectator_hint: bool | None = None,
     cal: LayoutCalibration = LAYOUT_CALIBRATION,
 ) -> tuple[tuple[int, int, int, int], list[tuple[int, int, int, int]], bool]:
-    """Detect chrome-free QUESTION_BOX with anti-clip MASK TIMER/INFO & MASK PENONTON bounds."""
+    """Detect chrome-free QUESTION_BOX with fixed-height MASK TIMER/INFO & exact MASK PENONTON bounds."""
     rgb = card_rgb if card_rgb.mode == "RGB" else card_rgb.convert("RGB")
     arr = np.asarray(rgb, dtype=np.uint8)
     h, w = arr.shape[:2]
@@ -703,36 +755,15 @@ def detect_question_box(
     excluded: list[tuple[int, int, int, int]] = []
     has_lock_banner = False
 
-    # Bottom boundary q_y2: Spectator filled gray lock pill strictly above Option A
+    # Bottom boundary q_y2: exact [pill_top, pill_bot] of Spectator neutral-grey lock pill strictly above Option A
     q_y2 = max(12, opt_a_y1 - 2)
-    scan_top = max(int(h * 0.18), opt_a_y1 - int(round(h * cal.spec_pill_top_offset_min)))
-    if opt_a_y1 > scan_top + 6:
-        band_g = gray[scan_top:opt_a_y1, int(w * 0.10) : max(int(w * 0.10) + 1, int(w * 0.90))]
-        is_banner_row = (band_g <= min(244.0, bg_luma - 4.0)).mean(axis=1) >= 0.70
-        b_runs: list[tuple[int, int]] = []
-        cur: int | None = None
-        for i, flg in enumerate(is_banner_row):
-            if flg and cur is None:
-                cur = i
-            elif (not flg) and cur is not None:
-                b_runs.append((scan_top + cur, scan_top + i))
-                cur = None
-        if cur is not None:
-            b_runs.append((scan_top + cur, opt_a_y1))
-        for by1, by2 in reversed(b_runs):
-            bh_pct = (by2 - by1) / float(h)
-            med_luma = float(np.median(gray[by1:by2, int(w * 0.10) : int(w * 0.90)]))
-            if 0.035 <= bh_pct <= 0.11 and 205.0 <= med_luma <= 244.0:
-                spec_bot = min(opt_a_y1 - max(1, int(round(h * cal.spec_pill_min_gap_above_opt))), by2)
-                spec_top = max(
-                    opt_a_y1 - int(round(h * cal.spec_pill_top_offset_min)),
-                    min(opt_a_y1 - int(round(h * cal.spec_pill_top_offset_max)), by1),
-                )
-                if spec_bot > spec_top + 3:
-                    excluded.append((int(w * 0.05), spec_top, int(w * 0.95), spec_bot))
-                    has_lock_banner = True
-                    q_y2 = max(12, spec_top - 1)
-                break
+    pill_span = detect_spectator_lock_pill(rgb, opt_a_y1=opt_a_y1, cal=cal)
+    if pill_span is not None:
+        spec_top, spec_bot = pill_span
+        if spec_bot > spec_top + 3:
+            excluded.append((int(w * 0.05), spec_top, int(w * 0.95), spec_bot))
+            has_lock_banner = True
+            q_y2 = max(12, spec_top - 1)
 
     # Top boundary q_y1: chrome bottom vs first dark bold Question Line 1 ink
     start_y = max(3, int(h * 0.025))
@@ -746,15 +777,15 @@ def detect_question_box(
     blue_rows = np.where((blue_bar_ratio >= 0.12) | (blue_ring_ratio >= 0.14))[0]
     spec_mode = bool(is_spectator_hint) if is_spectator_hint is not None else has_lock_banner
 
-    # Scan bold monochrome Question Line 1 ink (luma < question_ink_luma_max, chroma <= 48, x=5%..92%, excluding ring x<22% & y<17%)
-    ink_y_min = int(round(h * (0.155 if blue_rows.size > 0 else 0.120)))
+    # Scan bold monochrome Question Line 1 ink (luma < question_ink_luma_max, chroma <= 48, excluding ring x<22% & y<17%)
+    ink_y_min = int(round(h * (0.155 if blue_rows.size > 0 else 0.080)))
     ink_y_max = min(q_y2 - 2, int(round(h * 0.36)))
     question_first_ink_y: int | None = None
     if ink_y_max > ink_y_min + 4:
         sub_q_rgb = arr[ink_y_min:ink_y_max, int(w * 0.05) : int(w * 0.92)].astype(np.int16)
         sub_q_chroma = sub_q_rgb.max(axis=2) - sub_q_rgb.min(axis=2)
         q_ink_band = (gray[ink_y_min:ink_y_max, int(w * 0.05) : int(w * 0.92)] < cal.question_ink_luma_max) & (sub_q_chroma <= 48)
-        excl_cut = max(0, min(q_ink_band.shape[0], int(round(h * 0.17)) - ink_y_min))
+        excl_cut = max(0, min(q_ink_band.shape[0], int(round(h * 0.165)) - ink_y_min))
         excl_cols = max(0, int(round(w * 0.22)) - int(w * 0.05))
         if excl_cut > 0 and excl_cols > 0:
             q_ink_band[:excl_cut, :excl_cols] = False
@@ -766,7 +797,12 @@ def detect_question_box(
                 q_cur = idx
             elif (not flg) and q_cur is not None:
                 if (idx - q_cur) >= min_band_h:
-                    question_first_ink_y = ink_y_min + q_cur
+                    # Skip thin reveal/info strip banner above 0.140 if there is real question ink below
+                    cand_y = ink_y_min + q_cur
+                    if cand_y < int(round(h * 0.135)) and (gray[cand_y + (idx - q_cur) + 2 : ink_y_max, int(w * 0.05) : int(w * 0.92)] < cal.question_ink_luma_max).any():
+                        q_cur = None
+                        continue
+                    question_first_ink_y = cand_y
                     break
                 q_cur = None
         if question_first_ink_y is None and q_cur is not None and (len(row_has_q_ink) - q_cur) >= min_band_h:
@@ -799,8 +835,10 @@ def detect_question_box(
             if has_q_below:
                 chrome_bottom_y = chrome_end + 1
 
+    # Fixed-height MASK TIMER/INFO anchored to timer-circle bottom so Question Line 1 never clips across Timer -> Reveal
+    fixed_timer_bot = int(round(h * (cal.spectator_timer_bottom_ratio if spec_mode else cal.active_timer_bottom_ratio)))
     if chrome_bottom_y is not None:
-        raw_mask = chrome_bottom_y + max(2, int(round(h * cal.mask_timer_chrome_pad)))
+        raw_mask = max(fixed_timer_bot, chrome_bottom_y + max(2, int(round(h * cal.mask_timer_chrome_pad))))
         if question_first_ink_y is not None:
             raw_mask = min(raw_mask, question_first_ink_y - max(2, int(round(h * cal.mask_timer_ink_margin))))
         mask_bot = min(q_y2 - 8, int(round(h * cal.mask_timer_max)), max(int(round(h * cal.mask_timer_min)), raw_mask))
@@ -808,7 +846,15 @@ def detect_question_box(
             excluded.append((int(w * 0.04), start_y, int(w * 0.96), mask_bot))
             q_y1 = max(start_y, mask_bot + 1)
     elif spec_mode:
-        q_y1 = max(start_y, min(q_y2 - 8, int(h * 0.05)))
+        if question_first_ink_y is not None and question_first_ink_y < int(round(h * 0.155)):
+            q_y1 = max(start_y, min(q_y2 - 8, int(h * 0.05)))
+        else:
+            mask_bot = min(q_y2 - 8, fixed_timer_bot)
+            if question_first_ink_y is not None:
+                mask_bot = min(mask_bot, question_first_ink_y - max(2, int(round(h * cal.mask_timer_ink_margin))))
+            if mask_bot > start_y + 3:
+                excluded.append((int(w * 0.04), start_y, int(w * 0.96), mask_bot))
+                q_y1 = max(start_y, mask_bot + 1)
 
     qx1, qx2 = int(w * 0.04), int(w * 0.96)
     q_sub = gray[q_y1:q_y2, qx1:qx2]
@@ -968,28 +1014,55 @@ def inspect_screen_layout(
     if opt_band.size > 0:
         opt_blue_ratio = float(((opt_band[:, :, 2] > opt_band[:, :, 0] + 45) & (opt_band[:, :, 2] > 120)).mean())
 
-    mask_end_frac = 0.0
+    mask_end_frac = cal.spectator_timer_bottom_ratio if is_spec else cal.active_timer_bottom_ratio
     spec_top_frac = opt_a_top
     spec_bot_frac = opt_a_top
     for ex1, ey1, ex2, ey2 in excluded:
         if ey1 < int(ch * 0.25):
-            mask_end_frac = max(mask_end_frac, ey2 / float(ch))
+            mask_end_frac = ey2 / float(ch)
         elif ey1 >= int(ch * 0.22):
             spec_top_frac = ey1 / float(ch)
             spec_bot_frac = ey2 / float(ch)
 
+    if is_spec:
+        # Enforce exact pill scan even on Empty frames and attach BLOK OPSI A-D flush to MASK PENONTON bottom
+        pill_direct = detect_spectator_lock_pill(card, opt_a_y1=(opt_boxes["A"][1] if has_opts_boxes else None), cal=cal)
+        if pill_direct is not None:
+            spec_top_frac = pill_direct[0] / float(ch)
+            spec_bot_frac = pill_direct[1] / float(ch)
+        else:
+            spec_bot_frac = max(mask_end_frac + 0.04, opt_a_top - cal.spec_pill_min_gap_above_opt)
+            spec_top_frac = max(mask_end_frac + 0.01, spec_bot_frac - cal.spec_pill_height_default)
+        blok_soal_bot_frac = spec_top_frac
+        options_stack_top_frac = spec_bot_frac
+    else:
+        # Mode Aktif: BLOK OPSI A-D top padded by inter-option gap above Option A top border
+        if has_opts_boxes:
+            gaps = [opt_boxes[nxt][1] - opt_boxes[prv][3] for prv, nxt in (("A", "B"), ("B", "C"), ("C", "D"))]
+            valid_gaps = [g for g in gaps if 0 < g <= int(round(ch * 0.06))]
+            opt_gap_px = int(round(float(np.median(valid_gaps)))) if valid_gaps else int(round(ch * cal.active_opt_gap_default))
+        else:
+            opt_gap_px = int(round(ch * cal.active_opt_gap_default))
+        options_stack_top_px = max(int(round(mask_end_frac * ch)) + 8, opt_boxes["A"][1] - opt_gap_px)
+        options_stack_top_frac = options_stack_top_px / float(ch)
+        blok_soal_bot_frac = options_stack_top_frac
+
+    blok_soal_top_frac = mask_end_frac
     out["sub_blocks"] = SubBlockBounds(
         mask_timer_bottom_frac=round(mask_end_frac, 4),
         question_first_ink_frac=round(q_box[1] / float(max(1, ch)), 4),
         spectator_mask_top_frac=round(spec_top_frac, 4),
         spectator_mask_bot_frac=round(spec_bot_frac, 4),
-        options_top_frac=round(opt_a_top, 4),
+        options_top_frac=round(options_stack_top_frac, 4),
         bottom_d_frac=round(bottom_d, 4),
         has_spectator_pill=bool(has_lock or is_spec),
         has_blue_timer_bar=bool(not is_spec and not is_reveal),
         has_visible_options=bool(has_opts_boxes and max(badge_q, vis_text_q) >= 3),
         is_answer_reveal=is_reveal,
         opt_blue_ratio=round(opt_blue_ratio, 4),
+        blok_soal_top_frac=round(blok_soal_top_frac, 4),
+        blok_soal_bot_frac=round(blok_soal_bot_frac, 4),
+        option_a_top_frac=round(opt_a_top, 4),
     )
     out["option_boxes"] = opt_boxes
     out["text_boxes"] = text_boxes
@@ -1009,6 +1082,7 @@ __all__ = [
     "detect_option_boxes",
     "detect_post_quiz_summary_visual",
     "detect_question_box",
+    "detect_spectator_lock_pill",
     "detect_white_card_bbox",
     "inspect_screen_layout",
     "is_answer_reveal_visual",

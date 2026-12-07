@@ -934,6 +934,9 @@ class LayoutCalibration:
     summary_cta_blue_min: float = 0.40
 
     # Card-internal vertical bounds (normalized to snapped card height ch)
+    active_timer_bottom_ratio: float = 0.176
+    spectator_timer_bottom_ratio: float = 0.145
+    active_opt_gap_default: float = 0.022
     mask_timer_min: float = 0.085
     mask_timer_max: float = 0.185
     mask_timer_chrome_pad: float = 0.008
@@ -941,19 +944,21 @@ class LayoutCalibration:
     question_ink_luma_max: float = 115.0
 
     # Spectator inner lock pill ("Hanya pemain aktif yang bisa menjawab")
+    spec_pill_scan_y0: float = 0.250
+    spec_pill_scan_y1: float = 0.440
     spec_pill_min_gap_above_opt: float = 0.004
-    spec_pill_height_default: float = 0.072
+    spec_pill_height_default: float = 0.075
     spec_pill_top_offset_min: float = 0.110
     spec_pill_top_offset_max: float = 0.055
 
     # Options A-D grid clamps & pitch
-    active_opt_top_min: float = 0.340
+    active_opt_top_min: float = 0.315
     active_opt_top_max: float = 0.400
     active_pitch_default: float = 0.148
     active_pitch_min: float = 0.140
     active_pitch_max: float = 0.155
 
-    spectator_opt_top_min: float = 0.390
+    spectator_opt_top_min: float = 0.350
     spectator_opt_top_max: float = 0.445
     spectator_pitch_default: float = 0.140
     spectator_pitch_min: float = 0.132

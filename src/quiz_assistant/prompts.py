@@ -175,7 +175,8 @@ RIDDLE_PUN_USER_ADDENDUM = (
     "[Audit 4 Opsi Plesetan (pikir <=90 kata):]\n"
     "1) Uji SEMUA opsi A, B, C, D berurutan terhadap [WORDPLAY_SEEDS]—jangan berhenti di ide pertama.\n"
     "2) Utamakan opsi receh/sehari-hari di atas jebakan harfiah atau metafora lokasi fisik: cek akar slang + "
-    "akhiran (-in/-an) berbunyi aksi/frasa harian, komponen harfiah, & mengeja pelafalan Indonesia (hanya kemiripan bunyi ucapan).\n"
+    "akhiran (-in/-an) berbunyi aksi/frasa harian, komponen harfiah, & mengeja pelafalan Indonesia (hanya kemiripan bunyi ucapan). "
+    "TOLAK pemecahan suku kata atau akronim mengada-ada yang tidak lazim dipakai; pilih pun natural yang langsung klik.\n"
     "3) Kembalikan JSON ringkas: letter, answer, backup_letter, alasan (1 kalimat mekanisme pun), "
     "confidence_tier, question_type='PUN_JOKE_AMBIGUOUS', has_alt_interpretation=true, alt_letter, "
     "punchline_type, punchline_strength (EXACT_CLASSIC_PUN|PLAUSIBLE_PUN|STRETCHED_OR_LITERAL), "
@@ -186,7 +187,8 @@ RIDDLE_JOKE_USER_ADDENDUM = (
     "[Audit 4 Opsi Receh (pikir <=90 kata):]\n"
     "1) Uji SEMUA opsi A, B, C, D berurutan terhadap [WORDPLAY_SEEDS]—jangan berhenti di ide pertama.\n"
     "2) Utamakan opsi sederhana/sehari-hari di atas jebakan buku teks: cek (a) akar slang 2-suku-kata + "
-    "akhiran (-in/-an) berbunyi aksi/frasa harian, (b) komponen harfiah, (c) pun suku kata/EN-ID.\n"
+    "akhiran (-in/-an) berbunyi aksi/frasa harian, (b) komponen harfiah, (c) pun suku kata/EN-ID. "
+    "TOLAK akronim mengada-ada atau pemecahan suku kata paksaan yang tidak lazim; pilih logika receh natural yang langsung klik.\n"
     "3) Kembalikan JSON ringkas: letter, answer, backup_letter, alasan (1 kalimat mekanisme pun), "
     "confidence_tier, question_type='PUN_JOKE_AMBIGUOUS', has_alt_interpretation=true, alt_letter, "
     "punchline_type, punchline_strength (EXACT_CLASSIC_PUN|PLAUSIBLE_PUN|STRETCHED_OR_LITERAL)."
@@ -448,7 +450,7 @@ def build_riddle_lateral_system_prompt(
     if not json_mode:
         return "Indonesian lateral-joke solver. Think <=80 bullet words, output: LETTER. OPTION TEXT."
     return (
-        "Indonesian lateral-joke solver. Think in <=80 bullet words, then emit ONLY valid JSON:\n"
+        "Indonesian lateral-joke solver. Think in <=80 bullet words; reject forced syllable-splits or invented acronyms; prefer natural everyday Indonesian pun. Emit ONLY valid JSON:\n"
         '{"letter":"A|B|C|D","answer":"<exact option text>",'
         '"alasan":"<1 crisp Indonesian sentence <=20 words naming exact wordplay/literal punchline>",'
         '"confidence_tier":"HIGH_LOGIC|MODERATE_UNCERTAIN|LOW_GUESS",'

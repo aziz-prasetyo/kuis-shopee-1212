@@ -137,22 +137,39 @@ def _strip_selected_badge_text(text: str) -> str:
     if not text:
         return ""
     cleaned = _SELECTED_BADGE_RE.sub(" ", text)
-    return normalize_ocr_whitespace(cleaned).strip(" \t\r\n.,;:-|()[]")
+    s = normalize_ocr_whitespace(cleaned).strip(" \t\r\n.,;:|()[]")
+    if _SELECTED_BADGE_RE.search(text):
+        s = s.rstrip("-").strip()
+    return _clean_leading_option_artifacts(s)
+
+
+def _clean_leading_option_artifacts(text: str) -> str:
+    """Strip stray leading border/underline OCR noise while keeping '-' / '+' before digits and non-empty text."""
+    s = (text or "").strip()
+    if not s:
+        return s
+    m_signed_num = re.match(r"^(?:[_\s–—|~•·]+)([+-]\d.*)$", s)
+    if m_signed_num:
+        return m_signed_num.group(1).strip()
+    if re.match(r"^[+-]\s*\d", s):
+        return s
+    stripped = re.sub(r"^[\s_\-–—|~•·]+", "", s).strip()
+    return stripped if stripped else s
 
 
 def _strip_repeated_option_badge(letter: str, text: str) -> str:
     """Strip repeated leading option badge / OCR badge glyphs without dropping real Indonesian option words."""
     ltr = str(letter or "").strip().upper()[:1]
-    s = (text or "").strip()
+    s = _clean_leading_option_artifacts(text)
     if ltr not in ("A", "B", "C", "D") or not s:
         return s
     # Clean stray circular badge OCR noise like "©) aaa Text" or "® Text"
     s_glyph = re.sub(r"^\s*[©®@\(\[]+[)\]]*\s*(?:[a-dA-D]{2,3}\s+)?", "", s).strip()
     if s_glyph and re.search(r"[A-Za-z0-9]", s_glyph):
-        s = s_glyph
+        s = _clean_leading_option_artifacts(s_glyph)
     m = re.match(rf"^\s*(?:{ltr}{{1,3}}|{ltr}[\.\)\:\-])\s+", s, flags=re.I)
     if m:
-        rem = s[m.end():].strip()
+        rem = _clean_leading_option_artifacts(s[m.end():].strip())
         if len(rem) >= 1 and re.search(r"[A-Za-z0-9]", rem):
             return rem
     return s
@@ -1064,7 +1081,10 @@ _TRICK_LOGIC_RE = re.compile(
 _NICHE_LOCAL_TRIVIA_RE = re.compile(
     r"(?:\b(?:ikon|logo|maskot|fitur|halaman|bagian|menu|misi|tab|tombol|slogan|tagline|singkatan|kepanjangan|julukan|tema\s+resmi)\b"
     r"|\bsebelum\s+(?:berbentuk|bernama|diganti|berubah|resmi)\b"
-    r"|\bpertama\s+kali\s+(?:mengudara|dirilis|diluncurkan|diresmikan|dibuka|diperkenalkan)\b)",
+    r"|\bpertama\s+kali\s+(?:mengudara|dirilis|diluncurkan|diresmikan|dibuka|diperkenalkan)\b"
+    r"|\b(?:yang\s+(?:bisa|dapat)\s+(?:dibeli|ditemukan|ditukar(?:kan)?|diklaim)\s+di|dapat\s+dibeli\s+di)\b"
+    r"|\b(?:item|booster|koin|voucher|level|hadiah|fitur|misi|tab|menu|permainan|minigame|gim)\b[^?\n]{0,45}\b(?:aplikasi|platform|game|gim|minigame|fitur|event|promo|misi|halaman|hadiah)\b"
+    r"|\b(?:di\s+dalam\s+(?:game|gim|minigame|aplikasi|platform)|(?:game|gim|minigame|aplikasi)\s+(?:ini|tersebut))\b)",
     re.I,
 )
 _SCIENTIFIC_OR_HISTORICAL_RE = re.compile(
@@ -1081,13 +1101,15 @@ def detect_riddle_joke(question_text: str) -> str | None:
     if not flat:
         return None
     flat_clean = re.sub(r"^(?:q\s*[:\-]?\s*|\d{1,2}\s+)", "", flat, flags=re.I).strip()
-    m_cat = _RIDDLE_JOKE_CATEGORY_RE.search(flat_clean)
-    if m_cat:
-        cue = re.sub(r"\s+", " ", m_cat.group(0).lower()).strip()[:24]
-        return f"riddle_joke:{cue}"
     m_start = _RIDDLE_JOKE_START_RE.search(flat_clean)
     if m_start:
         cue = re.sub(r"\s+", " ", m_start.group(0).lower()).strip()[:24]
+        return f"riddle_joke:{cue}"
+    if _NICHE_LOCAL_TRIVIA_RE.search(flat_clean):
+        return None
+    m_cat = _RIDDLE_JOKE_CATEGORY_RE.search(flat_clean)
+    if m_cat:
+        cue = re.sub(r"\s+", " ", m_cat.group(0).lower()).strip()[:24]
         return f"riddle_joke:{cue}"
     if _SCIENTIFIC_OR_HISTORICAL_RE.search(flat_clean):
         return None

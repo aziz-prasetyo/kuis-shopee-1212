@@ -2186,6 +2186,17 @@ class QuizSolver:
             pending.clear()
             return cancelled
 
+        def _is_weak_joke_vote(si: int, res: dict[str, Any]) -> bool:
+            tier_u = str(res.get("confidence_tier") or "HIGH_LOGIC").strip().upper()
+            ps_u = str(res.get("punchline_strength") or "").strip().upper()
+            sl_meta = slots_by_idx.get(si, {})
+            is_non_thinking_backup = (
+                int(sl_meta.get("priority", 0)) >= 4
+                and not int(sl_meta.get("thinking_budget", 0) or 0)
+                and sl_meta.get("effort") is None
+            )
+            return tier_u == "LOW_GUESS" or ps_u == "STRETCHED_OR_LITERAL" or is_non_thinking_backup
+
         def _find_majority() -> tuple[str | None, list[int]]:
             buckets: dict[str, list[int]] = {}
             for si, res in completed.items():
@@ -2196,6 +2207,19 @@ class QuizSolver:
             best_idxs: list[int] = []
             for ltr, idxs in buckets.items():
                 if len(idxs) >= 2 and len(idxs) > len(best_idxs):
+                    if (is_riddle_joke or is_riddle_pun) and all(
+                        _is_weak_joke_vote(si, completed[si]) for si in idxs
+                    ):
+                        has_strong_other = any(
+                            str(ores.get("letter") or "") != ltr and not _is_weak_joke_vote(oi, ores)
+                            for oi, ores in completed.items()
+                        )
+                        has_flagship_pending = any(
+                            int(slots_by_idx.get(psi, {}).get("priority", 99)) <= 3
+                            for psi in pending.values()
+                        )
+                        if has_strong_other or has_flagship_pending:
+                            continue
                     best_ltr = ltr
                     best_idxs = idxs
             if best_ltr is None:
@@ -2245,34 +2269,22 @@ class QuizSolver:
                 return min(completed.keys(), key=lambda si: _priority_key(si, completed[si]))
 
             if is_riddle_joke:
-                _ps_rank = {"EXACT_CLASSIC_PUN": 3, "PLAUSIBLE_PUN": 2, "STRETCHED_OR_LITERAL": 1}
-                ranked_ps = sorted(
-                    completed.keys(),
-                    key=lambda si: (-_ps_rank.get(str(completed[si].get("punchline_strength") or "").strip().upper(), 0), _priority_key(si, completed[si])),
-                )
-                top_ps = _ps_rank.get(str(completed[ranked_ps[0]].get("punchline_strength") or "").strip().upper(), 0)
-                if top_ps > 0:
-                    top_ps_hits = [
-                        si for si in ranked_ps
-                        if _ps_rank.get(str(completed[si].get("punchline_strength") or "").strip().upper(), 0) == top_ps
-                    ]
-                    if len(top_ps_hits) == 1:
-                        return top_ps_hits[0]
-                concrete_hits = [
-                    si
-                    for si, r in completed.items()
-                    if _classify_punchline_mechanism(r)[0]
-                ]
-                if concrete_hits:
-                    return min(concrete_hits, key=lambda si: _priority_key(si, completed[si]))
-                ambig_hits = [
-                    si
-                    for si, r in completed.items()
-                    if str(r.get("question_type") or "").strip().upper() == "PUN_JOKE_AMBIGUOUS"
-                ]
-                if ambig_hits:
-                    return min(ambig_hits, key=lambda si: _priority_key(si, completed[si]))
-                return min(completed.keys(), key=lambda si: _priority_key(si, completed[si]))
+                _ps_rank = {"EXACT_CLASSIC_PUN": 3, "PLAUSIBLE_PUN": 2, "": 1, "STRETCHED_OR_LITERAL": 0}
+
+                def _joke_seat_rank(si: int) -> tuple[int, int, int, int, int, int, tuple[int, int, int, int]]:
+                    res = completed[si]
+                    tier_u = str(res.get("confidence_tier") or "HIGH_LOGIC").strip().upper()
+                    ps_u = str(res.get("punchline_strength") or "").strip().upper()
+                    is_strong = 1 if (tier_u != "LOW_GUESS" and ps_u != "STRETCHED_OR_LITERAL" and not _is_weak_joke_vote(si, res)) else 0
+                    ps_val = _ps_rank.get(ps_u, 1)
+                    tier_val = _EPISTEMIC_TIER_RANK.get(tier_u, 3)
+                    is_conc = 1 if _classify_punchline_mechanism(res)[0] else 0
+                    is_amb = 1 if str(res.get("question_type") or "").strip().upper() == "PUN_JOKE_AMBIGUOUS" else 0
+                    mid_s = str(res.get("model") or slots_by_idx.get(si, {}).get("model_id") or "").lower()
+                    is_g35 = 1 if "gemini-3.5-flash" in mid_s else 0
+                    return (-is_strong, -ps_val, -tier_val, -is_conc, -is_amb, -is_g35, _priority_key(si, res))
+
+                return min(completed.keys(), key=_joke_seat_rank)
 
             if arbiter_present:
                 return min(completed.keys(), key=lambda si: _priority_key(si, completed[si]))
@@ -2951,15 +2963,27 @@ class QuizSolver:
 
             if r_kind == "joke":
                 _ps_rank = {"EXACT_CLASSIC_PUN": 3, "PLAUSIBLE_PUN": 2, "STRETCHED_OR_LITERAL": 1}
-                p_ps = _ps_rank.get(str(p_res.get("punchline_strength") or "").strip().upper(), 0)
-                v_ps = _ps_rank.get(str(v_res.get("punchline_strength") or "").strip().upper(), 0)
+                p_ps_str = str(p_res.get("punchline_strength") or "").strip().upper()
+                v_ps_str = str(v_res.get("punchline_strength") or "").strip().upper()
+                p_ps = _ps_rank.get(p_ps_str, 0)
+                v_ps = _ps_rank.get(v_ps_str, 0)
+                p_weak = (p_rank <= 1) or (p_ps_str == "STRETCHED_OR_LITERAL")
+                v_weak = (v_rank <= 1) or (v_ps_str == "STRETCHED_OR_LITERAL")
+                p_strong = (p_rank >= 4) and (not p_weak)
+                v_strong = (v_rank >= 4) and (not v_weak)
                 p_concrete, _ = _classify_punchline_mechanism(p_res)
                 v_concrete, _ = _classify_punchline_mechanism(v_res)
                 p_ambig = str(p_res.get("question_type") or "").strip().upper() == "PUN_JOKE_AMBIGUOUS"
                 v_ambig = str(v_res.get("question_type") or "").strip().upper() == "PUN_JOKE_AMBIGUOUS"
                 v_is_g35 = "gemini-3.5-flash" in str(v_mid).lower()
                 p_is_q4 = "qwen4-max" in str(p_mid).lower()
-                if p_ps != v_ps and max(p_ps, v_ps) > 0:
+                if v_strong and p_weak:
+                    winner_role = "verifier"
+                    tier_override = True
+                elif p_strong and v_weak:
+                    winner_role = "primary"
+                    tier_override = True
+                elif p_ps != v_ps and max(p_ps, v_ps) > 0:
                     winner_role = "primary" if p_ps > v_ps else "verifier"
                 elif p_concrete and not v_concrete:
                     winner_role = "primary"
@@ -2977,8 +3001,8 @@ class QuizSolver:
                     v_res.get("letter"),
                 ):
                     winner_role = "primary" if joke_hedge_res.get("letter") == p_res.get("letter") else "verifier"
-                elif p_is_q4 or not v_is_g35:
-                    winner_role = "primary" if p_is_q4 else (prio[0] if prio else "primary")
+                elif (p_is_q4 and not p_weak) or not v_is_g35:
+                    winner_role = "primary" if (p_is_q4 and not p_weak) else (prio[0] if prio else "primary")
                 else:
                     winner_role = "verifier"
             elif r_kind == "pun":
@@ -3636,7 +3660,19 @@ class QuizSolver:
                 if not needs_adapt:
                     return res, "ECO-SOLO", hedge_launched
 
-                if hedge_res is not None and hedge_m == verifier_m and verifier_m != "gemini/gemini-3.5-flash":
+                rem_for_g35 = hard_deadline - time.time()
+                g35_upgradable = (
+                    tier_p in ("MODERATE_UNCERTAIN", "LOW_GUESS")
+                    and rem_for_g35 >= 2.8
+                    and primary_m != "gemini/gemini-3.5-flash"
+                    and _usable("gemini/gemini-3.5-flash")
+                )
+                if (
+                    hedge_res is not None
+                    and hedge_m == verifier_m
+                    and verifier_m != "gemini/gemini-3.5-flash"
+                    and not g35_upgradable
+                ):
                     return _resolve_authority(
                         res,
                         hedge_res,
@@ -3646,14 +3682,19 @@ class QuizSolver:
                     )
 
                 elapsed_b = time.time() - t_start
+                rem_raw = hard_deadline - time.time()
                 use_adaptive_g35 = (
-                    elapsed_b <= 2.6
+                    (elapsed_b <= 2.6 or (tier_p in ("MODERATE_UNCERTAIN", "LOW_GUESS") and rem_raw >= 2.8))
                     and primary_m != "gemini/gemini-3.5-flash"
                     and _usable("gemini/gemini-3.5-flash")
                 )
                 if use_adaptive_g35:
                     adapt_m = "gemini/gemini-3.5-flash"
-                    adapt_dl = min(hard_deadline, t_start + 5.8)
+                    adapt_dl = (
+                        min(hard_deadline, max(t_start + 5.8, time.time() + 3.0))
+                        if tier_p in ("MODERATE_UNCERTAIN", "LOW_GUESS") and rem_raw >= 2.8
+                        else min(hard_deadline, t_start + 5.8)
+                    )
                     rem_adapt = adapt_dl - time.time()
                     if rem_adapt >= min(verify_min_rem, 1.8):
                         adapt_prof = _role_profile(adapt_m, None, None, 480)
@@ -3700,20 +3741,39 @@ class QuizSolver:
                         return res, "ECO-SOLO", hedge_launched
 
                 rem_budget = hard_deadline - time.time()
-                if rem_budget >= verify_min_rem and _usable(verifier_m) and verifier_m != primary_m:
+                esc_m = verifier_m
+                esc_prof = verifier_prof
+                esc_fresh_sock = False
+                if (
+                    tier_p in ("MODERATE_UNCERTAIN", "LOW_GUESS")
+                    and rem_budget >= 2.8
+                    and esc_m != "gemini/gemini-3.5-flash"
+                    and _usable("gemini/gemini-3.5-flash")
+                    and primary_m != "gemini/gemini-3.5-flash"
+                ):
+                    esc_m = "gemini/gemini-3.5-flash"
+                    esc_prof = _role_profile(esc_m, None, None, 480)
+                    esc_prof["thinking_enabled"] = True
+                    esc_prof["thinking_budget"] = 160
+                    esc_prof["reasoning_effort"] = None
+                    esc_prof["max_tokens"] = 480
+                    esc_prof["bypass_thinking_floor"] = True
+                    esc_fresh_sock = True
+                if rem_budget >= verify_min_rem and _usable(esc_m) and esc_m != primary_m:
                     print(
-                        f"[ECO-ESCALATE] {primary_m}={res['letter']} ({tier_p}, sisa {rem_budget:.2f}s) -> {verifier_m}",
+                        f"[ECO-ESCALATE] {primary_m}={res['letter']} ({tier_p}, sisa {rem_budget:.2f}s) -> {esc_m}",
                         flush=True,
                     )
                     try:
                         v_res = self.client.complete_quiz(
-                            model_id=verifier_m,
+                            model_id=esc_m,
                             img_bytes=img_bytes if payload_mode == "VISION" else None,
                             b64_img=b64_img if payload_mode == "VISION" else None,
-                            profile=verifier_prof,
+                            profile=esc_prof,
                             search_mode=s_mode,
                             hard_deadline=hard_deadline,
                             fresh_connection=True,
+                            fresh_socket=esc_fresh_sock,
                             mime_type=mime_type,
                             progress=verifier_prog,
                             presearch_evidence=presearch_evidence,
@@ -4542,6 +4602,8 @@ class QuizSolver:
                     flush=True,
                 )
         if entry.cancel_event.is_set():
+            cancel_ms = int((time.time() - t0) * 1000)
+            print(f"[WORDPLAY-SEEDS-CANCEL | {prof_key}] {model} ({cancel_ms}ms)", flush=True)
             ps_cancel = PreSolveResult(
                 question_key=q_key,
                 question_text=clean_q,
@@ -4551,7 +4613,7 @@ class QuizSolver:
                 is_risky=True,
                 option_dependent=True,
                 decision="CANCELLED",
-                llm_ms=int((time.time() - t0) * 1000),
+                llm_ms=cancel_ms,
             )
             entry.result = ps_cancel
             return ps_cancel
@@ -4582,12 +4644,12 @@ class QuizSolver:
         )
         entry.wordplay_seeds = dict(seeds) if has_seeds else {}
         entry.result = ready
-        if has_seeds:
-            print(
-                f"[WORDPLAY-SEEDS | {prof_key}] {model} ({ready.llm_ms}ms) syn={len(seeds.get('slang_roots', []))} "
-                f"split={len(seeds.get('syllable_puns', []))} en={len(seeds.get('en_idioms', []))}",
-                flush=True,
-            )
+        print(
+            f"[WORDPLAY-SEEDS | {prof_key}] {model} ({ready.llm_ms}ms) syn={len(seeds.get('slang_roots', []))} "
+            f"split={len(seeds.get('syllable_puns', []))} en={len(seeds.get('en_idioms', []))}"
+            + ("" if has_seeds else " (empty)"),
+            flush=True,
+        )
         return ready
 
     def pre_solve_question(
@@ -5319,8 +5381,11 @@ class QuizSolver:
                     if seed_fut is not None and not seed_fut.done():
                         try:
                             seed_fut.result(timeout=0.25)
-                        except Exception:
-                            pass
+                        except Exception as seed_exc:
+                            print(
+                                f"[WORDPLAY-SEEDS-TIMEOUT] {type(seed_exc).__name__} after 0.25s grace (proceed without pending seeds)",
+                                flush=True,
+                            )
                     if ps_entry.wordplay_seeds:
                         wordplay_seeds = dict(ps_entry.wordplay_seeds)
                         print("[WORDPLAY-SEEDS] injecting cached cues into Phase-2 joke prompt", flush=True)

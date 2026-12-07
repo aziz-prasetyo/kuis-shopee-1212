@@ -1760,10 +1760,12 @@
         const brightOptionRuns = [];
         let curBright = null;
         let bottomOptRowRel = -1;
+        const specRowFlags = [];
+        const specLightPxCnt = [];
 
         for (let y = bestStart + Math.floor(bestLen * 0.22); y < bestStart + bestLen; y++) {
           const yRel = (y - bestStart) / Math.max(1, bestLen);
-          let pillGrey = 0, borderContrast = 0, badgeTinted = 0, hlRowPx = 0;
+          let pillNeutral = 0, pillLight = 0, borderContrast = 0, badgeTinted = 0, hlRowPx = 0;
           for (let x = bX0; x <= bX1; x++) {
             const idx = (y * W + x) * 4;
             const r = data[idx], g = data[idx + 1], b = data[idx + 2];
@@ -1780,27 +1782,32 @@
             const chroma = Math.max(r, g, b) - Math.min(r, g, b);
             const luma = 0.299 * r + 0.587 * g + 0.114 * b;
             const diffWhite = Math.max(255 - r, 255 - g, 255 - b);
-            if (chroma < 24 && luma >= 214 && luma <= 246) pillGrey++;
+            // Neutral-grey pill fill OR dark text inside the pill banner
+            if (chroma <= 24 && luma <= 244 && luma >= 35) pillNeutral++;
+            if (chroma <= 24 && luma >= 202 && luma <= 244) pillLight++;
             if (diffWhite >= 10) borderContrast++;
             const isSelBlue = (b > (r + 45) && b > 130);
             const isRevGreen = (g > (r + 20) && g > 85);
             const isRevRed = (r > (g + 35) && r > 165 && Math.abs(g - b) < 40);
             if (isSelBlue || isRevGreen || isRevRed) hlRowPx++;
           }
-          const greyRatio = pillGrey / innerW;
           const spanRatio = borderContrast / innerW;
           const badgeRatio = badgeTinted / badgeColW;
           const hlRatio = hlRowPx / innerW;
+          const pillNeutralRatio = pillNeutral / innerW;
+
+          if (yRel >= 0.25 && yRel <= 0.44) {
+            specRowFlags.push({ yRel, ok: pillNeutralRatio >= 0.45, lightRatio: pillLight / innerW });
+          }
 
           if (yRel >= 0.88 && yRel <= 0.975 && (spanRatio >= 0.40 || badgeRatio >= 0.25 || hlRatio >= 0.30)) {
             bottomOptRowRel = yRel;
           }
-          if (yRel >= 0.25 && yRel <= 0.66) {
-            if (greyRatio >= 0.50 || spanRatio >= 0.40 || (badgeRatio >= 0.35 && spanRatio >= 0.30)) {
-              if (!curBand) curBand = { y1: yRel, y2: yRel, greySum: greyRatio, badgeSum: badgeRatio, rows: 1 };
+          if (yRel >= 0.34 && yRel <= 0.82) {
+            if (spanRatio >= 0.38 || (badgeRatio >= 0.32 && spanRatio >= 0.28)) {
+              if (!curBand) curBand = { y1: yRel, y2: yRel, badgeSum: badgeRatio, rows: 1 };
               else {
                 curBand.y2 = yRel;
-                curBand.greySum += greyRatio;
                 curBand.badgeSum += badgeRatio;
                 curBand.rows++;
               }
@@ -1822,22 +1829,57 @@
         if (curBand) pillBands.push(curBand);
         if (curBright && (curBright.y2 - curBright.y1) >= 0.055) brightOptionRuns.push(curBright);
 
-        let hasSpectatorPill = false, specPillTopPct = 0, specPillBotPct = 0, firstOptContainerRel = -1;
-        if (pillBands.length >= 2) {
-          const b0 = pillBands[0];
-          const b0H = b0.y2 - b0.y1;
-          const b0AvgGrey = b0.greySum / Math.max(1, b0.rows);
-          const b0AvgBadge = b0.badgeSum / Math.max(1, b0.rows);
-          if (b0H >= 0.035 && b0H <= 0.105 && b0AvgGrey >= 0.50 && b0AvgBadge < 0.70 && pillBands[1].y1 <= 0.55) {
-            hasSpectatorPill = true;
-            specPillTopPct = Math.round(b0.y1 * 1000) / 10;
-            specPillBotPct = Math.round(b0.y2 * 1000) / 10;
-            firstOptContainerRel = pillBands[1].y1;
+        // Exact Spectator grey lock pill scan [pillTop, pillBot] (tolerant of dark interior text rows)
+        for (let i = 1; i < specRowFlags.length - 1; i++) {
+          if (!specRowFlags[i].ok && specRowFlags[i - 1].ok && specRowFlags[i + 1].ok) {
+            specRowFlags[i].ok = true;
           }
         }
-        if (firstOptContainerRel < 0) {
-          const candOpt = pillBands.find((b) => b.y1 >= 0.34 && b.y1 <= 0.48);
-          if (candOpt) firstOptContainerRel = candOpt.y1;
+        let hasSpectatorPill = false, specPillTopPct = 0, specPillBotPct = 0;
+        let spRun = null;
+        const specCands = [];
+        for (const sr of specRowFlags) {
+          if (sr.ok) {
+            if (!spRun) spRun = { y1: sr.yRel, y2: sr.yRel, lightMax: sr.lightRatio, rows: 1 };
+            else {
+              spRun.y2 = sr.yRel;
+              if (sr.lightRatio > spRun.lightMax) spRun.lightMax = sr.lightRatio;
+              spRun.rows++;
+            }
+          } else if (spRun) {
+            specCands.push(spRun);
+            spRun = null;
+          }
+        }
+        if (spRun) specCands.push(spRun);
+        const validSpecBand = specCands.find((b) => {
+          const bh = b.y2 - b.y1;
+          return bh >= 0.032 && bh <= 0.115 && b.lightMax >= 0.55;
+        });
+        if (validSpecBand) {
+          hasSpectatorPill = true;
+          specPillTopPct = Math.round(validSpecBand.y1 * 1000) / 10;
+          specPillBotPct = Math.round(validSpecBand.y2 * 1000) / 10;
+        }
+
+        const optBands = pillBands.filter((b) => {
+          const bh = b.y2 - b.y1;
+          if (bh < 0.075 || bh > 0.165) return false;
+          if (hasSpectatorPill && b.y1 < (specPillBotPct / 100) + 0.004) return false;
+          return b.y1 >= 0.34 && b.y1 <= 0.85;
+        });
+        const firstOptContainerRel = optBands.length > 0 ? optBands[0].y1 : -1;
+        let optGapPct = 2.2;
+        if (optBands.length >= 2) {
+          const gaps = [];
+          for (let gi = 0; gi < optBands.length - 1; gi++) {
+            const gPct = (optBands[gi + 1].y1 - optBands[gi].y2) * 100;
+            if (gPct >= 0.8 && gPct <= 5.5) gaps.push(gPct);
+          }
+          if (gaps.length > 0) {
+            gaps.sort((a, b) => a - b);
+            optGapPct = Math.round(gaps[Math.floor(gaps.length / 2)] * 10) / 10;
+          }
         }
 
         const isActiveUpper = upperBlueStatsRatio >= 0.38;
@@ -1845,41 +1887,43 @@
         const isSpectator = isActiveUpper
           ? false
           : Boolean(hasSpectatorPill || isSpectatorUpper || (sessionSpectatorMode && !hasBlueTimerBar));
-        const minOptTopCap = isSpectator ? 39.0 : 34.0;
+        const minOptTopCap = isSpectator ? 35.0 : 31.5;
         const maxOptTopCap = isSpectator ? 44.5 : 40.0;
 
-        let pitchP = isSpectator ? 0.135 : 0.145;
+        let pitchP = isSpectator ? 0.140 : 0.148;
         let bottomD = bottomOptRowRel >= 0.88 ? Math.min(0.975, Math.max(0.945, bottomOptRowRel + 0.01)) : 0.960;
         if (brightOptionRuns.length > 0) {
           const hit = brightOptionRuns[0];
-          pitchP = Math.max(0.132, Math.min(0.150, (hit.y2 - hit.y1) * 1.15));
+          pitchP = Math.max(0.132, Math.min(0.155, (hit.y2 - hit.y1) * 1.15));
           const slotsBelow = Math.max(0, Math.min(3, Math.round((0.960 - hit.y2) / Math.max(0.12, pitchP))));
           bottomD = Math.min(0.975, Math.max(0.945, hit.y2 + slotsBelow * pitchP));
         }
-        const projTopPct = Math.max(
-          minOptTopCap,
-          Math.min(maxOptTopCap, Math.round((bottomD - 4 * pitchP - 0.012) * 1000) / 10)
-        );
+        const projOptAPct = Math.round((bottomD - 4 * pitchP) * 1000) / 10;
 
-        const chromeBottomRel = lastTimerRel > 0
-          ? lastTimerRel
-          : (explainGutterRel > 0 ? explainGutterRel : (explainChromeEndRel > 0 ? explainChromeEndRel : -1));
-        let maskEndPct = isSpectator ? 12.5 : 17.2;
-        if (chromeBottomRel > 0) {
-          let rawMaskRel = chromeBottomRel + 0.008;
-          if (questionFirstInkRel > 0) {
-            rawMaskRel = Math.min(rawMaskRel, questionFirstInkRel - 0.012);
-          }
-          maskEndPct = Math.min(18.5, Math.max(8.5, Math.round(rawMaskRel * 1000) / 10));
-        } else if (questionFirstInkRel > 0) {
-          maskEndPct = Math.min(18.5, Math.max(8.5, Math.round((questionFirstInkRel - 0.012) * 1000) / 10));
+        // CRITICAL FIXED-HEIGHT MASK TIMER/INFO: flush to timer circle bottom across Timer & Reveal (never drifts downward!)
+        const fixedMaskPct = isSpectator ? 14.5 : 17.6;
+        let maskEndPct = fixedMaskPct;
+        if (questionFirstInkRel > 0 && (questionFirstInkRel - 0.012) < (fixedMaskPct / 100)) {
+          maskEndPct = Math.min(fixedMaskPct, Math.max(8.5, Math.round((questionFirstInkRel - 0.012) * 1000) / 10));
         }
 
-        const candTopPct = firstOptContainerRel > 0 ? Math.round(firstOptContainerRel * 1000) / 10 : -1;
-        const optionsTopPct = (candTopPct >= 34.0 && candTopPct <= 46.5 && Math.abs(candTopPct - projTopPct) <= 4.0)
-          ? Math.max(minOptTopCap, Math.min(maxOptTopCap, candTopPct))
-          : projTopPct;
-        let optStartPct = Math.max(minOptTopCap, Math.min(maxOptTopCap, optionsTopPct));
+        const candOptAPct = firstOptContainerRel > 0 ? Math.round(firstOptContainerRel * 1000) / 10 : -1;
+        const optATopPct = (candOptAPct >= 34.0 && candOptAPct <= 44.5 && Math.abs(candOptAPct - projOptAPct) <= 4.5)
+          ? candOptAPct
+          : Math.max(34.0, Math.min(44.5, projOptAPct));
+
+        let optStartPct;
+        if (isSpectator || sessionSpectatorMode) {
+          if (!hasSpectatorPill) {
+            specPillBotPct = Math.round(Math.max(maskEndPct + 4.0, optATopPct - 2.1) * 10) / 10;
+            specPillTopPct = Math.round(Math.max(maskEndPct + 1.0, specPillBotPct - 7.5) * 10) / 10;
+          }
+          hasSpectatorPill = true;
+          optStartPct = Math.max(minOptTopCap, Math.min(maxOptTopCap, specPillBotPct));
+        } else {
+          const paddedOptPct = Math.max(maskEndPct + 2.0, Math.round((optATopPct - optGapPct) * 10) / 10);
+          optStartPct = Math.max(minOptTopCap, Math.min(maxOptTopCap, paddedOptPct));
+        }
 
         if ((cardState === "SOLVED" || cardState === "WAITING_NEXT_QUESTION") && lockedOptionsTopPct !== null) {
           optStartPct = lockedOptionsTopPct;
@@ -1887,17 +1931,8 @@
             hasSpectatorPill = true;
             specPillTopPct = lockedSpectatorBand.specPillTopPct;
             specPillBotPct = lockedSpectatorBand.specPillBotPct;
+            optStartPct = specPillBotPct;
           }
-        }
-
-        if (isSpectator || sessionSpectatorMode) {
-          hasSpectatorPill = true;
-          specPillBotPct = Math.round((optStartPct - 0.4) * 10) / 10;
-          const rawSpecTop = specPillTopPct > 0 ? specPillTopPct : (specPillBotPct - 7.6);
-          specPillTopPct = Math.max(
-            Math.round((optStartPct - 9.8) * 10) / 10,
-            Math.min(Math.round((optStartPct - 5.5) * 10) / 10, rawSpecTop)
-          );
         }
 
         // Color-agnostic 4-band hasVisibleOptions inside [optionsTopY, bottomD]
@@ -2039,8 +2074,8 @@
         let lx, ly;
         if (align === 'right-edge') {
           lx = Math.max(2, x + w - tw - padX * 2 - 2);
-          ly = Math.max(2, y - 6);
-          nextMinY = Math.max(badgeMinY, ly + 12);
+          ly = Math.max(badgeMinY, Math.max(2, y - 5));
+          nextMinY = ly + 13;
         } else if (align === 'right-in') {
           lx = Math.max(2, x + w - tw - padX * 2 - 2);
           ly = Math.max(badgeMinY, Math.max(2, y + 2));
@@ -2111,38 +2146,39 @@
 
       const ix = cx + Math.round(cwBox * 0.04);
       const iw = Math.round(cwBox * 0.92);
-      const maskFrac = (cardLayout.found ? cardLayout.maskEndPct : 17.2) / 100;
+      const maskFrac = (cardLayout.found ? cardLayout.maskEndPct : 17.6) / 100;
+      const yMaskTop = cy;
       const yMaskEnd = cy + Math.round(chBox * maskFrac);
       let nextRightBadgeY = cy + 2;
       if (!cardLayout.found || maskFrac > 0.055) {
-        nextRightBadgeY = _drawZoneBox(ix, cy + 2, iw, Math.max(6, yMaskEnd - cy - 3), "#94a3b8", "MASK TIMER/INFO", true, nextRightBadgeY, 'right-edge');
+        nextRightBadgeY = _drawZoneBox(ix, yMaskTop, iw, Math.max(6, yMaskEnd - yMaskTop), "#94a3b8", "MASK TIMER/INFO", true, nextRightBadgeY, 'right-edge');
       }
 
-      const splitFrac = (cardLayout.found ? cardLayout.splitPct : 36) / 100;
+      const splitFrac = (cardLayout.found ? cardLayout.splitPct : 33.4) / 100;
       const yQEnd = cy + Math.round(chBox * splitFrac);
-      nextRightBadgeY = _drawZoneBox(ix, yMaskEnd + 1, iw, Math.max(8, yQEnd - yMaskEnd - 2), "#3b82f6", "BLOK SOAL", false, Math.max(yMaskEnd + 2, nextRightBadgeY), 'right-edge');
+      nextRightBadgeY = _drawZoneBox(ix, yMaskEnd, iw, Math.max(8, yQEnd - yMaskEnd), "#3b82f6", "BLOK SOAL", false, Math.max(yMaskEnd + 1, nextRightBadgeY), 'right-edge');
 
-      let yOptStart = cy + Math.round(chBox * ((cardLayout.found ? cardLayout.optStartPct : 35.6) / 100));
+      let yOptStart = yQEnd;
       if (cardLayout.found && (cardLayout.hasSpectatorPill || sessionSpectatorMode || detectedSpectatorMode)) {
-        const pTop = cardLayout.hasSpectatorPill ? cardLayout.specPillTopPct : Math.max(maskFrac * 100 + 2, (cardLayout.optStartPct - 8.5));
         const pBot = cardLayout.hasSpectatorPill ? cardLayout.specPillBotPct : cardLayout.optStartPct;
-        const ySpecTop = cy + Math.round(chBox * (pTop / 100));
         const ySpecBot = cy + Math.round(chBox * (pBot / 100));
-        nextRightBadgeY = _drawZoneBox(ix, ySpecTop, iw, Math.max(6, ySpecBot - ySpecTop), "#a855f7", "MASK PENONTON", true, Math.max(ySpecTop, nextRightBadgeY), 'right-edge');
-        yOptStart = Math.max(yOptStart, ySpecBot);
+        nextRightBadgeY = _drawZoneBox(ix, yQEnd, iw, Math.max(6, ySpecBot - yQEnd), "#a855f7", "MASK PENONTON", true, Math.max(yQEnd + 1, nextRightBadgeY), 'right-edge');
+        yOptStart = ySpecBot;
+      } else if (cardLayout.found) {
+        yOptStart = cy + Math.round(chBox * (cardLayout.optStartPct / 100));
       }
 
       const yOptEnd = cy + Math.round(chBox * 0.98);
       const optH = Math.max(12, yOptEnd - yOptStart);
       if (info && info.isAnswerReveal) {
-        _drawZoneBox(ix, yOptStart + 1, iw, optH, "#ef4444", "BLOK OPSI A-D (KUNCI)", false, Math.max(yOptStart + 2, nextRightBadgeY), 'right-edge');
-        _drawZoneBox(ix + 2, yOptStart + 3, iw - 4, Math.max(6, optH - 4), "#22c55e", "", true, yOptStart + 4, 'right-edge');
+        _drawZoneBox(ix, yOptStart, iw, optH, "#ef4444", "BLOK OPSI A-D (KUNCI)", false, Math.max(yOptStart + 1, nextRightBadgeY), 'right-edge');
+        _drawZoneBox(ix + 2, yOptStart + 2, iw - 4, Math.max(6, optH - 4), "#22c55e", "", true, yOptStart + 3, 'right-edge');
       } else if (info && (info.optBlueRatio >= 0.025 || (cardState === "SOLVED" && lastSolvedOptBlueRatio >= 0.025))) {
-        _drawZoneBox(ix, yOptStart + 1, iw, optH, "#38bdf8", "BLOK OPSI A-D (DIPILIH)", false, Math.max(yOptStart + 2, nextRightBadgeY), 'right-edge');
+        _drawZoneBox(ix, yOptStart, iw, optH, "#38bdf8", "BLOK OPSI A-D (DIPILIH)", false, Math.max(yOptStart + 1, nextRightBadgeY), 'right-edge');
       } else if ((cardState === "AWAITING_OPTIONS" || (isSolving && inFlightPhase === "QUESTION_ONLY")) && !(info && info.hasVisibleOptions)) {
-        _drawZoneBox(ix, yOptStart + 1, iw, optH, "#eab308", "BLOK OPSI A-D (MENUNGGU)", false, Math.max(yOptStart + 2, nextRightBadgeY), 'right-edge');
+        _drawZoneBox(ix, yOptStart, iw, optH, "#eab308", "BLOK OPSI A-D (MENUNGGU)", false, Math.max(yOptStart + 1, nextRightBadgeY), 'right-edge');
       } else {
-        _drawZoneBox(ix, yOptStart + 1, iw, optH, "#22c55e", "BLOK OPSI A-D", false, Math.max(yOptStart + 2, nextRightBadgeY), 'right-edge');
+        _drawZoneBox(ix, yOptStart, iw, optH, "#22c55e", "BLOK OPSI A-D", false, Math.max(yOptStart + 1, nextRightBadgeY), 'right-edge');
       }
     }
 
@@ -2796,7 +2832,7 @@
         renderSpectatorPausedCard("Mode Penonton: Dihentikan — Tekan Start untuk lanjut (0 Kuota)");
         return;
       }
-      if (cardLayout && cardLayout.found && lockedOptionsTopPct === null) {
+      if (cardLayout && cardLayout.found && (cardLayout.hasVisibleOptions || triggerPhase !== "INITIAL") && lockedOptionsTopPct === null) {
         lockedOptionsTopPct = cardLayout.optStartPct;
         lockedSpectatorBand = cardLayout.hasSpectatorPill
           ? { hasSpectatorPill: true, specPillTopPct: cardLayout.specPillTopPct, specPillBotPct: cardLayout.specPillBotPct }

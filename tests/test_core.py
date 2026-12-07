@@ -11302,7 +11302,8 @@ def test_screen_layout_calibration_4_states_variants_and_starvation_guard() -> N
                 assert LAYOUT_CALIBRATION.active_opt_top_min <= sb.options_top_frac <= LAYOUT_CALIBRATION.active_opt_top_max
             else:
                 assert sb.has_spectator_pill is True
-                assert sb.spectator_mask_bot_frac < sb.options_top_frac
+                assert abs(sb.spectator_mask_bot_frac - sb.options_top_frac) <= 0.002
+                assert sb.options_top_frac < sb.option_a_top_frac
                 assert LAYOUT_CALIBRATION.spectator_opt_top_min <= sb.options_top_frac <= LAYOUT_CALIBRATION.spectator_opt_top_max
 
     # 2. Universal starvation floor max_tokens >= thinking_budget + 320 across reasoning profiles
@@ -11332,6 +11333,247 @@ def test_screen_layout_calibration_4_states_variants_and_starvation_guard() -> N
     html_src = (Path(__file__).resolve().parents[1] / "src" / "quiz_assistant" / "templates" / "index.html").read_text(encoding="utf-8")
     for token in ("cdn.tailwindcss.com", "#EE4D2D", "#F5F5F5", "H * 0.24", "H * 0.37"):
         assert token in html_src
+
+
+def test_zero_gap_flex_stack_geometry_and_reveal_stability() -> None:
+    from PIL import ImageDraw
+    from quiz_assistant.screen_layout import inspect_screen_layout
+
+    # Spectator normal vs Spectator reveal with interior dark text inside grey lock pill
+    spec_n = _build_synthetic_1080x2400_fixture("spec_normal")
+    spec_r = _build_synthetic_1080x2400_fixture("spec_reveal")
+    for im in (spec_n, spec_r):
+        dr = ImageDraw.Draw(im)
+        cy1, cy2 = int(2400 * 0.268), int(2400 * 0.685)
+        ch = cy2 - cy1
+        # Simulate dark label text inside the neutral-grey lock pill
+        dr.rectangle((140, cy1 + int(ch * 0.335), 940, cy1 + int(ch * 0.352)), fill=(65, 65, 68))
+    # Simulate (i) reveal banner in spec_reveal header
+    dr_r = ImageDraw.Draw(spec_r)
+    dr_r.rectangle((80, int(2400 * 0.268) + int((int(2400 * 0.685) - int(2400 * 0.268)) * 0.045), 960, int(2400 * 0.268) + int((int(2400 * 0.685) - int(2400 * 0.268)) * 0.095)), fill=(250, 240, 210))
+
+    sb_n = inspect_screen_layout(spec_n)["sub_blocks"]
+    sb_r = inspect_screen_layout(spec_r)["sub_blocks"]
+    for sb in (sb_n, sb_r):
+        assert sb is not None
+        assert sb.mask_timer_bottom_frac == sb.blok_soal_top_frac
+        assert sb.blok_soal_bot_frac == sb.spectator_mask_top_frac
+        assert abs(sb.spectator_mask_bot_frac - sb.options_top_frac) <= 0.002
+        assert sb.options_top_frac < sb.option_a_top_frac
+        assert sb.mask_timer_bottom_frac < sb.question_first_ink_frac
+    # MASK TIMER/INFO must never drift/shrink on reveal
+    assert abs(sb_n.mask_timer_bottom_frac - sb_r.mask_timer_bottom_frac) <= 0.002
+
+    # Active normal vs Active reveal: zero-gap flex stack & padded BLOK OPSI A-D
+    for kind in ("act_normal", "act_reveal"):
+        sb_a = inspect_screen_layout(_build_synthetic_1080x2400_fixture(kind))["sub_blocks"]
+        assert sb_a is not None
+        assert sb_a.mask_timer_bottom_frac == sb_a.blok_soal_top_frac
+        assert sb_a.blok_soal_bot_frac == sb_a.options_top_frac
+        assert sb_a.options_top_frac < sb_a.option_a_top_frac
+
+
+def test_leading_option_artifact_cleanup_preserves_signed_numbers() -> None:
+    from quiz_assistant.ocr_guard import (
+        _clean_leading_option_artifacts,
+        extract_ocr_question_and_options,
+    )
+
+    sample = (
+        "Berapa hasil perhitungan berurutan ini?\n"
+        "A. _ Hewan Darat\n"
+        "B. __ - Kata Uji\n"
+        "C. -5\n"
+        "D. +2 Langkah\n"
+    )
+    _, opts = extract_ocr_question_and_options(sample)
+    assert opts == {
+        "A": "Hewan Darat",
+        "B": "Kata Uji",
+        "C": "-5",
+        "D": "+2 Langkah",
+    }
+    assert _clean_leading_option_artifacts("_ -5") == "-5"
+    assert _clean_leading_option_artifacts("_ +2 Langkah") == "+2 Langkah"
+    assert _clean_leading_option_artifacts("___") == "___"
+
+
+def test_niche_local_trivia_inapp_and_luna_uncertain_g35_escalate(monkeypatch) -> None:
+    import time
+    from unittest.mock import MagicMock
+    import quiz_assistant.prompts as prompts_mod
+    import quiz_assistant.solver as solver_mod
+    from quiz_assistant.ocr_guard import classify_card_risk
+    from quiz_assistant.sumopod_client import SumoPodClient, reset_model_caps
+
+    # 1. Generic in-app trivia routing + concise anti-invented-pun prompt check
+    for q_txt in (
+        "Apa nama item booster di dalam minigame aplikasi ini?",
+        "Hadiah voucher koin apa yang dapat ditukar di menu misi tersebut?",
+        "Barang apa yang dapat dibeli di toko platform game ini?",
+    ):
+        is_risky, reason = classify_card_risk(f"{q_txt}\nA. Satu\nB. Dua\nC. Tiga\nD. Empat")
+        assert is_risky is True
+        assert reason.startswith("niche_local_trivia:"), f"unexpected reason: {reason}"
+
+    lat_sys = prompts_mod.build_riddle_lateral_system_prompt(json_mode=True)
+    assert len(lat_sys.split()) < 180
+    assert "invented acronyms" in lat_sys.lower()
+    assert "mengada-ada" in prompts_mod.RIDDLE_JOKE_USER_ADDENDUM.lower()
+
+    # 2. Slow (>2.6s) MODERATE_UNCERTAIN Luna with >= 2.8s budget still escalates to gemini/gemini-3.5-flash
+    reset_model_caps()
+    client = SumoPodClient(api_key="sk-test", openai_client=MagicMock())
+    solver = solver_mod.QuizSolver(client=client)
+    calls: list[dict] = []
+    real_time = time.time
+    clock_offset = 0.0
+
+    def _fake_clock() -> float:
+        return real_time() + clock_offset
+
+    monkeypatch.setattr(solver_mod.time, "time", _fake_clock)
+    monkeypatch.setattr(solver_mod, "has_tesseract", lambda: True)
+    monkeypatch.setattr(
+        solver_mod,
+        "run_local_ocr_guard",
+        lambda *a, **k: (82, False, False, 10, "Siapa penemu mesin uap?\nA. Watt\nB. Ohm\nC. Volta\nD. Ampere"),
+    )
+
+    def _mock_slow_luna(**kwargs):
+        nonlocal clock_offset
+        calls.append(kwargs)
+        mid = kwargs["model_id"]
+        if mid == "gpt-5.6-luna":
+            clock_offset += 2.95  # simulate > 2.6s primary elapsed while >= 2.8s remains of 7.6s
+            return {
+                "letter": "B",
+                "text": "Ohm",
+                "answer": "B. Ohm",
+                "reasoning": "Ragu antara A dan B.",
+                "confidence_tier": "MODERATE_UNCERTAIN",
+                "question_type": "FACTUAL",
+                "has_alt_interpretation": False,
+                "model": "gpt-5.6-luna",
+            }
+        return {
+            "letter": "A",
+            "text": "Watt",
+            "answer": "A. Watt",
+            "reasoning": "James Watt tercatat sebagai penemu mesin uap.",
+            "confidence_tier": "VERIFIED_FACT",
+            "question_type": "FACTUAL",
+            "has_alt_interpretation": False,
+            "model": mid,
+        }
+
+    monkeypatch.setattr(client, "complete_quiz", _mock_slow_luna)
+    try:
+        res, st = solver.solve_card_image(
+            _make_dummy_jpeg_bytes(),
+            source="manual",
+            profile_key="eco_smart",
+            search_mode="off",
+            bypass_cache=True,
+        )
+        assert st == 200
+        g35_calls = [c for c in calls if c["model_id"] == "gemini/gemini-3.5-flash"]
+        assert len(g35_calls) == 1
+        assert g35_calls[0]["profile"]["thinking_budget"] == 160
+        assert g35_calls[0]["profile"]["max_tokens"] == 480
+        assert g35_calls[0]["fresh_socket"] is True
+        assert res["letter"] == "A"
+    finally:
+        client.close()
+        reset_model_caps()
+
+
+def test_joke_arbitration_blocks_low_guess_plus_fast_backup_over_g35(monkeypatch, capsys) -> None:
+    import time
+    import quiz_assistant.solver as solver_mod
+    from quiz_assistant.sumopod_client import SumoPodClient, reset_model_caps
+
+    reset_model_caps()
+    client = SumoPodClient(api_key="sk-test", base_url="http://127.0.0.1:9999/v1")
+    monkeypatch.setattr(solver_mod, "has_tesseract", lambda: True)
+    monkeypatch.setattr(
+        solver_mod,
+        "run_local_ocr_guard",
+        lambda *a, **k: (82, False, False, 10, "Tebak-tebakan apa yang bikin ketawa?\nA. Satu\nB. Dua\nC. Tiga\nD. Empat"),
+    )
+
+    # WORDPLAY-SEEDS logs cleanly even when seeds are empty
+    monkeypatch.setattr(
+        client,
+        "complete_wordplay_seeds",
+        lambda **kwargs: {"slang_roots": [], "syllable_puns": [], "literal_traits": [], "en_idioms": []},
+    )
+    solver_seed = solver_mod.QuizSolver(client=client)
+    try:
+        ps = solver_seed.pre_solve_question(
+            "Tebak-tebakan apa yang bikin ketawa?",
+            profile_key="pay_to_win",
+            wait_for_result=True,
+            wait_timeout_sec=1.5,
+        )
+        assert ps.status == "SEEDS_READY"
+        assert "[WORDPLAY-SEEDS |" in capsys.readouterr().out
+    finally:
+        pass
+
+    # Slow G3.5 -> backup G3.1L agrees with LOW_GUESS qwen4-max ("A"), while G3.5 returns HIGH_LOGIC ("B")
+    def _mock_joke_votes(**kwargs):
+        mid = str(kwargs.get("model_id") or "")
+        if "qwen4" in mid:
+            return {
+                "letter": "A",
+                "text": "Satu",
+                "answer": "A. Satu",
+                "reasoning": "Hanya tebakan acak.",
+                "confidence_tier": "LOW_GUESS",
+                "question_type": "PUN_JOKE_AMBIGUOUS",
+                "model": mid,
+            }
+        if "3.1-flash-lite" in mid or "luna" in mid:
+            return {
+                "letter": "A",
+                "text": "Satu",
+                "answer": "A. Satu",
+                "reasoning": "Tebakan cepat opsi A.",
+                "confidence_tier": "LOW_GUESS",
+                "question_type": "PUN_JOKE_AMBIGUOUS",
+                "model": mid,
+            }
+        time.sleep(0.05)
+        return {
+            "letter": "B",
+            "text": "Dua",
+            "answer": "B. Dua",
+            "reasoning": "Plesetan bunyi mengarah ke opsi Dua.",
+            "confidence_tier": "HIGH_LOGIC",
+            "question_type": "PUN_JOKE_AMBIGUOUS",
+            "punchline_strength": "EXACT_CLASSIC_PUN",
+            "model": mid,
+        }
+
+    monkeypatch.setattr(client, "complete_quiz", _mock_joke_votes)
+    solver = solver_mod.QuizSolver(client=client)
+    try:
+        out, st = solver.solve_card_image(
+            _make_dummy_jpeg_bytes(),
+            source="manual",
+            profile_key="pay_to_win",
+            search_mode="off",
+            bypass_cache=True,
+        )
+        assert st == 200
+        assert out["letter"] == "B"
+        assert out["needs_check"] is True
+        assert out.get("alt_answer") or out.get("backup_options")
+    finally:
+        client.close()
+        reset_model_caps()
+
 
 
 
