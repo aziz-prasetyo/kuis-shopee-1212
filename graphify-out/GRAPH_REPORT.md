@@ -7,11 +7,11 @@
 
 ## Summary
 - 1182 nodes · 3098 edges · 84 communities (52 shown, 32 thin omitted)
-- Extraction: 83% EXTRACTED · 17% INFERRED · 0% AMBIGUOUS · INFERRED: 528 edges (avg confidence: 0.88)
+- Extraction: 85% EXTRACTED · 15% INFERRED · 0% AMBIGUOUS · INFERRED: 468 edges (avg confidence: 0.89)
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `bf046aae`
+- Built from commit: `d54998eb`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -106,22 +106,22 @@
 4. `_make_dummy_jpeg_bytes()` - 56 edges
 5. `extract_structured_card_ocr()` - 45 edges
 6. `_make_fake_response()` - 38 edges
-7. `get_model_caps()` - 32 edges
-8. `CallProgress` - 32 edges
-9. `render_synthetic_shopee_screen()` - 32 edges
+7. `render_synthetic_shopee_screen()` - 32 edges
+8. `get_model_caps()` - 32 edges
+9. `CallProgress` - 32 edges
 10. `create_app()` - 31 edges
 
 ## Surprising Connections (you probably didn't know these)
 - `test_numeric_unit_presolve_match_km_disambiguation()` --uses--> `PreSolveResult`  [INFERRED]
   tests/test_core.py → src/quiz_assistant/solver.py
-- `test_persistent_tesseract_close_is_idempotent()` --uses--> `PersistentTesseract`  [INFERRED]
-  tests/test_core.py → src/quiz_assistant/ocr_guard.py
-- `test_question_has_embedded_graphic_and_text_first_auto_vision_fallback()` --uses--> `StructuredCardOCR`  [INFERRED]
-  tests/test_core.py → src/quiz_assistant/ocr_guard.py
-- `test_relaxed_deadlines_asymmetric_grace_cipher_route_and_secondary_cap()` --uses--> `StructuredCardOCR`  [INFERRED]
-  tests/test_core.py → src/quiz_assistant/ocr_guard.py
-- `test_tier_first_math_word_phonetic_pun_override_and_escalated_grace()` --uses--> `StructuredCardOCR`  [INFERRED]
-  tests/test_core.py → src/quiz_assistant/ocr_guard.py
+- `run_probe_cheap_smart()` --uses--> `CallProgress`  [INFERRED]
+  scripts/probe_cheap_smart.py → src/quiz_assistant/sumopod_client.py
+- `run_probe_cheap_smart()` --uses--> `SumoPodClient`  [INFERRED]
+  scripts/probe_cheap_smart.py → src/quiz_assistant/sumopod_client.py
+- `main()` --uses--> `QuizSolver`  [INFERRED]
+  scripts/run_benchmark.py → src/quiz_assistant/solver.py
+- `main()` --uses--> `SumoPodClient`  [INFERRED]
+  scripts/run_benchmark.py → src/quiz_assistant/sumopod_client.py
 
 ## Import Cycles
 - None detected.
@@ -337,7 +337,7 @@ Cohesion: 0.67
 Nodes (3): Python Performance Optimization Advanced Reference, Python Performance Optimization Details, Python Performance Optimization Skill
 
 ## Knowledge Gaps
-- **54 isolated node(s):** `AsyncDatabaseConnection`, `WebSocketServer`, `Coroutines and Tasks`, `asyncio Event Loop`, `Python Anti-Patterns Review Checklist` (+49 more)
+- **54 isolated node(s):** `quiz-assistant`, `AsyncDatabaseConnection`, `WebSocketServer`, `Coroutines and Tasks`, `asyncio Event Loop` (+49 more)
   These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 519 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
 - **32 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
@@ -345,10 +345,10 @@ Nodes (3): Python Performance Optimization Advanced Reference, Python Performanc
 _Questions this graph is uniquely positioned to answer:_
 
 - **Why does `QuizSolver` connect `QuizSolver` to `.solve_card_image`, `test_core.py`, `SumoPodClient`, `Any`, `CallProgress`, `solver.py`, `_make_fake_response`, `cli.py`, `prompts.py`, `._solve_eco_smart`, `._solve_tri_ensemble`, `get_profile`, `reset_model_caps`, `config.py`, `create_app`, `benchmark.py`, `test_tier_first_math_word_phonetic_pun_override_and_escalated_grace`, `test_pay_to_win_smart_arbiter_domain_tiebreak_google_backup_and_consensus_calibration`, `test_transport_hardening_branch_b_emergency_rescue_buffer_salvage_and_pool_recycle`, `test_relaxed_deadlines_asymmetric_grace_cipher_route_and_secondary_cap`, `_evaluate_items`, `Any`, `test_wordplay_seed_prewarm_and_compact_joke_caps`, `test_concurrent_phase1_atomic_dedup_and_top_chrome_mask`, `test_eco_smart_zero_result_guard_fast_hedge_grace_and_early_release`, `test_eco_smart_solo_hedge_verify_and_risky_dual_routing`, `test_tri_ensemble_early_lock_2_of_3_cancels_third`, `_InFlightHandle`, `test_phase2_single_flight_dedup_coalesces_concurrent_calls`, `.pre_solve_cache_lock`, `test_riddle_lateral_routing_eco_qwen_g35_and_punchline_tiebreak`?**
-  _High betweenness centrality (0.092) - this node is a cross-community bridge._
+  _High betweenness centrality (0.110) - this node is a cross-community bridge._
 - **Are the 68 inferred relationships involving `QuizSolver` (e.g. with `main()` and `main()`) actually correct?**
   _`QuizSolver` has 68 INFERRED edges - model-reasoned connections that need verification._
-- **What connects `AsyncDatabaseConnection`, `WebSocketServer`, `Coroutines and Tasks` to the rest of the system?**
+- **What connects `quiz-assistant`, `AsyncDatabaseConnection`, `WebSocketServer` to the rest of the system?**
   _54 weakly-connected nodes found - possible documentation gaps or missing edges._
 - **Should `.solve_card_image` be split into smaller, more focused modules?**
   _Cohesion score 0.08668076109936575 - nodes in this community are weakly interconnected._

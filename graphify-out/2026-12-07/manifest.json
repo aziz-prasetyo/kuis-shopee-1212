@@ -36,10 +36,10 @@
     "semantic_hash": "04704ce692ae83bfd2d9c6e6e8e47580"
   },
   "scripts/scrcpy_quiz.ps1": {
-    "mtime": 1796580885.7482696,
-    "seen": 1796614400.1759694,
-    "ast_hash": "a73d615083850ff13e95db069f525bf6",
-    "semantic_hash": "a73d615083850ff13e95db069f525bf6"
+    "mtime": 1796618730.1992736,
+    "seen": 1796620143.8093827,
+    "ast_hash": "2a992c3e64a14960a3806acf1df1bcac",
+    "semantic_hash": ""
   },
   "skills-lock.json": {
     "mtime": 1796612350.4962559,
@@ -73,10 +73,10 @@
     "semantic_hash": "ef6c288790006d218cdb68d889b112d5"
   },
   "src/quiz_assistant/config.py": {
-    "mtime": 1796578583.2087004,
-    "seen": 1796614400.176049,
-    "ast_hash": "909cdb7ca8e41565a33b903cc6884b4e",
-    "semantic_hash": "909cdb7ca8e41565a33b903cc6884b4e"
+    "mtime": 1796618577.3712828,
+    "seen": 1796620143.809389,
+    "ast_hash": "f24bbf2c32082752088824359e0ba93a",
+    "semantic_hash": ""
   },
   "src/quiz_assistant/frame_stability.py": {
     "mtime": 1796391140.8520117,
@@ -85,10 +85,10 @@
     "semantic_hash": "a7b7fc6e9539003213220d2c6f28d9e2"
   },
   "src/quiz_assistant/ocr_guard.py": {
-    "mtime": 1796585446.951418,
-    "seen": 1796614400.1760802,
-    "ast_hash": "3acc3f172ab769eae5a8cb509af70ff2",
-    "semantic_hash": "3acc3f172ab769eae5a8cb509af70ff2"
+    "mtime": 1796619875.2672112,
+    "seen": 1796620143.8093908,
+    "ast_hash": "fa69d189275fb3f90fa18da29b48c200",
+    "semantic_hash": ""
   },
   "src/quiz_assistant/phonetics.py": {
     "mtime": 1796221285.4949148,
@@ -109,16 +109,16 @@
     "semantic_hash": "7e9918672ae235ea616355eba9fad8f3"
   },
   "src/quiz_assistant/solver.py": {
-    "mtime": 1796585638.0513809,
-    "seen": 1796614400.1761408,
-    "ast_hash": "56557fb7f48c9725119ebc3cc5b9c675",
-    "semantic_hash": "56557fb7f48c9725119ebc3cc5b9c675"
+    "mtime": 1796618730.1312737,
+    "seen": 1796620143.8093958,
+    "ast_hash": "107dea9d2b836dea58f53b02c3935fcc",
+    "semantic_hash": ""
   },
   "src/quiz_assistant/sumopod_client.py": {
-    "mtime": 1796585652.1393788,
-    "seen": 1796614400.1761556,
-    "ast_hash": "89466663efece6562b85f38c0130be7c",
-    "semantic_hash": "89466663efece6562b85f38c0130be7c"
+    "mtime": 1796618730.0472736,
+    "seen": 1796620143.8093967,
+    "ast_hash": "1aa3b786e8f916028e92fdd23e176e05",
+    "semantic_hash": ""
   },
   "src/quiz_assistant/tunnel.py": {
     "mtime": 1796578324.420748,
@@ -133,9 +133,207 @@
     "semantic_hash": "d55364d4cad898798bf997e428c7dabd"
   },
   "tests/test_core.py": {
-    "mtime": 1796585786.8393552,
-    "seen": 1796614400.1762004,
-    "ast_hash": "f51075d63b5ffb0eedf055c4c9d054e3",
-    "semantic_hash": "f51075d63b5ffb0eedf055c4c9d054e3"
+    "mtime": 1796619959.611206,
+    "seen": 1796620143.809399,
+    "ast_hash": "a1bd912f3c448b73a8d77b8cb87a34af",
+    "semantic_hash": ""
+  },
+  "src/quiz_assistant/screen_layout.py": {
+    "mtime": 1796620068.9792,
+    "seen": 1796620143.8093936,
+    "ast_hash": "d740242aa463d741a2ffaf1cc8c0f768",
+    "semantic_hash": ""
+  },
+  ".agents/skills/async-python-patterns/SKILL.md": {
+    "mtime": 1796611802.669774,
+    "seen": 1796620143.8093996,
+    "ast_hash": "803b3da8d4d97ec10d4ba213b1f804d2",
+    "semantic_hash": ""
+  },
+  ".agents/skills/async-python-patterns/references/details.md": {
+    "mtime": 1796611802.6701224,
+    "seen": 1796620143.8094006,
+    "ast_hash": "e7893500e1e407688b3a8f88525bc1d4",
+    "semantic_hash": ""
+  },
+  ".agents/skills/flask-python/SKILL.md": {
+    "mtime": 1796612204.7578192,
+    "seen": 1796620143.8094013,
+    "ast_hash": "680707b558d8355f2699809c4af091a1",
+    "semantic_hash": ""
+  },
+  ".agents/skills/frontend-design/LICENSE.txt": {
+    "mtime": 1796611456.9692502,
+    "seen": 1796620143.8094018,
+    "ast_hash": "2ee41112a44fe7014dce33e26468ba93",
+    "semantic_hash": ""
+  },
+  ".agents/skills/frontend-design/SKILL.md": {
+    "mtime": 1796611456.969289,
+    "seen": 1796620143.8094025,
+    "ast_hash": "7d6df6b2e98e38f8b86046325dc6afd0",
+    "semantic_hash": ""
+  },
+  ".agents/skills/python-anti-patterns/SKILL.md": {
+    "mtime": 1796611976.5268514,
+    "seen": 1796620143.8094032,
+    "ast_hash": "c600fab3183baa60112bb8950a63d92b",
+    "semantic_hash": ""
+  },
+  ".agents/skills/python-code-style/SKILL.md": {
+    "mtime": 1796611835.3267767,
+    "seen": 1796620143.809404,
+    "ast_hash": "4097767c4998cfc11c50ff3de0ded898",
+    "semantic_hash": ""
+  },
+  ".agents/skills/python-configuration/SKILL.md": {
+    "mtime": 1796612111.384506,
+    "seen": 1796620143.8094044,
+    "ast_hash": "86ec9acd1cf6fe44c20f017da76f16ca",
+    "semantic_hash": ""
+  },
+  ".agents/skills/python-configuration/references/details.md": {
+    "mtime": 1796612111.3848214,
+    "seen": 1796620143.809405,
+    "ast_hash": "2123d092b06709ec469d164838eb0f8d",
+    "semantic_hash": ""
+  },
+  ".agents/skills/python-design-patterns/SKILL.md": {
+    "mtime": 1796611770.2163546,
+    "seen": 1796620143.809406,
+    "ast_hash": "f7a552f320bb68150a651ccc0b0d3de9",
+    "semantic_hash": ""
+  },
+  ".agents/skills/python-design-patterns/references/details.md": {
+    "mtime": 1796611770.2168276,
+    "seen": 1796620143.8094065,
+    "ast_hash": "811c40c7328e2d5f61fd8789eac01ba0",
+    "semantic_hash": ""
+  },
+  ".agents/skills/python-error-handling/SKILL.md": {
+    "mtime": 1796611917.0308206,
+    "seen": 1796620143.8094072,
+    "ast_hash": "8a60460ff5c94906ee3bd6653e046cba",
+    "semantic_hash": ""
+  },
+  ".agents/skills/python-error-handling/references/details.md": {
+    "mtime": 1796611917.0311458,
+    "seen": 1796620143.809408,
+    "ast_hash": "2c36fc09cc2ab1fe20584837c37b1ef8",
+    "semantic_hash": ""
+  },
+  ".agents/skills/python-performance-optimization/SKILL.md": {
+    "mtime": 1796611741.8451993,
+    "seen": 1796620143.8094084,
+    "ast_hash": "78ad19614cea94081333d57f4df3376c",
+    "semantic_hash": ""
+  },
+  ".agents/skills/python-performance-optimization/references/advanced-patterns.md": {
+    "mtime": 1796611741.84554,
+    "seen": 1796620143.8094094,
+    "ast_hash": "31ac3bf0caaa73b0c655d48151469924",
+    "semantic_hash": ""
+  },
+  ".agents/skills/python-performance-optimization/references/details.md": {
+    "mtime": 1796611741.8455997,
+    "seen": 1796620143.8094099,
+    "ast_hash": "4eb69bb89b61f5b2c629f91fe4745f40",
+    "semantic_hash": ""
+  },
+  ".agents/skills/python-project-structure/SKILL.md": {
+    "mtime": 1796611877.2387006,
+    "seen": 1796620143.8094106,
+    "ast_hash": "d81c30ec39f5847a11656a26079535c7",
+    "semantic_hash": ""
+  },
+  ".agents/skills/python-resource-management/SKILL.md": {
+    "mtime": 1796612049.3610966,
+    "seen": 1796620143.809411,
+    "ast_hash": "d00c90c4ffe6e1e613ab378ffb8fae8f",
+    "semantic_hash": ""
+  },
+  ".agents/skills/python-resource-management/references/details.md": {
+    "mtime": 1796612049.3615205,
+    "seen": 1796620143.8094115,
+    "ast_hash": "62f6d8b449d323b8db633f8b5a0bf18c",
+    "semantic_hash": ""
+  },
+  ".agents/skills/python-testing-patterns/SKILL.md": {
+    "mtime": 1796611705.352706,
+    "seen": 1796620143.8094134,
+    "ast_hash": "96545dc675842aecbcf4c46deb90eae7",
+    "semantic_hash": ""
+  },
+  ".agents/skills/python-testing-patterns/references/advanced-patterns.md": {
+    "mtime": 1796611705.3531363,
+    "seen": 1796620143.809414,
+    "ast_hash": "e5a576919073289bd4e7fd7f9adb8388",
+    "semantic_hash": ""
+  },
+  ".agents/skills/python-testing-patterns/references/details.md": {
+    "mtime": 1796611705.3531618,
+    "seen": 1796620143.8094146,
+    "ast_hash": "d65e52e02fe40e683393147047585385",
+    "semantic_hash": ""
+  },
+  ".agents/skills/python-type-safety/SKILL.md": {
+    "mtime": 1796612017.0507123,
+    "seen": 1796620143.809415,
+    "ast_hash": "3772823fbdd3b8ace98f4d910399ae6e",
+    "semantic_hash": ""
+  },
+  ".agents/skills/python-type-safety/references/details.md": {
+    "mtime": 1796612017.0511146,
+    "seen": 1796620143.8094156,
+    "ast_hash": "36ec8cea212bdd4f478b142253d78b05",
+    "semantic_hash": ""
+  },
+  ".agents/skills/smart-ocr/SKILL.md": {
+    "mtime": 1796611669.6405032,
+    "seen": 1796620143.8094165,
+    "ast_hash": "9523eb12cb2668c4438845a506885ec6",
+    "semantic_hash": ""
+  },
+  ".agents/skills/tailwind-design-system/SKILL.md": {
+    "mtime": 1796612350.4952912,
+    "seen": 1796620143.809417,
+    "ast_hash": "b542947c1c581e7fb6a60f2cabdf0ad2",
+    "semantic_hash": ""
+  },
+  ".agents/skills/tailwind-design-system/references/advanced-patterns.md": {
+    "mtime": 1796612350.4962559,
+    "seen": 1796620143.8094177,
+    "ast_hash": "6cfdb9e4d105b518738f352b1a306967",
+    "semantic_hash": ""
+  },
+  ".agents/skills/tailwind-design-system/references/details.md": {
+    "mtime": 1796612350.4962325,
+    "seen": 1796620143.8094182,
+    "ast_hash": "4a4990042c36e0256a21d14d42388b6d",
+    "semantic_hash": ""
+  },
+  "AGENTS.md": {
+    "mtime": 1796613639.802943,
+    "seen": 1796620143.809419,
+    "ast_hash": "83002ea5db332b40a385c8bc35c52169",
+    "semantic_hash": ""
+  },
+  "README.md": {
+    "mtime": 1796367385.7475588,
+    "seen": 1796620143.8094196,
+    "ast_hash": "0816ebf56218ceb8f7a2809040f6176d",
+    "semantic_hash": ""
+  },
+  "requirements.txt": {
+    "mtime": 1796578324.3713887,
+    "seen": 1796620143.8094203,
+    "ast_hash": "6eb486ea10c13851f9df6c8dba9d3e04",
+    "semantic_hash": ""
+  },
+  "src/quiz_assistant/templates/index.html": {
+    "mtime": 1796619559.2312288,
+    "seen": 1796620143.8094208,
+    "ast_hash": "16496fb52ce6bdeef353f7b78b47c894",
+    "semantic_hash": ""
   }
 }
