@@ -32,6 +32,7 @@ from .config import (
     is_night_turbo_window,
     load_api_key,
     resolve_profile_key,
+    resolve_option_settle_ms,
     resolve_transition_settle_ms,
 )
 from .solver import QuizSolver
@@ -201,12 +202,14 @@ def create_app(
     default_profile: str = DEFAULT_PROFILE,
     default_search_mode: str = DEFAULT_SEARCH_MODE,
     transition_settle_ms: int | None = None,
+    option_settle_ms: int | None = None,
     default_stop_on_spectator: bool | None = None,
     default_night_turbo: bool | None = None,
 ) -> tuple[Flask, str, QuizSolver]:
     """Create and configure the Flask app, session token, and QuizSolver."""
     default_profile = resolve_profile_key(default_profile)
     settle_ms = resolve_transition_settle_ms(transition_settle_ms)
+    opt_settle_ms = resolve_option_settle_ms(option_settle_ms, transition_settle_ms=settle_ms)
     effective_poll_ms = min(
         CAPTURE_POLL_MS,
         max(50, settle_ms // max(1, STABLE_CONSECUTIVE_FRAMES)),
@@ -278,6 +281,7 @@ def create_app(
                 "night_turbo_model": NIGHT_TURBO_MODEL,
                 "profiles": list(MODEL_PROFILES.keys()),
                 "transition_settle_ms": settle_ms,
+            "option_settle_ms": opt_settle_ms,
                 "capture_poll_ms": CAPTURE_POLL_MS,
                 "effective_poll_ms": effective_poll_ms,
                 "stable_consecutive_frames": STABLE_CONSECUTIVE_FRAMES,
@@ -324,6 +328,7 @@ def create_app(
             "default_profile": default_profile,
             "default_search_mode": default_search_mode,
             "transition_settle_ms": settle_ms,
+            "option_settle_ms": opt_settle_ms,
         }
         if note:
             resp_body["night_turbo_note"] = note
@@ -399,6 +404,7 @@ def create_app(
             default_profile=default_profile,
             default_search_mode=default_search_mode,
             transition_settle_ms=settle_ms,
+            option_settle_ms=opt_settle_ms,
             capture_poll_ms=CAPTURE_POLL_MS,
             effective_poll_ms=effective_poll_ms,
             stable_consecutive_frames=STABLE_CONSECUTIVE_FRAMES,

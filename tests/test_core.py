@@ -12058,7 +12058,8 @@ def test_night_turbo_time_gating_and_ui_craft(monkeypatch) -> None:
     assert "&mdash;" not in html_src
 
     # Polish pass smoke checks
-    assert 'id="spectatorStateBadge" class="w-[126px] shrink-0 whitespace-nowrap' in html_src
+    assert 'id="spectatorStateBadge" class="w-[122px] inline-flex items-center border-l-2' in html_src
+    assert 'flex items-center justify-end gap-3 shrink-0 flex-nowrap' in html_src
     assert 'id="btnSpectatorStop" class="w-[144px] h-9 inline-flex items-center justify-center gap-2 shrink-0 whitespace-nowrap' in html_src
     assert 'id="btnSpectatorStart" class="w-[144px] h-9 inline-flex items-center justify-center gap-2 shrink-0 whitespace-nowrap' in html_src
     assert "Mode Penonton dihentikan paksa" not in html_src
@@ -12068,6 +12069,17 @@ def test_night_turbo_time_gating_and_ui_craft(monkeypatch) -> None:
     assert "function setPhaseIndicator(" in html_src
     assert 'id="heroPhasePing"' not in html_src
     assert 'id="heroPhaseDot" class="w-2.5 h-2.5 rounded-full shrink-0' in html_src
+    assert 'w-[112px] inline-flex items-center justify-end gap-1.5 shrink-0 whitespace-nowrap overflow-hidden' in html_src
+    assert 'w-[64px] inline-flex' not in html_src
+    assert cfg.DEFAULT_TRANSITION_SETTLE_MS == 220
+    assert cfg.DEFAULT_OPTION_SETTLE_MS == 330
+    assert cfg.resolve_option_settle_ms(None) == 330
+    assert cfg.resolve_option_settle_ms(100) == 280
+    assert cfg.resolve_option_settle_ms(900) == 600
+    assert "optionSettleMs" in html_src
+    assert "bandCount === 4" in html_src
+    assert "optMad <= 2.5" in html_src
+    assert "fourBandElapsed >= 550" in html_src
     assert "outline: none !important;" in html_src
     assert "focus:outline-none focus-visible:outline-none focus:ring-0" in html_src
 

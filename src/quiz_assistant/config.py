@@ -665,6 +665,33 @@ def resolve_transition_settle_ms(raw_value: str | int | float | None = None) -> 
 
 TRANSITION_SETTLE_MS = resolve_transition_settle_ms()
 
+OPTION_SETTLE_MIN_MS = 280
+OPTION_SETTLE_MAX_MS = 600
+DEFAULT_OPTION_SETTLE_MS = 330
+
+
+def resolve_option_settle_ms(
+    raw_value: str | int | float | None = None,
+    transition_settle_ms: int | None = None,
+) -> int:
+    """Parse and clamp QUIZ_OPTION_SETTLE_MS into [280, 600] ms (default max(330, transition_settle_ms + 110))."""
+    base_default = (
+        max(DEFAULT_OPTION_SETTLE_MS, int(transition_settle_ms) + 110)
+        if transition_settle_ms is not None
+        else DEFAULT_OPTION_SETTLE_MS
+    )
+    val = os.getenv("QUIZ_OPTION_SETTLE_MS") if raw_value is None else raw_value
+    if val is None or str(val).strip() == "":
+        return max(OPTION_SETTLE_MIN_MS, min(OPTION_SETTLE_MAX_MS, base_default))
+    try:
+        parsed = int(round(float(str(val).strip())))
+    except (TypeError, ValueError):
+        return max(OPTION_SETTLE_MIN_MS, min(OPTION_SETTLE_MAX_MS, base_default))
+    return max(OPTION_SETTLE_MIN_MS, min(OPTION_SETTLE_MAX_MS, parsed))
+
+
+OPTION_SETTLE_MS = resolve_option_settle_ms(transition_settle_ms=TRANSITION_SETTLE_MS)
+
 SEARCH_MODES = ("auto", "always", "off")
 DEFAULT_SEARCH_MODE = os.getenv("QUIZ_SEARCH_MODE", "off").strip().lower()
 if DEFAULT_SEARCH_MODE not in SEARCH_MODES:

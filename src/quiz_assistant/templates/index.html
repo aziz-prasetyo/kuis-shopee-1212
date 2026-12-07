@@ -474,7 +474,7 @@
 <body>
   <div class="max-w-[1240px] mx-auto px-4 py-4 flex flex-col gap-4">
     <!-- 1. Varied, Non-Linear Header Card -->
-    <header class="bg-white border border-slate-200/90 rounded-2xl px-5 py-3.5 shadow-xs grid grid-cols-1 lg:grid-cols-[1.2fr_auto_1fr] items-center gap-4">
+    <header class="bg-white border border-slate-200/90 rounded-2xl px-5 py-3.5 shadow-xs flex flex-wrap lg:flex-nowrap items-center justify-between gap-4">
       <!-- Left Zone: Brand Identity + 10-Segment Progress + Profile Label -->
       <div class="flex flex-col gap-2">
         <div class="flex items-center gap-2.5">
@@ -525,15 +525,15 @@
       </div>
 
       <!-- Right Zone: Live Pulse Status + Mode Control -->
-      <div class="flex items-center justify-end gap-3.5 flex-wrap">
-        <div class="w-[64px] inline-flex items-center gap-1.5 shrink-0 whitespace-nowrap">
+      <div class="flex items-center justify-end gap-3 shrink-0 flex-nowrap">
+        <div class="w-[112px] inline-flex items-center justify-end gap-1.5 shrink-0 whitespace-nowrap overflow-hidden">
           <span class="relative flex h-2.5 w-2.5 shrink-0">
             <span id="ssePingRing" class="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
             <span id="ssePingCore" class="relative inline-flex rounded-full h-2.5 w-2.5 bg-emerald-500"></span>
           </span>
           <span id="sseStatusBadge" class="text-xs font-semibold text-slate-800 whitespace-nowrap">Live</span>
         </div>
-        <span id="spectatorStateBadge" class="w-[126px] shrink-0 whitespace-nowrap border-l-2 border-[#1677FF] pl-2.5 text-xs font-semibold text-slate-700">Pemain Aktif</span>
+        <span id="spectatorStateBadge" class="w-[122px] inline-flex items-center border-l-2 border-[#1677FF] pl-2.5 h-5 text-xs font-semibold text-slate-700 shrink-0 whitespace-nowrap">Pemain Aktif</span>
         <button type="button" id="btnSpectatorStop" class="w-[144px] h-9 inline-flex items-center justify-center gap-2 shrink-0 whitespace-nowrap rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold cursor-pointer focus:outline-none focus:ring-0" title="Hentikan paksa solving saat Mode Penonton">
           <svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="12" cy="12" r="10"/><rect x="9" y="9" width="6" height="6" fill="currentColor"/></svg>
           <span>Stop Penonton</span>
@@ -898,6 +898,8 @@
     const FETCH_TIMEOUT_MS = 8800;
     const PHASE2_SUBMIT_COOLDOWN_MS = 1800;
     const TRANSITION_SETTLE_MS = {{ transition_settle_ms | tojson }};
+    const OPTION_SETTLE_MS = {{ (option_settle_ms if option_settle_ms is defined else 330) | tojson }};
+    const optionSettleMs = Math.max(330, Number(OPTION_SETTLE_MS || 330), TRANSITION_SETTLE_MS + 110);
     const CAPTURE_POLL_MS = {{ capture_poll_ms | tojson }};
     const EFFECTIVE_POLL_MS = {{ effective_poll_ms | tojson }};
     const REQUIRED_STABLE_FRAMES = {{ stable_consecutive_frames | tojson }};
@@ -962,6 +964,7 @@
       optStartPct: 35.6,
       optEndPct: 97,
       hasVisibleOptions: false,
+      visibleBandCount: 0,
       upperBlueStatsRatio: 0,
       isActiveUpper: false,
       isSpectator: false
@@ -996,6 +999,8 @@
     let optPrevLumaGrid = null;
     let optStableSince = 0;
     let optStableFrames = 0;
+    let optThreeBandSince = 0;
+    let optFourBandSince = 0;
     let awaitingVisibleOptTicks = 0;
 
     let resultTicks = 0;
@@ -1067,6 +1072,8 @@
       optPrevLumaGrid = null;
       optStableSince = 0;
       optStableFrames = 0;
+      optThreeBandSince = 0;
+      optFourBandSince = 0;
       awaitingVisibleOptTicks = 0;
     }
 
@@ -1571,17 +1578,17 @@
     function syncSpectatorControlUI() {
       if (spectatorStopped) {
         spectatorStateBadge.textContent = "Penonton Dijeda";
-        spectatorStateBadge.className = "w-[126px] shrink-0 whitespace-nowrap border-l-2 border-rose-600 pl-2.5 text-xs font-semibold text-rose-700";
+        spectatorStateBadge.className = "w-[122px] inline-flex items-center border-l-2 border-rose-600 pl-2.5 h-5 text-xs font-semibold text-rose-700 shrink-0 whitespace-nowrap";
         btnSpectatorStop.style.display = "none";
         btnSpectatorStart.style.display = "inline-flex";
       } else if (sessionSpectatorMode || detectedSpectatorMode) {
         spectatorStateBadge.textContent = "Mode Penonton";
-        spectatorStateBadge.className = "w-[126px] shrink-0 whitespace-nowrap border-l-2 border-purple-600 pl-2.5 text-xs font-semibold text-purple-700";
+        spectatorStateBadge.className = "w-[122px] inline-flex items-center border-l-2 border-purple-600 pl-2.5 h-5 text-xs font-semibold text-purple-700 shrink-0 whitespace-nowrap";
         btnSpectatorStop.style.display = "inline-flex";
         btnSpectatorStart.style.display = "none";
       } else {
         spectatorStateBadge.textContent = "Pemain Aktif";
-        spectatorStateBadge.className = "w-[126px] shrink-0 whitespace-nowrap border-l-2 border-[#1677FF] pl-2.5 text-xs font-semibold text-slate-700";
+        spectatorStateBadge.className = "w-[122px] inline-flex items-center border-l-2 border-[#1677FF] pl-2.5 h-5 text-xs font-semibold text-slate-700 shrink-0 whitespace-nowrap";
         btnSpectatorStop.style.display = "inline-flex";
         btnSpectatorStart.style.display = "none";
       }
@@ -2730,6 +2737,7 @@
           optStartPct,
           optEndPct: Math.round(bottomD * 1000) / 10,
           hasVisibleOptions,
+          visibleBandCount: passedOptBands,
           upperBlueStatsRatio,
           isActiveUpper,
           isSpectator
@@ -3037,6 +3045,7 @@
         isSpectatorVisual,
         isAnswerReveal,
         hasVisibleOptions: Boolean(detectedCardBox && detectedCardBox.hasVisibleOptions),
+        visibleBandCount: Number((detectedCardBox && detectedCardBox.visibleBandCount) || 0),
         inkGrid,
         lumaGrid,
         qInkGrid,
@@ -3158,25 +3167,55 @@
         resetOptionsWindow();
         return;
       }
+      const bandCount = Number(info.visibleBandCount || 0);
+      if (bandCount === 4) {
+        if (optFourBandSince === 0) optFourBandSince = now;
+        optThreeBandSince = 0;
+      } else if (bandCount >= 3) {
+        if (optThreeBandSince === 0) optThreeBandSince = now;
+        optFourBandSince = 0;
+      } else {
+        optThreeBandSince = 0;
+        optFourBandSince = 0;
+        optStableSince = 0;
+        optStableFrames = 0;
+        return;
+      }
+
+      const bandsReady = (bandCount === 4) || (optThreeBandSince > 0 && (now - optThreeBandSince) >= 440);
+      if (!bandsReady) {
+        optPrevGrid = info.optInkGrid;
+        optPrevLumaGrid = info.optLumaGrid;
+        optStableSince = 0;
+        optStableFrames = 0;
+        autoStatusEl.textContent = `[#${solvedCount}/10 ${lockTag}] OPSI_MUNCUL (${bandCount}/4) | lock_q=${lastLockQMs}ms`;
+        return;
+      }
+
       if (!optPrevGrid || !optPrevLumaGrid) {
         optPrevGrid = info.optInkGrid;
         optPrevLumaGrid = info.optLumaGrid;
         optStableSince = now;
         optStableFrames = 0;
-        autoStatusEl.textContent = `[#${solvedCount}/10 ${lockTag}] OPSI_MUNCUL 0/${TRANSITION_SETTLE_MS}ms (lock_q=${lastLockQMs}ms)`;
+        autoStatusEl.textContent = `[#${solvedCount}/10 ${lockTag}] OPSI_MUNCUL 0/${optionSettleMs}ms (lock_q=${lastLockQMs}ms)`;
         return;
       }
 
       const dPrevOptInk = gridDiff(info.optInkGrid, optPrevGrid);
       const dPrevOptLuma = lumaGridDiff(info.optLumaGrid, optPrevLumaGrid);
+      const optMad = dPrevOptLuma * 255.0;
       optPrevGrid = info.optInkGrid;
       optPrevLumaGrid = info.optLumaGrid;
 
-      if (dPrevOptInk < 0.10 && dPrevOptLuma < 0.035) {
+      const fourBandElapsed = optFourBandSince > 0 ? Math.max(0, Math.round(now - optFourBandSince)) : 0;
+      const maxWaitReached = (bandCount === 4 && fourBandElapsed >= 550);
+      const motionSettled = (dPrevOptInk < 0.10 && optMad <= 2.5);
+
+      if (motionSettled || maxWaitReached) {
         if (optStableSince === 0) optStableSince = now;
         optStableFrames++;
         const lockOptMs = Math.max(0, Math.round(now - optStableSince));
-        if (optStableFrames >= REQUIRED_STABLE_FRAMES && lockOptMs >= Math.max(0, TRANSITION_SETTLE_MS - 10)) {
+        if (maxWaitReached || (optStableFrames >= REQUIRED_STABLE_FRAMES && lockOptMs >= Math.max(0, optionSettleMs - 10))) {
           resetOptionsWindow();
           syncAutoCardNow();
           const freshInfo = analyzeCardFrame();
@@ -3191,19 +3230,19 @@
           activeFullGridSnapshot = freshInfo.inkGrid;
           optionsPlaceholderSnapshot = null;
           console.info(
-            `[AUTO-LOCK-OPT] Options revealed & settled | lock_q_ms=${lastLockQMs}ms lock_opt_ms=${lockOptMs}ms`
+            `[AUTO-LOCK] lock_q_ms=${lastLockQMs}ms lock_opt_ms=${lockOptMs}ms (target_q=${TRANSITION_SETTLE_MS}ms target_opt=${optionSettleMs}ms)`
           );
           autoStatusEl.textContent = `OPSI A-D TERKUNCI (lock_q=${lastLockQMs}ms lock_opt=${lockOptMs}ms)`;
           solveNow("auto", freshInfo, lastLockQMs, lockOptMs, "OPTIONS_REVEAL");
           return;
         }
-        autoStatusEl.textContent = `[#${solvedCount}/10 ${lockTag}] STABILISASI_OPSI ${lockOptMs}/${TRANSITION_SETTLE_MS}ms (${optStableFrames}/${REQUIRED_STABLE_FRAMES}f)`;
+        autoStatusEl.textContent = `[#${solvedCount}/10 ${lockTag}] STABILISASI_OPSI ${lockOptMs}/${optionSettleMs}ms (${optStableFrames}/${REQUIRED_STABLE_FRAMES}f)`;
         return;
       }
 
       optStableSince = now;
       optStableFrames = 0;
-      autoStatusEl.textContent = `[#${solvedCount}/10 ${lockTag}] TRANSISI_OPSI | dInk:${Math.round(dPrevOptInk * 100)}%`;
+      autoStatusEl.textContent = `[#${solvedCount}/10 ${lockTag}] TRANSISI_OPSI | optMad:${optMad.toFixed(1)}`;
     }
 
     let scanTickMod = 0;
