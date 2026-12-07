@@ -7,11 +7,11 @@
 
 ## Summary
 - 1274 nodes · 3184 edges · 80 communities (55 shown, 25 thin omitted)
-- Extraction: 82% EXTRACTED · 18% INFERRED · 0% AMBIGUOUS · INFERRED: 575 edges (avg confidence: 0.85)
+- Extraction: 83% EXTRACTED · 17% INFERRED · 0% AMBIGUOUS · INFERRED: 555 edges (avg confidence: 0.85)
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `0ee2ec6b`
+- Built from commit: `7cb6fccd`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -101,8 +101,8 @@
 2. `QuizSolver` - 79 edges
 3. `reset_model_caps()` - 66 edges
 4. `_make_dummy_jpeg_bytes()` - 61 edges
-5. `extract_structured_card_ocr()` - 43 edges
-6. `create_app()` - 43 edges
+5. `create_app()` - 43 edges
+6. `extract_structured_card_ocr()` - 43 edges
 7. `_make_fake_response()` - 41 edges
 8. `get_model_caps()` - 33 edges
 9. `CallProgress` - 32 edges
@@ -354,7 +354,7 @@ Nodes (3): Python Performance Optimization Advanced Reference, Python Performanc
 _Questions this graph is uniquely positioned to answer:_
 
 - **Why does `SumoPodClient` connect `SumoPodClient` to `.pre_solve_question`, `Any`, `test_core.py`, `QuizSolver`, `get_model_caps`, `reset_model_caps`, `test_tri_ensemble_early_lock_2_of_3_cancels_third`, `_make_fake_response`, `cli.py`, `prompts.py`, `CallProgress`, `config.py`, `.warmup_pool`, `test_pay_to_win_smart_arbiter_domain_tiebreak_google_backup_and_consensus_calibration`, `run_probe_cheap_smart`, `create_app`, `test_transport_hardening_branch_b_emergency_rescue_buffer_salvage_and_pool_recycle`, `server.py`, `test_relaxed_deadlines_asymmetric_grace_cipher_route_and_secondary_cap`, `numpy`, `test_concurrent_phase1_atomic_dedup_and_top_chrome_mask`, `test_warmup_pool_handles_read_timeout_and_partial_failures`, `match_presolve_to_options`, `_make_status_error`, `.solve_card_image`, `test_phase2_single_flight_dedup_coalesces_concurrent_calls`?**
-  _High betweenness centrality (0.121) - this node is a cross-community bridge._
+  _High betweenness centrality (0.107) - this node is a cross-community bridge._
 - **Are the 86 inferred relationships involving `SumoPodClient` (e.g. with `run_probe_cheap_smart()` and `main()`) actually correct?**
   _`SumoPodClient` has 86 INFERRED edges - model-reasoned connections that need verification._
 - **What connects `AsyncDatabaseConnection`, `WebSocketServer`, `Coroutines and Tasks` to the rest of the system?**
@@ -362,7 +362,7 @@ _Questions this graph is uniquely positioned to answer:_
 - **Should `.pre_solve_question` be split into smaller, more focused modules?**
   _Cohesion score 0.10846560846560846 - nodes in this community are weakly interconnected._
 - **Why does `QuizSolver` connect `QuizSolver` to `.pre_solve_question`, `test_core.py`, `get_model_caps`, `test_tri_ensemble_early_lock_2_of_3_cancels_third`, `_make_fake_response`, `cli.py`, `prompts.py`, `._presolve_eco_smart`, `CallProgress`, `get_profile`, `SumoPodClient`, `config.py`, `._solve_eco_smart`, `._solve_tri_ensemble`, `create_app`, `server.py`, `_evaluate_items`, `benchmark.py`, `test_concurrent_phase1_atomic_dedup_and_top_chrome_mask`, `match_presolve_to_options`, `_make_status_error`, `.solve_card_image`?**
-  _High betweenness centrality (0.094) - this node is a cross-community bridge._
+  _High betweenness centrality (0.061) - this node is a cross-community bridge._
 - **Are the 39 inferred relationships involving `QuizSolver` (e.g. with `main()` and `main()`) actually correct?**
   _`QuizSolver` has 39 INFERRED edges - model-reasoned connections that need verification._
 - **Should `web_search.py` be split into smaller, more focused modules?**
