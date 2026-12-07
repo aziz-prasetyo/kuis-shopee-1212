@@ -335,59 +335,5 @@
     "seen": 1796620143.8094208,
     "ast_hash": "16496fb52ce6bdeef353f7b78b47c894",
     "semantic_hash": ""
-  },
-  "_ref_screens/Aktif_Soal & Opsi A-D Dipilih.png": {
-    "mtime": 1796617936.5673177,
-    "seen": 1796620143.8094215,
-    "ast_hash": "3627e9f19e392cf472b4345ed6cd281e",
-    "semantic_hash": ""
-  },
-  "_ref_screens/Aktif_Soal & Opsi A-D Kosong.png": {
-    "mtime": 1796617936.6073177,
-    "seen": 1796620143.8094225,
-    "ast_hash": "446f212c37a396da2e911cd88c229aeb",
-    "semantic_hash": ""
-  },
-  "_ref_screens/Aktif_Soal & Opsi A-D Kunci.png": {
-    "mtime": 1796617936.6993177,
-    "seen": 1796620143.8094234,
-    "ast_hash": "c4a2be89d83649f250f59122edfdf6e9",
-    "semantic_hash": ""
-  },
-  "_ref_screens/Aktif_Soal & Opsi A-D.png": {
-    "mtime": 1796617936.4553175,
-    "seen": 1796620143.809424,
-    "ast_hash": "a3e739fd3d35e0d33dc48e67ed6ed269",
-    "semantic_hash": ""
-  },
-  "_ref_screens/Hasil Akhir.png": {
-    "mtime": 1796617996.0233102,
-    "seen": 1796620143.8094246,
-    "ast_hash": "281207896067ab7926d6523872474d35",
-    "semantic_hash": ""
-  },
-  "_ref_screens/Penonton_Soal & Opsi A-D Kosong.png": {
-    "mtime": 1796617947.155317,
-    "seen": 1796620143.809425,
-    "ast_hash": "7bbde12996a2cccd97062481b219e249",
-    "semantic_hash": ""
-  },
-  "_ref_screens/Penonton_Soal & Opsi A-D Kunci.png": {
-    "mtime": 1796617946.9073172,
-    "seen": 1796620143.8094258,
-    "ast_hash": "73b2ed34763d7eea0342ada45fafd30e",
-    "semantic_hash": ""
-  },
-  "_ref_screens/Penonton_Soal & Opsi A-D.png": {
-    "mtime": 1796617947.059317,
-    "seen": 1796620143.8094268,
-    "ast_hash": "fc3f62dafb89073e178314eebdcc7dba",
-    "semantic_hash": ""
-  },
-  "_ref_screens/Ruang Tunggu.png": {
-    "mtime": 1796617995.7673101,
-    "seen": 1796620143.8094273,
-    "ast_hash": "3c9f4a4cee1e892059437ee4757c197e",
-    "semantic_hash": ""
   }
 }
