@@ -41,13 +41,16 @@ from .ocr_guard import (
     compute_visual_cache_key,
     detect_card_phase,
     detect_lang_profile,
+    detect_post_quiz_summary_visual,
     detect_tts_lang,
+    detect_white_card_bbox,
     extract_high_contrast_text,
     extract_ocr_options,
     extract_ocr_question_and_options,
     extract_presearch_queries,
     extract_structured_card_ocr,
     has_tesseract,
+    has_valid_four_options,
     is_answer_reveal_card,
     is_answer_reveal_visual,
     is_clean_phase1_question_text,
@@ -660,19 +663,34 @@ def _extract_norm_forms(raw: str) -> dict[str, Any]:
         qty = spelled
     else:
         m_cur_num = re.fullmatch(
-            r"(\d+(?:[.,]\d+)*)\s*(ribu|rb|thousand|juta|jt|million)?(?:\s+([a-z%]{1,20}))?",
+            r"(\d+(?:[.,]\d+)*)\s*(ribu|rb|thousand|juta|jt|million)?(?:\s*([a-z%°]{1,20}))?",
             s_nocur.strip(" .,:;"),
         )
         if m_cur_num:
             raw_num = m_cur_num.group(1)
             scale_tok = m_cur_num.group(2) or ""
             unit_tok = (m_cur_num.group(3) or "").strip()
+            unit_aliases = {
+                "kilometer": "km",
+                "meter": "m",
+                "sentimeter": "cm",
+                "centimeter": "cm",
+                "kilogram": "kg",
+                "gram": "g",
+                "persen": "pct",
+                "%": "pct",
+                "derajat": "deg",
+                "°": "deg",
+                "detik": "detik",
+                "s": "detik",
+                "menit": "menit",
+                "jam": "jam",
+            }
+            unit_tok = unit_aliases.get(unit_tok, unit_tok)
             mult = _NUM_SCALE_WORDS.get(scale_tok, 1)
             num_core = _canonical_num_token(raw_num, mult=mult)
             if has_currency and not unit_tok:
                 qty = (num_core, "currency")
-            elif unit_tok == "%":
-                qty = (num_core, "pct")
             else:
                 qty = (num_core, unit_tok)
 
@@ -730,6 +748,17 @@ def _score_candidate_vs_option(cand: str, opt: str) -> float:
     fo = _extract_norm_forms(opt)
     if not fc["norm"] or not fo["norm"]:
         return 0.0
+    if fc["qty"] is not None and fo["qty"] is not None:
+        v1_s, u1 = fc["qty"]
+        v2_s, u2 = fo["qty"]
+        if u1 == u2 or u1 == "" or u2 == "":
+            try:
+                if abs(float(v1_s) - float(v2_s)) <= 1e-6:
+                    return 1.00
+                return 0.00
+            except ValueError:
+                pass
+        return 0.00
     if fc["norm"] == fo["norm"] or (fc["no_art"] and fc["no_art"] == fo["no_art"]):
         return 1.00
     if _qty_compatible(fc["qty"], fo["qty"]):
@@ -1523,6 +1552,8 @@ class QuizSolver:
         self._inflight_lock = threading.Lock()
         self._inflight_seq: int = 0
         self._active_handles: dict[int, _InFlightHandle] = {}
+        self._phase2_inflight_lock = threading.Lock()
+        self._phase2_inflight: dict[str, dict[str, Any]] = {}
         self._executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="quiz-llm")
 
     @property
@@ -1591,8 +1622,9 @@ class QuizSolver:
                 if entry.profile_key != profile_key:
                     continue
                 is_unfinished = entry.result is None or (entry.future is not None and not entry.future.done())
+                is_predicted = entry.result is not None and getattr(entry.result, "status", "") == "PREDICTED"
                 is_recent = (now - entry.created_at) <= max_age_sec
-                if is_unfinished or is_recent:
+                if is_unfinished or (is_recent and not is_predicted):
                     entry.cancel_all()
                     cancelled_count += 1
                     if is_unfinished:
@@ -1627,8 +1659,9 @@ class QuizSolver:
 
     def _find_presolve_entry(self, profile_key: str, question_text: str) -> tuple[_PreSolveCacheEntry | None, float]:
         """Find matching Phase-1 cache entry by exact key or fuzzy similarity/containment (>= 0.80)."""
-        norm_q = normalize_question_for_match(question_text)
-        q_key = normalize_question_key(question_text)
+        clean_lookup = strip_spectator_banner_text(strip_ready_phase_lines(question_text or "")) or (question_text or "")
+        norm_q = normalize_question_for_match(clean_lookup)
+        q_key = normalize_question_key(clean_lookup)
         if not q_key or not norm_q:
             return None, 0.0
         cache_id = f"{profile_key}:{q_key}"
@@ -1697,6 +1730,60 @@ class QuizSolver:
                     entry.cancel_all()
                     removed += 1
         return removed
+
+    def _acquire_or_wait_phase2_inflight(
+        self,
+        profile_key: str,
+        question_text: str,
+    ) -> tuple[str, dict[str, Any], str | None]:
+        """Single-flight lock for auto Phase-2 solves on the same question."""
+        norm_q = normalize_question_for_match(question_text)
+        if not norm_q:
+            return "SKIP", {}, None
+        now = time.time()
+        with self._phase2_inflight_lock:
+            stale = [
+                k for k, v in self._phase2_inflight.items()
+                if (now - float(v.get("ts", 0.0))) >= 12.0
+            ]
+            for k in stale:
+                old = self._phase2_inflight.pop(k, None)
+                if old is not None:
+                    old["event"].set()
+            exact_key = f"{profile_key}:{norm_q}"
+            if exact_key in self._phase2_inflight:
+                return "WAIT", self._phase2_inflight[exact_key], None
+            for existing in self._phase2_inflight.values():
+                if existing.get("profile_key") != profile_key:
+                    continue
+                if question_similarity(norm_q, str(existing.get("norm_q") or "")) >= 0.85:
+                    return "WAIT", existing, None
+            new_entry: dict[str, Any] = {
+                "profile_key": profile_key,
+                "norm_q": norm_q,
+                "event": threading.Event(),
+                "result": None,
+                "status": 200,
+                "ts": now,
+            }
+            self._phase2_inflight[exact_key] = new_entry
+            return "OWNER", new_entry, exact_key
+
+    def _release_phase2_inflight(
+        self,
+        slot_key: str | None,
+        payload: dict[str, Any] | None = None,
+        status: int = 200,
+    ) -> None:
+        if not slot_key:
+            return
+        with self._phase2_inflight_lock:
+            entry = self._phase2_inflight.pop(slot_key, None)
+            if entry is not None:
+                if payload is not None:
+                    entry["result"] = dict(payload)
+                    entry["status"] = status
+                entry["event"].set()
 
     def _record_solved_dedup(self, profile_key: str, question_text: str, payload_out: dict[str, Any]) -> None:
         norm_q = normalize_question_for_match(question_text)
@@ -2391,11 +2478,16 @@ class QuizSolver:
                 elif elapsed_t >= effective_stall_trigger and len(completed) < 2:
                     _maybe_launch_arbiter(f"stall_{effective_stall_trigger:.1f}s")
 
+            is_joke_wait_0b = (is_riddle_pun or is_riddle_joke) and len(completed) == 0 and any(
+                slots_by_idx[si]["prog"].snapshot()["bytes_received"] == 0
+                for si in pending.values()
+            )
+            eff_backup_trigger = min(symmetric_backup_trigger, 2.8) if is_joke_wait_0b else symmetric_backup_trigger
             if (
                 not fast_backup_launched
                 and len(completed) <= 1
                 and pending
-                and elapsed_t >= symmetric_backup_trigger
+                and elapsed_t >= eff_backup_trigger
             ):
                 skip_deep_flash = False
                 if len(completed) == 1:
@@ -2450,8 +2542,8 @@ class QuizSolver:
                 )
                 if first_vote_at is None:
                     first_vote_at = now_t
-                capped_pg = min(1.2, max(0.0, 5.8 - (first_vote_at - t_start)))
-                single_grace_dl = min(ensemble_cutoff, first_vote_at + capped_pg)
+                capped_pg = min(1.0, max(0.0, 5.8 - (first_vote_at - t_start)))
+                single_grace_dl = min(ensemble_cutoff, first_vote_at + capped_pg, t_start + 5.8)
                 grace_expired = now_t >= single_grace_dl
                 zero_byte_expired = sole_tier == "VERIFIED_FACT" and elapsed_t >= single_release_sec and pending_all_zero
                 if zero_byte_expired or grace_expired:
@@ -2716,8 +2808,8 @@ class QuizSolver:
                 rp.update(
                     thinking_enabled=True,
                     reasoning_effort=str(prof.get("riddle_joke_verifier_reasoning_effort") or "low"),
-                    thinking_budget=int(prof.get("riddle_joke_verifier_thinking_budget", 160)),
-                    max_tokens=int(prof.get("riddle_joke_verifier_max_tokens", 480)),
+                    thinking_budget=192,
+                    max_tokens=560,
                     bypass_thinking_floor=True,
                 )
 
@@ -2784,7 +2876,7 @@ class QuizSolver:
                 "riddle_mode": r_kind,
                 "archetype_tag": risk_reason,
             }
-            if fresh:
+            if fresh or (model_id == "gemini/gemini-3.5-flash" and r_kind in ("joke", "pun")):
                 submit_kw["fresh_socket"] = True
             if wordplay_seeds:
                 submit_kw["wordplay_seeds"] = wordplay_seeds
@@ -2845,13 +2937,18 @@ class QuizSolver:
             tier_override = False
 
             if r_kind == "joke":
+                _ps_rank = {"EXACT_CLASSIC_PUN": 3, "PLAUSIBLE_PUN": 2, "STRETCHED_OR_LITERAL": 1}
+                p_ps = _ps_rank.get(str(p_res.get("punchline_strength") or "").strip().upper(), 0)
+                v_ps = _ps_rank.get(str(v_res.get("punchline_strength") or "").strip().upper(), 0)
                 p_concrete, _ = _classify_punchline_mechanism(p_res)
                 v_concrete, _ = _classify_punchline_mechanism(v_res)
                 p_ambig = str(p_res.get("question_type") or "").strip().upper() == "PUN_JOKE_AMBIGUOUS"
                 v_ambig = str(v_res.get("question_type") or "").strip().upper() == "PUN_JOKE_AMBIGUOUS"
                 v_is_g35 = "gemini-3.5-flash" in str(v_mid).lower()
                 p_is_q4 = "qwen4-max" in str(p_mid).lower()
-                if p_concrete and not v_concrete:
+                if p_ps != v_ps and max(p_ps, v_ps) > 0:
+                    winner_role = "primary" if p_ps > v_ps else "verifier"
+                elif p_concrete and not v_concrete:
                     winner_role = "primary"
                 elif v_concrete and not p_concrete:
                     winner_role = "verifier"
@@ -3143,17 +3240,23 @@ class QuizSolver:
                         )
                         continue
                     if role == "emergency":
-                        if r_kind in ("joke", "pun") and any(r in ("primary", "verifier") for r in pending.values()) and time.time() < dual_cutoff:
+                        if r_kind in ("joke", "pun") and any(r in ("primary", "verifier") for r in pending.values()) and time.time() < min(dual_cutoff, t_start + 5.8):
                             emergency_res = res
+                            print(
+                                f"[EMERGENCY-VOTE {alias}] {mid}={res['letter']} ({res.get('confidence_tier')}, t={time.time() - t_start:.2f}s)",
+                                flush=True,
+                            )
                             continue
                         _drop_pending_partners("Emergency rescue completed", allow_salvage=False)
                         return res, "EMERGENCY-RESCUE", False
                     if r_kind == "pun":
                         _log_pun_scan(alias, res)
                     now_done = time.time()
-                    eff_partner_grace = min(partner_grace, min(1.2, max(0.0, 5.8 - (now_done - t_start))))
-                    primary_partner_dl = min(dual_cutoff, now_done + eff_partner_grace, t_start + primary_first_cap)
-                    secondary_protect_dl = min(dual_cutoff, now_done + eff_partner_grace, t_start + secondary_first_cap)
+                    remaining_grace = min(1.0, max(0.0, 5.8 - (now_done - t_start)))
+                    eff_partner_grace = min(partner_grace, remaining_grace)
+                    partner_hard_cap = t_start + 5.8
+                    primary_partner_dl = min(dual_cutoff, now_done + eff_partner_grace, t_start + primary_first_cap, partner_hard_cap)
+                    secondary_protect_dl = min(dual_cutoff, now_done + eff_partner_grace, t_start + secondary_first_cap, partner_hard_cap)
                     if role == "primary":
                         p_res = res
                         p_dt = now_done - t_start
@@ -3222,15 +3325,14 @@ class QuizSolver:
                     return
                 if not _usable(emerg_m) or (risky_hard_stop - now_t) < 0.8:
                     return
-                both_zero_bytes = (
-                    active_p_prog.snapshot()["bytes_received"] == 0
-                    and v_prog.snapshot()["bytes_received"] == 0
-                )
-                joke_stall_trigger = (r_kind in ("joke", "pun")) and now_t >= risky_emerg_at
+                p_b = active_p_prog.snapshot()["bytes_received"]
+                v_b = v_prog.snapshot()["bytes_received"]
+                both_zero_bytes = (p_b == 0 and v_b == 0)
+                joke_zero_at = t_start + float(prof.get("joke_zero_byte_backup_sec", 2.8))
+                any_zero_joke = (r_kind in ("joke", "pun")) and now_t >= joke_zero_at and (p_b == 0 or v_b == 0)
+                joke_stall_trigger = ((r_kind in ("joke", "pun")) and now_t >= risky_emerg_at) or any_zero_joke
                 if joke_stall_trigger or (now_t >= risky_emerg_at and both_zero_bytes) or (not pending):
                     risky_emerg_launched = True
-                    p_b = active_p_prog.snapshot()["bytes_received"]
-                    v_b = v_prog.snapshot()["bytes_received"]
                     print(
                         f"[RISKY-RESCUE] 0 votes at t={now_t - t_start:.2f}s (bytes={p_b}/{v_b}) -> "
                         f"firing fresh fast backup ({emerg_m})",
@@ -3238,16 +3340,42 @@ class QuizSolver:
                     )
                     pending[_submit(emerg_m, emerg_prof, True, emerg_prog, e_cancel)] = "emergency"
 
+            def _arbitrate_risky_survivor(
+                survivor: dict[str, Any],
+                default_decision: str,
+            ) -> tuple[dict[str, Any], str, bool]:
+                if emergency_res is not None:
+                    s_tier = str(survivor.get("confidence_tier") or "")
+                    e_tier = str(emergency_res.get("confidence_tier") or "")
+                    e_ltr = emergency_res.get("letter")
+                    s_ltr = survivor.get("letter")
+                    if s_tier == "LOW_GUESS" and e_tier in ("HIGH_LOGIC", "VERIFIED_FACT") and e_ltr in ("A", "B", "C", "D"):
+                        promoted = dict(emergency_res)
+                        if s_ltr in ("A", "B", "C", "D") and s_ltr != e_ltr:
+                            promoted["alt_letter"] = s_ltr
+                            promoted["has_alt_interpretation"] = True
+                        print(
+                            f"[EMERGENCY-RESCUE] Promoted {e_tier} backup ({e_ltr}) over {s_tier} survivor ({s_ltr})",
+                            flush=True,
+                        )
+                        return promoted, "EMERGENCY-RESCUE", False
+                    if e_ltr in ("A", "B", "C", "D") and e_ltr != s_ltr and not survivor.get("secondary_letter"):
+                        survivor["secondary_letter"] = e_ltr
+                return survivor, default_decision, False
+
             while (pending or (not risky_emerg_launched and p_res is None and v_res is None and (risky_hard_stop - time.time()) >= 0.8)) and time.time() < dual_cutoff:
                 if external_handle is not None and external_handle.cancel_event.is_set():
                     _drop_pending_partners("Cancelled by user", allow_salvage=False)
                     return None, "CANCELLED", False
                 now = time.time()
+                if emergency_res is not None and p_res is None and v_res is None and now >= (t_start + 5.8):
+                    _drop_pending_partners("Emergency rescue @ 5.8s cap", allow_salvage=False)
+                    return emergency_res, "EMERGENCY-RESCUE", False
                 if (
                     early_release_at is not None
                     and (p_res is not None or v_res is not None)
                     and not (p_res is not None and v_res is not None)
-                    and now >= early_release_at
+                    and now >= min(early_release_at, t_start + 5.8)
                 ):
                     _drop_pending_partners(early_release_reason, allow_salvage=True)
                     if p_res is not None and v_res is not None:
@@ -3263,13 +3391,14 @@ class QuizSolver:
                         f"[{early_release_decision}] Concurrent single survivor ({now - t_start:.2f}s) -> early release",
                         flush=True,
                     )
-                    return survivor, early_release_decision, False
+                    return _arbitrate_risky_survivor(survivor, early_release_decision)
                 _maybe_launch_risky_emergency(now)
                 if not pending:
                     break
-                cap_t = min(dual_cutoff, early_release_at) if early_release_at is not None else dual_cutoff
+                cap_t = min(dual_cutoff, early_release_at, t_start + 5.8) if early_release_at is not None else dual_cutoff
                 if (not risky_emerg_launched) and p_res is None and v_res is None:
-                    cap_t = min(cap_t, risky_emerg_at)
+                    joke_zero_at = t_start + float(prof.get("joke_zero_byte_backup_sec", 2.8))
+                    cap_t = min(cap_t, joke_zero_at if r_kind in ("joke", "pun") else risky_emerg_at)
                 wait_slice = max(0.01, min(0.03, cap_t - now))
                 done, _ = wait(list(pending), timeout=wait_slice, return_when=FIRST_COMPLETED)
                 if done:
@@ -3312,9 +3441,9 @@ class QuizSolver:
                     v_mid=v_res.get("model") or active_v_model,
                 )
             if p_res is not None:
-                return p_res, "ECO-SINGLE", False
+                return _arbitrate_risky_survivor(p_res, "ECO-SINGLE")
             if v_res is not None:
-                return v_res, "ECO-SINGLE", False
+                return _arbitrate_risky_survivor(v_res, "ECO-SINGLE")
             if emergency_res is not None:
                 return emergency_res, "EMERGENCY-RESCUE", False
 
@@ -4348,7 +4477,7 @@ class QuizSolver:
         t0 = time.time()
         prof = get_profile(prof_key)
         model = str(prof.get("wordplay_seeds_model") or "gemini/gemini-3.1-flash-lite")
-        timeout = float(prof.get("wordplay_seeds_timeout_sec", 2.4))
+        timeout = min(2.0, float(prof.get("wordplay_seeds_timeout_sec", 2.0)))
         seeds: dict[str, list[str]] = {}
         in_cd, _ = is_model_in_cooldown(model)
         if not entry.cancel_event.is_set() and not get_model_caps(model).disabled and not in_cd:
@@ -4360,7 +4489,7 @@ class QuizSolver:
                 "thinking_enabled": False,
                 "thinking_budget": 0,
                 "reasoning_effort": "none",
-                "max_tokens": int(prof.get("wordplay_seeds_max_tokens", 110)),
+                "max_tokens": max(115, int(prof.get("wordplay_seeds_max_tokens", 115))),
                 "read_timeout_sec": timeout,
                 "stream": True,
                 "use_json_schema": False,
@@ -4377,8 +4506,22 @@ class QuizSolver:
                     riddle_mode=_riddle_kind(risk_reason),
                 )
                 seeds = {
-                    k: [str(x) for x in (res.get(k) or []) if str(x or "").strip()]
-                    for k in ("slang_synonyms", "syllable_splits", "en_idioms")
+                    "slang_roots": [
+                        str(x)
+                        for x in (res.get("slang_roots") or res.get("slang_synonyms") or [])
+                        if str(x or "").strip()
+                    ],
+                    "syllable_puns": [
+                        str(x)
+                        for x in (res.get("syllable_puns") or res.get("syllable_splits") or [])
+                        if str(x or "").strip()
+                    ],
+                    "literal_traits": [
+                        str(x)
+                        for x in (res.get("literal_traits") or [])
+                        if str(x or "").strip()
+                    ],
+                    "en_idioms": [str(x) for x in (res.get("en_idioms") or []) if str(x or "").strip()],
                 }
             except Exception as exc:
                 print(
@@ -4428,8 +4571,8 @@ class QuizSolver:
         entry.result = ready
         if has_seeds:
             print(
-                f"[WORDPLAY-SEEDS | {prof_key}] {model} ({ready.llm_ms}ms) syn={len(seeds['slang_synonyms'])} "
-                f"split={len(seeds['syllable_splits'])} en={len(seeds['en_idioms'])}",
+                f"[WORDPLAY-SEEDS | {prof_key}] {model} ({ready.llm_ms}ms) syn={len(seeds.get('slang_roots', []))} "
+                f"split={len(seeds.get('syllable_puns', []))} en={len(seeds.get('en_idioms', []))}",
                 flush=True,
             )
         return ready
@@ -4703,6 +4846,8 @@ class QuizSolver:
         mime_type: str = "image/jpeg",
         raw_card_img: Image.Image | None = None,
         force_vision: bool = False,
+        card_box_hint: dict[str, Any] | None = None,
+        lock_opt_ms: int | None = None,
     ) -> tuple[dict[str, Any], int]:
         """Solve a Shopee 12.12 quiz screenshot with proactive pre-search, 2-phase cache, and Zero-ERR fallback."""
         prof_key = resolve_profile_key(profile_key)
@@ -4747,7 +4892,11 @@ class QuizSolver:
                 except Exception:
                     ocr_src = None
             if ocr_src is not None:
-                struct = extract_structured_card_ocr(ocr_src)
+                struct = (
+                    extract_structured_card_ocr(ocr_src, card_box_hint=card_box_hint)
+                    if card_box_hint is not None
+                    else extract_structured_card_ocr(ocr_src)
+                )
                 ocr_meta = struct
                 phase_img = ocr_src
                 ocr_text = struct.clean_text
@@ -4796,6 +4945,9 @@ class QuizSolver:
             if (ocr_meta is not None and not isinstance(ocr_meta, dict))
             else ""
         )
+        if not session_phase and phase_img is not None and isinstance(phase_img, Image.Image):
+            if detect_post_quiz_summary_visual(phase_img):
+                session_phase = "POST_QUIZ_ENDED"
         if source == "auto" and session_phase in ("PRE_QUIZ_LOBBY", "POST_QUIZ_ENDED"):
             reason_msg = (
                 "Layar lobi — kuis belum dimulai."
@@ -4838,10 +4990,13 @@ class QuizSolver:
             print(f"[SKIP-0KUOTA] Mode Penonton dihentikan (Guard {ocr_ms}ms)", flush=True)
             return {
                 "phase": "NOT_QUIZ",
+                "skip": True,
                 "speak_tts": False,
                 "ignored": True,
                 "spectator": True,
+                "is_spectator": True,
                 "spectator_paused": True,
+                "spectator_stopped": True,
                 "reason": "Mode Penonton dihentikan manual",
                 "stats": self.get_stats_snapshot(prof_key),
             }, 200
@@ -5038,9 +5193,101 @@ class QuizSolver:
                         "stats": self.get_stats_snapshot(prof_key),
                     }, 200
 
-        complete_ocr = bool((ocr_question or "").strip()) and all(
-            bool(str((ocr_options or {}).get(k, "")).strip()) for k in ("A", "B", "C", "D")
-        )
+        p2_slot_key: str | None = None
+        p2_result_payload: dict[str, Any] | None = None
+        p2_result_status: int = 200
+        if (
+            source == "auto"
+            and (not bypass_cache)
+            and card_phase == "FULL_CARD"
+            and (ocr_question or "").strip()
+        ):
+            p2_mode, p2_entry, p2_cand_key = self._acquire_or_wait_phase2_inflight(prof_key, ocr_question)
+            if p2_mode == "WAIT":
+                wait_cap = max(0.2, min(8.0, float(prof["hard_deadline_sec"])))
+                p2_entry["event"].wait(timeout=wait_cap)
+                if p2_entry.get("result") is not None:
+                    print(f"[PHASE2-DEDUP] Coalesced concurrent Phase-2 request ($0 LLM) -> {p2_entry['result'].get('letter', '-')}", flush=True)
+                    return {
+                        **dict(p2_entry["result"]),
+                        "already_solved": True,
+                        "duplicate_coalesced": True,
+                        "speak_tts": False,
+                        "llm_ms": 0,
+                        "stats": self.get_stats_snapshot(prof_key),
+                    }, int(p2_entry.get("status", 200))
+                dedup_after, _ = self._find_solved_dedup(prof_key, ocr_question)
+                if dedup_after is not None:
+                    return {
+                        **dedup_after,
+                        "already_solved": True,
+                        "duplicate_coalesced": True,
+                        "speak_tts": False,
+                        "llm_ms": 0,
+                        "stats": self.get_stats_snapshot(prof_key),
+                    }, 200
+            elif p2_mode == "OWNER":
+                p2_slot_key = p2_cand_key
+
+        try:
+            return self._run_phase2_solve(
+                p2_slot_key=p2_slot_key,
+                prof_key=prof_key,
+                prof=prof,
+                s_mode=s_mode,
+                source=source,
+                img_bytes=img_bytes,
+                mime_type=mime_type,
+                raw_card_img=raw_card_img,
+                raw_rgb_for_graphic=raw_rgb_for_graphic,
+                force_vision=force_vision,
+                has_graphic=has_graphic,
+                ocr_text=ocr_text,
+                ocr_question=ocr_question,
+                ocr_options=ocr_options,
+                ocr_ms=ocr_ms,
+                is_spectator=is_spectator,
+                stop_on_spectator=stop_on_spectator,
+                is_risky=is_risky,
+                risk_reason=risk_reason,
+                primary_m=primary_m,
+                backup_m=backup_m,
+                cache_key=cache_key,
+                t_start=t_start,
+                lock_opt_ms=lock_opt_ms,
+            )
+        finally:
+            self._release_phase2_inflight(p2_slot_key)
+
+    def _run_phase2_solve(
+        self,
+        *,
+        p2_slot_key: str | None,
+        prof_key: str,
+        prof: dict[str, Any],
+        s_mode: str,
+        source: str,
+        img_bytes: bytes,
+        mime_type: str,
+        raw_card_img: Image.Image | None,
+        raw_rgb_for_graphic: Image.Image | None,
+        force_vision: bool,
+        has_graphic: bool,
+        ocr_text: str,
+        ocr_question: str,
+        ocr_options: dict[str, str],
+        ocr_ms: int,
+        is_spectator: bool,
+        stop_on_spectator: bool | None,
+        is_risky: bool,
+        risk_reason: str,
+        primary_m: str,
+        backup_m: str,
+        cache_key: str,
+        t_start: float,
+        lock_opt_ms: int | None = None,
+    ) -> tuple[dict[str, Any], int]:
+        complete_ocr = bool((ocr_question or "").strip()) and has_valid_four_options(ocr_options)
         presolve_en_idioms: list[str] | None = None
         wordplay_seeds: dict[str, Any] | None = None
         if (ocr_question or "").strip():
@@ -5181,6 +5428,7 @@ class QuizSolver:
                                 f"  -> JAWABAN: {full_ans}",
                                 flush=True,
                             )
+                            self._release_phase2_inflight(p2_slot_key, payload_match, 200)
                             return {
                                 **payload_match,
                                 "stats": self.get_stats_snapshot(prof_key),
@@ -5278,6 +5526,35 @@ class QuizSolver:
         else:
             payload_mode = "VISION"
             text_payload = None
+            # Crop complete snapped white quiz card with >=4% top/bottom padding so Question + all A-D options remain intact
+            vis_src = raw_card_img
+            if vis_src is None and img_bytes:
+                try:
+                    with Image.open(io.BytesIO(img_bytes)) as _vim:
+                        vis_src = _vim.convert("RGB")
+                except Exception:
+                    vis_src = None
+            if vis_src is not None:
+                vw_s, vh_s = vis_src.size
+                if vh_s > int(vw_s * 1.45):
+                    det_v = detect_white_card_bbox(vis_src)
+                    if det_v.get("found") and det_v.get("bbox"):
+                        bx1, by1, bx2, by2 = det_v["bbox"]
+                        bw_c = max(1, bx2 - bx1)
+                        bh_c = max(1, by2 - by1)
+                        pad_x = max(8, int(round(bw_c * 0.03)))
+                        pad_y = max(12, int(round(bh_c * 0.05)))
+                        full_card_vis = vis_src.crop(
+                            (
+                                max(0, bx1 - pad_x),
+                                max(0, by1 - pad_y),
+                                min(vw_s, bx2 + pad_x),
+                                min(vh_s, by2 + pad_y),
+                            )
+                        )
+                        v_buf = io.BytesIO()
+                        full_card_vis.save(v_buf, format="JPEG", quality=92, subsampling=0)
+                        img_bytes = v_buf.getvalue()
             img_bytes = normalize_vision_jpeg(
                 img_bytes,
                 min_long_edge=VISION_MIN_LONG_EDGE,
@@ -5296,10 +5573,13 @@ class QuizSolver:
             print("[SKIP-0KUOTA] Mode Penonton dihentikan sebelum panggilan LLM", flush=True)
             return {
                 "phase": "NOT_QUIZ",
+                "skip": True,
                 "speak_tts": False,
                 "ignored": True,
                 "spectator": True,
+                "is_spectator": True,
                 "spectator_paused": True,
+                "spectator_stopped": True,
                 "reason": "Mode Penonton dihentikan manual",
                 "stats": self.get_stats_snapshot(prof_key),
             }, 200
@@ -5373,6 +5653,44 @@ class QuizSolver:
                 "reason": "Permintaan dibatalkan (Mode Penonton dihentikan)" if is_spectator else "Permintaan dibatalkan",
                 "stats": self.get_stats_snapshot(prof_key),
             }, 200
+
+        # Zero-Option Vision Safety Net: if Vision sees no options A-D during auto Phase 1, downgrade cleanly to QUESTION_ONLY
+        if source == "auto" and payload_mode == "VISION" and result is not None:
+            no_opts_re = re.compile(
+                r"belum\s+tampil|tidak\s+(?:menampilkan|ada)\s+opsi|opsi.{0,20}(?:kosong|tidak\s+terlihat|belum\s+muncul)",
+                re.I,
+            )
+            vision_opts = result.get("options") if isinstance(result.get("options"), dict) else {}
+            no_ocr_opts_and_no_lock = (
+                len(ocr_options) < 2
+                and len(vision_opts) < 3
+                and (lock_opt_ms is None or lock_opt_ms <= 0)
+            )
+            if no_opts_re.search(str(result.get("reasoning") or "")) or no_ocr_opts_and_no_lock:
+                effective_stop_spec = (
+                    self.is_spectator_stopped() if stop_on_spectator is None else bool(stop_on_spectator)
+                )
+                print("[PHASE2-DOWNGRADE->PHASE1] Vision saw no options A-D -> returning AWAITING_OPTIONS", flush=True)
+                return {
+                    "phase": "QUESTION_ONLY",
+                    "presolve_status": "AWAITING_OPTIONS",
+                    "predicted_answer": "",
+                    "solved": False,
+                    "skip": False,
+                    "speak_tts": False,
+                    "ignored": False,
+                    "spectator": is_spectator,
+                    "is_spectator": is_spectator,
+                    "spectator_stopped": bool(effective_stop_spec),
+                    "question_key": normalize_question_key(ocr_question or str(result.get("question") or "")),
+                    "question": ocr_question or str(result.get("question") or ""),
+                    "reasoning": "",
+                    "ocr_ms": ocr_ms,
+                    "llm_ms": int((time.time() - t_llm_start) * 1000),
+                    "model": result.get("model") or primary_m,
+                    "decision": "AWAITING_OPTIONS",
+                    "stats": self.get_stats_snapshot(prof_key),
+                }, 200
 
         # Tier 4 Zero-ERR guarantee: last-resort OCR fallback if all model paths returned nothing
         if result is None or result.get("letter") not in ("A", "B", "C", "D"):
@@ -5458,6 +5776,9 @@ class QuizSolver:
             pun_match_win=bool(result.get("pun_match_win", False)),
         )
         model_backup_ltr = str(result.get("backup_letter") or "").strip().upper()[:1]
+        p_strength = str(result.get("punchline_strength") or "").strip().upper()
+        if _riddle_kind(risk_reason) in ("joke", "pun") and p_strength and p_strength != "EXACT_CLASSIC_PUN":
+            needs_check = True
         final_alt, alt_answer, alt_source = _resolve_backup_fields(
             letter,
             options,
@@ -5551,6 +5872,7 @@ class QuizSolver:
             flush=True,
         )
 
+        self._release_phase2_inflight(p2_slot_key, payload_out, 200)
         return {
             **payload_out,
             "stats": self.get_stats_snapshot(prof_key),

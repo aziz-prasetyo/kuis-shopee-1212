@@ -869,6 +869,13 @@ def _normalize_punchline_type(raw_pt: Any) -> str:
     return pt if pt in PUNCHLINE_TYPE_ENUM else ""
 
 
+def _normalize_punchline_strength(raw_ps: Any) -> str:
+    val = str(raw_ps or "").strip().upper()
+    if val in ("EXACT_CLASSIC_PUN", "PLAUSIBLE_PUN", "STRETCHED_OR_LITERAL"):
+        return val
+    return ""
+
+
 def _normalize_alt_letter(raw_alt: Any, main_letter: str) -> str:
     alt = str(raw_alt or "").strip().upper()[:1]
     if alt in ("A", "B", "C", "D") and alt != (main_letter or "").strip().upper():
@@ -938,6 +945,7 @@ def parse_quiz_response(raw_text: str) -> dict[str, Any]:
     body = ""
     question_type = ""
     punchline_type = ""
+    punchline_strength = ""
     has_alt_interpretation = False
     alt_letter_raw: Any = ""
     backup_letter_raw: Any = ""
@@ -973,6 +981,7 @@ def parse_quiz_response(raw_text: str) -> dict[str, Any]:
                 body = m_pref.group(2).strip()
         question_type = _normalize_question_type(parsed_obj.get("question_type"))
         punchline_type = _normalize_punchline_type(parsed_obj.get("punchline_type"))
+        punchline_strength = _normalize_punchline_strength(parsed_obj.get("punchline_strength"))
         has_alt_interpretation = _parse_bool_flag(parsed_obj.get("has_alt_interpretation", False))
         alt_letter_raw = parsed_obj.get("alt_letter", "")
         backup_letter_raw = parsed_obj.get("backup_letter", "")
@@ -1010,6 +1019,9 @@ def parse_quiz_response(raw_text: str) -> dict[str, Any]:
             m_pt = re.search(r'"punchline_type"\s*:\s*"([A-Z_]+)"', raw)
             if m_pt:
                 punchline_type = _normalize_punchline_type(m_pt.group(1))
+            m_ps = re.search(r'"punchline_strength"\s*:\s*"([A-Z_]+)"', raw)
+            if m_ps:
+                punchline_strength = _normalize_punchline_strength(m_ps.group(1))
             m_ha = re.search(r'"has_alt_interpretation"\s*:\s*(true|false|"true"|"false")', raw, flags=re.I)
             if m_ha:
                 has_alt_interpretation = _parse_bool_flag(m_ha.group(1).strip('"'))
@@ -1036,6 +1048,7 @@ def parse_quiz_response(raw_text: str) -> dict[str, Any]:
         "domain": domain,
         "question_type": question_type,
         "punchline_type": punchline_type,
+        "punchline_strength": punchline_strength,
         "has_alt_interpretation": has_alt_interpretation,
         "alt_letter": alt_letter,
         "backup_letter": backup_letter,
@@ -1265,6 +1278,7 @@ class SumoPodClient:
         self.keepalive_interval_sec = max(1.0, float(keepalive_interval_sec))
         self.keepalive_idle_sec = max(1.0, float(keepalive_idle_sec))
         self._last_http_activity_ts = time.time()
+        self._last_g35_call_at = 0.0
         self._keepalive_stop = threading.Event()
         self._keepalive_thread: threading.Thread | None = None
         self._http_lock = threading.RLock()
@@ -1338,6 +1352,7 @@ class SumoPodClient:
 
     def _touch_activity(self) -> None:
         self._last_http_activity_ts = time.time()
+        self._last_g35_call_at = 0.0
 
     def start_keepalive_heartbeat(self) -> bool:
         """Start daemon keep-alive pool refresher (pings once per interval when idle >= idle_sec)."""
@@ -1602,7 +1617,7 @@ class SumoPodClient:
                     used_features["thinking_budget"] = True
                 effort = None
         elif tb_raw is not None and caps.thinking_budget:
-            tb_val = max(0, int(tb_raw))
+            tb_val = min(128, max(0, int(tb_raw))) if use_vision else max(0, int(tb_raw))
             if provider == "google":
                 if tb_val == 0 and spec.get("supports_reasoning_effort") and caps.reasoning_effort and effort is None:
                     effort = "none"
@@ -1632,8 +1647,8 @@ class SumoPodClient:
             used_features["thinking_budget"] = False
 
         # Starvation invariant: SumoPod/LiteLLM counts thinking_tokens + output_tokens inside max_tokens
-        if active_thinking_budget > 0 and thinking_enabled:
-            floor_min = 512 if (r_kind in ("joke", "pun") or active_thinking_budget >= 160) else 0
+        if (active_thinking_budget > 0 and thinking_enabled) or (use_vision and provider == "google"):
+            floor_min = 512 if ((use_vision and provider == "google") or r_kind in ("joke", "pun") or active_thinking_budget >= 160) else 0
             kwargs["max_tokens"] = max(int(kwargs["max_tokens"]), active_thinking_budget + 320, floor_min)
 
         if extra_body:
@@ -1916,6 +1931,10 @@ class SumoPodClient:
         """Invoke SumoPod streaming chat completion with 400 isolation and max-1-round search."""
         if fresh_socket is not None:
             fresh_connection = bool(fresh_socket)
+        elif model_id == "gemini/gemini-3.5-flash" and (time.time() - getattr(self, "_last_g35_call_at", 0.0)) > 20.0:
+            fresh_connection = True
+        if model_id == "gemini/gemini-3.5-flash":
+            self._last_g35_call_at = time.time()
         clean_text_prompt = (text_prompt or "").strip()
         if (not clean_text_prompt) and b64_img is None and img_bytes is not None:
             b64_img = base64.b64encode(img_bytes).decode("ascii")

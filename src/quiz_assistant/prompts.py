@@ -117,11 +117,12 @@ RESPONSE_FORMAT_PRESOLVE_JSON_SCHEMA: dict[str, Any] = {
 WORDPLAY_SEEDS_JSON_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
-        "slang_synonyms": {"type": "array", "items": {"type": "string"}},
-        "syllable_splits": {"type": "array", "items": {"type": "string"}},
+        "slang_roots": {"type": "array", "items": {"type": "string"}},
+        "syllable_puns": {"type": "array", "items": {"type": "string"}},
+        "literal_traits": {"type": "array", "items": {"type": "string"}},
         "en_idioms": {"type": "array", "items": {"type": "string"}},
     },
-    "required": ["slang_synonyms", "syllable_splits", "en_idioms"],
+    "required": ["slang_roots", "syllable_puns", "literal_traits", "en_idioms"],
     "additionalProperties": False,
 }
 
@@ -171,23 +172,24 @@ RIDDLE_STATE_USER_ADDENDUM = (
 )
 
 RIDDLE_PUN_USER_ADDENDUM = (
-    "[Mode Teka-Teki Plesetan (pikir <=80 kata) — Tambahkan key 'en_idioms', 'phonetic_hits', dan 'punchline_type' "
-    "(SYLLABLE_SYNONYM_PUN|LITERALIZED_COMPONENT|DOUBLE_MEANING|PHONETIC_PUN|LITERAL_OR_METAPHOR):]\n"
-    '"en_idioms": [<3 frasa idiom/slang Inggris MULTI-KATA sifat/aksi kunci soal>], '
-    '"phonetic_hits": {"A": "<cocok bunyi/none>", "B": "...", "C": "...", "D": "..."} '
-    "dengan mengeja pelafalan Indonesia kata kunci 'en_idioms' lalu cek HANYA kemiripan bunyi ucapan "
-    "(tulis 'none' untuk makna harfiah atau metafora lokasi fisik). "
-    "Cek opsi paling janggal dulu, pecah suku kata [WORDPLAY_SEEDS]/sinonim gaul, komponen harfiah, & homonim. "
-    "Pilih punchline konkret daripada analogi literal, set question_type='PUN_JOKE_AMBIGUOUS', has_alt_interpretation=true, "
-    "alt_letter=jebakan literal, dan 'reasoning' 1 kalimat bahasa soal (maks 28 kata)."
+    "[Audit 4 Opsi Plesetan (pikir <=90 kata):]\n"
+    "1) Uji SEMUA opsi A, B, C, D berurutan terhadap [WORDPLAY_SEEDS]—jangan berhenti di ide pertama.\n"
+    "2) Utamakan opsi receh/sehari-hari di atas jebakan harfiah atau metafora lokasi fisik: cek akar slang + "
+    "akhiran (-in/-an) berbunyi aksi/frasa harian, komponen harfiah, & mengeja pelafalan Indonesia (hanya kemiripan bunyi ucapan).\n"
+    "3) Kembalikan JSON ringkas: letter, answer, backup_letter, alasan (1 kalimat mekanisme pun), "
+    "confidence_tier, question_type='PUN_JOKE_AMBIGUOUS', has_alt_interpretation=true, alt_letter, "
+    "punchline_type, punchline_strength (EXACT_CLASSIC_PUN|PLAUSIBLE_PUN|STRETCHED_OR_LITERAL), "
+    "en_idioms, phonetic_hits."
 )
 
 RIDDLE_JOKE_USER_ADDENDUM = (
-    "[Protokol Lateral Cepat (pikir <=80 kata):]\n"
-    "1) Cek opsi paling janggal/tak nyambung dulu (opsi buku teks sering jebakan literal).\n"
-    "2) Uji [WORDPLAY_SEEDS]/sinonim gaul+pecah suku kata ke aksi/alat/bahan tiap opsi.\n"
-    "3) Uji makna harfiah komponen/bagian, makna ganda/homonim, & bunyi EN-ID.\n"
-    "4) Pilih punchline konkret di atas jebakan literal; output JSON segera."
+    "[Audit 4 Opsi Receh (pikir <=90 kata):]\n"
+    "1) Uji SEMUA opsi A, B, C, D berurutan terhadap [WORDPLAY_SEEDS]—jangan berhenti di ide pertama.\n"
+    "2) Utamakan opsi sederhana/sehari-hari di atas jebakan buku teks: cek (a) akar slang 2-suku-kata + "
+    "akhiran (-in/-an) berbunyi aksi/frasa harian, (b) komponen harfiah, (c) pun suku kata/EN-ID.\n"
+    "3) Kembalikan JSON ringkas: letter, answer, backup_letter, alasan (1 kalimat mekanisme pun), "
+    "confidence_tier, question_type='PUN_JOKE_AMBIGUOUS', has_alt_interpretation=true, alt_letter, "
+    "punchline_type, punchline_strength (EXACT_CLASSIC_PUN|PLAUSIBLE_PUN|STRETCHED_OR_LITERAL)."
 )
 
 STRING_COUNT_PUZZLE_ADDENDUM = (
@@ -306,13 +308,24 @@ def format_wordplay_seeds_line(wordplay_seeds: dict[str, Any] | str | None) -> s
     if not isinstance(wordplay_seeds, dict):
         return ""
     parts: list[str] = []
-    syns = [str(x).strip() for x in (wordplay_seeds.get("slang_synonyms") or []) if str(x or "").strip()][:6]
-    splits = [str(x).strip() for x in (wordplay_seeds.get("syllable_splits") or []) if str(x or "").strip()][:5]
+    syns = [
+        str(x).strip()
+        for x in (wordplay_seeds.get("slang_roots") or wordplay_seeds.get("slang_synonyms") or [])
+        if str(x or "").strip()
+    ][:6]
+    splits = [
+        str(x).strip()
+        for x in (wordplay_seeds.get("syllable_puns") or wordplay_seeds.get("syllable_splits") or [])
+        if str(x or "").strip()
+    ][:5]
+    lits = [str(x).strip() for x in (wordplay_seeds.get("literal_traits") or []) if str(x or "").strip()][:3]
     idioms = [str(x).strip() for x in (wordplay_seeds.get("en_idioms") or []) if str(x or "").strip()][:3]
     if syns:
         parts.append("sinonim=" + ", ".join(syns))
     if splits:
         parts.append("pecah=" + ", ".join(splits))
+    if lits:
+        parts.append("harfiah=" + ", ".join(lits))
     if idioms:
         parts.append("en=" + ", ".join(idioms))
     return ("[WORDPLAY_SEEDS] " + " | ".join(parts)) if parts else ""
@@ -451,9 +464,10 @@ def build_wordplay_seeds_system_prompt() -> str:
     return (
         "Extract compact Indonesian/English wordplay cues for the question's key predicate/trait. "
         "NEVER guess any quiz answer. Output ONLY valid JSON:\n"
-        '{"slang_synonyms":["<4-6 short spoken/colloquial Indonesian informal synonyms, everyday slang, & clipped single/two-syllable root forms>"],'
-        '"syllable_splits":["<3-5 brief syllable-split or sound-alike Indonesian decompositions of those synonyms>"],'
-        '"en_idioms":["<2-3 English translations/idioms if pun else []>"]}'
+        '{"slang_roots":["<4-6 everyday Indonesian colloquial/gaul synonyms, 2-syllable clipped slang roots, & -in/nge- verbs>"],'
+        '"syllable_puns":["<4-5 phonetic splits or 2-word everyday Indonesian action phrases from those roots>"],'
+        '"literal_traits":["<2-3 literalized physical twists of the superlative/trait>"],'
+        '"en_idioms":["<2-3 English idioms if pun else []>"]}'
     )
 
 

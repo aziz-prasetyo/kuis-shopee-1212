@@ -4503,8 +4503,8 @@ def test_riddle_pun_vs_state_scratchpad_determinism_and_stability(monkeypatch, c
             assert models_called == {"qwen4-max", "gemini/gemini-3.5-flash"}
             assert all(rm == "pun" for _, _, rm in seen_r)
             g35_prof = next(p for m, p, _ in seen_r if m == "gemini/gemini-3.5-flash")
-            assert g35_prof["max_tokens"] == 480
-            assert g35_prof["thinking_budget"] == 160
+            assert g35_prof["max_tokens"] == 560
+            assert g35_prof["thinking_budget"] == 192
             assert g35_prof["reasoning_effort"] == "low"
             assert "[PUN-SCAN G3.5]" in out_r
             assert b_r["decision"] == "ECO-VERIFY"
@@ -8306,10 +8306,10 @@ def test_riddle_joke_deferral_prompt_and_both_profile_escalation(monkeypatch) ->
         assert r_e["alt_letter"] == "A"
         assert {c["model_id"] for c in seen_calls} == {"qwen4-max", "gemini/gemini-3.5-flash"}
         assert any("qwen4-max" in c["model_id"] and c["max_tokens"] == 480 for c in seen_calls)
-        assert any("gemini-3.5-flash" in c["model_id"] and c["effort"] == "low" and c["max_tokens"] == 480 for c in seen_calls)
-        assert any("paling janggal/tak nyambung dulu" in c["prompt"] for c in seen_calls)
-        assert any("sinonim gaul+pecah suku kata" in c["prompt"] for c in seen_calls)
-        assert any("makna harfiah komponen/bagian" in c["prompt"] for c in seen_calls)
+        assert any("gemini-3.5-flash" in c["model_id"] and c["effort"] == "low" and c["max_tokens"] == 560 for c in seen_calls)
+        assert any("Uji SEMUA opsi A, B, C, D berurutan" in c["prompt"] for c in seen_calls)
+        assert any("akar slang 2-suku-kata" in c["prompt"] for c in seen_calls)
+        assert any("komponen harfiah" in c["prompt"] for c in seen_calls)
     finally:
         client_e.close()
         reset_model_caps()
@@ -8380,7 +8380,7 @@ def test_riddle_joke_deferral_prompt_and_both_profile_escalation(monkeypatch) ->
         fired_models = {c["model_id"] for c in tri_calls}
         assert {"qwen4-max", "gemini/gemini-3.5-flash", "gpt-5.6-luna"}.issubset(fired_models)
         assert any("gemini-3.5-flash" in c["model_id"] and c["effort"] == "low" and c["max_tokens"] == 480 for c in tri_calls)
-        assert any("Protokol Lateral Cepat" in c["prompt"] for c in tri_calls)
+        assert any("Audit 4 Opsi Receh" in c["prompt"] for c in tri_calls)
         assert r_p["letter"] == "B"
     finally:
         client_p.close()
@@ -9002,7 +9002,7 @@ def test_wordplay_seed_prewarm_and_compact_joke_caps(monkeypatch) -> None:
             s_prof = seed_calls[0]["profile"]
             assert s_prof["thinking_enabled"] is False
             assert s_prof["thinking_budget"] == 0
-            assert s_prof["max_tokens"] == 110
+            assert s_prof["max_tokens"] == 115
             assert len(quiz_calls) == 0
 
             q_full = f"{q_only}\nA. Opsi Satu\nB. Opsi Plesetan Dua\nC. Opsi Tiga\nD. Opsi Empat"
@@ -9013,7 +9013,8 @@ def test_wordplay_seed_prewarm_and_compact_joke_caps(monkeypatch) -> None:
             q4_c = [c for c in quiz_calls if c["model_id"] == "qwen4-max"]
             g35_c = [c for c in quiz_calls if c["model_id"] == "gemini/gemini-3.5-flash"]
             assert q4_c and q4_c[0]["profile"]["max_tokens"] == 480 and q4_c[0]["profile"].get("thinking_budget") == 160
-            assert g35_c and g35_c[0]["profile"]["max_tokens"] == 480 and g35_c[0]["profile"].get("thinking_budget") == 160
+            exp_g35_tok, exp_g35_tb = (560, 192) if prof_key == "eco_smart" else (480, 160)
+            assert g35_c and g35_c[0]["profile"]["max_tokens"] == exp_g35_tok and g35_c[0]["profile"].get("thinking_budget") == exp_g35_tb
 
             # riddle_state stays DEFERRED_RIDDLE with zero seed calls
             state_q = "Ada 5 balon di kamar lalu 2 balon pecah, berapa yang masih tersisa?"
@@ -10035,7 +10036,7 @@ def test_session_lifecycle_pre_quiz_lobby_and_post_quiz_ended(monkeypatch) -> No
     # 4. Frontend enforces explicit sessionState overlay gating
     html = (Path(__file__).resolve().parents[1] / "src" / "quiz_assistant" / "templates" / "index.html").read_text(encoding="utf-8")
     assert 'let sessionState = "PRE_QUIZ_LOBBY"' in html
-    assert 'if (sessionState !== "QUIZ_ACTIVE")' in html
+    assert 'if (sessionState !== "QUIZ_ACTIVE"' in html
     assert "KUIS BELUM DIMULAI — LOBI" in html
     assert "SESI KUIS SELESAI" in html
 
@@ -10275,6 +10276,908 @@ def test_sanitize_single_letter_reasoning(monkeypatch) -> None:
         assert len(res["reasoning"]) > 5
     finally:
         client.close()
+
+
+def test_viewport_strips_black_bars_and_windows_title_bar() -> None:
+    from PIL import Image, ImageDraw
+    import quiz_assistant.ocr_guard as og
+
+    # Simulated 640x980 capture: 80px black left/right bars, 32px bright white Windows title bar, 24px dark Android status bar
+    cap = Image.new("RGB", (640, 980), color=(0, 0, 0))
+    dr = ImageDraw.Draw(cap)
+    # Windows title bar (bright flat monochrome white)
+    dr.rectangle((80, 0, 560, 31), fill=(248, 248, 248))
+    dr.rectangle((92, 10, 190, 22), fill=(190, 190, 190))
+    # Dark Android status bar right below title bar (luma < 55 across full phone width)
+    dr.rectangle((80, 32, 560, 55), fill=(18, 20, 24))
+    # Shopee Android app area (orange body + bright pill)
+    dr.rectangle((80, 56, 560, 960), fill=(238, 105, 22))
+    dr.rectangle((110, 260, 530, 620), fill=(255, 255, 255))
+
+    (vx, vy, vw, vh), trimmed = og.detect_active_phone_viewport(cap)
+    assert trimmed is True
+    assert 76 <= vx <= 84
+    assert 472 <= vw <= 488
+    assert 28 <= vy <= 36
+    cropped, _, _ = og.crop_to_active_phone_viewport(cap)
+    assert cropped.size[1] < 950
+    # Top row of cropped image should be the dark Android status bar, NOT the white Windows title bar
+    top_luma = sum(cropped.getpixel((cropped.width // 2, 4))) / 3.0
+    assert top_luma < 60.0
+
+
+def test_explicit_badge_no_shift_upward_retry_and_duplicate_option_gate(monkeypatch) -> None:
+    from PIL import Image, ImageDraw
+    import quiz_assistant.ocr_guard as og
+
+    # 1. Parser must NEVER shift B/C/D into A when A is absent
+    q_miss, opts_miss = og.extract_ocr_question_and_options("Pertanyaan uji netral?\nB 3 km\nCc 30 km\nD 300 km")
+    assert "A" not in opts_miss
+    assert opts_miss["B"] == "3 km"
+    assert opts_miss["C"] == "30 km"
+    assert opts_miss["D"] == "300 km"
+    assert og.has_valid_four_options(opts_miss) is False
+
+    # 2. Integrity gate blocks duplicated A == B, foreign-shifted badges ('B ...' inside A), and dead junk ('ee', 'mn')
+    assert og.has_valid_four_options({"A": "Pilihan Dua", "B": "Pilihan Dua", "C": "Tiga", "D": "Empat"}) is False
+    assert og.has_valid_four_options({"A": "B Pilihan Dua", "B": "Pilihan Dua", "C": "Pilihan Tiga", "D": "Pilihan Empat"}) is False
+    assert og.has_valid_four_options({"A": "Pilihan Satu", "B": "Pilihan Dua", "C": "D Pilihan Tiga", "D": "ee"}) is False
+    assert og.has_valid_four_options({"A": "Satu", "B": "Dua", "C": "Tiga", "D": "Empat"}) is True
+
+    # Block-1 leading badge glyph / timer digit cleanup
+    q_clean, _ = og.extract_ocr_question_and_options("©) aaa Kalimat pertanyaan uji?\nA. Satu\nB. Dua\nC. Tiga\nD. Empat")
+    assert q_clean == "Kalimat pertanyaan uji?"
+    q_timer, _ = og.extract_ocr_question_and_options("7 Kalimat dengan timer?\nA. Satu\nB. Dua\nC. Tiga\nD. Empat")
+    assert q_timer == "Kalimat dengan timer?"
+
+    # 3. extract_structured_card_ocr triggers +12% upward expansion recovery when Block-2 misses Option A
+    card = Image.new("RGB", (400, 520), color=(255, 255, 255))
+    cd = ImageDraw.Draw(card)
+    cd.rectangle((20, 95, 380, 140), fill=(40, 40, 40))  # question ink
+    for i in range(4):
+        y0 = 165 + i * 72
+        cd.rectangle((20, y0, 380, y0 + 54), outline=(190, 190, 190), fill=(246, 246, 246), width=2)
+        cd.ellipse((32, y0 + 14, 56, y0 + 38), fill=(210, 210, 210))
+        cd.rectangle((72, y0 + 20, 240, y0 + 34), fill=(35, 35, 35))
+
+    calls_seen: list[tuple[int, int]] = []
+
+    class _StubEngine:
+        available = True
+
+        def recognize_batch(self, tasks):
+            return [
+                "Pertanyaan uji netral?",
+                "B Pilihan Dua\nC Pilihan Tiga\nD Pilihan Empat",
+            ]
+
+        def recognize_image(self, img, psm=6):
+            calls_seen.append(img.size)
+            # Expanded upward crop recovers A alongside B, C, D
+            return "A Pilihan Satu\nB Pilihan Dua\nC Pilihan Tiga\nD Pilihan Empat"
+
+    monkeypatch.setattr(og, "get_ocr_engine", lambda: _StubEngine())
+    res_s = og.extract_structured_card_ocr(card)
+    assert len(calls_seen) >= 1
+    assert res_s.options["A"] == "Pilihan Satu"
+    assert res_s.options["B"] == "Pilihan Dua"
+    assert og.has_valid_four_options(res_s.options) is True
+
+
+def test_spectator_stacked_cards_and_inner_lock_pill_detection() -> None:
+    import quiz_assistant.ocr_guard as og
+
+    spec_scr = render_synthetic_shopee_screen(UNSEEN_SET_B[1])  # style="spectator"
+    det = og.detect_white_card_bbox(spec_scr)
+    assert det["found"] is True
+    assert det["mode"] == "SPECTATOR"
+    assert det.get("upper_stacked_cards", 0) >= 2
+    card_crop = spec_scr.crop(det["bbox"])
+    opt_boxes, _ = og.detect_option_boxes(card_crop)
+    assert opt_boxes is not None and len(opt_boxes) == 4
+    q_box, excluded, has_lock = og.detect_question_box(card_crop, opt_boxes)
+    assert has_lock is True
+    # Ensure MASK PENONTON / lock exclusion & Q box never slice Option A top
+    assert q_box[3] < opt_boxes["A"][1]
+    assert any(ex[3] <= opt_boxes["A"][1] + 2 for ex in excluded)
+
+
+def test_phase2_single_flight_dedup_coalesces_concurrent_calls(monkeypatch) -> None:
+    import io
+    import threading
+    import time
+    from unittest.mock import MagicMock
+    from PIL import Image
+    import quiz_assistant.solver as solver_mod
+    from quiz_assistant.sumopod_client import SumoPodClient
+
+    ocr_txt = "Bagian tumbuhan yang berfungsi menyerap air dari tanah?\nA. Akar\nB. Batang\nC. Daun\nD. Bunga"
+    monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(ocr_txt), False, False, 5, ocr_txt))
+    client = SumoPodClient(api_key="sk-test", openai_client=MagicMock())
+    llm_calls: list[str] = []
+    call_lock = threading.Lock()
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _slow_once(**kwargs):
+        with call_lock:
+            llm_calls.append(kwargs["model_id"])
+        entered.set()
+        release.wait(timeout=1.5)
+        return {
+            "letter": "A",
+            "text": "Akar",
+            "answer": "A. Akar",
+            "reasoning": "Jawaban tepat.",
+            "confidence_tier": "VERIFIED_FACT",
+            "model": kwargs["model_id"],
+        }
+
+    monkeypatch.setattr(client, "complete_quiz", _slow_once)
+    solver = solver_mod.QuizSolver(client=client)
+    orig_p2 = solver._run_phase2_solve
+    p2_runs: list[str] = []
+
+    def _counted_p2(**kwargs):
+        p2_runs.append(str(kwargs.get("ocr_question") or ""))
+        return orig_p2(**kwargs)
+
+    monkeypatch.setattr(solver, "_run_phase2_solve", _counted_p2)
+    out: list[tuple[dict[str, Any], int]] = []
+    b_a = io.BytesIO()
+    Image.new("RGB", (400, 400), color=(250, 250, 250)).save(b_a, format="JPEG")
+    b_b = io.BytesIO()
+    Image.new("RGB", (410, 410), color=(248, 248, 248)).save(b_b, format="JPEG")
+    try:
+        def _w1():
+            out.append(solver.solve_card_image(b_a.getvalue(), source="auto", profile_key="eco_smart"))
+
+        def _w2():
+            entered.wait(timeout=1.0)
+            time.sleep(0.02)
+            out.append(solver.solve_card_image(b_b.getvalue(), source="auto", profile_key="eco_smart"))
+
+        t1 = threading.Thread(target=_w1)
+        t2 = threading.Thread(target=_w2)
+        t1.start()
+        t2.start()
+        entered.wait(timeout=1.0)
+        time.sleep(0.08)
+        release.set()
+        t1.join(timeout=2.0)
+        t2.join(timeout=2.0)
+        assert len(out) == 2
+        assert len(p2_runs) == 1
+        assert all(st == 200 and r["letter"] == "A" for r, st in out)
+        assert any(r.get("duplicate_coalesced") and r.get("llm_ms") == 0 for r, _ in out)
+    finally:
+        client.close()
+
+
+def test_vision_calls_enforce_max_tokens_floor_and_capped_thinking() -> None:
+    from unittest.mock import MagicMock
+    from quiz_assistant.sumopod_client import SumoPodClient, get_model_caps
+
+    client = SumoPodClient(api_key="sk-test", openai_client=MagicMock())
+    try:
+        kw_vis_prev, _, _ = client._build_request_kwargs(
+            model_id="gemini/gemini-3-flash-preview",
+            caps=get_model_caps("gemini/gemini-3-flash-preview"),
+            img_bytes=b"img",
+            b64_img="AAAA",
+            mime_type="image/jpeg",
+            profile={"max_tokens": 320, "thinking_enabled": True, "thinking_budget": 400, "reasoning_effort": "low"},
+            search_mode="off",
+            read_timeout=5.0,
+            remaining=5.0,
+        )
+        assert kw_vis_prev["extra_body"]["thinking_budget"] <= 128
+        assert kw_vis_prev["max_tokens"] >= 512
+
+        kw_vis_lite, _, _ = client._build_request_kwargs(
+            model_id="gemini/gemini-3.1-flash-lite",
+            caps=get_model_caps("gemini/gemini-3.1-flash-lite"),
+            img_bytes=b"img",
+            b64_img="AAAA",
+            mime_type="image/jpeg",
+            profile={"max_tokens": 280, "thinking_enabled": False, "reasoning_effort": None},
+            search_mode="off",
+            read_timeout=5.0,
+            remaining=5.0,
+        )
+        assert kw_vis_lite["max_tokens"] >= 512
+    finally:
+        client.close()
+
+
+def test_frontend_no_manual_fallback_scrcpy_guard_and_unified_viewport() -> None:
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    html = (root / "src" / "quiz_assistant" / "templates" / "index.html").read_text(encoding="utf-8")
+    # 1. Auto-Lock never falls back to CARD-BOX (MAN) on lobby/ended
+    assert "detectedCardBox = null;" in html
+    assert "(autoCardToggle.checked && detectedCardBox === null)" in html
+    # 2. scrcpy compliance guard + warnings exist
+    assert "scrcpyWarningBanner" in html
+    assert "Peringatan scrcpy: Ukuran jendela terlalu kecil" in html
+    assert "Peringatan scrcpy: Rasio layar HP tidak sesuai" in html
+    # 3. Spectator detection badge + MASK PENONTON overlay exist
+    assert "MODE PENONTON (AKTIF)" in html
+    assert "MASK PENONTON" in html
+    # 4. Unified full-height Active Android Screen upload (no y=14%..82% pre-crop mismatch)
+    assert "const sx = vp.x;" in html and "const sy = vp.y;" in html
+    assert "card_box: cardBoxPayload" in html
+    # 5. scrcpy_quiz.ps1 offers -Borderless
+    ps1 = (root / "scripts" / "scrcpy_quiz.ps1").read_text(encoding="utf-8")
+    assert "$Borderless" in ps1 and "--window-borderless" in ps1
+
+
+def test_mode_aware_mask_timer_active_explain_and_spectator() -> None:
+    from PIL import Image, ImageDraw
+    import quiz_assistant.ocr_guard as og
+
+    def _make_card_with_top(top_kind: str) -> tuple[Image.Image, dict[str, tuple[int, int, int, int]]]:
+        card = Image.new("RGB", (400, 500), color=(255, 255, 255))
+        dr = ImageDraw.Draw(card)
+        if top_kind == "active_blue":
+            # Circular timer + horizontal blue countdown progress bar down to ~18% (y=90)
+            dr.rectangle((24, 58, 340, 88), fill=(15, 165, 240))
+        elif top_kind == "explain_pill":
+            # Amber bulb icon + thin single-line explanation text around y=35..52, clean gap y=53..74
+            dr.ellipse((24, 34, 42, 52), fill=(245, 185, 40))
+            dr.rectangle((50, 38, 280, 50), fill=(95, 95, 95))
+        # Dark question text starting around y=108 in active/explain, y=42 in spectator pre-reveal
+        qy = 42 if top_kind == "spectator" else 108
+        dr.rectangle((24, qy, 350, qy + 24), fill=(35, 35, 35))
+        if top_kind == "spectator":
+            # Thin pale-grey spectator lock banner above Option A
+            dr.rectangle((22, 168, 378, 198), fill=(232, 232, 236))
+        opt_boxes: dict[str, tuple[int, int, int, int]] = {}
+        y_opt0 = 212 if top_kind == "spectator" else 185
+        for i, ltr in enumerate(("A", "B", "C", "D")):
+            y1 = y_opt0 + i * 68
+            y2 = y1 + 52
+            opt_boxes[ltr] = (20, y1, 380, y2)
+            dr.rectangle((20, y1, 380, y2), outline=(185, 185, 185), fill=(245, 245, 245), width=2)
+        return card, opt_boxes
+
+    # 1. Active Mode: MASK TIMER/INFO excludes entire blue countdown bar (q_box[1] >= 89)
+    c_act, b_act = _make_card_with_top("active_blue")
+    q_act, ex_act, _ = og.detect_question_box(c_act, b_act, is_spectator_hint=False)
+    assert ex_act and ex_act[0][3] >= 89
+    assert q_act[1] >= 89
+
+    # 2. Explanation pill: masked below top explanation strip + whitespace gutter without clipping q at y=108
+    c_exp, b_exp = _make_card_with_top("explain_pill")
+    q_exp, ex_exp, _ = og.detect_question_box(c_exp, b_exp, is_spectator_hint=False)
+    assert ex_exp and ex_exp[0][3] >= 50
+    assert q_exp[1] <= 108
+
+    # 3. Spectator pre-reveal with NO blue bar & NO explanation pill: minimal top mask <= 32px so q at y=42 isn't clipped
+    c_sp, b_sp = _make_card_with_top("spectator")
+    q_sp, _, has_lock = og.detect_question_box(c_sp, b_sp, is_spectator_hint=True)
+    assert has_lock is True
+    assert q_sp[1] <= 38
+
+
+def test_options_top_anchor_with_blue_or_green_highlight() -> None:
+    from PIL import Image, ImageDraw
+    import quiz_assistant.ocr_guard as og
+
+    for hl_rgb in ((24, 145, 242), (34, 185, 78)):  # Blue selection vs Green reveal on Option B
+        card = Image.new("RGB", (400, 500), color=(255, 255, 255))
+        dr = ImageDraw.Draw(card)
+        dr.rectangle((24, 100, 340, 128), fill=(35, 35, 35))
+        # Faint unselected Option A at y=185 (0.37*h) with light pale-blue badge square
+        dr.rectangle((22, 185, 378, 238), outline=(232, 232, 232), fill=(252, 252, 252), width=1)
+        dr.rectangle((32, 198, 56, 222), fill=(225, 238, 252))
+        # Bright selected/revealed Option B at y=254..314
+        dr.rectangle((22, 254, 378, 314), fill=hl_rgb)
+        # Unselected Option C & D (C also faint)
+        dr.rectangle((22, 324, 378, 378), outline=(228, 228, 228), fill=(252, 252, 252), width=1)
+        dr.rectangle((22, 394, 378, 448), outline=(228, 228, 228), fill=(252, 252, 252), width=1)
+
+        opt_boxes, _ = og.detect_option_boxes(card)
+        assert opt_boxes is not None
+        assert opt_boxes["A"][1] <= int(500 * 0.49)
+        assert opt_boxes["A"][1] < 245  # Never shifted down onto Option B (254)
+
+
+def test_spectator_stopped_contract_and_zero_loop_frontend_latch(monkeypatch) -> None:
+    import base64
+    from pathlib import Path
+    from unittest.mock import MagicMock
+    import quiz_assistant.server as server_mod
+    import quiz_assistant.solver as solver_mod
+    from quiz_assistant.sumopod_client import SumoPodClient
+
+    client = SumoPodClient(api_key="sk-test", openai_client=MagicMock())
+    solver = solver_mod.QuizSolver(client=client)
+    solver.set_spectator_stopped(True)
+    monkeypatch.setattr(
+        solver_mod,
+        "run_local_ocr_guard",
+        lambda b: (54, True, False, 8, "Mode Penonton\nContoh soal netral?\nA. Satu\nB. Dua\nC. Tiga\nD. Empat"),
+    )
+    app, tok, _ = server_mod.create_app(solver=solver, default_stop_on_spectator=True)
+    tc = app.test_client()
+    try:
+        b64_img = "data:image/jpeg;base64," + base64.b64encode(_make_dummy_jpeg_bytes()).decode("ascii")
+        resp = tc.post(
+            "/solve",
+            headers={"X-Session-Token": tok},
+            json={"image": b64_img, "source": "auto", "stop_on_spectator": True},
+        )
+        assert resp.status_code == 200
+        data = resp.get_json()
+        assert data["spectator_stopped"] is True
+        assert data["is_spectator"] is True
+        assert data["spectator_paused"] is True
+    finally:
+        client.close()
+
+    html = (Path(__file__).resolve().parents[1] / "src" / "quiz_assistant" / "templates" / "index.html").read_text(encoding="utf-8")
+    assert "Mode Penonton: Dihentikan — Tekan Start untuk lanjut (0 Kuota)" in html
+    assert "detectedCardBox.hasBlueTimerBar && detectedCardBox.topPct < 29.5" in html
+    assert "activeRecoveryTicks >= 4" in html
+
+
+def test_joke_partner_grace_5800ms_ceiling_and_2800ms_zero_byte_backup(monkeypatch) -> None:
+    import time
+    from pathlib import Path
+    from unittest.mock import MagicMock
+    from quiz_assistant import config as cfg
+    import quiz_assistant.solver as solver_mod
+    from quiz_assistant.sumopod_client import SumoPodClient
+
+    s_src = (Path(__file__).resolve().parents[1] / "src" / "quiz_assistant" / "solver.py").read_text(encoding="utf-8")
+    assert "min(1.0, max(0.0, 5.8 - (" in s_src
+    assert 'prof.get("joke_zero_byte_backup_sec", 2.8)' in s_src
+
+    joke_ocr = "Tebak makna kata ganda berikut ini?\nA. Satu\nB. Dua\nC. Tiga\nD. Empat"
+    monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(joke_ocr), False, False, 5, joke_ocr))
+    orig_eco = dict(cfg.MODEL_PROFILES["eco_smart"])
+    monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "joke_zero_byte_backup_sec", 0.08)
+    monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "fast_backup_trigger_sec", 1.2)
+    monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "riddle_dual_cutoff_sec", 1.4)
+    monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "zero_result_deadline_sec", 1.8)
+    monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hard_deadline_sec", 2.0)
+
+    fired_times: list[tuple[str, float]] = []
+    t0 = time.time()
+    client = SumoPodClient(api_key="sk-test", openai_client=MagicMock())
+
+    def _stall_0b(**kwargs):
+        mid = kwargs["model_id"]
+        fired_times.append((mid, time.time() - t0))
+        if mid in ("qwen4-max", "gemini/gemini-3.5-flash"):
+            ce = kwargs.get("cancel_event")
+            end_w = time.time() + 1.5
+            while time.time() < end_w:
+                if ce is not None and ce.is_set():
+                    raise RuntimeError("cancelled")
+                time.sleep(0.02)
+            raise TimeoutError("stall")
+        return {
+            "letter": "D",
+            "text": "Empat",
+            "answer": "D. Empat",
+            "reasoning": "Makna ganda opsi D.",
+            "confidence_tier": "MODERATE_UNCERTAIN",
+            "question_type": "PUN_JOKE_AMBIGUOUS",
+            "model": mid,
+        }
+
+    monkeypatch.setattr(client, "complete_quiz", _stall_0b)
+    solver = solver_mod.QuizSolver(client=client)
+    try:
+        res, st = solver.solve_card_image(_make_dummy_jpeg_bytes(), source="auto", profile_key="eco_smart", bypass_cache=True)
+        assert st == 200
+        assert res["letter"] == "D"
+        g31l_calls = [dt for mid, dt in fired_times if "3.1-flash-lite" in mid]
+        assert len(g31l_calls) == 1
+        assert g31l_calls[0] < 0.5  # Fired immediately via joke_zero_byte_backup_sec before 1.2s fast_backup_trigger_sec
+    finally:
+        cfg.MODEL_PROFILES["eco_smart"].update(orig_eco)
+        client.close()
+
+
+def test_preview_badges_right_aligned_and_geometry_lock_present() -> None:
+    from pathlib import Path
+
+    html = (Path(__file__).resolve().parents[1] / "src" / "quiz_assistant" / "templates" / "index.html").read_text(encoding="utf-8")
+    assert "align === 'right-edge'" in html
+    assert "align === 'left-out'" in html
+    assert "let lockedOptionsTopPct = null;" in html
+    assert "let lockedSpectatorBand = null;" in html
+
+
+def test_detect_card_phase_blocks_full_card_on_question_only_without_options() -> None:
+    from PIL import Image, ImageDraw
+    from quiz_assistant.ocr_guard import detect_card_phase
+
+    img = Image.new("RGB", (400, 520), (255, 255, 255))
+    draw = ImageDraw.Draw(img)
+    # Dark question text bars in Block 1 (top 30%)
+    draw.rectangle((28, 80, 360, 96), fill=(30, 30, 30))
+    draw.rectangle((28, 108, 290, 124), fill=(30, 30, 30))
+    # Only small orange waiting dots in Block 2 (no A-D badges or dark option text)
+    draw.ellipse((170, 310, 182, 322), fill=(245, 130, 32))
+    draw.ellipse((194, 310, 206, 322), fill=(245, 130, 32))
+    draw.ellipse((218, 310, 230, 322), fill=(245, 130, 32))
+
+    phase = detect_card_phase(
+        {
+            "question": "Berapa jumlah sisi pada bangun datar segitiga?",
+            "options": {},
+            "raw_text": "Berapa jumlah sisi pada bangun datar segitiga?",
+        },
+        img,
+    )
+    assert phase == "QUESTION_ONLY"
+
+
+def test_zero_option_vision_safety_net_downgrades_to_awaiting_options(monkeypatch) -> None:
+    import quiz_assistant.solver as solver_mod
+    from quiz_assistant.sumopod_client import SumoPodClient
+
+    client = SumoPodClient(api_key="test-key", base_url="http://127.0.0.1:9999/v1")
+    monkeypatch.setattr(solver_mod, "has_tesseract", lambda: True)
+    monkeypatch.setattr(solver_mod, "detect_card_phase", lambda *a, **k: "FULL_CARD")
+    monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda *a, **k: (
+        46,
+        False,
+        False,
+        12,
+        "Berapa jumlah sisi pada bangun datar segitiga?",
+    ))
+    monkeypatch.setattr(
+        client,
+        "complete_quiz",
+        lambda **kwargs: {
+            "letter": "A",
+            "text": "Belum tampil",
+            "answer": "A. Belum tampil",
+            "reasoning": "Opsi A-D belum tampil pada layar.",
+            "confidence_tier": "LOW_GUESS",
+            "model": kwargs.get("model", "m"),
+        },
+    )
+
+    solver = solver_mod.QuizSolver(client=client)
+    try:
+        res, st = solver.solve_card_image(
+            _make_dummy_jpeg_bytes(),
+            source="auto",
+            profile_key="eco_smart",
+            bypass_cache=True,
+            force_vision=True,
+            lock_opt_ms=0,
+        )
+        assert st == 200
+        assert res["phase"] == "QUESTION_ONLY"
+        assert res["presolve_status"] == "AWAITING_OPTIONS"
+        assert res["solved"] is False
+        assert res["speak_tts"] is False
+    finally:
+        client.close()
+
+
+def test_presolve_cache_survives_cancel_other_and_matches_with_spectator_banner() -> None:
+    import time
+    import quiz_assistant.solver as solver_mod
+    from quiz_assistant.sumopod_client import SumoPodClient
+
+    client = SumoPodClient(api_key="test-key", base_url="http://127.0.0.1:9999/v1")
+    solver = solver_mod.QuizSolver(client=client)
+    try:
+        q_clean = "Apa nama planet terbesar di tata surya?"
+        q_key = solver_mod.normalize_question_key(q_clean)
+        entry = solver_mod._PreSolveCacheEntry(
+            question_key=q_key,
+            normalized_question=solver_mod.normalize_question_for_match(q_clean),
+            profile_key="eco_smart",
+            created_at=time.time(),
+            result=solver_mod.PreSolveResult(
+                question_key=q_key,
+                question_text=q_clean,
+                profile_key="eco_smart",
+                status="PREDICTED",
+                canonical_answer="Jupiter",
+                confidence_tier="VERIFIED_FACT",
+                confidence_pct=92,
+                needs_check=False,
+            ),
+        )
+        solver._presolve_cache[f"eco_smart:{q_key}"] = entry
+
+        solver._cancel_other_active_presolves("eco_smart")
+        assert not entry.cancel_event.is_set()
+
+        found, sim = solver._find_presolve_entry(
+            "eco_smart",
+            f"Kamu adalah Penonton.\n{q_clean}",
+        )
+        assert found is entry
+        assert sim >= 0.80
+    finally:
+        client.close()
+
+
+def test_emergency_rescue_promotes_high_logic_over_low_guess_survivor(monkeypatch) -> None:
+    import time
+    import quiz_assistant.config as cfg
+    import quiz_assistant.solver as solver_mod
+    from quiz_assistant.sumopod_client import SumoPodClient
+
+    client = SumoPodClient(api_key="test-key", base_url="http://127.0.0.1:9999/v1")
+    orig_eco = dict(cfg.MODEL_PROFILES["eco_smart"])
+    cfg.MODEL_PROFILES["eco_smart"]["risky_early_release_sec"] = 0.20
+    cfg.MODEL_PROFILES["eco_smart"]["risky_primary_partner_grace_sec"] = 0.25
+    cfg.MODEL_PROFILES["eco_smart"]["risky_secondary_protect_sec"] = 0.35
+    cfg.MODEL_PROFILES["eco_smart"]["joke_zero_byte_backup_sec"] = 0.05
+    cfg.MODEL_PROFILES["eco_smart"]["risky_emergency_trigger_sec"] = 0.05
+    cfg.MODEL_PROFILES["eco_smart"]["risky_hard_stop_sec"] = 2.0
+
+    monkeypatch.setattr(solver_mod, "has_tesseract", lambda: True)
+    monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda *a, **k: (
+        85,
+        False,
+        False,
+        10,
+        "Tebak-tebakan apa yang jawabannya lucu sekali?\nA. Satu\nB. Dua\nC. Tiga\nD. Empat",
+    ))
+
+    def _mock_complete(**kwargs):
+        mid = str(kwargs.get("model_id", kwargs.get("model", "")))
+        if "qwen" in mid:
+            time.sleep(0.9)
+            raise TimeoutError("primary stall 0B")
+        if "3.1-flash-lite" in mid:
+            time.sleep(0.08)
+            return {
+                "letter": "C",
+                "text": "Tiga",
+                "answer": "C. Tiga",
+                "reasoning": "Permainan kata yang tepat mengarah ke opsi C.",
+                "confidence_tier": "HIGH_LOGIC",
+                "question_type": "PUN_JOKE_AMBIGUOUS",
+                "model": mid,
+            }
+        time.sleep(0.18)
+        return {
+            "letter": "A",
+            "text": "Satu",
+            "answer": "A. Satu",
+            "reasoning": "Kurang yakin.",
+            "confidence_tier": "LOW_GUESS",
+            "question_type": "PUN_JOKE_AMBIGUOUS",
+            "model": mid,
+        }
+
+    monkeypatch.setattr(client, "complete_quiz", _mock_complete)
+    solver = solver_mod.QuizSolver(client=client)
+    try:
+        res, st = solver.solve_card_image(
+            _make_dummy_jpeg_bytes(),
+            source="auto",
+            profile_key="eco_smart",
+            bypass_cache=True,
+        )
+        assert st == 200
+        assert res["letter"] == "C"
+        assert res["decision"] == "EMERGENCY-RESCUE"
+        assert res.get("alt_letter") == "A"
+    finally:
+        cfg.MODEL_PROFILES["eco_smart"].update(orig_eco)
+        client.close()
+
+
+def test_spectator_vs_active_upper_stats_detection() -> None:
+    from PIL import Image, ImageDraw
+    from quiz_assistant.ocr_guard import detect_white_card_bbox
+
+    # Active Mode: bright blue stats card at y=11%..21%, main card at y=26%..72%
+    active_img = Image.new("RGB", (300, 600), (245, 130, 32))
+    d_act = ImageDraw.Draw(active_img)
+    d_act.rectangle((20, 66, 280, 126), fill=(25, 118, 225))
+    d_act.rectangle((14, 156, 286, 432), fill=(255, 255, 255))
+    box_act = detect_white_card_bbox(active_img)
+    assert box_act is not None
+    assert box_act["mode"] == "ACTIVE"
+    assert box_act["upper_blue_ratio"] >= 0.35
+
+    # Spectator Mode: 2 stacked white cards above main card pushed down >= 29%
+    spec_img = Image.new("RGB", (300, 600), (245, 130, 32))
+    d_spec = ImageDraw.Draw(spec_img)
+    d_spec.rectangle((20, 60, 280, 96), fill=(255, 255, 255))
+    d_spec.rectangle((20, 108, 280, 152), fill=(255, 255, 255))
+    d_spec.rectangle((14, 186, 286, 462), fill=(255, 255, 255))
+    box_spec = detect_white_card_bbox(spec_img)
+    assert box_spec is not None
+    assert box_spec["mode"] == "SPECTATOR"
+    assert box_spec["upper_blue_ratio"] < 0.12
+
+
+def test_timer_ring_and_blue_bar_enclosed_in_mask_timer() -> None:
+    from PIL import Image, ImageDraw
+    from quiz_assistant.ocr_guard import detect_question_box
+
+    img = Image.new("RGB", (360, 500), (255, 255, 255))
+    draw = ImageDraw.Draw(img)
+    # Blue circular timer ring (x=6%..18%, y=8%..19%)
+    draw.ellipse((22, 40, 65, 95), outline=(25, 118, 225), width=6)
+    # Blue horizontal countdown bar (x=20%..88%, y=15%..17.5%)
+    draw.rectangle((72, 75, 316, 88), fill=(25, 118, 225))
+    # Question text below timer
+    draw.rectangle((24, 135, 320, 155), fill=(30, 30, 30))
+
+    opt_boxes = {
+        "A": (20, 220, 340, 276),
+        "B": (20, 286, 340, 342),
+        "C": (20, 352, 340, 408),
+        "D": (20, 418, 340, 474),
+    }
+    q_box, excluded, _ = detect_question_box(img, opt_boxes)
+    assert len(excluded) >= 1
+    assert int(500 * 0.17) <= excluded[0][3] <= int(500 * 0.24)
+    assert q_box[1] >= int(500 * 0.17)
+
+
+def test_bottom_anchored_option_boxes_stable_during_selection() -> None:
+    from PIL import Image, ImageDraw
+    from quiz_assistant.ocr_guard import detect_option_boxes
+
+    img = Image.new("RGB", (360, 500), (255, 255, 255))
+    draw = ImageDraw.Draw(img)
+    # Question text at top
+    draw.rectangle((24, 110, 320, 130), fill=(30, 30, 30))
+    # 4 option slots anchored near bottom (44%..95%), Option C highlighted blue
+    for idx, y1 in enumerate((220, 286, 352, 418)):
+        y2 = y1 + 56
+        fill_c = (30, 136, 229) if idx == 2 else (246, 248, 252)
+        draw.rectangle((18, y1, 342, y2), fill=fill_c, outline=(220, 225, 232))
+        draw.rectangle((28, y1 + 14, 52, y1 + 38), fill=(215, 225, 240))
+
+    opt_boxes, text_boxes = detect_option_boxes(img)
+    assert 0.35 <= (opt_boxes["A"][1] / 500.0) <= 0.49
+    assert len(opt_boxes) == 4
+    assert len(text_boxes) == 4
+
+
+def test_index_html_spectator_latch_cadangan_and_micro_pills() -> None:
+    from pathlib import Path
+
+    html = (Path(__file__).resolve().parents[1] / "src" / "quiz_assistant" / "templates" / "index.html").read_text(encoding="utf-8")
+    assert "let sessionSpectatorMode = false;" in html
+    assert "MODE PENONTON (AKTIF)" in html
+    assert "hasVisibleOptions" in html
+    assert "(Cadangan AI)" in html
+
+
+def test_mask_timer_bottom_strictly_above_question_first_ink() -> None:
+    from PIL import Image, ImageDraw
+    from quiz_assistant.ocr_guard import detect_question_box
+
+    opt_boxes = {
+        "A": (20, 210, 340, 270),
+        "B": (20, 282, 340, 342),
+        "C": (20, 354, 340, 414),
+        "D": (20, 426, 340, 486),
+    }
+
+    # 1. Active mode: blue timer ring + bar up to y=17% and bold question Line 1 at y=20%..23%
+    act = Image.new("RGB", (360, 500), (255, 255, 255))
+    da = ImageDraw.Draw(act)
+    da.ellipse((20, 35, 65, 85), outline=(25, 118, 225), width=6)
+    da.rectangle((72, 72, 316, 85), fill=(25, 118, 225))
+    q_ink_y_act = 100  # 20% of 500
+    da.rectangle((24, q_ink_y_act, 320, q_ink_y_act + 16), fill=(25, 25, 25))
+    q_box_act, excl_act, _ = detect_question_box(act, opt_boxes, is_spectator_hint=False)
+    assert len(excl_act) >= 1
+    assert excl_act[0][3] < q_ink_y_act
+    assert q_box_act[1] <= q_ink_y_act
+
+    # 2. Reveal / Spectator pill header up to y=12% and bold question Line 1 at y=16%..19%
+    rev = Image.new("RGB", (360, 500), (255, 255, 255))
+    dr = ImageDraw.Draw(rev)
+    dr.rectangle((24, 24, 220, 56), fill=(235, 238, 242))
+    q_ink_y_rev = 82  # 16.4% of 500
+    dr.rectangle((24, q_ink_y_rev, 320, q_ink_y_rev + 16), fill=(25, 25, 25))
+    q_box_rev, excl_rev, _ = detect_question_box(rev, opt_boxes, is_spectator_hint=True)
+    if excl_rev:
+        assert excl_rev[0][3] < q_ink_y_rev
+    assert q_box_rev[1] <= q_ink_y_rev
+
+
+def test_options_top_bounds_active_spectator_and_mask_penonton_clearance() -> None:
+    import numpy as np
+    from PIL import Image, ImageDraw
+    from quiz_assistant.ocr_guard import _project_option_slots_from_highlight, detect_question_box
+
+    # Active blue-highlighted Option C -> optionsTopY <= 0.415*h
+    act = Image.new("RGB", (360, 500), (255, 255, 255))
+    da = ImageDraw.Draw(act)
+    for idx, y1 in enumerate((205, 276, 347, 418)):
+        y2 = y1 + 60
+        fill_c = (30, 136, 229) if idx == 2 else (246, 248, 252)
+        da.rectangle((18, y1, 342, y2), fill=fill_c, outline=(220, 225, 232))
+    slots_act = _project_option_slots_from_highlight(np.asarray(act), 500, 360, max_top_frac=0.415, min_top_frac=0.35)
+    assert slots_act is not None
+    assert 0.35 <= (slots_act[0][1] / 500.0) <= 0.415
+
+    # Spectator muted-grey card + lock pill -> MASK PENONTON strictly above Option A
+    spec = Image.new("RGB", (360, 500), (255, 255, 255))
+    ds = ImageDraw.Draw(spec)
+    ds.rectangle((24, 90, 320, 110), fill=(40, 40, 40))
+    ds.rectangle((20, 184, 340, 218), fill=(230, 232, 236))
+    opt_boxes_spec = {
+        "A": (20, 222, 340, 282),
+        "B": (20, 294, 340, 354),
+        "C": (20, 366, 340, 426),
+        "D": (20, 438, 340, 498),
+    }
+    _, excl_spec, has_lock = detect_question_box(spec, opt_boxes_spec, is_spectator_hint=True)
+    assert has_lock is True
+    assert any(ex[3] < opt_boxes_spec["A"][1] for ex in excl_spec)
+
+
+def test_color_agnostic_has_visible_options_spectator_grey_vs_siap_siap() -> None:
+    from pathlib import Path
+    from PIL import Image, ImageDraw
+    from quiz_assistant.ocr_guard import count_visual_option_rows
+
+    html = (Path(__file__).resolve().parents[1] / "src" / "quiz_assistant" / "templates" / "index.html").read_text(encoding="utf-8")
+    assert "diffW >= 10" in html
+    assert "luma < 190" in html
+
+    # Muted-grey Spectator options -> >= 3 quartiles
+    grey_card = Image.new("RGB", (360, 500), (255, 255, 255))
+    dg = ImageDraw.Draw(grey_card)
+    for y1 in (220, 286, 352, 418):
+        dg.rectangle((18, y1, 342, y1 + 56), fill=(244, 244, 244), outline=(220, 220, 220))
+        dg.rectangle((28, y1 + 14, 52, y1 + 38), fill=(225, 225, 225))
+        dg.rectangle((68, y1 + 20, 185, y1 + 32), fill=(145, 145, 145))
+    b_cnt, t_cnt = count_visual_option_rows(grey_card)
+    assert max(b_cnt, t_cnt) >= 3
+
+    # Centered orange "Siap-siap" dots -> < 3 quartiles
+    wait_card = Image.new("RGB", (360, 500), (255, 255, 255))
+    dw = ImageDraw.Draw(wait_card)
+    for x in (156, 178, 200):
+        dw.ellipse((x, 310, x + 12, 322), fill=(245, 130, 32))
+    wb_cnt, wt_cnt = count_visual_option_rows(wait_card)
+    assert wb_cnt < 3 and wt_cnt < 3
+
+
+def test_post_quiz_ended_blue_summary_card_and_chrome_cues() -> None:
+    from PIL import Image, ImageDraw
+    from quiz_assistant.ocr_guard import classify_non_quiz_screen, detect_post_quiz_summary_visual
+
+    assert classify_non_quiz_screen("Masing-masing pemenang mendapatkan 500 koin") == "POST_QUIZ_ENDED"
+    assert classify_non_quiz_screen("Total hadiah Voucher Belanja") == "POST_QUIZ_ENDED"
+    assert classify_non_quiz_screen("Total hadiah sesi berikutnya dimulai dalam 05:00") == "PRE_QUIZ_LOBBY"
+
+    summary_img = Image.new("RGB", (300, 600), (245, 130, 32))
+    ds = ImageDraw.Draw(summary_img)
+    ds.rectangle((18, 120, 282, 228), fill=(25, 118, 225))
+    ds.ellipse((135, 150, 165, 180), fill=(245, 195, 45))
+    ds.rectangle((30, 308, 270, 356), fill=(25, 118, 225))
+    assert detect_post_quiz_summary_visual(summary_img) is True
+
+
+def test_numeric_unit_presolve_match_km_disambiguation() -> None:
+    import quiz_assistant.solver as solver_mod
+
+    ps = solver_mod.PreSolveResult(
+        question_key="k1",
+        question_text="Berapa jarak tempuh?",
+        profile_key="eco_smart",
+        status="PREDICTED",
+        canonical_answer="5 km",
+        aliases=["5 kilometer", "5.000 m"],
+        confidence_tier="VERIFIED_FACT",
+        confidence_pct=95,
+    )
+    opts = {"A": "0,5 km", "B": "5km", "C": "50km", "D": "500 km"}
+    m = solver_mod.match_presolve_to_options(ps, opts)
+    assert m.matched is True
+    assert m.letter == "B"
+    assert m.top_score == 1.00
+    assert m.scores["A"] == 0.0
+    assert m.scores["C"] == 0.0
+    assert m.scores["D"] == 0.0
+
+
+def test_g35_cold_socket_wordplay_seeds_and_punchline_strength_tiebreak(monkeypatch) -> None:
+    import time
+    from unittest.mock import MagicMock
+    import quiz_assistant.config as cfg
+    import quiz_assistant.prompts as prompts_mod
+    import quiz_assistant.solver as solver_mod
+    from quiz_assistant.sumopod_client import SumoPodClient
+
+    # 1. WORDPLAY-SEEDS schema & formatting
+    assert "slang_roots" in prompts_mod.WORDPLAY_SEEDS_JSON_SCHEMA["properties"]
+    assert "syllable_puns" in prompts_mod.WORDPLAY_SEEDS_JSON_SCHEMA["properties"]
+    assert "literal_traits" in prompts_mod.WORDPLAY_SEEDS_JSON_SCHEMA["properties"]
+    line = prompts_mod.format_wordplay_seeds_line({
+        "slang_roots": ["r1", "r2"],
+        "syllable_puns": ["p1"],
+        "literal_traits": ["l1"],
+    })
+    assert "sinonim=r1, r2" in line
+    assert "pecah=p1" in line
+    assert "harfiah=l1" in line
+
+    # 2. G3.5-Flash forces fresh_connection=True when idle > 20s
+    fake_openai = MagicMock()
+    fresh_openai = MagicMock()
+    fresh_openai.chat.completions.create.return_value = _make_fake_response(
+        '{"reasoning":"Pun cocok.","letter":"B","text":"Dua","confidence_tier":"HIGH_LOGIC","punchline_strength":"EXACT_CLASSIC_PUN"}'
+    )
+    c = SumoPodClient(api_key="sk-test", openai_client=fake_openai)
+    monkeypatch.setattr(c, "_build_fresh_openai", lambda read_timeout: (fresh_openai, MagicMock()))
+    c._last_g35_call_at = time.time() - 30.0
+    try:
+        res_g35 = c.complete_quiz(
+            model_id="gemini/gemini-3.5-flash",
+            img_bytes=None,
+            text_prompt="Tebak-tebakan apa ini?\nA. Satu\nB. Dua\nC. Tiga\nD. Empat",
+            profile=cfg.get_profile("eco_smart"),
+            search_mode="off",
+        )
+        assert res_g35["punchline_strength"] == "EXACT_CLASSIC_PUN"
+        assert fresh_openai.chat.completions.create.called
+    finally:
+        c.close()
+
+    # 3. punchline_strength tie-break prefers EXACT_CLASSIC_PUN over STRETCHED_OR_LITERAL
+    c2 = SumoPodClient(api_key="sk-test", base_url="http://127.0.0.1:9999/v1")
+    monkeypatch.setattr(solver_mod, "has_tesseract", lambda: True)
+    monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda *a, **k: (
+        80, False, False, 10, "Tebak-tebakan apa ini?\nA. Satu\nB. Dua\nC. Tiga\nD. Empat"
+    ))
+
+    def _mock_tie(**kwargs):
+        mid = str(kwargs.get("model_id", ""))
+        if "qwen" in mid:
+            return {
+                "letter": "A",
+                "text": "Satu",
+                "answer": "A. Satu",
+                "reasoning": "Harfiah A.",
+                "confidence_tier": "MODERATE_UNCERTAIN",
+                "question_type": "PUN_JOKE_AMBIGUOUS",
+                "punchline_strength": "STRETCHED_OR_LITERAL",
+                "model": mid,
+            }
+        return {
+            "letter": "C",
+            "text": "Tiga",
+            "answer": "C. Tiga",
+            "reasoning": "Pun klasik mengarah ke C.",
+            "confidence_tier": "MODERATE_UNCERTAIN",
+            "question_type": "PUN_JOKE_AMBIGUOUS",
+            "punchline_strength": "EXACT_CLASSIC_PUN",
+            "model": mid,
+        }
+
+    monkeypatch.setattr(c2, "complete_quiz", _mock_tie)
+    s2 = solver_mod.QuizSolver(client=c2)
+    try:
+        out, st = s2.solve_card_image(_make_dummy_jpeg_bytes(), source="auto", profile_key="eco_smart", bypass_cache=True)
+        assert st == 200
+        assert out["letter"] == "C"
+        assert out["needs_check"] is True
+        assert out["alt_letter"] == "A"
+    finally:
+        c2.close()
+
+
+
+
 
 
 

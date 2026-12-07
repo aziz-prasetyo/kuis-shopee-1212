@@ -2,6 +2,7 @@ param(
     [ValidateSet("both", "hp", "pc")]
     [string]$Audio = "both",
     [switch]$Snap,
+    [switch]$Borderless,
     [int]$MaxSize = 1600
 )
 
@@ -15,6 +16,10 @@ switch ($Audio) {
     "both" { $scrcpyArgs += "--audio-dup" }
     "hp"   { $scrcpyArgs += "--no-audio" }
     "pc"   { }
+}
+
+if ($Borderless) {
+    $scrcpyArgs += "--window-borderless"
 }
 
 if ($Snap) {

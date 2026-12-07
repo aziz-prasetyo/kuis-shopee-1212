@@ -302,6 +302,12 @@ def create_app(
         raw_lock_ms = payload.get("lock_ms")
         raw_lock_q_ms = payload.get("lock_q_ms")
         raw_lock_opt_ms = payload.get("lock_opt_ms")
+        lock_opt_ms_val: int | None = None
+        if raw_lock_opt_ms is not None:
+            try:
+                lock_opt_ms_val = max(0, int(round(float(raw_lock_opt_ms))))
+            except (TypeError, ValueError):
+                lock_opt_ms_val = None
         if raw_lock_q_ms is not None or raw_lock_opt_ms is not None:
             try:
                 parts_log: list[str] = []
@@ -337,6 +343,8 @@ def create_app(
             if isinstance(force_vis_raw, str)
             else bool(force_vis_raw)
         )
+        card_box_raw = payload.get("card_box")
+        card_box_hint = card_box_raw if isinstance(card_box_raw, dict) else None
         try:
             body, status = solver.solve_card_image(
                 img_bytes=img_bytes,
@@ -348,6 +356,8 @@ def create_app(
                 mime_type=mime_type,
                 raw_card_img=raw_card_img,
                 force_vision=force_vis,
+                card_box_hint=card_box_hint,
+                lock_opt_ms=lock_opt_ms_val,
             )
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
