@@ -5029,7 +5029,7 @@ def test_relaxed_deadlines_asymmetric_grace_cipher_route_and_secondary_cap(monke
         assert s_p2w == 200
         tok_by_m = dict(p2w_seen)
         assert tok_by_m.get("qwen4-max") == 480
-        assert tok_by_m.get("gemini/gemini-3.5-flash") == 480
+        assert tok_by_m.get("gemini/gemini-3.5-flash") == 560
         assert tok_by_m.get("gpt-5.6-luna") == 1024
         assert b_p2w["decision"] == "TRI-WEIGHTED"
         assert b_p2w["letter"] == "B"
@@ -8040,12 +8040,12 @@ def test_cli_warmup_banner_no_leakage_and_local_url_auth(monkeypatch, capsys) ->
         '-b',
         '8M',
         '--always-on-top',
-        'Shopee-Quiz',
+        'Kuis Shopee 12.12',
         '--audio-dup',
         '--no-audio',
         '--window-height=980',
-        '--window-x=1470',
-        '--window-y=20',
+        '--window-x=1480',
+        '--window-y=80',
     ):
         assert tok in ps1_txt
     assert "quiz_assistant.cli" in (repo_root / "scripts" / "run_server.py").read_text(encoding="utf-8")
@@ -8379,7 +8379,7 @@ def test_riddle_joke_deferral_prompt_and_both_profile_escalation(monkeypatch) ->
         assert st_p == 200
         fired_models = {c["model_id"] for c in tri_calls}
         assert {"qwen4-max", "gemini/gemini-3.5-flash", "gpt-5.6-luna"}.issubset(fired_models)
-        assert any("gemini-3.5-flash" in c["model_id"] and c["effort"] == "low" and c["max_tokens"] == 480 for c in tri_calls)
+        assert any("gemini-3.5-flash" in c["model_id"] and c["effort"] == "low" and c["max_tokens"] == 560 for c in tri_calls)
         assert any("Audit 4 Opsi Receh" in c["prompt"] for c in tri_calls)
         assert r_p["letter"] == "B"
     finally:
@@ -9013,7 +9013,7 @@ def test_wordplay_seed_prewarm_and_compact_joke_caps(monkeypatch) -> None:
             q4_c = [c for c in quiz_calls if c["model_id"] == "qwen4-max"]
             g35_c = [c for c in quiz_calls if c["model_id"] == "gemini/gemini-3.5-flash"]
             assert q4_c and q4_c[0]["profile"]["max_tokens"] == 480 and q4_c[0]["profile"].get("thinking_budget") == 160
-            exp_g35_tok, exp_g35_tb = (560, 192) if prof_key == "eco_smart" else (480, 160)
+            exp_g35_tok, exp_g35_tb = (560, 192)
             assert g35_c and g35_c[0]["profile"]["max_tokens"] == exp_g35_tok and g35_c[0]["profile"].get("thinking_budget") == exp_g35_tb
 
             # riddle_state stays DEFERRED_RIDDLE with zero seed calls
@@ -11174,6 +11174,165 @@ def test_g35_cold_socket_wordplay_seeds_and_punchline_strength_tiebreak(monkeypa
         assert out["alt_letter"] == "A"
     finally:
         c2.close()
+
+
+def _build_synthetic_1080x2400_fixture(kind: str) -> Image.Image:
+    """Create self-contained synthetic 1080x2400 Shopee screen fixtures without referencing any external file or trivia."""
+    from PIL import ImageDraw
+
+    w, h = 1080, 2400
+    img = Image.new("RGB", (w, h), (235, 118, 36))
+    dr = ImageDraw.Draw(img)
+    # Top Android status bar
+    dr.rectangle((0, 0, w, 72), fill=(18, 18, 18))
+
+    if kind == "lobby":
+        dr.rectangle((48, int(h * 0.08), w - 48, int(h * 0.283)), fill=(34, 114, 224))
+        dr.rectangle((420, int(h * 0.21), 660, int(h * 0.26)), fill=(250, 200, 60))
+        dr.rectangle((48, int(h * 0.34), w - 48, int(h * 0.45)), fill=(252, 252, 252))
+        dr.rectangle((140, int(h * 0.56), w - 140, int(h * 0.61)), fill=(26, 115, 232))
+        return img
+
+    if kind == "summary":
+        dr.rectangle((48, int(h * 0.23), w - 48, int(h * 0.368)), fill=(28, 112, 228))
+        dr.ellipse((470, int(h * 0.27), 610, int(h * 0.33)), fill=(250, 198, 55))
+        dr.rectangle((120, int(h * 0.538), w - 120, int(h * 0.589)), fill=(28, 112, 228))
+        return img
+
+    is_spec = kind.startswith("spec_")
+    if is_spec:
+        dr.rectangle((48, int(h * 0.122), w - 48, int(h * 0.173)), fill=(252, 252, 252))
+        dr.rectangle((48, int(h * 0.180), w - 48, int(h * 0.233)), fill=(252, 252, 252))
+        cy1, cy2 = int(h * 0.268), int(h * 0.685)
+    else:
+        dr.rectangle((48, int(h * 0.122), w - 48, int(h * 0.203)), fill=(32, 112, 225))
+        cy1, cy2 = int(h * 0.245), int(h * 0.632)
+
+    cx1, cx2 = 48, w - 48
+    cw, ch = cx2 - cx1, cy2 - cy1
+    dr.rectangle((cx1, cy1, cx2, cy2), fill=(250, 250, 250))
+
+    if is_spec:
+        dr.ellipse((cx1 + 36, cy1 + int(ch * 0.04), cx1 + 120, cy1 + int(ch * 0.13)), outline=(190, 190, 190), width=4)
+        dr.rectangle((cx1 + 48, cy1 + int(ch * 0.167), cx2 - 80, cy1 + int(ch * 0.215)), fill=(55, 55, 55))
+        dr.rectangle((cx1 + 52, cy1 + int(ch * 0.310), cx2 - 52, cy1 + int(ch * 0.375)), fill=(228, 228, 232))
+        opt_top = cy1 + int(ch * 0.405)
+        pitch = int(ch * 0.140)
+    else:
+        dr.ellipse((cx1 + 36, cy1 + int(ch * 0.05), cx1 + 132, cy1 + int(ch * 0.168)), outline=(26, 118, 232), width=6)
+        dr.rectangle((cx1 + 160, cy1 + int(ch * 0.145), cx2 - 56, cy1 + int(ch * 0.168)), fill=(26, 118, 232))
+        dr.rectangle((cx1 + 48, cy1 + int(ch * 0.206), cx2 - 80, cy1 + int(ch * 0.258)), fill=(35, 35, 35))
+        opt_top = cy1 + int(ch * 0.356)
+        pitch = int(ch * 0.150)
+
+    opt_h = int(pitch * 0.80)
+    if kind.endswith("_empty"):
+        for k in range(3):
+            ox = cx1 + cw // 2 - 60 + k * 55
+            oy = opt_top + int(ch * 0.18)
+            dr.ellipse((ox, oy, ox + 22, oy + 22), fill=(242, 130, 48))
+        return img
+
+    for idx in range(4):
+        oy1 = opt_top + idx * pitch
+        oy2 = oy1 + opt_h
+        fill_col = (248, 248, 250)
+        border_col = (195, 195, 200)
+        badge_col = (210, 210, 215) if is_spec else (200, 224, 252)
+        if kind.endswith("_selected") and idx == 1:
+            fill_col = (34, 126, 238)
+            border_col = (24, 108, 214)
+        elif kind.endswith("_reveal") and idx == 2:
+            fill_col = (16, 176, 86)
+            border_col = (12, 148, 70)
+        dr.rectangle((cx1 + 42, oy1, cx2 - 42, oy2), fill=fill_col, outline=border_col, width=3)
+        dr.rectangle((cx1 + 60, oy1 + 14, cx1 + 108, oy2 - 14), fill=badge_col)
+        dr.rectangle((cx1 + 130, oy1 + int(opt_h * 0.35), cx1 + 420, oy1 + int(opt_h * 0.65)), fill=(95, 95, 98) if is_spec else (40, 40, 44))
+    return img
+
+
+def test_screen_layout_calibration_4_states_variants_and_starvation_guard() -> None:
+    from pathlib import Path
+    from quiz_assistant.config import LAYOUT_CALIBRATION, MODEL_PROFILES
+    from quiz_assistant.screen_layout import (
+        crop_to_active_phone_viewport,
+        detect_post_quiz_summary_visual,
+        inspect_screen_layout,
+    )
+    from quiz_assistant.sumopod_client import SumoPodClient, get_model_caps
+
+    # 1. All 4 synthetic 1080x2400 screen states across raw, 16:9 pillarbox, and 36px Windows bar variants
+    lobby = _build_synthetic_1080x2400_fixture("lobby")
+    summary = _build_synthetic_1080x2400_fixture("summary")
+    assert inspect_screen_layout(lobby)["screen_state"] == "PRE_QUIZ_LOBBY"
+    assert inspect_screen_layout(lobby)["card_box"]["found"] is False
+    assert detect_post_quiz_summary_visual(lobby) is False
+
+    assert inspect_screen_layout(summary)["screen_state"] == "POST_QUIZ_ENDED"
+    assert detect_post_quiz_summary_visual(summary) is True
+
+    for kind, exp_mode, exp_opts, exp_rev in (
+        ("act_normal", "ACTIVE", True, False),
+        ("act_empty", "ACTIVE", False, False),
+        ("act_selected", "ACTIVE", True, False),
+        ("act_reveal", "ACTIVE", True, True),
+        ("spec_normal", "SPECTATOR", True, False),
+        ("spec_empty", "SPECTATOR", False, False),
+        ("spec_reveal", "SPECTATOR", True, True),
+    ):
+        raw = _build_synthetic_1080x2400_fixture(kind)
+        pb = Image.new("RGB", (4266, 2400), (0, 0, 0))
+        pb.paste(raw, ((4266 - 1080) // 2, 0))
+        wbar = Image.new("RGB", (1080, 2436), (255, 255, 255))
+        wbar.paste(raw, (0, 36))
+
+        for v_tag, im_v in (("raw", raw), ("pillarbox", pb), ("wbar36", wbar)):
+            vp_im, (_, _, vw, vh), _ = crop_to_active_phone_viewport(im_v)
+            assert 1060 <= vw <= 1090 and 2380 <= vh <= 2410, f"{kind}/{v_tag}: got {vw}x{vh}"
+            info = inspect_screen_layout(vp_im)
+            assert info["screen_state"] == "QUIZ_ACTIVE", f"{kind}/{v_tag}: {info}"
+            assert info["card_box"]["found"] is True
+            assert info["card_box"]["mode"] == exp_mode, f"{kind}/{v_tag}: {info['card_box']}"
+            sb = info["sub_blocks"]
+            assert sb.has_visible_options is exp_opts, f"{kind}/{v_tag}: {sb}"
+            assert sb.is_answer_reveal is exp_rev, f"{kind}/{v_tag}: {sb}"
+            if sb.question_first_ink_frac is not None:
+                assert sb.mask_timer_bottom_frac < sb.question_first_ink_frac, f"{kind}/{v_tag}: Q1 clipped {sb}"
+            if exp_mode == "ACTIVE":
+                assert LAYOUT_CALIBRATION.active_opt_top_min <= sb.options_top_frac <= LAYOUT_CALIBRATION.active_opt_top_max
+            else:
+                assert sb.has_spectator_pill is True
+                assert sb.spectator_mask_bot_frac < sb.options_top_frac
+                assert LAYOUT_CALIBRATION.spectator_opt_top_min <= sb.options_top_frac <= LAYOUT_CALIBRATION.spectator_opt_top_max
+
+    # 2. Universal starvation floor max_tokens >= thinking_budget + 320 across reasoning profiles
+    from unittest.mock import MagicMock
+    client = SumoPodClient(api_key="sk-test", openai_client=MagicMock())
+    try:
+        for mid in ("qwen4-max", "gemini/gemini-3.5-flash", "gpt-5.6-luna"):
+            kw, _, _ = client._build_request_kwargs(
+                model_id=mid,
+                caps=get_model_caps(mid),
+                img_bytes=None,
+                b64_img=None,
+                mime_type="image/jpeg",
+                profile={"thinking_enabled": True, "thinking_budget": 192, "max_tokens": 250, "reasoning_effort": "low"},
+                search_mode="off",
+                read_timeout=4.0,
+                remaining=6.0,
+                text_prompt="hi",
+            )
+            eff_max = kw.get("max_completion_tokens") or kw.get("max_tokens") or 0
+            assert eff_max >= 192 + 320
+    finally:
+        client.close()
+
+    # 3. Exactly 2 profiles & clean Shopee-branded Tailwind template invariants
+    assert set(MODEL_PROFILES.keys()) == {"eco_smart", "pay_to_win"}
+    html_src = (Path(__file__).resolve().parents[1] / "src" / "quiz_assistant" / "templates" / "index.html").read_text(encoding="utf-8")
+    for token in ("cdn.tailwindcss.com", "#EE4D2D", "#F5F5F5", "H * 0.24", "H * 0.37"):
+        assert token in html_src
+
 
 
 

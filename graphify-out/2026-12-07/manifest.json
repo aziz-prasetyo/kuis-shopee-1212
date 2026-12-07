@@ -1,0 +1,141 @@
+{
+  "pyproject.toml": {
+    "mtime": 1796578324.324748,
+    "seen": 1796614400.1758456,
+    "ast_hash": "3ccd12edd4ccf9b1c6c3129b88aebd9a",
+    "semantic_hash": "3ccd12edd4ccf9b1c6c3129b88aebd9a"
+  },
+  "scripts/export_standalone_ipynb.py": {
+    "mtime": 1796578705.2886775,
+    "seen": 1796614400.1758866,
+    "ast_hash": "fda5a3ce3fd1f7508d74dfb6ee8bc5b9",
+    "semantic_hash": "fda5a3ce3fd1f7508d74dfb6ee8bc5b9"
+  },
+  "scripts/probe_cheap_smart.py": {
+    "mtime": 1796160172.6999123,
+    "seen": 1796614400.175908,
+    "ast_hash": "39c37e97f20f49d99d7adc713c5f28f1",
+    "semantic_hash": "39c37e97f20f49d99d7adc713c5f28f1"
+  },
+  "scripts/run_benchmark.py": {
+    "mtime": 1796163979.5791128,
+    "seen": 1796614400.175925,
+    "ast_hash": "e6842ee48e4fdc10e9ef3c5860ca7098",
+    "semantic_hash": "e6842ee48e4fdc10e9ef3c5860ca7098"
+  },
+  "scripts/run_local.py": {
+    "mtime": 1796240378.958914,
+    "seen": 1796614400.1759405,
+    "ast_hash": "0b0dba3b22bc1b4e3204547dbd3ce02b",
+    "semantic_hash": "0b0dba3b22bc1b4e3204547dbd3ce02b"
+  },
+  "scripts/run_server.py": {
+    "mtime": 1796367354.223567,
+    "seen": 1796614400.1759553,
+    "ast_hash": "04704ce692ae83bfd2d9c6e6e8e47580",
+    "semantic_hash": "04704ce692ae83bfd2d9c6e6e8e47580"
+  },
+  "scripts/scrcpy_quiz.ps1": {
+    "mtime": 1796580885.7482696,
+    "seen": 1796614400.1759694,
+    "ast_hash": "a73d615083850ff13e95db069f525bf6",
+    "semantic_hash": "a73d615083850ff13e95db069f525bf6"
+  },
+  "skills-lock.json": {
+    "mtime": 1796612350.4962559,
+    "seen": 1796614400.1759841,
+    "ast_hash": "388e7995cacbd48c2f31b23d282ca79f",
+    "semantic_hash": "388e7995cacbd48c2f31b23d282ca79f",
+    "ast_empty": true
+  },
+  "src/quiz_assistant/__init__.py": {
+    "mtime": 1796124374.251416,
+    "seen": 1796614400.1759853,
+    "ast_hash": "144aa6627a1ae8a37a83ed95fc699a87",
+    "semantic_hash": "144aa6627a1ae8a37a83ed95fc699a87"
+  },
+  "src/quiz_assistant/__main__.py": {
+    "mtime": 1796367350.6435683,
+    "seen": 1796614400.1760025,
+    "ast_hash": "ccb3578ed1abc6b707b04d364d16054e",
+    "semantic_hash": "ccb3578ed1abc6b707b04d364d16054e"
+  },
+  "src/quiz_assistant/benchmark.py": {
+    "mtime": 1796222724.4746141,
+    "seen": 1796614400.176018,
+    "ast_hash": "b053a53f153416ccf7fda7ffbda18a45",
+    "semantic_hash": "b053a53f153416ccf7fda7ffbda18a45"
+  },
+  "src/quiz_assistant/cli.py": {
+    "mtime": 1796578490.508718,
+    "seen": 1796614400.1760335,
+    "ast_hash": "ef6c288790006d218cdb68d889b112d5",
+    "semantic_hash": "ef6c288790006d218cdb68d889b112d5"
+  },
+  "src/quiz_assistant/config.py": {
+    "mtime": 1796578583.2087004,
+    "seen": 1796614400.176049,
+    "ast_hash": "909cdb7ca8e41565a33b903cc6884b4e",
+    "semantic_hash": "909cdb7ca8e41565a33b903cc6884b4e"
+  },
+  "src/quiz_assistant/frame_stability.py": {
+    "mtime": 1796391140.8520117,
+    "seen": 1796614400.1760645,
+    "ast_hash": "a7b7fc6e9539003213220d2c6f28d9e2",
+    "semantic_hash": "a7b7fc6e9539003213220d2c6f28d9e2"
+  },
+  "src/quiz_assistant/ocr_guard.py": {
+    "mtime": 1796585446.951418,
+    "seen": 1796614400.1760802,
+    "ast_hash": "3acc3f172ab769eae5a8cb509af70ff2",
+    "semantic_hash": "3acc3f172ab769eae5a8cb509af70ff2"
+  },
+  "src/quiz_assistant/phonetics.py": {
+    "mtime": 1796221285.4949148,
+    "seen": 1796614400.1760952,
+    "ast_hash": "4aff8ad0281c885e727e51835817cbfe",
+    "semantic_hash": "4aff8ad0281c885e727e51835817cbfe"
+  },
+  "src/quiz_assistant/prompts.py": {
+    "mtime": 1796585750.6673615,
+    "seen": 1796614400.1761103,
+    "ast_hash": "f8e5d4496c368407a738361cd73e8191",
+    "semantic_hash": "f8e5d4496c368407a738361cd73e8191"
+  },
+  "src/quiz_assistant/server.py": {
+    "mtime": 1796583845.7997053,
+    "seen": 1796614400.1761248,
+    "ast_hash": "7e9918672ae235ea616355eba9fad8f3",
+    "semantic_hash": "7e9918672ae235ea616355eba9fad8f3"
+  },
+  "src/quiz_assistant/solver.py": {
+    "mtime": 1796585638.0513809,
+    "seen": 1796614400.1761408,
+    "ast_hash": "56557fb7f48c9725119ebc3cc5b9c675",
+    "semantic_hash": "56557fb7f48c9725119ebc3cc5b9c675"
+  },
+  "src/quiz_assistant/sumopod_client.py": {
+    "mtime": 1796585652.1393788,
+    "seen": 1796614400.1761556,
+    "ast_hash": "89466663efece6562b85f38c0130be7c",
+    "semantic_hash": "89466663efece6562b85f38c0130be7c"
+  },
+  "src/quiz_assistant/tunnel.py": {
+    "mtime": 1796578324.420748,
+    "seen": 1796614400.1761708,
+    "ast_hash": "8d79f965c78d86be9f6ec7312a90ac27",
+    "semantic_hash": "8d79f965c78d86be9f6ec7312a90ac27"
+  },
+  "src/quiz_assistant/web_search.py": {
+    "mtime": 1796126197.7390347,
+    "seen": 1796614400.1761851,
+    "ast_hash": "d55364d4cad898798bf997e428c7dabd",
+    "semantic_hash": "d55364d4cad898798bf997e428c7dabd"
+  },
+  "tests/test_core.py": {
+    "mtime": 1796585786.8393552,
+    "seen": 1796614400.1762004,
+    "ast_hash": "f51075d63b5ffb0eedf055c4c9d054e3",
+    "semantic_hash": "f51075d63b5ffb0eedf055c4c9d054e3"
+  }
+}

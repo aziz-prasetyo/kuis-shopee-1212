@@ -1,0 +1,439 @@
+{
+  "nodes": [
+    {
+      "id": "_agents_skills_python_project_structure_skill_skill",
+      "label": "Python Project Structure Skill",
+      "file_type": "document",
+      "source_file": "/home/prasetyo/workspace/shared/kuis-shopee-1212/.agents/skills/python-project-structure/SKILL.md",
+      "source_location": "L1-L252",
+      "source_url": null,
+      "captured_at": null,
+      "author": null,
+      "contributor": null
+    },
+    {
+      "id": "_agents_skills_python_project_structure_skill_explicit_all",
+      "label": "Explicit Public APIs with __all__",
+      "file_type": "concept",
+      "source_file": "/home/prasetyo/workspace/shared/kuis-shopee-1212/.agents/skills/python-project-structure/SKILL.md",
+      "source_location": "L72-L91",
+      "source_url": null,
+      "captured_at": null,
+      "author": null,
+      "contributor": null
+    },
+    {
+      "id": "_agents_skills_python_resource_management_skill_skill",
+      "label": "Python Resource Management Skill",
+      "file_type": "document",
+      "source_file": "/home/prasetyo/workspace/shared/kuis-shopee-1212/.agents/skills/python-resource-management/SKILL.md",
+      "source_location": "L1-L243",
+      "source_url": null,
+      "captured_at": null,
+      "author": null,
+      "contributor": null
+    },
+    {
+      "id": "_agents_skills_python_resource_management_skill_context_managers",
+      "label": "Context Managers (__enter__/__exit__)",
+      "file_type": "concept",
+      "source_file": "/home/prasetyo/workspace/shared/kuis-shopee-1212/.agents/skills/python-resource-management/SKILL.md",
+      "source_location": "L21-L36",
+      "source_url": null,
+      "captured_at": null,
+      "author": null,
+      "contributor": null
+    },
+    {
+      "id": "_agents_skills_python_resource_management_references_details_details",
+      "label": "Python Resource Management Details",
+      "file_type": "document",
+      "source_file": "/home/prasetyo/workspace/shared/kuis-shopee-1212/.agents/skills/python-resource-management/references/details.md",
+      "source_location": "L1-L183",
+      "source_url": null,
+      "captured_at": null,
+      "author": null,
+      "contributor": null
+    },
+    {
+      "id": "_agents_skills_python_resource_management_references_details_exitstack",
+      "label": "ExitStack and AsyncExitStack",
+      "file_type": "concept",
+      "source_file": "/home/prasetyo/workspace/shared/kuis-shopee-1212/.agents/skills/python-resource-management/references/details.md",
+      "source_location": "L148-L183",
+      "source_url": null,
+      "captured_at": null,
+      "author": null,
+      "contributor": null
+    },
+    {
+      "id": "_agents_skills_python_testing_patterns_skill_skill",
+      "label": "Python Testing Patterns Skill",
+      "file_type": "document",
+      "source_file": "/home/prasetyo/workspace/shared/kuis-shopee-1212/.agents/skills/python-testing-patterns/SKILL.md",
+      "source_location": "L1-L278",
+      "source_url": null,
+      "captured_at": null,
+      "author": null,
+      "contributor": null
+    },
+    {
+      "id": "_agents_skills_python_testing_patterns_skill_aaa_pattern",
+      "label": "Arrange-Act-Assert (AAA) Pattern",
+      "file_type": "concept",
+      "source_file": "/home/prasetyo/workspace/shared/kuis-shopee-1212/.agents/skills/python-testing-patterns/SKILL.md",
+      "source_location": "L32-L37",
+      "source_url": null,
+      "captured_at": null,
+      "author": null,
+      "contributor": null
+    },
+    {
+      "id": "_agents_skills_python_testing_patterns_references_advanced_patterns_advanced",
+      "label": "Python Testing Advanced Patterns",
+      "file_type": "document",
+      "source_file": "/home/prasetyo/workspace/shared/kuis-shopee-1212/.agents/skills/python-testing-patterns/references/advanced-patterns.md",
+      "source_location": "L1-L411",
+      "source_url": null,
+      "captured_at": null,
+      "author": null,
+      "contributor": null
+    },
+    {
+      "id": "_agents_skills_python_testing_patterns_references_details_details",
+      "label": "Python Testing Patterns Details",
+      "file_type": "document",
+      "source_file": "/home/prasetyo/workspace/shared/kuis-shopee-1212/.agents/skills/python-testing-patterns/references/details.md",
+      "source_location": "L1-L350",
+      "source_url": null,
+      "captured_at": null,
+      "author": null,
+      "contributor": null
+    },
+    {
+      "id": "_agents_skills_python_type_safety_skill_skill",
+      "label": "Python Type Safety Skill",
+      "file_type": "document",
+      "source_file": "/home/prasetyo/workspace/shared/kuis-shopee-1212/.agents/skills/python-type-safety/SKILL.md",
+      "source_location": "L1-L200",
+      "source_url": null,
+      "captured_at": null,
+      "author": null,
+      "contributor": null
+    },
+    {
+      "id": "_agents_skills_python_type_safety_skill_protocols",
+      "label": "Structural Typing with Protocols",
+      "file_type": "concept",
+      "source_file": "/home/prasetyo/workspace/shared/kuis-shopee-1212/.agents/skills/python-type-safety/SKILL.md",
+      "source_location": "L29-L32",
+      "source_url": null,
+      "captured_at": null,
+      "author": null,
+      "contributor": null
+    },
+    {
+      "id": "_agents_skills_python_type_safety_references_details_details",
+      "label": "Python Type Safety Details",
+      "file_type": "document",
+      "source_file": "/home/prasetyo/workspace/shared/kuis-shopee-1212/.agents/skills/python-type-safety/references/details.md",
+      "source_location": "L1-L237",
+      "source_url": null,
+      "captured_at": null,
+      "author": null,
+      "contributor": null
+    },
+    {
+      "id": "_agents_skills_smart_ocr_skill_skill",
+      "label": "Smart OCR Skill (PaddleOCR)",
+      "file_type": "document",
+      "source_file": "/home/prasetyo/workspace/shared/kuis-shopee-1212/.agents/skills/smart-ocr/SKILL.md",
+      "source_location": "L1-L508",
+      "source_url": null,
+      "captured_at": null,
+      "author": null,
+      "contributor": null
+    },
+    {
+      "id": "_agents_skills_tailwind_design_system_skill_skill",
+      "label": "Tailwind Design System (v4) Skill",
+      "file_type": "document",
+      "source_file": "/home/prasetyo/workspace/shared/kuis-shopee-1212/.agents/skills/tailwind-design-system/SKILL.md",
+      "source_location": "L1-L186",
+      "source_url": null,
+      "captured_at": null,
+      "author": null,
+      "contributor": null
+    },
+    {
+      "id": "_agents_skills_tailwind_design_system_references_advanced_patterns_advanced",
+      "label": "Tailwind Design System Advanced Patterns",
+      "file_type": "document",
+      "source_file": "/home/prasetyo/workspace/shared/kuis-shopee-1212/.agents/skills/tailwind-design-system/references/advanced-patterns.md",
+      "source_location": "L1-L319",
+      "source_url": null,
+      "captured_at": null,
+      "author": null,
+      "contributor": null
+    },
+    {
+      "id": "_agents_skills_tailwind_design_system_references_details_details",
+      "label": "Tailwind Design System Details",
+      "file_type": "document",
+      "source_file": "/home/prasetyo/workspace/shared/kuis-shopee-1212/.agents/skills/tailwind-design-system/references/details.md",
+      "source_location": "L1-L385",
+      "source_url": null,
+      "captured_at": null,
+      "author": null,
+      "contributor": null
+    },
+    {
+      "id": "claude_md_graphify_rules",
+      "label": "CLAUDE.md Graphify Rules",
+      "file_type": "document",
+      "source_file": "/home/prasetyo/workspace/shared/kuis-shopee-1212/CLAUDE.md",
+      "source_location": "L1-L10",
+      "source_url": null,
+      "captured_at": null,
+      "author": null,
+      "contributor": null
+    },
+    {
+      "id": "readme_kuis_shopee_1212",
+      "label": "Kuis Shopee 12.12 Project",
+      "file_type": "document",
+      "source_file": "/home/prasetyo/workspace/shared/kuis-shopee-1212/README.md",
+      "source_location": "L1-L68",
+      "source_url": null,
+      "captured_at": null,
+      "author": null,
+      "contributor": null
+    },
+    {
+      "id": "readme_eco_smart",
+      "label": "eco_smart Quiz Profile",
+      "file_type": "concept",
+      "source_file": "/home/prasetyo/workspace/shared/kuis-shopee-1212/README.md",
+      "source_location": "L5-L10",
+      "source_url": null,
+      "captured_at": null,
+      "author": null,
+      "contributor": null
+    },
+    {
+      "id": "readme_pay_to_win",
+      "label": "pay_to_win Quiz Profile",
+      "file_type": "concept",
+      "source_file": "/home/prasetyo/workspace/shared/kuis-shopee-1212/README.md",
+      "source_location": "L5-L11",
+      "source_url": null,
+      "captured_at": null,
+      "author": null,
+      "contributor": null
+    },
+    {
+      "id": "readme_epistemic_confidence_calibration",
+      "label": "Epistemic Confidence Calibration",
+      "file_type": "concept",
+      "source_file": "/home/prasetyo/workspace/shared/kuis-shopee-1212/README.md",
+      "source_location": "L12",
+      "source_url": null,
+      "captured_at": null,
+      "author": null,
+      "contributor": null
+    },
+    {
+      "id": "requirements_dependencies",
+      "label": "Python Package Dependencies",
+      "file_type": "code",
+      "source_file": "/home/prasetyo/workspace/shared/kuis-shopee-1212/requirements.txt",
+      "source_location": "L1-L9",
+      "source_url": null,
+      "captured_at": null,
+      "author": null,
+      "contributor": null
+    }
+  ],
+  "edges": [
+    {
+      "source": "_agents_skills_python_project_structure_skill_skill",
+      "target": "_agents_skills_python_project_structure_skill_explicit_all",
+      "relation": "conceptually_related_to",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "source_file": "/home/prasetyo/workspace/shared/kuis-shopee-1212/.agents/skills/python-project-structure/SKILL.md",
+      "source_location": "L72-L91",
+      "weight": 1.0
+    },
+    {
+      "source": "_agents_skills_python_resource_management_skill_skill",
+      "target": "_agents_skills_python_resource_management_references_details_details",
+      "relation": "references",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "source_file": "/home/prasetyo/workspace/shared/kuis-shopee-1212/.agents/skills/python-resource-management/SKILL.md",
+      "source_location": "L230",
+      "weight": 1.0
+    },
+    {
+      "source": "_agents_skills_python_resource_management_skill_skill",
+      "target": "_agents_skills_python_resource_management_skill_context_managers",
+      "relation": "conceptually_related_to",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "source_file": "/home/prasetyo/workspace/shared/kuis-shopee-1212/.agents/skills/python-resource-management/SKILL.md",
+      "source_location": "L21-L36",
+      "weight": 1.0
+    },
+    {
+      "source": "_agents_skills_python_resource_management_references_details_details",
+      "target": "_agents_skills_python_resource_management_references_details_exitstack",
+      "relation": "conceptually_related_to",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "source_file": "/home/prasetyo/workspace/shared/kuis-shopee-1212/.agents/skills/python-resource-management/references/details.md",
+      "source_location": "L148-L183",
+      "weight": 1.0
+    },
+    {
+      "source": "_agents_skills_python_testing_patterns_skill_skill",
+      "target": "_agents_skills_python_testing_patterns_references_details_details",
+      "relation": "references",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "source_file": "/home/prasetyo/workspace/shared/kuis-shopee-1212/.agents/skills/python-testing-patterns/SKILL.md",
+      "source_location": "L71",
+      "weight": 1.0
+    },
+    {
+      "source": "_agents_skills_python_testing_patterns_skill_skill",
+      "target": "_agents_skills_python_testing_patterns_references_advanced_patterns_advanced",
+      "relation": "references",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "source_file": "/home/prasetyo/workspace/shared/kuis-shopee-1212/.agents/skills/python-testing-patterns/SKILL.md",
+      "source_location": "L278",
+      "weight": 1.0
+    },
+    {
+      "source": "_agents_skills_python_testing_patterns_references_details_details",
+      "target": "_agents_skills_python_testing_patterns_references_advanced_patterns_advanced",
+      "relation": "references",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "source_file": "/home/prasetyo/workspace/shared/kuis-shopee-1212/.agents/skills/python-testing-patterns/references/details.md",
+      "source_location": "L304",
+      "weight": 1.0
+    },
+    {
+      "source": "_agents_skills_python_testing_patterns_skill_skill",
+      "target": "_agents_skills_python_testing_patterns_skill_aaa_pattern",
+      "relation": "conceptually_related_to",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "source_file": "/home/prasetyo/workspace/shared/kuis-shopee-1212/.agents/skills/python-testing-patterns/SKILL.md",
+      "source_location": "L32-L37",
+      "weight": 1.0
+    },
+    {
+      "source": "_agents_skills_python_type_safety_skill_skill",
+      "target": "_agents_skills_python_type_safety_references_details_details",
+      "relation": "references",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "source_file": "/home/prasetyo/workspace/shared/kuis-shopee-1212/.agents/skills/python-type-safety/SKILL.md",
+      "source_location": "L187",
+      "weight": 1.0
+    },
+    {
+      "source": "_agents_skills_python_type_safety_skill_skill",
+      "target": "_agents_skills_python_type_safety_skill_protocols",
+      "relation": "conceptually_related_to",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "source_file": "/home/prasetyo/workspace/shared/kuis-shopee-1212/.agents/skills/python-type-safety/SKILL.md",
+      "source_location": "L29-L32",
+      "weight": 1.0
+    },
+    {
+      "source": "_agents_skills_tailwind_design_system_skill_skill",
+      "target": "_agents_skills_tailwind_design_system_references_details_details",
+      "relation": "references",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "source_file": "/home/prasetyo/workspace/shared/kuis-shopee-1212/.agents/skills/tailwind-design-system/SKILL.md",
+      "source_location": "L185",
+      "weight": 1.0
+    },
+    {
+      "source": "_agents_skills_tailwind_design_system_references_details_details",
+      "target": "_agents_skills_tailwind_design_system_references_advanced_patterns_advanced",
+      "relation": "references",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "source_file": "/home/prasetyo/workspace/shared/kuis-shopee-1212/.agents/skills/tailwind-design-system/references/details.md",
+      "source_location": "L351",
+      "weight": 1.0
+    },
+    {
+      "source": "readme_kuis_shopee_1212",
+      "target": "readme_eco_smart",
+      "relation": "conceptually_related_to",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "source_file": "/home/prasetyo/workspace/shared/kuis-shopee-1212/README.md",
+      "source_location": "L5-L10",
+      "weight": 1.0
+    },
+    {
+      "source": "readme_kuis_shopee_1212",
+      "target": "readme_pay_to_win",
+      "relation": "conceptually_related_to",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "source_file": "/home/prasetyo/workspace/shared/kuis-shopee-1212/README.md",
+      "source_location": "L5-L11",
+      "weight": 1.0
+    },
+    {
+      "source": "readme_kuis_shopee_1212",
+      "target": "readme_epistemic_confidence_calibration",
+      "relation": "conceptually_related_to",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "source_file": "/home/prasetyo/workspace/shared/kuis-shopee-1212/README.md",
+      "source_location": "L12",
+      "weight": 1.0
+    },
+    {
+      "source": "readme_kuis_shopee_1212",
+      "target": "requirements_dependencies",
+      "relation": "references",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "source_file": "/home/prasetyo/workspace/shared/kuis-shopee-1212/README.md",
+      "source_location": "L26",
+      "weight": 1.0
+    }
+  ],
+  "hyperedges": [],
+  "input_tokens": 0,
+  "output_tokens": 0,
+  "coverage": {
+    "/home/prasetyo/workspace/shared/kuis-shopee-1212/.agents/skills/python-project-structure/SKILL.md": 252,
+    "/home/prasetyo/workspace/shared/kuis-shopee-1212/.agents/skills/python-resource-management/SKILL.md": 243,
+    "/home/prasetyo/workspace/shared/kuis-shopee-1212/.agents/skills/python-resource-management/references/details.md": 183,
+    "/home/prasetyo/workspace/shared/kuis-shopee-1212/.agents/skills/python-testing-patterns/SKILL.md": 278,
+    "/home/prasetyo/workspace/shared/kuis-shopee-1212/.agents/skills/python-testing-patterns/references/advanced-patterns.md": 411,
+    "/home/prasetyo/workspace/shared/kuis-shopee-1212/.agents/skills/python-testing-patterns/references/details.md": 350,
+    "/home/prasetyo/workspace/shared/kuis-shopee-1212/.agents/skills/python-type-safety/SKILL.md": 200,
+    "/home/prasetyo/workspace/shared/kuis-shopee-1212/.agents/skills/python-type-safety/references/details.md": 237,
+    "/home/prasetyo/workspace/shared/kuis-shopee-1212/.agents/skills/smart-ocr/SKILL.md": 508,
+    "/home/prasetyo/workspace/shared/kuis-shopee-1212/.agents/skills/tailwind-design-system/SKILL.md": 186,
+    "/home/prasetyo/workspace/shared/kuis-shopee-1212/.agents/skills/tailwind-design-system/references/advanced-patterns.md": 319,
+    "/home/prasetyo/workspace/shared/kuis-shopee-1212/.agents/skills/tailwind-design-system/references/details.md": 385,
+    "/home/prasetyo/workspace/shared/kuis-shopee-1212/CLAUDE.md": 10,
+    "/home/prasetyo/workspace/shared/kuis-shopee-1212/README.md": 68,
+    "/home/prasetyo/workspace/shared/kuis-shopee-1212/requirements.txt": 9
+  }
+}

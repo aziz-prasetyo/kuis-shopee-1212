@@ -1352,7 +1352,6 @@ class SumoPodClient:
 
     def _touch_activity(self) -> None:
         self._last_http_activity_ts = time.time()
-        self._last_g35_call_at = 0.0
 
     def start_keepalive_heartbeat(self) -> bool:
         """Start daemon keep-alive pool refresher (pings once per interval when idle >= idle_sec)."""
@@ -1647,7 +1646,7 @@ class SumoPodClient:
             used_features["thinking_budget"] = False
 
         # Starvation invariant: SumoPod/LiteLLM counts thinking_tokens + output_tokens inside max_tokens
-        if (active_thinking_budget > 0 and thinking_enabled) or (use_vision and provider == "google"):
+        if (active_thinking_budget > 0) or (use_vision and provider == "google"):
             floor_min = 512 if ((use_vision and provider == "google") or r_kind in ("joke", "pun") or active_thinking_budget >= 160) else 0
             kwargs["max_tokens"] = max(int(kwargs["max_tokens"]), active_thinking_budget + 320, floor_min)
 

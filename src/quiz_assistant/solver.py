@@ -1910,8 +1910,8 @@ class QuizSolver:
                     thinking_budget = 160
                 if (is_riddle_joke or is_riddle_pun) and "gemini-3.5-flash" in mid.lower():
                     effort = "low"
-                    max_tok = 480
-                    thinking_budget = 160
+                    max_tok = 560
+                    thinking_budget = 192
 
             provider = str(member.get("provider") or spec.get("provider") or "openai").lower()
             slots.append(
@@ -2245,6 +2245,19 @@ class QuizSolver:
                 return min(completed.keys(), key=lambda si: _priority_key(si, completed[si]))
 
             if is_riddle_joke:
+                _ps_rank = {"EXACT_CLASSIC_PUN": 3, "PLAUSIBLE_PUN": 2, "STRETCHED_OR_LITERAL": 1}
+                ranked_ps = sorted(
+                    completed.keys(),
+                    key=lambda si: (-_ps_rank.get(str(completed[si].get("punchline_strength") or "").strip().upper(), 0), _priority_key(si, completed[si])),
+                )
+                top_ps = _ps_rank.get(str(completed[ranked_ps[0]].get("punchline_strength") or "").strip().upper(), 0)
+                if top_ps > 0:
+                    top_ps_hits = [
+                        si for si in ranked_ps
+                        if _ps_rank.get(str(completed[si].get("punchline_strength") or "").strip().upper(), 0) == top_ps
+                    ]
+                    if len(top_ps_hits) == 1:
+                        return top_ps_hits[0]
                 concrete_hits = [
                     si
                     for si, r in completed.items()

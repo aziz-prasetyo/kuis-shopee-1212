@@ -1,0 +1,1015 @@
+"""Pure, deterministic computer-vision layout & 4-screen geometry engine for Kuis Shopee 12.12."""
+
+from __future__ import annotations
+
+import io
+from dataclasses import dataclass
+from typing import Any, Literal
+
+import numpy as np
+from PIL import Image
+
+from .config import LAYOUT_CALIBRATION, LayoutCalibration
+
+ScreenState = Literal["PRE_QUIZ_LOBBY", "POST_QUIZ_ENDED", "QUIZ_ACTIVE", "UNKNOWN"]
+CardMode = Literal["ACTIVE", "SPECTATOR"]
+
+
+@dataclass(frozen=True)
+class SubBlockBounds:
+    """Normalized sub-block boundaries inside the snapped Shopee white quiz card."""
+
+    mask_timer_bottom_frac: float
+    question_first_ink_frac: float | None
+    spectator_mask_top_frac: float
+    spectator_mask_bot_frac: float
+    options_top_frac: float
+    bottom_d_frac: float
+    has_spectator_pill: bool
+    has_blue_timer_bar: bool
+    has_visible_options: bool
+    is_answer_reveal: bool
+    opt_blue_ratio: float
+
+
+def _to_rgb(img_or_bytes: Image.Image | bytes) -> Image.Image:
+    if isinstance(img_or_bytes, Image.Image):
+        return img_or_bytes if img_or_bytes.mode == "RGB" else img_or_bytes.convert("RGB")
+    with Image.open(io.BytesIO(img_or_bytes)) as im:
+        return im.convert("RGB")
+
+
+def _measure_patch_dark_p5(rgb_or_gray_arr: np.ndarray) -> tuple[float, int]:
+    """Compute 5th-percentile dark-pixel luminance (<200) to distinguish muted gray Spectator ink."""
+    if rgb_or_gray_arr.size == 0:
+        return 255.0, 0
+    if rgb_or_gray_arr.ndim == 3:
+        arr = rgb_or_gray_arr.astype(np.float32, copy=False)
+        luma = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
+    else:
+        luma = rgb_or_gray_arr.astype(np.float32, copy=False)
+    dark = luma[luma < 200.0]
+    if dark.size == 0:
+        return 255.0, 0
+    return float(np.percentile(dark, 5)), int(dark.size)
+
+
+def detect_active_phone_viewport(
+    pil_img: Image.Image,
+) -> tuple[tuple[int, int, int, int], bool]:
+    """Detect the active Android surface by stripping black bars and Windows title bars."""
+    rgb = pil_img if pil_img.mode == "RGB" else pil_img.convert("RGB")
+    w, h = rgb.size
+    if w < 40 or h < 60:
+        return (0, 0, w, h), False
+
+    arr = np.asarray(rgb, dtype=np.uint8)
+    step = 2 if (w >= 240 and h >= 240) else 1
+    sub = arr[::step, ::step].astype(np.float32, copy=False)
+    luma_s = 0.299 * sub[:, :, 0] + 0.587 * sub[:, :, 1] + 0.114 * sub[:, :, 2]
+    max_c_s = sub.max(axis=2)
+
+    col_active = (luma_s.mean(axis=0) > 14.0) | (((luma_s > 16.0) | (max_c_s > 22.0)).mean(axis=0) > 0.06)
+    xs = np.where(col_active)[0]
+    if xs.size == 0:
+        return (0, 0, w, h), False
+
+    vx1 = max(0, int(xs[0]) * step)
+    vx2 = min(w, (int(xs[-1]) + 1) * step)
+    sx0 = max(0, int(xs[0]))
+    sx1 = min(sub.shape[1], int(xs[-1]) + 1)
+    sub_x = sub[:, sx0:sx1]
+    luma_sx = luma_s[:, sx0:sx1]
+    max_sx = max_c_s[:, sx0:sx1]
+    row_active = (luma_sx.mean(axis=1) > 14.0) | (((luma_sx > 16.0) | (max_sx > 22.0)).mean(axis=1) > 0.06)
+    ys = np.where(row_active)[0]
+    if ys.size == 0:
+        return (0, 0, w, h), False
+
+    vy1 = max(0, int(ys[0]) * step)
+    vy2 = min(h, (int(ys[-1]) + 1) * step)
+    pad = max(2, step)
+
+    def _is_active_col(px_x: int) -> bool:
+        col = arr[vy1:vy2, px_x]
+        if col.size == 0:
+            return False
+        cf = col.astype(np.float32, copy=False)
+        cl = 0.299 * cf[:, 0] + 0.587 * cf[:, 1] + 0.114 * cf[:, 2]
+        return bool(cl.mean() > 14.0 or ((cl > 16.0) | (col.max(axis=1) > 22)).mean() > 0.06)
+
+    def _is_active_row(px_y: int) -> bool:
+        row = arr[px_y, vx1:vx2]
+        if row.size == 0:
+            return False
+        rf = row.astype(np.float32, copy=False)
+        rl = 0.299 * rf[:, 0] + 0.587 * rf[:, 1] + 0.114 * rf[:, 2]
+        return bool(rl.mean() > 14.0 or ((rl > 16.0) | (row.max(axis=1) > 22)).mean() > 0.06)
+
+    for px_x in range(max(0, vx1 - pad), min(vx2, vx1 + pad + 1)):
+        if _is_active_col(px_x):
+            vx1 = px_x
+            break
+    for px_x in range(min(w - 1, vx2 + pad), max(vx1, vx2 - pad - 1) - 1, -1):
+        if _is_active_col(px_x):
+            vx2 = px_x + 1
+            break
+    for px_y in range(max(0, vy1 - pad), min(vy2, vy1 + pad + 1)):
+        if _is_active_row(px_y):
+            vy1 = px_y
+            break
+    for px_y in range(min(h - 1, vy2 + pad), max(vy1, vy2 - pad - 1) - 1, -1):
+        if _is_active_row(px_y):
+            vy2 = px_y + 1
+            break
+
+    vw = vx2 - vx1
+    vh = vy2 - vy1
+    if vw <= 0 or vh <= 0 or (vw * vh) < int(0.15 * w * h):
+        return (0, 0, w, h), False
+
+    # Strip bright monochrome Windows title bar sitting immediately above dark Android status bar
+    title_trimmed = False
+    top_cap = min(64, max(20, int(vh * 0.085)))
+    if vh >= 120 and vw >= 80 and (vy1 + top_cap + 10) < vy2:
+        top_band = arr[vy1 : vy1 + top_cap, vx1:vx2].astype(np.float32, copy=False)
+        tb_luma = 0.299 * top_band[:, :, 0] + 0.587 * top_band[:, :, 1] + 0.114 * top_band[:, :, 2]
+        tb_chroma = top_band.max(axis=2) - top_band.min(axis=2)
+        row_mean_luma = tb_luma.mean(axis=1)
+        row_mean_chroma = tb_chroma.mean(axis=1)
+        row_dark_frac = (tb_luma < 55.0).mean(axis=1)
+        is_bright_chrome = (row_mean_luma >= 180.0) & (row_mean_chroma <= 28.0)
+
+        min_bar_px = max(12, min(22, int(round(18.0 * (vh / 960.0)))))
+        bar_start = -1
+        for ry_i in range(0, min(6, len(is_bright_chrome))):
+            if is_bright_chrome[ry_i]:
+                bar_start = ry_i
+                break
+        if bar_start >= 0:
+            cur_end = bar_start
+            while cur_end < len(is_bright_chrome) and is_bright_chrome[cur_end]:
+                cur_end += 1
+            bar_h = cur_end - bar_start
+            if min_bar_px <= bar_h <= 58:
+                sb_start = cur_end
+                sb_end = min(len(row_dark_frac), sb_start + max(8, int(vh * 0.035)))
+                dark_sb_rows = int(((row_mean_luma[sb_start:sb_end] < 55.0) & (row_dark_frac[sb_start:sb_end] >= 0.75)).sum())
+                if dark_sb_rows >= 3:
+                    vy1 += cur_end
+                    while vy1 < vy2 - 40 and not _is_active_row(vy1):
+                        vy1 += 1
+                    vh = vy2 - vy1
+                    title_trimmed = True
+
+    if vx1 <= 2 and vy1 <= 2 and vx2 >= (w - 2) and vy2 >= (h - 2) and not title_trimmed:
+        return (0, 0, w, h), False
+    return (vx1, vy1, vw, vh), True
+
+
+def crop_to_active_phone_viewport(
+    pil_img: Image.Image,
+) -> tuple[Image.Image, tuple[int, int, int, int], bool]:
+    """Crop PIL RGB image to its active trimmed phone viewport (vx, vy, vw, vh)."""
+    rgb = pil_img if pil_img.mode == "RGB" else pil_img.convert("RGB")
+    (vx, vy, vw, vh), trimmed = detect_active_phone_viewport(rgb)
+    if not trimmed:
+        return rgb, (vx, vy, vw, vh), False
+    return rgb.crop((vx, vy, vx + vw, vy + vh)), (vx, vy, vw, vh), True
+
+
+def detect_white_card_bbox(
+    pil_img: Image.Image,
+    cal: LayoutCalibration = LAYOUT_CALIBRATION,
+) -> dict[str, Any]:
+    """Detect tall white/light-grey Shopee quiz card via side-margin continuity + center fill."""
+    raw_rgb = pil_img if pil_img.mode == "RGB" else pil_img.convert("RGB")
+    rgb, (vp_x, vp_y, _, _), vp_trimmed = crop_to_active_phone_viewport(raw_rgb)
+    w, h = rgb.size
+    if w < 80 or h < 120:
+        ow, oh = raw_rgb.size
+        return {
+            "found": False,
+            "bbox": (0, 0, ow, oh),
+            "top_pct": 0,
+            "bot_pct": 100,
+            "mode": "ACTIVE",
+            "upper_stacked_cards": 0,
+            "upper_blue_ratio": 0.0,
+            "p5_luma": 0.0,
+            "tag": "FULL",
+            "viewport_trimmed": vp_trimmed,
+        }
+
+    arr = np.asarray(rgb, dtype=np.uint8)
+    step = 2 if (w >= 240 and h >= 480) else 1
+    sub_all = arr[::step, ::step]
+    sh, sw = sub_all.shape[:2]
+
+    y1_s = max(0, int(sh * cal.card_scan_y0))
+    y2_s = min(sh, int(sh * cal.card_scan_y1))
+    band = sub_all[y1_s:y2_s, :]
+    if band.size == 0:
+        bx1, by1, bx2, by2 = int(w * 0.044), int(h * 0.25), int(w * 0.956), int(h * 0.65)
+        return {
+            "found": False,
+            "bbox": (bx1 + vp_x, by1 + vp_y, bx2 + vp_x, by2 + vp_y),
+            "top_pct": 25,
+            "bot_pct": 65,
+            "mode": "ACTIVE",
+            "upper_stacked_cards": 0,
+            "upper_blue_ratio": 0.0,
+            "p5_luma": 0.0,
+            "tag": "FALLBACK(25-65%)",
+            "viewport_trimmed": vp_trimmed,
+        }
+
+    mn = band.min(axis=2)
+    mx = band.max(axis=2)
+    is_w = (mn >= 210) & ((mx - mn) <= 40)
+
+    cx1_s = max(0, int(sw * 0.12))
+    cx2_s = min(sw, int(sw * 0.88))
+    cov = is_w[:, cx1_s:cx2_s].mean(axis=1)
+    core = cov >= 0.68
+
+    # Side-margin continuity holds through dark text, blue timer bars, grey pills & blue/green/red fills
+    lm_x0, lm_x1 = int(sw * 0.048), max(int(sw * 0.048) + 1, int(sw * 0.082))
+    rm_x0, rm_x1 = int(sw * 0.918), max(int(sw * 0.918) + 1, int(sw * 0.952))
+    lm = is_w[:, lm_x0:lm_x1].mean(axis=1) >= 0.50
+    rm = is_w[:, rm_x0:rm_x1].mean(axis=1) >= 0.50
+    r_c = band[:, cx1_s:cx2_s, 0].astype(np.int16)
+    g_c = band[:, cx1_s:cx2_s, 1].astype(np.int16)
+    b_c = band[:, cx1_s:cx2_s, 2].astype(np.int16)
+    is_orange = (r_c > 180) & (g_c > 80) & ((r_c - b_c) > 55)
+    not_orange = is_orange.mean(axis=1) < 0.25
+    in_card = core | (lm & rm & not_orange)
+
+    closed = in_card.copy()
+    for i in range(1, len(closed) - 1):
+        if (not closed[i]) and closed[i - 1] and closed[i + 1]:
+            closed[i] = True
+
+    spans: list[tuple[int, int]] = []
+    cur: int | None = None
+    for idx, flag in enumerate(closed):
+        if flag and cur is None:
+            cur = idx
+        elif (not flag) and cur is not None:
+            if float(core[cur:idx].mean()) >= 0.18:
+                spans.append((cur, idx))
+            cur = None
+    if cur is not None and float(core[cur:].mean()) >= 0.18:
+        spans.append((cur, len(closed)))
+
+    valid = [
+        (a + y1_s, b + y1_s, (b - a) / float(sh))
+        for a, b in spans
+        if cal.card_min_height_frac <= ((b - a) / float(sh)) <= cal.card_max_height_frac
+    ]
+    if valid:
+        sy1_s, sy2_s, _ = max(valid, key=lambda x: x[2])
+        span_w = is_w[sy1_s - y1_s : sy2_s - y1_s, :]
+        col_cov = span_w.mean(axis=0)
+        xs = np.where(col_cov >= 0.45)[0]
+        x1 = max(0, int(xs[0]) * step - 2) if xs.size else int(w * 0.044)
+        x2 = min(w, (int(xs[-1]) + 1) * step + 2) if xs.size else int(w * 0.956)
+        if (x2 - x1) >= int(w * 0.76):
+            y1 = max(0, sy1_s * step - 2)
+            y2 = min(h, sy2_s * step + 2)
+            ch = max(1, y2 - y1)
+            cw = max(1, x2 - x1)
+            opt_patch = arr[
+                y1 + int(ch * 0.42) : max(y1 + int(ch * 0.42) + 1, y2 - int(ch * 0.03)),
+                x1 + int(cw * 0.06) : max(x1 + int(cw * 0.06) + 1, x2 - int(cw * 0.06)),
+            ]
+            p5, dark_cnt = _measure_patch_dark_p5(opt_patch)
+            upper_stats = sub_all[
+                max(0, int(sh * cal.active_stats_y0)) : max(1, int(sh * cal.active_stats_y1)),
+                cx1_s:cx2_s,
+            ].astype(np.int16)
+            upper_blue_ratio = 0.0
+            if upper_stats.size > 0:
+                ub = (upper_stats[:, :, 2] > (upper_stats[:, :, 0] + 45)) & (upper_stats[:, :, 2] > 120)
+                upper_blue_ratio = float(ub.mean())
+            upper_s = sub_all[max(0, int(sh * 0.08)) : max(1, sy1_s - 2), cx1_s:cx2_s]
+            upper_white_cnt = 0
+            if upper_s.size > 0:
+                u_mn = upper_s.min(axis=2)
+                u_mx = upper_s.max(axis=2)
+                u_row = ((u_mn >= 210) & ((u_mx - u_mn) <= 36)).mean(axis=1) >= 0.60
+                in_u = False
+                for uf in u_row:
+                    if uf and not in_u:
+                        upper_white_cnt += 1
+                        in_u = True
+                    elif not uf:
+                        in_u = False
+            is_spec_upper = (
+                (upper_blue_ratio < cal.spectator_blue_max)
+                and (upper_white_cnt >= 2)
+                and (sy1_s >= int(sh * cal.spectator_card_top_min))
+            )
+            mode: CardMode = (
+                "ACTIVE"
+                if upper_blue_ratio >= cal.active_stats_blue_min
+                else ("SPECTATOR" if (is_spec_upper or (dark_cnt >= 30 and p5 > 65.0)) else "ACTIVE")
+            )
+            top_pct = max(0, int(round((y1 / float(h)) * 100.0)))
+            bot_pct = min(100, int(round((y2 / float(h)) * 100.0)))
+            return {
+                "found": True,
+                "bbox": (x1 + vp_x, y1 + vp_y, x2 + vp_x, y2 + vp_y),
+                "top_pct": top_pct,
+                "bot_pct": bot_pct,
+                "mode": mode,
+                "upper_stacked_cards": upper_white_cnt,
+                "upper_blue_ratio": round(upper_blue_ratio, 3),
+                "p5_luma": round(p5, 1),
+                "tag": f"CARD-BOX({top_pct}-{bot_pct}%) mode={mode}",
+                "viewport_trimmed": vp_trimmed,
+            }
+
+    bx1, by1, bx2, by2 = int(w * 0.044), int(h * 0.25), int(w * 0.956), int(h * 0.65)
+    opt_patch = arr[
+        by1 + int((by2 - by1) * 0.42) : max(by1 + 1, by2 - int((by2 - by1) * 0.03)),
+        bx1 + int((bx2 - bx1) * 0.06) : max(bx1 + 1, bx2 - int((bx2 - bx1) * 0.06)),
+    ]
+    p5, dark_cnt = _measure_patch_dark_p5(opt_patch)
+    mode = "SPECTATOR" if (dark_cnt >= 30 and p5 > 65.0) else "ACTIVE"
+    return {
+        "found": False,
+        "bbox": (bx1 + vp_x, by1 + vp_y, bx2 + vp_x, by2 + vp_y),
+        "top_pct": 25,
+        "bot_pct": 65,
+        "mode": mode,
+        "upper_stacked_cards": 0,
+        "upper_blue_ratio": 0.0,
+        "p5_luma": round(p5, 1),
+        "tag": f"FALLBACK(25-65%) mode={mode}",
+        "viewport_trimmed": vp_trimmed,
+    }
+
+
+def detect_post_quiz_summary_visual(
+    img_or_bytes: Image.Image | bytes,
+    cal: LayoutCalibration = LAYOUT_CALIBRATION,
+) -> bool:
+    """Detect Post-Quiz blue summary card (Hasil Akhir) without false-triggering on Ruang Tunggu."""
+    try:
+        rgb = _to_rgb(img_or_bytes)
+        vp_rgb, _, _ = crop_to_active_phone_viewport(rgb)
+        w, h = vp_rgb.size
+        if w < 100 or h < int(w * 1.25):
+            return False
+        det = detect_white_card_bbox(vp_rgb, cal=cal)
+        if det.get("found"):
+            return False
+        arr = np.asarray(vp_rgb, dtype=np.int16)
+        r = arr[:, :, 0]
+        g = arr[:, :, 1]
+        b = arr[:, :, 2]
+        is_blue = (b > (r + 45)) & (b > 120)
+        is_gold = (r > 180) & (g > 140) & (b < 90)
+        # Measure over y=24%..37% (separates Hasil Akhir blue summary card from Ruang Tunggu header ending ~28%)
+        card_y0 = int(h * cal.summary_blue_y0)
+        card_y1 = max(card_y0 + 1, int(h * cal.summary_blue_y1))
+        card_x0 = int(w * 0.10)
+        card_x1 = max(card_x0 + 1, int(w * 0.90))
+        blue_card_ratio = float(is_blue[card_y0:card_y1, card_x0:card_x1].mean())
+        gold_px = int(
+            is_gold[int(h * 0.20) : max(int(h * 0.20) + 1, int(h * 0.38)), int(w * 0.25) : int(w * 0.75)].sum()
+        )
+        btn_y0 = int(h * cal.summary_cta_y0)
+        btn_y1 = max(btn_y0 + 1, int(h * cal.summary_cta_y1))
+        btn_x0 = int(w * 0.12)
+        btn_x1 = max(btn_x0 + 1, int(w * 0.88))
+        blue_btn_ratio = float(is_blue[btn_y0:btn_y1, btn_x0:btn_x1].mean())
+        return bool(
+            blue_card_ratio >= cal.summary_blue_ratio_min
+            and gold_px >= 4
+            and blue_btn_ratio >= cal.summary_cta_blue_min
+        )
+    except Exception:
+        return False
+
+
+def classify_visual_screen_state(
+    img_or_bytes: Image.Image | bytes,
+    cal: LayoutCalibration = LAYOUT_CALIBRATION,
+) -> tuple[ScreenState, dict[str, Any]]:
+    """Classify full screen into PRE_QUIZ_LOBBY, POST_QUIZ_ENDED, or QUIZ_ACTIVE (ACTIVE/SPECTATOR)."""
+    rgb = _to_rgb(img_or_bytes)
+    vp_rgb, vp_rect, vp_trimmed = crop_to_active_phone_viewport(rgb)
+    det = detect_white_card_bbox(vp_rgb, cal=cal)
+    if det.get("found"):
+        return "QUIZ_ACTIVE", det
+    if detect_post_quiz_summary_visual(vp_rgb, cal=cal):
+        det_out = dict(det)
+        det_out["screen_state"] = "POST_QUIZ_ENDED"
+        return "POST_QUIZ_ENDED", det_out
+    w, h = vp_rgb.size
+    if h >= int(w * 1.25):
+        arr = np.asarray(vp_rgb, dtype=np.int16)
+        r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
+        is_blue = (b > (r + 45)) & (b > 120)
+        luma = 0.299 * r + 0.587 * g + 0.114 * b
+        chroma = np.maximum(np.maximum(r, g), b) - np.minimum(np.minimum(r, g), b)
+        # Lobby Share button at y~53%..63% or white lobby rows at y~28%..55%
+        cta_blue = float(is_blue[int(h * 0.52) : max(int(h * 0.52) + 1, int(h * 0.64)), int(w * 0.12) : int(w * 0.88)].mean())
+        center_white = float(
+            ((luma[int(h * 0.28) : int(h * 0.54), int(w * 0.15) : int(w * 0.85)] >= 225)
+             & (chroma[int(h * 0.28) : int(h * 0.54), int(w * 0.15) : int(w * 0.85)] <= 30)).mean()
+        )
+        if cta_blue >= 0.30 or center_white >= 0.22:
+            det_out = dict(det)
+            det_out["screen_state"] = "PRE_QUIZ_LOBBY"
+            return "PRE_QUIZ_LOBBY", det_out
+    return "UNKNOWN", det
+
+
+def _select_four_consistent_boxes(
+    cands: list[tuple[int, int, int, int]],
+    card_h: int,
+) -> list[tuple[int, int, int, int]] | None:
+    """Choose 4 evenly pitched stacked option boxes or interpolate from 3 uniform boxes."""
+    if len(cands) == 3:
+        cand3 = sorted(cands, key=lambda b: b[1])
+        med_h = int(round(np.median([b[3] - b[1] for b in cand3])))
+        pitches = [cand3[i + 1][1] - cand3[i][1] for i in range(2)]
+        p_min = max(med_h + 2, min(pitches))
+        bx1 = int(np.median([b[0] for b in cand3]))
+        bx2 = int(np.median([b[2] for b in cand3]))
+        if pitches[0] > p_min * 1.55:
+            ny1 = cand3[0][1] + p_min
+            return [cand3[0], (bx1, ny1, bx2, ny1 + med_h), cand3[1], cand3[2]]
+        if pitches[1] > p_min * 1.55:
+            ny1 = cand3[1][1] + p_min
+            return [cand3[0], cand3[1], (bx1, ny1, bx2, ny1 + med_h), cand3[2]]
+        if cand3[0][1] >= int(card_h * 0.36) and (cand3[2][3] >= int(card_h * 0.84) or (cand3[0][1] - p_min) >= int(card_h * 0.28)):
+            ny1 = max(int(card_h * 0.28), cand3[0][1] - p_min)
+            return [(bx1, ny1, bx2, ny1 + med_h)] + cand3
+        if cand3[2][3] + p_min <= int(card_h * 0.985):
+            ny1 = cand3[2][1] + p_min
+            return cand3 + [(bx1, ny1, bx2, min(card_h - 2, ny1 + med_h))]
+        ny1 = max(int(card_h * 0.28), cand3[0][1] - p_min)
+        return [(bx1, ny1, bx2, ny1 + med_h)] + cand3
+    if len(cands) < 4:
+        return None
+    sorted_c = sorted(cands, key=lambda b: b[1])
+    best_group: list[tuple[int, int, int, int]] | None = None
+    best_cost = 1e9
+    n = len(sorted_c)
+    for i in range(n - 3):
+        for j in range(i + 1, n - 2):
+            for k in range(j + 1, n - 1):
+                for m in range(k + 1, n):
+                    grp = [sorted_c[i], sorted_c[j], sorted_c[k], sorted_c[m]]
+                    heights = [b[3] - b[1] for b in grp]
+                    gaps = [grp[idx + 1][1] - grp[idx][3] for idx in range(3)]
+                    pitches = [grp[idx + 1][1] - grp[idx][1] for idx in range(3)]
+                    if any(g < -4 for g in gaps):
+                        continue
+                    avg_h = sum(heights) / 4.0
+                    avg_p = sum(pitches) / 3.0
+                    if avg_h < card_h * 0.065 or avg_h > card_h * 0.165:
+                        continue
+                    if avg_p < card_h * 0.115 or avg_p > card_h * 0.180:
+                        continue
+                    var_h = sum(abs(hh - avg_h) for hh in heights)
+                    var_p = sum(abs(pp - avg_p) for pp in pitches)
+                    bottom_anchor_penalty = max(0.0, (card_h * 0.90) - grp[-1][3]) * 0.5
+                    cost = var_h + 1.5 * var_p + bottom_anchor_penalty
+                    if cost < best_cost:
+                        best_cost = cost
+                        best_group = grp
+    if best_group is not None and best_cost <= max(28.0, card_h * 0.10):
+        return best_group
+    return None
+
+
+def _project_option_slots_from_highlight(
+    arr: np.ndarray,
+    h: int,
+    w: int,
+    max_top_frac: float = LAYOUT_CALIBRATION.spectator_opt_top_max,
+    min_top_frac: float = LAYOUT_CALIBRATION.active_opt_top_min,
+) -> list[tuple[int, int, int, int]] | None:
+    """Reconstruct all 4 A-D slots when a blue/green/red selected/revealed option stands out."""
+    r = arr[:, :, 0].astype(np.int16)
+    g = arr[:, :, 1].astype(np.int16)
+    b = arr[:, :, 2].astype(np.int16)
+    is_blue = ((b > r + 45) & (b > 130)) | ((b - r >= 8) & (b >= 225) & (r < 246))
+    is_green = (g > r + 20) & (g > 85)
+    is_red = (r > g + 35) & (r > 165) & (np.abs(g - b) < 40)
+    hl = is_blue | is_green | is_red
+    y_scan0 = int(h * 0.34)
+    y_scan1 = min(h, int(h * 0.975))
+    row_cov = hl[y_scan0:y_scan1, int(w * 0.12) : int(w * 0.88)].mean(axis=1) >= 0.35
+    runs: list[tuple[int, int]] = []
+    cur: int | None = None
+    for idx, flg in enumerate(row_cov):
+        if flg and cur is None:
+            cur = idx
+        elif (not flg) and cur is not None:
+            if (idx - cur) >= max(8, int(h * 0.055)):
+                runs.append((y_scan0 + cur, y_scan0 + idx))
+            cur = None
+    if cur is not None and (len(row_cov) - cur) >= max(8, int(h * 0.055)):
+        runs.append((y_scan0 + cur, y_scan0 + len(row_cov)))
+    if not runs:
+        return None
+    by1, by2 = runs[0]
+    row_h = max(int(h * 0.105), min(int(h * 0.135), by2 - by1))
+    pitch_min = int(round(h * (LAYOUT_CALIBRATION.spectator_pitch_min if min_top_frac >= 0.38 else LAYOUT_CALIBRATION.active_pitch_min)))
+    pitch_max = int(round(h * (LAYOUT_CALIBRATION.spectator_pitch_max if min_top_frac >= 0.38 else LAYOUT_CALIBRATION.active_pitch_max)))
+    pitch = max(pitch_min, min(pitch_max, int(round(row_h * 1.15))))
+    bx1, bx2 = int(w * 0.05), int(w * 0.95)
+    slots_below = max(0, min(3, int(round((int(h * 0.960) - by2) / float(max(12, pitch))))))
+    bottom_d = min(int(round(h * 0.975)), max(int(round(h * 0.945)), by2 + slots_below * pitch))
+    top_a = max(
+        int(round(h * min_top_frac)),
+        min(int(round(h * max_top_frac)), bottom_d - 4 * pitch + int(round(h * 0.012))),
+    )
+    return [(bx1, top_a + i * pitch, bx2, min(h - 2, top_a + i * pitch + row_h)) for i in range(4)]
+
+
+def detect_option_boxes(
+    card_rgb: Image.Image,
+    is_spectator_hint: bool | None = None,
+    cal: LayoutCalibration = LAYOUT_CALIBRATION,
+) -> tuple[dict[str, tuple[int, int, int, int]], dict[str, tuple[int, int, int, int]]] | tuple[None, None]:
+    """Locate 4 stacked option boxes A-D color-agnostically and isolate borderless text crops."""
+    rgb = card_rgb if card_rgb.mode == "RGB" else card_rgb.convert("RGB")
+    arr = np.asarray(rgb, dtype=np.uint8)
+    h, w = arr.shape[:2]
+    if w < 80 or h < 120:
+        return None, None
+    gray = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
+    bg_luma = float(np.median(gray[:, int(w * 0.02) : max(int(w * 0.02) + 1, int(w * 0.04))]))
+
+    min_top_frac = cal.spectator_opt_top_min if is_spectator_hint is True else cal.active_opt_top_min
+    max_top_frac = cal.active_opt_top_max if is_spectator_hint is False else cal.spectator_opt_top_max
+    def_top_frac = 0.406 if is_spectator_hint is True else 0.355
+    def_pitch = cal.spectator_pitch_default if is_spectator_hint is True else cal.active_pitch_default
+
+    y0 = int(h * 0.28)
+    y1 = min(h, int(h * 0.99))
+    left_strip = gray[y0:y1, int(w * 0.03) : max(int(w * 0.03) + 1, int(w * 0.14))]
+    l_rgb = arr[y0:y1, int(w * 0.03) : max(int(w * 0.03) + 1, int(w * 0.14))].astype(np.int16)
+    left_badge_blue = ((l_rgb[:, :, 2] - l_rgb[:, :, 0]) >= 6) & (l_rgb.mean(axis=2) < 248)
+    right_strip = gray[y0:y1, int(w * 0.88) : max(int(w * 0.88) + 1, int(w * 0.97))]
+    edge_thresh = max(220.0, bg_luma - 5.5)
+    both_edge = ((left_strip.min(axis=1) < edge_thresh) | left_badge_blue.any(axis=1)) & (right_strip.min(axis=1) < edge_thresh)
+
+    closed = both_edge.copy()
+    for i in range(1, len(closed) - 1):
+        if (not closed[i]) and closed[i - 1] and closed[i + 1]:
+            closed[i] = True
+
+    raw_bands: list[tuple[int, int]] = []
+    cur: int | None = None
+    min_run = max(8, int(h * 0.035))
+    for idx, flag in enumerate(closed):
+        if flag and cur is None:
+            cur = idx
+        elif (not flag) and cur is not None:
+            if (idx - cur) >= min_run:
+                raw_bands.append((y0 + cur, y0 + idx))
+            cur = None
+    if cur is not None and (len(closed) - cur) >= min_run:
+        raw_bands.append((y0 + cur, y0 + len(closed)))
+
+    opt_cands: list[tuple[int, int, int, int]] = []
+    for by1, by2 in raw_bands:
+        bh_pct = (by2 - by1) / float(h)
+        top_rel = by1 / float(h)
+        if 0.075 <= bh_pct <= 0.155 and top_rel >= min_top_frac - 0.02:
+            sub = gray[by1:by2, :]
+            col_dark = (sub < max(220.0, bg_luma - 8.0)).mean(axis=0)
+            lxs = np.where(col_dark[int(w * 0.02) : int(w * 0.14)] >= 0.35)[0]
+            rxs = np.where(col_dark[int(w * 0.86) : int(w * 0.98)] >= 0.35)[0]
+            bx1 = int(w * 0.02) + int(lxs[0]) if lxs.size else int(w * 0.05)
+            bx2 = int(w * 0.86) + int(rxs[-1]) + 1 if rxs.size else int(w * 0.95)
+            if (bx2 - bx1) >= int(w * 0.72):
+                opt_cands.append((bx1, by1, bx2, by2))
+
+    # Secondary fallback via horizontal box-border density (using bg_luma - 5 contrast for subtle Spectator borders)
+    if len(opt_cands) < 4:
+        chroma = arr[y0:y1, int(w * 0.12) : int(w * 0.88)].max(axis=2) - arr[y0:y1, int(w * 0.12) : int(w * 0.88)].min(axis=2)
+        h_mask = ((np.abs(gray[y0:y1, int(w * 0.12) : int(w * 0.88)] - bg_luma) >= 4.0) | (chroma >= 10)).mean(axis=1) >= 0.65
+        h_runs: list[tuple[int, int]] = []
+        rcur: int | None = None
+        for idx, fl in enumerate(h_mask):
+            if fl and rcur is None:
+                rcur = idx
+            elif (not fl) and rcur is not None:
+                ry1, ry2 = y0 + rcur, y0 + idx
+                if (ry2 - ry1) / float(h) >= 0.075 and (ry1 / float(h)) >= min_top_frac - 0.02:
+                    h_runs.append((ry1, ry2))
+                rcur = None
+        if rcur is not None:
+            ry1, ry2 = y0 + rcur, y1
+            if (ry2 - ry1) / float(h) >= 0.075 and (ry1 / float(h)) >= min_top_frac - 0.02:
+                h_runs.append((ry1, ry2))
+        run_cands = [(int(w * 0.05), a, int(w * 0.95), b) for a, b in h_runs if 0.075 <= ((b - a) / float(h)) <= 0.155]
+        if len(run_cands) > len(opt_cands):
+            opt_cands = run_cands
+
+    selected = _select_four_consistent_boxes(opt_cands, h)
+    if selected is None:
+        selected = _project_option_slots_from_highlight(arr, h, w, max_top_frac=max_top_frac, min_top_frac=min_top_frac)
+    if selected is None:
+        return None, None
+
+    # Hard anti-clip / anti-drift clamp for Option A top ONLY when projected from highlight/missing boxes or drifted below max_top_px / above 0.26*h
+    top_a_y = selected[0][1]
+    min_top_px = int(round(h * min_top_frac))
+    max_top_px = int(round(h * max_top_frac))
+    if top_a_y < int(round(h * 0.26)) or top_a_y > max_top_px:
+        top_a_clamped = max(min_top_px, min(max_top_px, top_a_y))
+        pitch_est = int(round(h * def_pitch))
+        row_h_est = int(round(pitch_est * 0.82))
+        selected = [
+            (selected[i][0], top_a_clamped + i * pitch_est, selected[i][2], min(h - 2, top_a_clamped + i * pitch_est + row_h_est))
+            for i in range(4)
+        ]
+
+    opt_boxes: dict[str, tuple[int, int, int, int]] = {}
+    text_boxes: dict[str, tuple[int, int, int, int]] = {}
+    for ltr, (bx1, by1, bx2, by2) in zip(("A", "B", "C", "D"), selected):
+        opt_boxes[ltr] = (bx1, by1, bx2, by2)
+        bw = bx2 - bx1
+        bh = by2 - by1
+        pad_y = max(2, min(6, bh // 12))
+        iy1 = min(by2 - 4, by1 + pad_y)
+        iy2 = max(iy1 + 6, by2 - pad_y)
+        ix1 = min(bx2 - 8, bx1 + max(3, int(round(bw * 0.02))))
+        ix2 = max(ix1 + 10, bx2 - max(3, int(round(bw * 0.02))))
+        inset_rgb = arr[iy1:iy2, ix1:ix2]
+        ih, iw = inset_rgb.shape[:2]
+        if iw < 20 or ih < 6:
+            text_boxes[ltr] = (ix1, iy1, ix2, iy2)
+            continue
+
+        inset_g = 0.299 * inset_rgb[:, :, 0] + 0.587 * inset_rgb[:, :, 1] + 0.114 * inset_rgb[:, :, 2]
+        opt_bg = float(np.percentile(inset_g, 85))
+        is_blue_badge = (inset_rgb[:, :, 2].astype(np.int16) - inset_rgb[:, :, 0].astype(np.int16)) > 8
+        is_ink = (inset_g < (opt_bg - 18.0)) | is_blue_badge
+
+        s_x0 = max(0, int(iw * 0.01))
+        s_x1 = min(iw, int(iw * 0.24))
+        col_has_ink = is_ink[:, s_x0:s_x1].any(axis=0)
+        c_start: int | None = None
+        c_end: int | None = None
+        gap_lookahead = max(4, int(iw * 0.015))
+        for ci in range(len(col_has_ink)):
+            if col_has_ink[ci]:
+                if c_start is None:
+                    c_start = ci
+                c_end = ci
+            elif c_start is not None:
+                if not col_has_ink[ci : min(len(col_has_ink), ci + gap_lookahead)].any():
+                    break
+
+        if c_end is not None:
+            rel_cut = s_x0 + c_end + 1
+            while rel_cut < min(iw - 10, int(iw * 0.26)) and (not is_ink[:, rel_cut].any()):
+                rel_cut += 1
+            text_x1_rel = max(s_x0 + c_end + 2, rel_cut - 3)
+            if text_x1_rel < int(iw * 0.07) or text_x1_rel > int(iw * 0.26):
+                text_x1_rel = int(iw * 0.15)
+        else:
+            text_x1_rel = int(iw * 0.15)
+
+        text_boxes[ltr] = (ix1 + text_x1_rel, iy1, ix2, iy2)
+
+    return opt_boxes, text_boxes
+
+
+def detect_question_box(
+    card_rgb: Image.Image,
+    option_boxes: dict[str, tuple[int, int, int, int]],
+    is_spectator_hint: bool | None = None,
+    cal: LayoutCalibration = LAYOUT_CALIBRATION,
+) -> tuple[tuple[int, int, int, int], list[tuple[int, int, int, int]], bool]:
+    """Detect chrome-free QUESTION_BOX with anti-clip MASK TIMER/INFO & MASK PENONTON bounds."""
+    rgb = card_rgb if card_rgb.mode == "RGB" else card_rgb.convert("RGB")
+    arr = np.asarray(rgb, dtype=np.uint8)
+    h, w = arr.shape[:2]
+    gray = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
+    bg_luma = float(np.median(gray[:, int(w * 0.02) : max(int(w * 0.02) + 1, int(w * 0.04))]))
+    opt_a_y1 = option_boxes["A"][1]
+    excluded: list[tuple[int, int, int, int]] = []
+    has_lock_banner = False
+
+    # Bottom boundary q_y2: Spectator filled gray lock pill strictly above Option A
+    q_y2 = max(12, opt_a_y1 - 2)
+    scan_top = max(int(h * 0.18), opt_a_y1 - int(round(h * cal.spec_pill_top_offset_min)))
+    if opt_a_y1 > scan_top + 6:
+        band_g = gray[scan_top:opt_a_y1, int(w * 0.10) : max(int(w * 0.10) + 1, int(w * 0.90))]
+        is_banner_row = (band_g <= min(244.0, bg_luma - 4.0)).mean(axis=1) >= 0.70
+        b_runs: list[tuple[int, int]] = []
+        cur: int | None = None
+        for i, flg in enumerate(is_banner_row):
+            if flg and cur is None:
+                cur = i
+            elif (not flg) and cur is not None:
+                b_runs.append((scan_top + cur, scan_top + i))
+                cur = None
+        if cur is not None:
+            b_runs.append((scan_top + cur, opt_a_y1))
+        for by1, by2 in reversed(b_runs):
+            bh_pct = (by2 - by1) / float(h)
+            med_luma = float(np.median(gray[by1:by2, int(w * 0.10) : int(w * 0.90)]))
+            if 0.035 <= bh_pct <= 0.11 and 205.0 <= med_luma <= 244.0:
+                spec_bot = min(opt_a_y1 - max(1, int(round(h * cal.spec_pill_min_gap_above_opt))), by2)
+                spec_top = max(
+                    opt_a_y1 - int(round(h * cal.spec_pill_top_offset_min)),
+                    min(opt_a_y1 - int(round(h * cal.spec_pill_top_offset_max)), by1),
+                )
+                if spec_bot > spec_top + 3:
+                    excluded.append((int(w * 0.05), spec_top, int(w * 0.95), spec_bot))
+                    has_lock_banner = True
+                    q_y2 = max(12, spec_top - 1)
+                break
+
+    # Top boundary q_y1: chrome bottom vs first dark bold Question Line 1 ink
+    start_y = max(3, int(h * 0.025))
+    top_scan_limit = min(int(h * 0.25), q_y2 - 8)
+    q_y1 = start_y
+    r_c = arr[:, :, 0].astype(np.int16)
+    b_c = arr[:, :, 2].astype(np.int16)
+    is_blue_bar_px = (b_c > (r_c + 35)) & (b_c > 115)
+    blue_bar_ratio = is_blue_bar_px[: max(1, top_scan_limit), int(w * 0.18) : int(w * 0.92)].mean(axis=1)
+    blue_ring_ratio = is_blue_bar_px[: max(1, top_scan_limit), int(w * 0.04) : int(w * 0.20)].mean(axis=1)
+    blue_rows = np.where((blue_bar_ratio >= 0.12) | (blue_ring_ratio >= 0.14))[0]
+    spec_mode = bool(is_spectator_hint) if is_spectator_hint is not None else has_lock_banner
+
+    # Scan bold monochrome Question Line 1 ink (luma < question_ink_luma_max, chroma <= 48, x=5%..92%, excluding ring x<22% & y<17%)
+    ink_y_min = int(round(h * (0.155 if blue_rows.size > 0 else 0.120)))
+    ink_y_max = min(q_y2 - 2, int(round(h * 0.36)))
+    question_first_ink_y: int | None = None
+    if ink_y_max > ink_y_min + 4:
+        sub_q_rgb = arr[ink_y_min:ink_y_max, int(w * 0.05) : int(w * 0.92)].astype(np.int16)
+        sub_q_chroma = sub_q_rgb.max(axis=2) - sub_q_rgb.min(axis=2)
+        q_ink_band = (gray[ink_y_min:ink_y_max, int(w * 0.05) : int(w * 0.92)] < cal.question_ink_luma_max) & (sub_q_chroma <= 48)
+        excl_cut = max(0, min(q_ink_band.shape[0], int(round(h * 0.17)) - ink_y_min))
+        excl_cols = max(0, int(round(w * 0.22)) - int(w * 0.05))
+        if excl_cut > 0 and excl_cols > 0:
+            q_ink_band[:excl_cut, :excl_cols] = False
+        row_has_q_ink = q_ink_band.sum(axis=1) >= max(4, int(round(w * 0.015)))
+        min_band_h = max(3, int(round(h * 0.020)))
+        q_cur: int | None = None
+        for idx, flg in enumerate(row_has_q_ink):
+            if flg and q_cur is None:
+                q_cur = idx
+            elif (not flg) and q_cur is not None:
+                if (idx - q_cur) >= min_band_h:
+                    question_first_ink_y = ink_y_min + q_cur
+                    break
+                q_cur = None
+        if question_first_ink_y is None and q_cur is not None and (len(row_has_q_ink) - q_cur) >= min_band_h:
+            question_first_ink_y = ink_y_min + q_cur
+
+    chrome_bottom_y: int | None = None
+    if blue_rows.size > 0:
+        chrome_bottom_y = int(blue_rows[-1])
+    else:
+        pill_limit = min(int(h * 0.18), q_y2 - 10)
+        found_gutter = False
+        chrome_end = start_y
+        if pill_limit > start_y + 4:
+            row_has_ink = (gray[:pill_limit, int(w * 0.04) : int(w * 0.96)] < min(240.0, bg_luma - 5.0)).mean(axis=1) > 0.010
+            in_chrome = False
+            blank_run = 0
+            min_gutter = max(4, int(h * 0.012))
+            for r_i in range(start_y, pill_limit):
+                if row_has_ink[r_i]:
+                    in_chrome = True
+                    blank_run = 0
+                    chrome_end = r_i
+                elif in_chrome:
+                    blank_run += 1
+                    if blank_run >= min_gutter:
+                        found_gutter = True
+                        break
+        if found_gutter and chrome_end + 2 < q_y2 - 6:
+            has_q_below = bool((gray[chrome_end + 2 : q_y2, int(w * 0.04) : int(w * 0.96)] < 230.0).any())
+            if has_q_below:
+                chrome_bottom_y = chrome_end + 1
+
+    if chrome_bottom_y is not None:
+        raw_mask = chrome_bottom_y + max(2, int(round(h * cal.mask_timer_chrome_pad)))
+        if question_first_ink_y is not None:
+            raw_mask = min(raw_mask, question_first_ink_y - max(2, int(round(h * cal.mask_timer_ink_margin))))
+        mask_bot = min(q_y2 - 8, int(round(h * cal.mask_timer_max)), max(int(round(h * cal.mask_timer_min)), raw_mask))
+        if mask_bot > start_y + 3:
+            excluded.append((int(w * 0.04), start_y, int(w * 0.96), mask_bot))
+            q_y1 = max(start_y, mask_bot + 1)
+    elif spec_mode:
+        q_y1 = max(start_y, min(q_y2 - 8, int(h * 0.05)))
+
+    qx1, qx2 = int(w * 0.04), int(w * 0.96)
+    q_sub = gray[q_y1:q_y2, qx1:qx2]
+    if q_sub.size > 0:
+        ink_mask = q_sub < 225.0
+        ry = np.where(ink_mask.any(axis=1))[0]
+        rx = np.where(ink_mask.any(axis=0))[0]
+        if ry.size and rx.size:
+            pad = 4
+            ny1 = max(q_y1, q_y1 + int(ry[0]) - pad)
+            ny2 = min(q_y2, q_y1 + int(ry[-1]) + pad + 1)
+            nx1 = max(qx1, qx1 + int(rx[0]) - pad)
+            nx2 = min(qx2, qx1 + int(rx[-1]) + pad + 1)
+            if ny2 > ny1 + 4 and nx2 > nx1 + 8:
+                q_y1, q_y2, qx1, qx2 = ny1, ny2, nx1, nx2
+
+    return (qx1, q_y1, qx2, q_y2), excluded, has_lock_banner
+
+
+def count_visual_option_rows(
+    block2_or_card: Image.Image,
+    options_top_frac: float | None = None,
+) -> tuple[int, int]:
+    """Count populated A-D option rows color-agnostically across 4 vertical bands."""
+    try:
+        rgb = block2_or_card if block2_or_card.mode == "RGB" else block2_or_card.convert("RGB")
+        w, h = rgb.size
+        if w < 60 or h < 40:
+            return 0, 0
+        arr = np.asarray(rgb, dtype=np.int16)
+        top_rel = float(options_top_frac) if options_top_frac is not None else 0.35
+        if h >= int(w * 0.72):
+            y0, y1 = int(h * max(0.32, top_rel)), int(h * 0.965)
+            sub = arr[y0:y1, :, :]
+        else:
+            sub = arr
+        sh, sw = sub.shape[:2]
+        if sh < 24 or sw < 40:
+            return 0, 0
+        r, g, b = sub[:, :, 0], sub[:, :, 1], sub[:, :, 2]
+        mx = np.maximum(np.maximum(r, g), b)
+        mn = np.minimum(np.minimum(r, g), b)
+        chroma = mx - mn
+        luma = 0.299 * r + 0.587 * g + 0.114 * b
+        diff_w = np.maximum(np.maximum(255 - r, 255 - g), 255 - b)
+
+        is_orange_dot = (r > 180) & (g > 75) & ((r - b) > 55)
+        is_badge = (
+            (((b - r) >= 6) & (luma < 248))
+            | ((chroma < 26) & (luma >= 180) & (luma <= 246))
+            | ((g > r + 20) & (g > 85))
+            | ((r > g + 35) & (r > 165))
+        )
+        is_dark_ink = (luma < 190) & (chroma < 52) & (~is_orange_dot)
+        has_container_px = (diff_w >= 10) & (~is_orange_dot)
+
+        bx0, bx1 = max(0, int(sw * 0.03)), min(sw, int(sw * 0.15))
+        tx0, tx1 = max(bx1, int(sw * 0.14)), min(sw, int(sw * 0.88))
+        cx0, cx1 = max(0, int(sw * 0.06)), min(sw, int(sw * 0.94))
+        ink_x0, ink_x1 = max(0, int(sw * 0.04)), min(sw, int(sw * 0.55))
+
+        badge_slots = 0
+        text_quartiles = 0
+        for qi in range(4):
+            qy0 = int(sh * (qi / 4.0))
+            qy1 = max(qy0 + 1, int(sh * ((qi + 1) / 4.0)))
+            if float(is_badge[qy0:qy1, bx0:bx1].mean()) >= 0.08:
+                badge_slots += 1
+            row_cont = float(has_container_px[qy0:qy1, cx0:cx1].mean(axis=1).max()) >= 0.40
+            left_ink_cnt = int(is_dark_ink[qy0:qy1, ink_x0:ink_x1].sum())
+            ink_q = is_dark_ink[qy0:qy1, tx0:tx1]
+            pill_q = (luma[qy0:qy1, tx0:tx1] < 236) & (chroma[qy0:qy1, tx0:tx1] < 48) & (~is_orange_dot[qy0:qy1, tx0:tx1])
+            has_wide_pill = int(pill_q.any(axis=0).sum()) >= max(12, int((tx1 - tx0) * 0.25))
+            if (row_cont and left_ink_cnt >= 4) or has_wide_pill or (float(ink_q.mean()) >= 0.006 and int(ink_q.any(axis=0).sum()) >= 6):
+                text_quartiles += 1
+        return badge_slots, text_quartiles
+    except Exception:
+        return 0, 0
+
+
+def is_answer_reveal_visual(img_or_bytes: Image.Image | bytes) -> bool:
+    """Detect green/red answer-key reveal purely inside Block-2 A-D region."""
+    try:
+        rgb = _to_rgb(img_or_bytes)
+        rw, rh = rgb.size
+        if rh > int(rw * 1.45):
+            vp_rgb, _, _ = crop_to_active_phone_viewport(rgb)
+            det = detect_white_card_bbox(vp_rgb)
+            card = vp_rgb.crop(det["bbox"]) if det.get("found") else vp_rgb
+        else:
+            card = rgb
+        w, h = card.size
+        if w < 60 or h < 60:
+            return False
+        y0 = int(h * 0.36) if h >= int(w * 0.72) else int(h * 0.15)
+        y1 = int(h * 0.97)
+        x0, x1 = int(w * 0.04), int(w * 0.96)
+        sub = np.asarray(card, dtype=np.int16)[y0:y1, x0:x1]
+        if sub.size == 0:
+            return False
+        r = sub[:, :, 0]
+        g = sub[:, :, 1]
+        b = sub[:, :, 2]
+        strong_green = (g > 85) & ((g - r) >= 20) & ((g - b) >= 10)
+        strong_red = (r > 165) & ((r - g) >= 35) & ((r - b) >= 30) & (np.abs(g - b) < 35)
+        ratio = float((strong_green | strong_red).mean())
+        return ratio >= 0.032
+    except Exception:
+        return False
+
+
+def inspect_screen_layout(
+    img_or_bytes: Image.Image | bytes,
+    cal: LayoutCalibration = LAYOUT_CALIBRATION,
+) -> dict[str, Any]:
+    """Run full Stage-0/Stage-1/Stage-2 geometric analysis and return structured calibration metadata."""
+    rgb = _to_rgb(img_or_bytes)
+    vp_rgb, vp_rect, vp_trimmed = crop_to_active_phone_viewport(rgb)
+    screen_state, det = classify_visual_screen_state(vp_rgb, cal=cal)
+    out: dict[str, Any] = {
+        "screen_state": screen_state,
+        "viewport": vp_rect,
+        "viewport_trimmed": vp_trimmed,
+        "card_box": det,
+    }
+    if screen_state != "QUIZ_ACTIVE" or not det.get("found"):
+        return out
+
+    card = vp_rgb.crop(det["bbox"])
+    cw, ch = card.size
+    is_spec = det.get("mode") == "SPECTATOR"
+    opt_boxes, text_boxes = detect_option_boxes(card, is_spectator_hint=is_spec, cal=cal)
+    has_opts_boxes = opt_boxes is not None
+    if opt_boxes is None:
+        def_top = 0.405 if is_spec else 0.355
+        def_pitch = cal.spectator_pitch_default if is_spec else cal.active_pitch_default
+        def_row_h = int(round(ch * def_pitch * 0.82))
+        opt_boxes = {
+            ltr: (
+                int(round(cw * 0.05)),
+                int(round(ch * (def_top + i * def_pitch))),
+                int(round(cw * 0.95)),
+                min(ch - 2, int(round(ch * (def_top + i * def_pitch))) + def_row_h),
+            )
+            for i, ltr in enumerate(("A", "B", "C", "D"))
+        }
+        text_boxes = dict(opt_boxes)
+    q_box, excluded, has_lock = detect_question_box(card, opt_boxes, is_spectator_hint=is_spec, cal=cal)
+    opt_a_top = opt_boxes["A"][1] / float(max(1, ch))
+    bottom_d = opt_boxes["D"][3] / float(max(1, ch))
+    badge_q, vis_text_q = count_visual_option_rows(card, options_top_frac=opt_a_top)
+    is_reveal = is_answer_reveal_visual(card)
+
+    arr_c = np.asarray(card, dtype=np.int16)
+    opt_band = arr_c[opt_boxes["A"][1] : opt_boxes["D"][3], int(cw * 0.05) : int(cw * 0.95)]
+    opt_blue_ratio = 0.0
+    if opt_band.size > 0:
+        opt_blue_ratio = float(((opt_band[:, :, 2] > opt_band[:, :, 0] + 45) & (opt_band[:, :, 2] > 120)).mean())
+
+    mask_end_frac = 0.0
+    spec_top_frac = opt_a_top
+    spec_bot_frac = opt_a_top
+    for ex1, ey1, ex2, ey2 in excluded:
+        if ey1 < int(ch * 0.25):
+            mask_end_frac = max(mask_end_frac, ey2 / float(ch))
+        elif ey1 >= int(ch * 0.22):
+            spec_top_frac = ey1 / float(ch)
+            spec_bot_frac = ey2 / float(ch)
+
+    out["sub_blocks"] = SubBlockBounds(
+        mask_timer_bottom_frac=round(mask_end_frac, 4),
+        question_first_ink_frac=round(q_box[1] / float(max(1, ch)), 4),
+        spectator_mask_top_frac=round(spec_top_frac, 4),
+        spectator_mask_bot_frac=round(spec_bot_frac, 4),
+        options_top_frac=round(opt_a_top, 4),
+        bottom_d_frac=round(bottom_d, 4),
+        has_spectator_pill=bool(has_lock or is_spec),
+        has_blue_timer_bar=bool(not is_spec and not is_reveal),
+        has_visible_options=bool(has_opts_boxes and max(badge_q, vis_text_q) >= 3),
+        is_answer_reveal=is_reveal,
+        opt_blue_ratio=round(opt_blue_ratio, 4),
+    )
+    out["option_boxes"] = opt_boxes
+    out["text_boxes"] = text_boxes
+    out["question_box"] = q_box
+    out["excluded"] = excluded
+    return out
+
+
+__all__ = [
+    "CardMode",
+    "ScreenState",
+    "SubBlockBounds",
+    "classify_visual_screen_state",
+    "count_visual_option_rows",
+    "crop_to_active_phone_viewport",
+    "detect_active_phone_viewport",
+    "detect_option_boxes",
+    "detect_post_quiz_summary_visual",
+    "detect_question_box",
+    "detect_white_card_bbox",
+    "inspect_screen_layout",
+    "is_answer_reveal_visual",
+]

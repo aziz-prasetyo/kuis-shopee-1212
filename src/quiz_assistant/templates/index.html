@@ -1,420 +1,481 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="id">
 <head>
-  <meta charset="UTF-8">
-  <title>Asisten Kuis 12.12 — SumoPod Multi-Model AI</title>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Asisten Kuis Shopee 12.12</title>
+  <script src="https://cdn.tailwindcss.com"></script>
   <style>
+    :root {
+      --shopee-orange: #EE4D2D;
+      --shopee-orange-dark: #D73211;
+      --canvas-bg: #F5F5F5;
+      --card-bg: #FFFFFF;
+      --border-subtle: #E5E7EB;
+      --text-primary: #1F2937;
+      --text-muted: #6B7280;
+      --cobalt: #1677FF;
+      --emerald: #00B14F;
+      --amber: #F59E0B;
+      --crimson: #DC2626;
+    }
+
     * { box-sizing: border-box; }
     body {
-      font-family: system-ui, -apple-system, sans-serif;
-      background: #080d1a;
-      color: #f8fafc;
       margin: 0;
-      padding: 12px;
+      background: var(--canvas-bg);
+      color: var(--text-primary);
+      font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      -webkit-font-smoothing: antialiased;
     }
-    .wrap { max-width: 600px; margin: 0 auto; }
-    .topbar {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      margin-bottom: 6px;
-      font-size: 12px;
-      gap: 6px;
-      flex-wrap: wrap;
-    }
-    .topbar-left { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-    .badges { display: flex; gap: 4px; align-items: center; flex-wrap: wrap; }
+    .tabular-nums { font-variant-numeric: tabular-nums; }
+
+    /* Status Header Badges */
     .badge {
-      padding: 2px 7px;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 4px 10px;
       border-radius: 999px;
-      background: #1e293b;
-      color: #4ade80;
+      font-size: 11px;
       font-weight: 700;
-      font-size: 10.5px;
+      background: #F3F4F6;
+      color: #374151;
+      border: 1px solid #E5E7EB;
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
     }
-    .badge.clock { color: #fbbf24; font-family: ui-monospace, monospace; }
-    .badge.balance { color: #38bdf8; font-family: ui-monospace, monospace; cursor: pointer; }
-    .badge.qnum { color: #e2e8f0; background: #1e3a5f; }
-    .badge.live { background: #dc2626; color: #fff; }
-    .badge.err { color: #f87171; }
+    .badge.qnum {
+      background: #FFF1EE;
+      color: var(--shopee-orange);
+      border-color: #FFD6CC;
+    }
+    .badge.balance {
+      background: #ECFDF5;
+      color: #047857;
+      border-color: #A7F3D0;
+      cursor: pointer;
+    }
+    .badge.balance:hover { background: #D1FAE5; }
+    .badge.clock {
+      background: #EFF6FF;
+      color: #1D4ED8;
+      border-color: #BFDBFE;
+    }
+    .badge.live {
+      background: var(--shopee-orange);
+      color: #FFFFFF;
+      border-color: var(--shopee-orange-dark);
+      box-shadow: 0 1px 4px rgba(238, 77, 45, 0.25);
+    }
+    .badge.err {
+      background: #FEF2F2;
+      color: var(--crimson);
+      border-color: #FECACA;
+    }
 
+    .spec-badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 800;
+      border: 1px solid transparent;
+      white-space: nowrap;
+      letter-spacing: 0.01em;
+    }
+    .spec-badge.running {
+      background: #ECFDF5;
+      color: #047857;
+      border-color: #A7F3D0;
+    }
+    .spec-badge.spec-detected {
+      background: #FFFBEB;
+      color: #B45309;
+      border-color: #FDE68A;
+    }
+    .spec-badge.paused {
+      background: #FEF2F2;
+      color: #B91C1C;
+      border-color: #FECACA;
+    }
+
+    .btn-spec-stop {
+      padding: 5px 11px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+      border: 1px solid #FCA5A5;
+      background: #FEF2F2;
+      color: #B91C1C;
+      cursor: pointer;
+      transition: background 0.15s ease;
+    }
+    .btn-spec-stop:hover { background: #FEE2E2; }
+    .btn-spec-start {
+      padding: 5px 11px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+      border: 1px solid #6EE7B7;
+      background: #ECFDF5;
+      color: #047857;
+      cursor: pointer;
+      transition: background 0.15s ease;
+    }
+    .btn-spec-start:hover { background: #D1FAE5; }
+
+    /* Main Answer Card */
     .result-card {
-      background: #111827;
-      border: 2px solid #334155;
-      border-radius: 13px;
-      padding: 10px 12px 8px;
-      margin-bottom: 7px;
-      text-align: center;
-      min-height: 128px;
-      display: flex;
-      flex-direction: column;
-      justify-content: center;
-      transition: border-color 0.08s, background 0.08s;
+      background: var(--card-bg);
+      border: 1px solid var(--border-subtle);
+      border-left: 5px solid #D1D5DB;
+      border-radius: 14px;
+      padding: 18px 20px;
+      box-shadow: 0 1px 3px rgba(17, 24, 39, 0.05), 0 1px 2px rgba(17, 24, 39, 0.03);
+      transition: border-color 0.18s ease, background-color 0.18s ease;
     }
-    .result-card.opt-A { border-color: #3b82f6; background: #0d1e3b; }
-    .result-card.opt-B { border-color: #f59e0b; background: #2e1f09; }
-    .result-card.opt-C { border-color: #22c55e; background: #0a2a17; }
-    .result-card.opt-D { border-color: #a855f7; background: #251038; }
-    .result-card.opt-PRESOLVE {
-      border-color: #06b6d4;
-      background: linear-gradient(135deg, #082f49 0%, #2a1f07 100%);
-    }
-    .result-card.opt-WARN { border-color: #eab308; background: #2b2307; }
-    .result-card.opt-ERR { border-color: #ef4444; background: #2c1010; }
-    .result-card.low-conf { border-style: dashed; border-color: #facc15 !important; }
+    .result-card.opt-A { border-left-color: #00B14F; }
+    .result-card.opt-B { border-left-color: #1677FF; }
+    .result-card.opt-C { border-left-color: #F59E0B; }
+    .result-card.opt-D { border-left-color: #9333EA; }
+    .result-card.opt-PRESOLVE { border-left-color: #7C3AED; background: #FAF5FF; }
+    .result-card.opt-WARN { border-left-color: #F59E0B; background: #FFFBEB; }
+    .result-card.opt-ERR { border-left-color: #DC2626; background: #FEF2F2; }
+    .result-card.low-conf { box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.28), 0 2px 6px rgba(17, 24, 39, 0.05); }
 
-    #meta { font-size: 11px; color: #94a3b8; margin-bottom: 5px; }
-    .ans-row {
-      display: flex;
+    #letterBox {
+      display: inline-flex;
       align-items: center;
       justify-content: center;
-      gap: 12px;
-    }
-    #letterBox {
-      display: none;
-      min-width: 64px;
-      height: 64px;
-      line-height: 64px;
+      min-width: 60px;
+      height: 60px;
+      padding: 0 12px;
       border-radius: 12px;
-      font-size: 38px;
+      font-size: 32px;
       font-weight: 900;
-      color: #fff;
-      text-align: center;
+      letter-spacing: -0.02em;
+      background: #F3F4F6;
+      color: #111827;
+      border: 1px solid #E5E7EB;
       flex-shrink: 0;
+      font-variant-numeric: tabular-nums;
     }
-    .opt-A #letterBox { display: inline-block; background: #2563eb; }
-    .opt-B #letterBox { display: inline-block; background: #d97706; }
-    .opt-C #letterBox { display: inline-block; background: #16a34a; }
-    .opt-D #letterBox { display: inline-block; background: #9333ea; }
+    #letterBox:empty { display: none; }
+    .result-card.opt-A #letterBox { background: #ECFDF5; color: #047857; border-color: #6EE7B7; }
+    .result-card.opt-B #letterBox { background: #EFF6FF; color: #1D4ED8; border-color: #93C5FD; }
+    .result-card.opt-C #letterBox { background: #FFFBEB; color: #B45309; border-color: #FCD34D; }
+    .result-card.opt-D #letterBox { background: #FAF5FF; color: #7E22CE; border-color: #D8B4FE; }
+
     #answerText {
-      font-size: 25px;
+      font-size: 24px;
       font-weight: 800;
-      color: #f8fafc;
+      line-height: 1.25;
+      color: #111827;
       word-break: break-word;
     }
+
     .backup-bar {
       display: none;
-      margin-top: 7px;
-      padding: 6px 10px;
-      border-radius: 8px;
-      border: 1.5px solid #f59e0b;
-      background: rgba(245, 158, 11, 0.16);
       align-items: center;
-      justify-content: center;
-      gap: 7px;
       flex-wrap: wrap;
-      font-size: 13px;
-      color: #fef08a;
+      gap: 8px;
+      margin-top: 12px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: #FFFBEB;
+      border: 1px solid #FCD34D;
     }
     .backup-pill {
-      padding: 2px 7px;
+      padding: 2px 8px;
       border-radius: 6px;
-      background: #b45309;
-      color: #fff;
-      font-size: 10px;
+      font-size: 10.5px;
       font-weight: 800;
-      letter-spacing: 0.4px;
+      letter-spacing: 0.04em;
+      background: #F59E0B;
+      color: #FFFFFF;
     }
-    .backup-src { font-size: 11px; color: #fde68a; opacity: 0.9; }
-    #backupText { font-weight: 800; color: #fde047; }
+    #backupText {
+      font-size: 14px;
+      font-weight: 800;
+      color: #78350F;
+    }
+    .backup-src {
+      font-size: 11.5px;
+      font-weight: 600;
+      color: #92400E;
+    }
+
     .conf-row {
-      margin-top: 7px;
       display: none;
-      justify-content: center;
       align-items: center;
       gap: 8px;
+      margin-top: 12px;
     }
     .conf-pill {
-      padding: 2px 10px;
+      display: inline-flex;
+      align-items: center;
+      padding: 4px 10px;
       border-radius: 999px;
       font-size: 11.5px;
-      font-weight: 800;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
     }
-    .conf-high { background: #14532d; color: #86efac; }
-    .conf-mid { background: #713f12; color: #fde047; }
-    .conf-low { background: #7f1d1d; color: #fca5a5; }
-    .conf-presolve { background: #164e63; color: #67e8f9; border: 1px solid #f59e0b; }
+    .conf-pill.conf-high { background: #ECFDF5; color: #047857; border: 1px solid #A7F3D0; }
+    .conf-pill.conf-mid { background: #EFF6FF; color: #1D4ED8; border: 1px solid #BFDBFE; }
+    .conf-pill.conf-low { background: #FFFBEB; color: #B45309; border: 1px solid #FCD34D; }
+    .conf-pill.conf-presolve { background: #F5F3FF; color: #6D28D9; border: 1px solid #DDD6FE; }
+
     #reasoningBox {
-      margin-top: 7px;
-      font-size: 12.5px;
-      color: #cbd5e1;
-      background: rgba(15, 23, 42, 0.55);
-      border-radius: 8px;
-      padding: 6px 10px;
       display: none;
-      line-height: 1.35;
-    }
-
-    .mode-bar {
-      display: grid;
-      grid-template-columns: 1fr 1fr 1fr;
-      gap: 5px;
-      margin-bottom: 6px;
-    }
-    .mode-btn {
-      padding: 7px 6px;
-      font-size: 11.5px;
-      font-weight: 700;
+      margin-top: 10px;
+      padding: 8px 12px;
       border-radius: 8px;
-      background: #1e293b;
-      color: #94a3b8;
-      border: 1px solid #334155;
-      cursor: pointer;
-    }
-    .mode-btn.active {
-      background: #0284c7;
-      color: #fff;
-      border-color: #38bdf8;
+      background: #F9FAFB;
+      border: 1px solid #E5E7EB;
+      font-size: 13px;
+      line-height: 1.45;
+      color: #374151;
     }
 
-    .action-strip {
-      display: grid;
-      grid-template-columns: 1.7fr 1.15fr 0.85fr 0.75fr;
-      gap: 5px;
-      margin-bottom: 6px;
+    #meta {
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--text-muted);
+      margin-bottom: 10px;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
-    button {
-      border: none;
-      border-radius: 9px;
+
+    .live-state-strip {
+      margin-top: 12px;
+      padding: 7px 11px;
+      border-radius: 8px;
+      font-size: 12px;
+      font-weight: 700;
+      border: 1px solid #E5E7EB;
+      background: #F9FAFB;
+      color: #374151;
+      font-variant-numeric: tabular-nums;
+    }
+    .live-state-strip.state-idle { background: #F9FAFB; color: #4B5563; border-color: #E5E7EB; }
+    .live-state-strip.state-lobby { background: #ECFEFF; color: #0E7490; border-color: #A5F3FC; }
+    .live-state-strip.state-ended { background: #FAF5FF; color: #7E22CE; border-color: #E9D5FF; }
+    .live-state-strip.state-awaiting { background: #EFF6FF; color: #1D4ED8; border-color: #BFDBFE; }
+    .live-state-strip.state-solving { background: #FFF1EE; color: var(--shopee-orange); border-color: #FFD6CC; }
+    .live-state-strip.state-solved { background: #ECFDF5; color: #047857; border-color: #A7F3D0; }
+    .live-state-strip.state-waiting { background: #FFFBEB; color: #B45309; border-color: #FDE68A; }
+    .live-state-strip.state-paused { background: #FEF2F2; color: #B91C1C; border-color: #FECACA; }
+
+    /* Mode Switcher & Actions */
+    .mode-btn {
+      flex: 1;
+      padding: 7px 10px;
+      border-radius: 8px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: #4B5563;
+      font-size: 12.5px;
       font-weight: 700;
       cursor: pointer;
-      color: #fff;
-      transition: opacity 0.12s, transform 0.05s;
+      transition: all 0.14s ease;
     }
-    button:active { transform: scale(0.99); }
-    button:disabled { opacity: 0.42; cursor: not-allowed; }
-
-    #btnSolve { padding: 10px 8px; font-size: 13px; background: #16a34a; }
-    #btnShare { padding: 10px 8px; font-size: 12px; background: #2563eb; }
-    #btnWarmup { padding: 10px 6px; font-size: 11.5px; background: #334155; }
-    #btnNewSession { padding: 10px 6px; font-size: 11.5px; background: #475569; }
-    @media (max-width: 500px) {
-      .action-strip { grid-template-columns: 1fr 1fr; }
+    .mode-btn:hover { color: #111827; background: #F3F4F6; }
+    .mode-btn.active {
+      background: #FFFFFF;
+      color: var(--shopee-orange);
+      border-color: #FFD6CC;
+      box-shadow: 0 1px 2px rgba(17, 24, 39, 0.06);
     }
 
+    #btnSolve {
+      background: var(--shopee-orange);
+      color: #FFFFFF;
+      border: 1px solid var(--shopee-orange-dark);
+      box-shadow: 0 2px 6px rgba(238, 77, 45, 0.25);
+    }
+    #btnSolve:hover:not(:disabled) { background: var(--shopee-orange-dark); }
+    #btnSolve:disabled {
+      background: #D1D5DB;
+      border-color: #D1D5DB;
+      color: #FFFFFF;
+      box-shadow: none;
+      cursor: not-allowed;
+    }
+
+    /* Collapsible Settings Drawer */
     .settings-drawer {
-      background: #111827;
-      border: 1px solid #1e293b;
-      border-radius: 10px;
-      margin-bottom: 7px;
-      font-size: 11.5px;
+      background: #FFFFFF;
+      border: 1px solid var(--border-subtle);
+      border-radius: 12px;
+      overflow: hidden;
     }
     .settings-drawer > summary {
       list-style: none;
-      cursor: pointer;
-      padding: 7px 11px;
       display: flex;
-      justify-content: space-between;
       align-items: center;
-      gap: 8px;
+      justify-content: space-between;
+      padding: 10px 14px;
+      cursor: pointer;
+      font-size: 13px;
       font-weight: 700;
-      color: #cbd5e1;
+      color: #1F2937;
       user-select: none;
     }
     .settings-drawer > summary::-webkit-details-marker { display: none; }
     .drawer-pills {
-      font-size: 10.5px;
-      font-weight: 600;
-      color: #38bdf8;
-      background: #0f172a;
-      border: 1px solid #1e293b;
-      padding: 2px 8px;
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--shopee-orange);
+      background: #FFF1EE;
+      border: 1px solid #FFD6CC;
+      padding: 2px 9px;
       border-radius: 999px;
     }
     .drawer-body {
-      padding: 6px 11px 9px;
-      border-top: 1px solid #1e293b;
+      padding: 12px 14px 14px;
+      border-top: 1px solid #F3F4F6;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
     }
     .controls-grid {
       display: flex;
-      flex-wrap: wrap;
       gap: 8px;
-      align-items: center;
-      justify-content: space-between;
-      margin-bottom: 6px;
-    }
-    .controls-grid label {
-      display: inline-flex;
-      align-items: center;
-      gap: 5px;
-      cursor: pointer;
-      color: #e2e8f0;
-    }
-    select {
-      background: #1e293b;
-      color: #f8fafc;
-      border: 1px solid #334155;
-      border-radius: 6px;
-      padding: 4px 7px;
-      font-size: 11px;
-      max-width: 100%;
-    }
-    .spectator-ctrl {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
       flex-wrap: wrap;
+      align-items: center;
     }
-    .spec-badge {
-      padding: 3px 8px;
-      border-radius: 999px;
-      font-size: 10.5px;
-      font-weight: 700;
-      border: 1px solid #334155;
-      background: #1e293b;
-      color: #cbd5e1;
-    }
-    .spec-badge.running {
-      background: #064e3b;
-      color: #6ee7b7;
-      border-color: #10b981;
-    }
-    .spec-badge.paused {
-      background: #451a03;
-      color: #fcd34d;
-      border-color: #f59e0b;
-    }
-    .spec-badge.spec-detected {
-      background: #3b0764;
-      color: #e9d5ff;
-      border-color: #a855f7;
-    }
-    .scrcpy-banner {
-      display: none;
-      padding: 6px 10px;
-      margin-bottom: 6px;
+    .controls-grid select {
+      height: 36px;
+      padding: 0 10px;
       border-radius: 8px;
-      font-size: 11px;
+      border: 1px solid #D1D5DB;
+      background: #FFFFFF;
+      color: #111827;
+      font-size: 12.5px;
       font-weight: 600;
-      border: 1px solid #f59e0b;
-      background: #2e1f05;
-      color: #fde047;
-    }
-    .scrcpy-banner.scrcpy-error {
-      border-color: #ef4444;
-      background: #450a0a;
-      color: #fecaca;
-    }
-    .scrcpy-banner.scrcpy-info {
-      border-color: #06b6d4;
-      background: #082f49;
-      color: #a5f3fc;
-      font-weight: 500;
-    }
-    .btn-spec-stop {
-      background: #dc2626;
-      padding: 5px 10px;
-      font-size: 11px;
-      border-radius: 7px;
-    }
-    .btn-spec-start {
-      background: #059669;
-      padding: 5px 10px;
-      font-size: 11px;
-      border-radius: 7px;
     }
     .sliders {
       display: grid;
       grid-template-columns: 1fr 1fr;
-      gap: 10px;
-      margin-top: 6px;
-      color: #94a3b8;
-      font-size: 11px;
-    }
-    .sliders input[type="range"] { width: 100%; }
-    #autoStatus {
-      font-size: 11px;
-      color: #38bdf8;
-      margin-top: 6px;
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    }
-    .live-state-strip {
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      gap: 8px;
-      padding: 5px 10px;
-      margin-top: 7px;
+      gap: 12px;
+      padding: 10px 12px;
       border-radius: 8px;
-      border: 1px solid #334155;
-      background: #0f172a;
-      font-size: 11px;
-      font-weight: 700;
-      color: #cbd5e1;
+      background: #F9FAFB;
+      border: 1px dashed #D1D5DB;
+      font-size: 12px;
+      font-weight: 600;
+      color: #374151;
     }
-    .live-state-strip.state-idle { border-color: #334155; color: #94a3b8; }
-    .live-state-strip.state-awaiting { border-color: #06b6d4; background: #082f49; color: #67e8f9; }
-    .live-state-strip.state-solving { border-color: #3b82f6; background: #0f172a; color: #93c5fd; }
-    .live-state-strip.state-solved { border-color: #22c55e; background: #052e16; color: #86efac; }
-    .live-state-strip.state-waiting { border-color: #f59e0b; background: #2e1f05; color: #fde047; }
-    .live-state-strip.state-paused { border-color: #eab308; background: #2b2307; color: #fef08a; }
-    .live-state-strip.state-lobby { border-color: #06b6d4; background: #082f49; color: #67e8f9; }
-    .live-state-strip.state-ended { border-color: #a855f7; background: #2e1065; color: #e9d5ff; }
+    .sliders input[type="range"] { width: 100%; accent-color: var(--shopee-orange); margin-top: 4px; }
+    #autoStatus {
+      font-size: 11.5px;
+      font-weight: 600;
+      color: #4B5563;
+      background: #F9FAFB;
+      border: 1px solid #E5E7EB;
+      border-radius: 8px;
+      padding: 6px 10px;
+      font-variant-numeric: tabular-nums;
+    }
     .quota-bar {
       display: flex;
-      justify-content: space-between;
-      font-size: 10.5px;
-      color: #94a3b8;
-      margin-top: 6px;
-      padding-top: 6px;
-      border-top: 1px solid #1e293b;
       flex-wrap: wrap;
-      gap: 6px;
+      gap: 10px;
+      font-size: 11.5px;
+      color: #4B5563;
+      padding-top: 4px;
+      font-variant-numeric: tabular-nums;
     }
 
-    .preview-wrap {
-      background: #020617;
-      border: 1px solid #1e293b;
+    /* scrcpy Guard Banner */
+    .scrcpy-banner {
+      display: none;
+      padding: 9px 13px;
       border-radius: 10px;
-      padding: 8px;
-      text-align: center;
-      min-height: 160px;
+      font-size: 12px;
+      font-weight: 700;
+      background: #FFFBEB;
+      color: #92400E;
+      border: 1px solid #FCD34D;
+    }
+    .scrcpy-banner.scrcpy-error {
+      background: #FEF2F2;
+      color: #B91C1C;
+      border-color: #FECACA;
+    }
+    .scrcpy-banner.scrcpy-info {
+      background: #EFF6FF;
+      color: #1D4ED8;
+      border-color: #BFDBFE;
+    }
+
+    /* Live Preview Panel */
+    .preview-wrap {
+      background: #FFFFFF;
+      border: 1px solid var(--border-subtle);
+      border-radius: 14px;
+      padding: 12px;
       display: flex;
       flex-direction: column;
-      justify-content: center;
       align-items: center;
-      gap: 6px;
+      gap: 10px;
     }
     .video-stage {
       position: relative;
       display: inline-flex;
       justify-content: center;
       align-items: center;
-      width: 100%;
-      line-height: 0;
+      background: #111827;
+      border-radius: 10px;
+      overflow: hidden;
+      min-height: 240px;
+      min-width: 200px;
     }
+    #video { display: none; }
     #previewCanvas {
       display: block;
       max-width: 100%;
-      max-height: 440px;
-      width: auto;
       height: auto;
-      border-radius: 7px;
-      background: #000;
+      border-radius: 8px;
     }
+    #cropOverlay {
+      display: none;
+      position: absolute;
+      left: 4%;
+      right: 4%;
+      border: 2px dashed var(--amber);
+      pointer-events: none;
+      border-radius: 6px;
+    }
+    #cropOverlay.manual { display: block; border-color: var(--shopee-orange); }
     .preview-legend {
       display: flex;
       flex-wrap: wrap;
       justify-content: center;
-      gap: 10px;
-      font-size: 10.5px;
-      color: #94a3b8;
-      line-height: 1.2;
+      gap: 12px;
+      font-size: 11px;
+      font-weight: 600;
+      color: #4B5563;
     }
-    .leg-item { display: inline-flex; align-items: center; gap: 4px; }
-    .leg-dot { width: 9px; height: 9px; border-radius: 2px; display: inline-block; }
-    #video { display: none; }
-    #cropOverlay { display: none; }
+    .leg-item { display: inline-flex; align-items: center; gap: 5px; }
+    .leg-dot { display: inline-block; width: 9px; height: 9px; border-radius: 3px; }
   </style>
 </head>
 <body>
-  <div class="wrap">
-    <div class="topbar">
-      <div class="topbar-left">
-        <strong>Asisten Kuis 12.12</strong>
+  <div class="max-w-3xl mx-auto px-3.5 py-3 flex flex-col gap-3">
+    <!-- 1. Slim Shopee Header Bar -->
+    <header class="bg-white border border-gray-200 rounded-xl px-3.5 py-2.5 shadow-sm flex flex-wrap items-center justify-between gap-2">
+      <div class="flex items-center gap-2.5">
+        <span class="inline-flex items-center justify-center px-2 py-0.5 rounded-md text-xs font-black text-white bg-[#EE4D2D] tracking-tight">12.12</span>
+        <strong class="text-sm font-extrabold text-gray-900 tracking-tight">Asisten Kuis 12.12</strong>
         <span id="questionCounterBadge" class="badge qnum">Soal 0/10</span>
+        <span id="activeProfileBadge" class="badge" style="background:#FFF1EE;color:#EE4D2D;border-color:#FFD6CC;">Eco-Smart</span>
       </div>
-      <div class="badges">
+      <div class="flex flex-wrap items-center gap-1.5">
         <span id="balanceBadge" class="badge balance" title="Klik untuk segarkan saldo SumoPod">Saldo: --</span>
         <span id="healthBadge" class="badge">Siap</span>
         <span id="clockBadge" class="badge clock">12:12 --:--</span>
@@ -422,11 +483,12 @@
         <button type="button" id="btnSpectatorStop" class="btn-spec-stop" title="Hentikan paksa solving saat Mode Penonton">Stop Penonton</button>
         <button type="button" id="btnSpectatorStart" class="btn-spec-start" title="Aktifkan kembali solving Mode Penonton" style="display:none;">Start Penonton</button>
       </div>
-    </div>
+    </header>
 
-    <div id="resultCard" class="result-card">
+    <!-- 2. Main High-Contrast Answer Card -->
+    <section id="resultCard" class="result-card">
       <div id="meta">Klik "Pilih Layar HP" lalu parkir kursor mouse di luar jendela HP</div>
-      <div class="ans-row">
+      <div class="flex items-center gap-3.5">
         <span id="letterBox"></span>
         <span id="answerText">-</span>
       </div>
@@ -440,29 +502,35 @@
       </div>
       <div id="reasoningBox"></div>
       <div id="liveStateBanner" class="live-state-strip state-idle">Siap — Hubungkan layar HP untuk mulai memantau</div>
-    </div>
+    </section>
 
-    <div class="mode-bar">
-      <button class="mode-btn active" id="modeAuto" onclick="setAppMode('AUTO')">1. Auto</button>
-      <button class="mode-btn" id="modeSemi" onclick="setAppMode('SEMI')">2. Semi</button>
-      <button class="mode-btn" id="modeManual" onclick="setAppMode('MANUAL')">3. Manual</button>
-    </div>
+    <!-- 3. Clean Action Controls + Segmented Mode Switcher -->
+    <section class="bg-white border border-gray-200 rounded-xl p-2.5 shadow-sm flex flex-col gap-2">
+      <div class="flex items-center gap-1 bg-gray-100 p-1 rounded-lg">
+        <button class="mode-btn active" id="modeAuto" onclick="setAppMode('AUTO')">1. Auto</button>
+        <button class="mode-btn" id="modeSemi" onclick="setAppMode('SEMI')">2. Semi</button>
+        <button class="mode-btn" id="modeManual" onclick="setAppMode('MANUAL')">3. Manual</button>
+      </div>
+      <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
+        <button id="btnSolve" disabled class="sm:col-span-1 py-2.5 px-3 rounded-lg font-extrabold text-xs tracking-wide transition cursor-pointer">JAWAB (SPASI)</button>
+        <button id="btnShare" class="py-2.5 px-3 rounded-lg font-bold text-xs bg-[#1677FF] hover:bg-[#0958D9] text-white transition cursor-pointer">Pilih Layar HP</button>
+        <button id="btnWarmup" class="py-2.5 px-3 rounded-lg font-bold text-xs bg-white hover:bg-gray-50 text-gray-800 border border-gray-300 transition cursor-pointer">Warm-up</button>
+        <button id="btnNewSession" title="Reset hitungan 0/10 & detektor" class="py-2.5 px-3 rounded-lg font-bold text-xs bg-white hover:bg-gray-50 text-gray-700 border border-gray-300 transition cursor-pointer">Reset</button>
+      </div>
+    </section>
 
-    <div class="action-strip">
-      <button id="btnSolve" disabled>JAWAB (SPASI)</button>
-      <button id="btnShare">Pilih Layar HP</button>
-      <button id="btnWarmup">Warm-up</button>
-      <button id="btnNewSession" title="Reset hitungan 0/10 & detektor">Reset</button>
-    </div>
-
+    <!-- 4. Collapsible Settings Drawer (Collapsed by Default) -->
     <details id="settingsDrawer" class="settings-drawer">
       <summary>
-        <span>Pengaturan & Kalibrasi ▾</span>
+        <span>Pengaturan &amp; Kalibrasi &#9662;</span>
         <span id="settingsSummaryPills" class="drawer-pills">Eco-Smart | Off | Auto-Kunci</span>
       </summary>
       <div class="drawer-body">
         <div class="controls-grid">
-          <label><input type="checkbox" id="autoCardToggle" checked> Auto-Kunci Kartu Putih</label>
+          <label class="inline-flex items-center gap-2 text-xs font-bold text-gray-800 cursor-pointer">
+            <input type="checkbox" id="autoCardToggle" checked class="accent-[#EE4D2D] w-4 h-4">
+            Auto-Kunci Kartu Putih
+          </label>
         </div>
         <div class="controls-grid">
           <select id="profileSelect" style="flex:1.5;" title="Profil Model SumoPod">
@@ -484,7 +552,7 @@
           </select>
         </div>
         <div id="autoStatus">AUTO PENUH (stabilisasi {{ transition_settle_ms }}ms): hubungkan layar HP dulu...</div>
-        <div class="sliders">
+        <div id="manualSlidersWrap" class="sliders" style="display:none;">
           <div>
             Batas Atas Manual: <span id="topVal">26</span>%
             <input type="range" id="cropTop" min="10" max="45" value="26">
@@ -503,8 +571,9 @@
       </div>
     </details>
 
+    <!-- 5. Live Detection Preview & scrcpy Compliance Guard -->
     <div id="scrcpyWarningBanner" class="scrcpy-banner"></div>
-    <div class="preview-wrap">
+    <section class="preview-wrap">
       <div class="video-stage">
         <video id="video" autoplay playsinline muted></video>
         <canvas id="previewCanvas" width="360" height="600"></canvas>
@@ -518,7 +587,7 @@
         <span class="leg-item"><i class="leg-dot" style="background:#a855f7;"></i>Mask Penonton</span>
         <span class="leg-item"><i class="leg-dot" style="background:#22c55e;"></i>Blok Opsi A-D</span>
       </div>
-    </div>
+    </section>
 
     <canvas id="vpCanvas" width="96" height="160" style="display:none;"></canvas>
     <canvas id="scanCanvas" width="100" height="160" style="display:none;"></canvas>
@@ -547,11 +616,13 @@
     const btnSolve = document.getElementById('btnSolve');
     const btnNewSession = document.getElementById('btnNewSession');
     const autoCardToggle = document.getElementById('autoCardToggle');
+    const manualSlidersWrap = document.getElementById('manualSlidersWrap');
     const spectatorStateBadge = document.getElementById('spectatorStateBadge');
     const scrcpyWarningBanner = document.getElementById('scrcpyWarningBanner');
     const btnSpectatorStop = document.getElementById('btnSpectatorStop');
     const btnSpectatorStart = document.getElementById('btnSpectatorStart');
     const profileSelect = document.getElementById('profileSelect');
+    const activeProfileBadge = document.getElementById('activeProfileBadge');
     const searchModeSelect = document.getElementById('searchModeSelect');
     const ttsModeEl = document.getElementById('ttsMode');
     const cropTopEl = document.getElementById('cropTop');
@@ -594,7 +665,7 @@
 
     let appMode = "AUTO";
     let isSolving = false;
-    let inFlightSolve = false; // strict single-flight mutex: no 2nd automatic /solve while one is in flight
+    let inFlightSolve = false;
     let readyBlankUntil = 0;
     let inFlightPhase = "";
     let inFlightSource = "";
@@ -617,8 +688,8 @@
     let activeBotPct = +cropBotEl.value;
     let autoCardLocked = false;
 
-    let sessionState = "PRE_QUIZ_LOBBY"; // "PRE_QUIZ_LOBBY" | "QUIZ_ACTIVE" | "POST_QUIZ_ENDED"
-    let cardState = "IDLE"; // "IDLE" | "AWAITING_OPTIONS" | "SOLVING_PHASE2" | "SOLVED" | "WAITING_NEXT_QUESTION" | "SPECTATOR_PAUSED"
+    let sessionState = "PRE_QUIZ_LOBBY";
+    let cardState = "IDLE";
     let detectedCardBox = null;
     let detectedPostQuizSummary = false;
     let detectedSpectatorMode = false;
@@ -635,14 +706,14 @@
       botPct: 69,
       leftPct: 4,
       rightPct: 96,
-      splitPct: 38,
-      maskEndPct: 18,
+      splitPct: 36,
+      maskEndPct: 17.2,
       hasBlueTimerBar: false,
       hasSpectatorPill: false,
       specPillTopPct: 0,
       specPillBotPct: 0,
-      optStartPct: 37,
-      optEndPct: 98,
+      optStartPct: 35.6,
+      optEndPct: 97,
       hasVisibleOptions: false,
       upperBlueStatsRatio: 0,
       isActiveUpper: false,
@@ -657,7 +728,7 @@
     let cardGoneDuringWait = false;
     let lastSolvedAt = 0;
     let lastOptionsSubmittedAt = 0;
-    let activeViewport = { x: 0, y: 0, w: 0, h: 0, trimmed: false };
+    let activeViewport = { x: 0, y: 0, w: 0, h: 0, trimmed: false, titleBarTrimmed: false };
     let lastSolvedGrid = null;
     let lastSolvedQuestionGrid = null;
     let lastSolvedOptGrid = null;
@@ -680,7 +751,6 @@
     let optStableFrames = 0;
 
     let resultTicks = 0;
-
     let lastStats = null;
     let lastBalance = null;
 
@@ -716,12 +786,13 @@
     }
 
     function syncSettingsSummaryPills() {
-      if (!settingsSummaryPills) return;
       const pName = profileSelect.value === 'pay_to_win' ? 'Pay-to-Win' : 'Eco-Smart';
       const sMap = { off: 'Off', auto: 'Auto', always: 'Always' };
       const sName = sMap[searchModeSelect.value] || searchModeSelect.value;
       const kName = autoCardToggle.checked ? 'Auto-Kunci' : 'Manual';
-      settingsSummaryPills.textContent = `${pName} | ${sName} | ${kName}`;
+      if (settingsSummaryPills) settingsSummaryPills.textContent = `${pName} | ${sName} | ${kName}`;
+      if (activeProfileBadge) activeProfileBadge.textContent = pName;
+      if (manualSlidersWrap) manualSlidersWrap.style.display = autoCardToggle.checked ? 'none' : 'grid';
     }
     profileSelect.onchange = syncSettingsSummaryPills;
     searchModeSelect.onchange = syncSettingsSummaryPills;
@@ -1296,7 +1367,7 @@
         stream.getVideoTracks()[0].onended = () => {
           streamActive = false;
           currentStream = null;
-          activeViewport = { x: 0, y: 0, w: 0, h: 0, trimmed: false };
+          activeViewport = { x: 0, y: 0, w: 0, h: 0, trimmed: false, titleBarTrimmed: false };
           cropOverlay.style.display = "none";
           btnSolve.disabled = true;
           metaEl.textContent = "Berbagi layar dihentikan.";
@@ -1332,6 +1403,7 @@
       }
     }
 
+    // Stage 0: Active Viewport Trim & Windows Title-Bar Stripper (matches screen_layout.detect_active_phone_viewport)
     function detectActivePhoneViewport() {
       const rawW = video.videoWidth || 0;
       const rawH = video.videoHeight || 0;
@@ -1395,7 +1467,6 @@
         return activeViewport;
       }
 
-      // Inspect top 0%..8% inside [vx, vx+vw] for bright monochrome Windows title bar above dark Android status bar
       let titleBarTrimmed = false;
       vpCtx.drawImage(video, vx, vy, vw, vh, 0, 0, W, H);
       const tData = vpCtx.getImageData(0, 0, W, H).data;
@@ -1419,7 +1490,7 @@
         rowMeanC[y] = sumC / W;
         rowDarkFrac[y] = darkCnt / W;
       }
-      let barStart = -1, barEnd = -1;
+      let barStart = -1;
       for (let y = 0; y <= 2; y++) {
         if (rowMeanL[y] >= 180 && rowMeanC[y] <= 28) {
           barStart = y;
@@ -1430,10 +1501,10 @@
         let cur = barStart;
         while (cur < maxTopRows && rowMeanL[cur] >= 180 && rowMeanC[cur] <= 28) cur++;
         const barPx = Math.round(((cur - barStart) / H) * vh);
-        if (barPx >= 16 && barPx <= 60) {
+        if (barPx >= 12 && barPx <= 64) {
           let darkSb = 0;
           for (let sy = cur; sy < cur + 6 && sy < maxTopRows + 8; sy++) {
-            if (rowMeanL[sy] < 55 && rowDarkFrac[sy] >= 0.75) darkSb++;
+            if (rowMeanL[sy] < 55 && rowDarkFrac[sy] >= 0.70) darkSb++;
           }
           if (darkSb >= 2) {
             vy += barPx;
@@ -1449,6 +1520,7 @@
       return activeViewport;
     }
 
+    // Stage 1 & 2: Dynamic Card BBox + Calibrated Mode-Aware Sub-Blocks (matches screen_layout.py)
     function detectWhiteCardBounds() {
       const vp = detectActivePhoneViewport();
       if (!vp || vp.w <= 0 || vp.h <= 0) {
@@ -1459,8 +1531,6 @@
       scCtx.drawImage(video, vp.x, vp.y, vp.w, vp.h, 0, 0, W, H);
       const data = scCtx.getImageData(0, 0, W, H).data;
 
-      // Restrict card vertical scan strictly inside 18%..82% of trimmed viewport
-      // (ignores top timer/LIVE status pills < 12% and bottom Shopee share/chat bar).
       const yMin = Math.ceil(H * 0.18);
       const yMax = Math.floor(H * 0.82);
       const rowFlags = new Uint8Array(H);
@@ -1469,12 +1539,9 @@
       const rowRight = new Uint8Array(H);
 
       for (let y = yMin; y <= yMax; y++) {
-        let leftWhite = 0;
-        let rightWhite = 0;
-        let firstCardX = -1;
-        let lastCardX = -1;
-        let cardLikePx = 0;
-        let blueBtnPx = 0;
+        let leftWhite = 0, rightWhite = 0;
+        let firstCardX = -1, lastCardX = -1;
+        let cardLikePx = 0, blueBtnPx = 0;
 
         for (let x = 2; x <= 97; x++) {
           const idx = (y * W + x) * 4;
@@ -1501,9 +1568,7 @@
             if (firstCardX === -1) firstCardX = x;
             lastCardX = x;
           }
-          if (isCardInterior && x >= 3 && x <= 96) {
-            cardLikePx++;
-          }
+          if (isCardInterior && x >= 3 && x <= 96) cardLikePx++;
         }
 
         const spanX = (firstCardX !== -1 && lastCardX > firstCardX) ? (lastCardX - firstCardX + 1) : 0;
@@ -1549,10 +1614,9 @@
         }
       }
 
-      const minCardRows = Math.ceil(H * 0.28); // >= 28% (rejects short <28% lobby cards)
-      const maxCardRows = Math.floor(H * 0.56); // <= 56%
+      const minCardRows = Math.ceil(H * 0.265);
+      const maxCardRows = Math.floor(H * 0.56);
       if (bestLen >= minCardRows && bestLen <= maxCardRows) {
-        // Reject if saturated blue Share/Bagikan button overlaps the lower third of candidate box
         let lowerBlueHits = 0, lowerTot = 0;
         const lowStartY = bestStart + Math.floor(bestLen * 0.66);
         for (let y = lowStartY; y < bestStart + bestLen; y++) {
@@ -1569,8 +1633,7 @@
           return { found: false };
         }
 
-        const leftVals = [];
-        const rightVals = [];
+        const leftVals = [], rightVals = [];
         for (let y = bestStart; y < bestStart + bestLen; y++) {
           if (marginFlags[y] === 1) {
             leftVals.push(rowLeft[y]);
@@ -1590,15 +1653,10 @@
         const topPct = Math.max(18, Math.floor((bestStart / H) * 100));
         const botPct = Math.min(82, Math.ceil(((bestStart + bestLen) / H) * 100));
 
-        // 1. Scan upper region above main card (y = 8%..bestStart) for:
-        //    (a) Bright blue "Pemain Saat Ini" stats card in y = 11%..21% (Active Mode signature)
-        //    (b) Stacked white cards (Spectator banner + stats card)
-        let upperStackedCards = 0;
-        let inUCard = false;
-        let blueStatsPx = 0;
-        let totalStatsPx = 0;
-        const statsMinY = Math.floor(H * 0.11);
-        const statsMaxY = Math.min(bestStart - 1, Math.floor(H * 0.21));
+        // Active blue stats card in y = 11.5%..21.5% vs Spectator stacked white cards
+        let upperStackedCards = 0, inUCard = false, blueStatsPx = 0, totalStatsPx = 0;
+        const statsMinY = Math.floor(H * 0.115);
+        const statsMaxY = Math.min(bestStart - 1, Math.floor(H * 0.215));
         const uMinY = Math.floor(H * 0.08);
         for (let y = uMinY; y < bestStart - 2; y++) {
           let uw = 0;
@@ -1612,25 +1670,16 @@
             }
           }
           if ((uw / 71) >= 0.65) {
-            if (!inUCard) {
-              upperStackedCards++;
-              inUCard = true;
-            }
+            if (!inUCard) { upperStackedCards++; inUCard = true; }
           } else {
             inUCard = false;
           }
         }
         const upperBlueStatsRatio = totalStatsPx > 0 ? (blueStatsPx / totalStatsPx) : 0;
 
-        // 2. Mode-aware MASK TIMER/INFO detector (y = 3%..36% inside white card):
-        //    Find chromeBottomRel (blue timer ring/bar, spectator grey circle, or explanation strip)
-        //    and questionFirstInkRel (luma < 95, height >= 0.022*ch, excluding timer circle x<22% for y<18%).
-        let hasBlueTimerBar = false;
-        let lastTimerRel = -1;
-        let hasBulbOrExplainChrome = false;
-        let explainChromeEndRel = -1;
-        let blankRunExp = 0;
-        let explainGutterRel = -1;
+        // Mode-aware MASK TIMER/INFO chrome bottom & Question Line 1 first dark ink
+        let hasBlueTimerBar = false, lastTimerRel = -1;
+        let hasBulbOrExplainChrome = false, explainChromeEndRel = -1, blankRunExp = 0, explainGutterRel = -1;
         const ringX0 = Math.max(leftPct + 1, Math.round(leftPct + (rightPct - leftPct) * 0.04));
         const ringX1 = Math.min(rightPct - 2, Math.round(leftPct + (rightPct - leftPct) * 0.20));
         const ringW = Math.max(1, ringX1 - ringX0 + 1);
@@ -1656,13 +1705,10 @@
             if (r > 180 && g > 140 && b < 130 && yRel <= 0.14) bulbPx++;
             if (luma < 235 && chroma < 50 && yRel <= 0.155) darkTopPx++;
           }
-          const barHit = (blueBarPx / barW) >= 0.12;
-          const ringBlueHit = (ringBluePx / ringW) >= 0.14;
-          const ringDarkHit = (ringDarkPx / ringW) >= 0.14;
-          if (barHit || ringBlueHit) {
+          if ((blueBarPx / barW) >= 0.12 || (ringBluePx / ringW) >= 0.14) {
             hasBlueTimerBar = true;
             lastTimerRel = yRel;
-          } else if (ringDarkHit) {
+          } else if ((ringDarkPx / ringW) >= 0.14) {
             lastTimerRel = Math.max(lastTimerRel, yRel);
           }
           if (yRel >= 0.04 && yRel <= 0.16 && explainGutterRel < 0) {
@@ -1679,14 +1725,11 @@
           }
         }
 
-        // Scan questionFirstInkRel (luma < 95, x=5%..92%, excluding timer circle x<22% for y<18%)
         const qInkMinY = bestStart + Math.floor(bestLen * (hasBlueTimerBar ? 0.145 : 0.105));
         const qInkMaxY = bestStart + Math.floor(bestLen * 0.36);
         const timerExclX = Math.round(leftPct + (rightPct - leftPct) * 0.22);
         const qBandMinRows = Math.max(2, Math.round(bestLen * 0.022));
-        let questionFirstInkRel = -1;
-        let qInkStart = -1;
-        let qInkRun = 0;
+        let questionFirstInkRel = -1, qInkStart = -1, qInkRun = 0;
         for (let y = qInkMinY; y <= qInkMaxY; y++) {
           const yRel = (y - bestStart) / Math.max(1, bestLen);
           let rowDarkPx = 0;
@@ -1709,7 +1752,6 @@
           }
         }
 
-        // 3. Color-agnostic option container scan (34%..97% of ch) + bottom-anchored pitch P in [0.138, 0.150]
         const bX0 = Math.max(leftPct + 1, Math.round(leftPct + (rightPct - leftPct) * 0.03));
         const bX1 = Math.min(rightPct - 2, Math.round(leftPct + (rightPct - leftPct) * 0.14));
         const badgeColW = Math.max(1, bX1 - bX0 + 1);
@@ -1753,7 +1795,6 @@
           if (yRel >= 0.88 && yRel <= 0.975 && (spanRatio >= 0.40 || badgeRatio >= 0.25 || hlRatio >= 0.30)) {
             bottomOptRowRel = yRel;
           }
-
           if (yRel >= 0.25 && yRel <= 0.66) {
             if (greyRatio >= 0.50 || spanRatio >= 0.40 || (badgeRatio >= 0.35 && spanRatio >= 0.30)) {
               if (!curBand) curBand = { y1: yRel, y2: yRel, greySum: greyRatio, badgeSum: badgeRatio, rows: 1 };
@@ -1781,10 +1822,7 @@
         if (curBand) pillBands.push(curBand);
         if (curBright && (curBright.y2 - curBright.y1) >= 0.055) brightOptionRuns.push(curBright);
 
-        // Identify Spectator inner grey lock pill strictly ABOVE Option A
-        let hasSpectatorPill = false;
-        let specPillTopPct = 0, specPillBotPct = 0;
-        let firstOptContainerRel = -1;
+        let hasSpectatorPill = false, specPillTopPct = 0, specPillBotPct = 0, firstOptContainerRel = -1;
         if (pillBands.length >= 2) {
           const b0 = pillBands[0];
           const b0H = b0.y2 - b0.y1;
@@ -1798,55 +1836,51 @@
           }
         }
         if (firstOptContainerRel < 0) {
-          const candOpt = pillBands.find((b) => b.y1 >= 0.35 && b.y1 <= 0.48);
+          const candOpt = pillBands.find((b) => b.y1 >= 0.34 && b.y1 <= 0.48);
           if (candOpt) firstOptContainerRel = candOpt.y1;
         }
 
-        const isActiveUpper = upperBlueStatsRatio >= 0.40;
-        const isSpectatorUpper = (upperBlueStatsRatio < 0.12) && (upperStackedCards >= 2) && (topPct >= 29.0);
+        const isActiveUpper = upperBlueStatsRatio >= 0.38;
+        const isSpectatorUpper = (upperBlueStatsRatio < 0.12) && (upperStackedCards >= 2) && (topPct >= 26.2);
         const isSpectator = isActiveUpper
           ? false
           : Boolean(hasSpectatorPill || isSpectatorUpper || (sessionSpectatorMode && !hasBlueTimerBar));
-        const minOptTopCap = isSpectator ? 41.5 : 35.0;
-        const maxOptTopCap = isSpectator ? 46.5 : 41.5;
+        const minOptTopCap = isSpectator ? 39.0 : 34.0;
+        const maxOptTopCap = isSpectator ? 44.5 : 40.0;
 
-        // Bottom-anchored 4-row grid projection for BLOK OPSI A-D:
-        // pitch P clamped to [0.138, 0.150] (default 0.143), bottomD in [0.955, 0.975], optionsTopY = bottomD - 4*P - 0.014
-        let pitchP = 0.143;
-        let bottomD = bottomOptRowRel >= 0.90 ? Math.min(0.975, Math.max(0.955, bottomOptRowRel + 0.01)) : 0.965;
+        let pitchP = isSpectator ? 0.135 : 0.145;
+        let bottomD = bottomOptRowRel >= 0.88 ? Math.min(0.975, Math.max(0.945, bottomOptRowRel + 0.01)) : 0.960;
         if (brightOptionRuns.length > 0) {
           const hit = brightOptionRuns[0];
-          pitchP = Math.max(0.138, Math.min(0.150, (hit.y2 - hit.y1) * 1.15));
-          const slotsBelow = Math.max(0, Math.min(3, Math.round((0.965 - hit.y2) / Math.max(0.12, pitchP))));
-          bottomD = Math.min(0.975, Math.max(0.955, hit.y2 + slotsBelow * pitchP));
+          pitchP = Math.max(0.132, Math.min(0.150, (hit.y2 - hit.y1) * 1.15));
+          const slotsBelow = Math.max(0, Math.min(3, Math.round((0.960 - hit.y2) / Math.max(0.12, pitchP))));
+          bottomD = Math.min(0.975, Math.max(0.945, hit.y2 + slotsBelow * pitchP));
         }
         const projTopPct = Math.max(
           minOptTopCap,
-          Math.min(maxOptTopCap, Math.round((bottomD - 4 * pitchP - 0.014) * 1000) / 10)
+          Math.min(maxOptTopCap, Math.round((bottomD - 4 * pitchP - 0.012) * 1000) / 10)
         );
 
-        // Compute Mode-Aware MASK TIMER/INFO bottom %: min(chromeBottomY + 0.8%, questionFirstInkY - 1.2%), clamped [9%, 19.5%]
         const chromeBottomRel = lastTimerRel > 0
           ? lastTimerRel
           : (explainGutterRel > 0 ? explainGutterRel : (explainChromeEndRel > 0 ? explainChromeEndRel : -1));
-        let maskEndPct = isSpectator ? 11.5 : 16.5;
+        let maskEndPct = isSpectator ? 12.5 : 17.2;
         if (chromeBottomRel > 0) {
           let rawMaskRel = chromeBottomRel + 0.008;
           if (questionFirstInkRel > 0) {
             rawMaskRel = Math.min(rawMaskRel, questionFirstInkRel - 0.012);
           }
-          maskEndPct = Math.min(19.5, Math.max(9.0, Math.round(rawMaskRel * 1000) / 10));
+          maskEndPct = Math.min(18.5, Math.max(8.5, Math.round(rawMaskRel * 1000) / 10));
         } else if (questionFirstInkRel > 0) {
-          maskEndPct = Math.min(19.5, Math.max(9.0, Math.round((questionFirstInkRel - 0.012) * 1000) / 10));
+          maskEndPct = Math.min(18.5, Math.max(8.5, Math.round((questionFirstInkRel - 0.012) * 1000) / 10));
         }
 
         const candTopPct = firstOptContainerRel > 0 ? Math.round(firstOptContainerRel * 1000) / 10 : -1;
-        let optionsTopPct = (candTopPct >= 35.0 && candTopPct <= 48.0 && Math.abs(candTopPct - projTopPct) <= 4.0)
+        const optionsTopPct = (candTopPct >= 34.0 && candTopPct <= 46.5 && Math.abs(candTopPct - projTopPct) <= 4.0)
           ? Math.max(minOptTopCap, Math.min(maxOptTopCap, candTopPct))
           : projTopPct;
         let optStartPct = Math.max(minOptTopCap, Math.min(maxOptTopCap, optionsTopPct));
 
-        // Per-Question Geometry Lock: freeze Option A top & Spectator pill across blue selection / green-red reveal
         if ((cardState === "SOLVED" || cardState === "WAITING_NEXT_QUESTION") && lockedOptionsTopPct !== null) {
           optStartPct = lockedOptionsTopPct;
           if (lockedSpectatorBand && lockedSpectatorBand.hasSpectatorPill) {
@@ -1859,15 +1893,14 @@
         if (isSpectator || sessionSpectatorMode) {
           hasSpectatorPill = true;
           specPillBotPct = Math.round((optStartPct - 0.4) * 10) / 10;
-          const rawSpecTop = hasSpectatorPill && specPillTopPct > 0 ? specPillTopPct : (specPillBotPct - 7.2);
+          const rawSpecTop = specPillTopPct > 0 ? specPillTopPct : (specPillBotPct - 7.6);
           specPillTopPct = Math.max(
-            Math.round((optStartPct - 8.8) * 10) / 10,
+            Math.round((optStartPct - 9.8) * 10) / 10,
             Math.min(Math.round((optStartPct - 5.5) * 10) / 10, rawSpecTop)
           );
         }
 
-        // Color-agnostic hasVisibleOptions inside [optionsTopY, bottomD] split into 4 equal vertical bands (A-D)
-        // Checks: (1) container contrast >= 10 across >= 40% width AND (2) left-aligned ink luma < 190 in x=4%..55%
+        // Color-agnostic 4-band hasVisibleOptions inside [optionsTopY, bottomD]
         const optBandY0 = optStartPct / 100;
         const optBandY1 = bottomD;
         const inkX0 = Math.max(leftPct + 1, Math.round(leftPct + (rightPct - leftPct) * 0.04));
@@ -1925,20 +1958,21 @@
         detectedCardBox = { ...cardLayout };
         return { ...cardLayout };
       }
-      // Check Blue Summary Card Post-Quiz screen (large blue card y=20%..38% + gold coin + bottom blue CTA y=51%..60%)
+
+      // Post-Quiz Summary (Hasil Akhir): blue card y=24%..37% >= 0.55 + gold coin + blue CTA y=51.5%..60.5% >= 0.40
       let sumBluePx = 0, sumTotPx = 0, sumGoldPx = 0;
-      const scY0 = Math.floor(H * 0.20), scY1 = Math.floor(H * 0.38);
+      const scY0 = Math.floor(H * 0.24), scY1 = Math.floor(H * 0.37);
       for (let y = scY0; y <= scY1; y++) {
         for (let x = 8; x <= 92; x++) {
           const idx = (y * W + x) * 4;
           const r = data[idx], g = data[idx + 1], b = data[idx + 2];
           sumTotPx++;
           if (b > (r + 45) && b > 120) sumBluePx++;
-          if (x >= 30 && x <= 70 && r > 180 && g > 140 && b < 90) sumGoldPx++;
+          if (x >= 28 && x <= 72 && r > 180 && g > 140 && b < 90) sumGoldPx++;
         }
       }
       let btnBluePx = 0, btnTotPx = 0;
-      const sbY0 = Math.floor(H * 0.51), sbY1 = Math.floor(H * 0.60);
+      const sbY0 = Math.floor(H * 0.515), sbY1 = Math.floor(H * 0.605);
       for (let y = sbY0; y <= sbY1; y++) {
         for (let x = 12; x <= 88; x++) {
           const idx = (y * W + x) * 4;
@@ -1968,7 +2002,6 @@
           cropOverlay.className = "";
         }
       } else {
-        // Strictly forbidden: NEVER fall back to CARD-BOX (MAN) while Auto-Lock is enabled
         detectedCardBox = null;
         autoCardLocked = false;
       }
@@ -2021,7 +2054,7 @@
           ly = Math.max(badgeMinY, Math.max(2, y + 2));
           nextMinY = ly + 14;
         }
-        pvCtx.fillStyle = align === 'right-edge' ? 'rgba(15, 23, 42, 0.72)' : 'rgba(2, 6, 23, 0.85)';
+        pvCtx.fillStyle = align === 'right-edge' ? 'rgba(15, 23, 42, 0.78)' : 'rgba(2, 6, 23, 0.85)';
         pvCtx.fillRect(lx, ly, tw + padX * 2, 12);
         pvCtx.fillStyle = color;
         pvCtx.fillText(label, lx + padX, ly + 9.5);
@@ -2039,8 +2072,7 @@
       const vp = (activeViewport && activeViewport.w > 0) ? activeViewport : detectActivePhoneViewport();
       if (!vp || vp.w <= 0 || vp.h <= 0) return;
 
-      // Throttle preview canvas resolution to <= 240px wide so CV loop stays snappy
-      const scale = Math.min(240 / vp.w, 420 / vp.h);
+      const scale = Math.min(260 / vp.w, 460 / vp.h);
       const cw = Math.max(140, Math.round(vp.w * scale));
       const ch = Math.max(200, Math.round(vp.h * scale));
       if (previewCanvas.width !== cw || previewCanvas.height !== ch) {
@@ -2049,11 +2081,9 @@
       }
       pvCtx.drawImage(video, vp.x, vp.y, vp.w, vp.h, 0, 0, cw, ch);
 
-      // 1. Active phone viewport border (#06b6d4 Cyan) — ALWAYS shown
       const vpTag = vp.trimmed ? "VIEWPORT AKTIF (AUTO-TRIM)" : "VIEWPORT AKTIF";
       _drawZoneBox(2, 2, cw - 4, ch - 4, "#06b6d4", vpTag, false, 2);
 
-      // In PRE_QUIZ_LOBBY, POST_QUIZ_ENDED, or when Auto-Lock has no detected card, hide ALL internal card overlays
       if (sessionState !== "QUIZ_ACTIVE" || (autoCardToggle.checked && detectedCardBox === null)) {
         const pillMsg = sessionState === "POST_QUIZ_ENDED" ? "KUIS SELESAI" : "KUIS BELUM DIMULAI — LOBI";
         pvCtx.save();
@@ -2071,7 +2101,6 @@
         return;
       }
 
-      // 2. Dynamically contoured CARD-BOX (#f59e0b Amber) with badge outside top-left edge
       const lxFrac = (autoCardLocked && cardLayout.found) ? (cardLayout.leftPct / 100) : 0.04;
       const rxFrac = (autoCardLocked && cardLayout.found) ? (cardLayout.rightPct / 100) : 0.96;
       const cx = Math.round(cw * lxFrac);
@@ -2082,21 +2111,18 @@
 
       const ix = cx + Math.round(cwBox * 0.04);
       const iw = Math.round(cwBox * 0.92);
-      // 3. Mode-aware MASK TIMER/INFO header (0..maskEndPct, #94a3b8 Slate dashed, right-edge micro-pill)
-      const maskFrac = (cardLayout.found ? cardLayout.maskEndPct : 18) / 100;
+      const maskFrac = (cardLayout.found ? cardLayout.maskEndPct : 17.2) / 100;
       const yMaskEnd = cy + Math.round(chBox * maskFrac);
       let nextRightBadgeY = cy + 2;
       if (!cardLayout.found || maskFrac > 0.055) {
         nextRightBadgeY = _drawZoneBox(ix, cy + 2, iw, Math.max(6, yMaskEnd - cy - 3), "#94a3b8", "MASK TIMER/INFO", true, nextRightBadgeY, 'right-edge');
       }
 
-      // 4. Question sub-block (maskEnd..splitY, #3b82f6 Blue, right-edge micro-pill)
-      const splitFrac = (cardLayout.found ? cardLayout.splitPct : 37) / 100;
+      const splitFrac = (cardLayout.found ? cardLayout.splitPct : 36) / 100;
       const yQEnd = cy + Math.round(chBox * splitFrac);
       nextRightBadgeY = _drawZoneBox(ix, yMaskEnd + 1, iw, Math.max(8, yQEnd - yMaskEnd - 2), "#3b82f6", "BLOK SOAL", false, Math.max(yMaskEnd + 2, nextRightBadgeY), 'right-edge');
 
-      // 5. Optional Spectator lock pill (#a855f7 Purple dashed, right-edge micro-pill)
-      let yOptStart = cy + Math.round(chBox * ((cardLayout.found ? cardLayout.optStartPct : 38) / 100));
+      let yOptStart = cy + Math.round(chBox * ((cardLayout.found ? cardLayout.optStartPct : 35.6) / 100));
       if (cardLayout.found && (cardLayout.hasSpectatorPill || sessionSpectatorMode || detectedSpectatorMode)) {
         const pTop = cardLayout.hasSpectatorPill ? cardLayout.specPillTopPct : Math.max(maskFrac * 100 + 2, (cardLayout.optStartPct - 8.5));
         const pBot = cardLayout.hasSpectatorPill ? cardLayout.specPillBotPct : cardLayout.optStartPct;
@@ -2106,7 +2132,6 @@
         yOptStart = Math.max(yOptStart, ySpecBot);
       }
 
-      // 6. Dynamic Options sub-block (optStart..98%, padded above Option A, right-edge micro-pill)
       const yOptEnd = cy + Math.round(chBox * 0.98);
       const optH = Math.max(12, yOptEnd - yOptStart);
       if (info && info.isAnswerReveal) {
@@ -2126,43 +2151,18 @@
       dCtx.drawImage(video, sx, sy, sw, sh, 0, 0, 96, 96);
       const img = dCtx.getImageData(0, 0, 96, 96).data;
 
-      let whiteCount = 0;
-      let resultColorCount = 0;
-      let optResAreaPx = 0;
-      let optResColorCount = 0;
-      let inkCount = 0;
-      let qInkCount = 0;
-      let optInkCount = 0;
-      let totalInteriorLuma = 0;
-      let interiorAreaPx = 0;
-      let resAreaPx = 0;
-      let activeBluePx = 0;
-      let optBluePx = 0;
-      let optAreaPx = 0;
-      let veryDarkOptPx = 0;
-      let greyOptPx = 0;
+      let whiteCount = 0, resultColorCount = 0, optResAreaPx = 0, optResColorCount = 0;
+      let inkCount = 0, qInkCount = 0, optInkCount = 0;
+      let totalInteriorLuma = 0, interiorAreaPx = 0, resAreaPx = 0;
+      let activeBluePx = 0, optBluePx = 0, optAreaPx = 0, veryDarkOptPx = 0, greyOptPx = 0;
 
-      const inkGrid = new Uint16Array(16 * 16);
-      const lumaSum = new Float32Array(16 * 16);
-      const lumaCnt = new Uint16Array(16 * 16);
-      const lumaGrid = new Float32Array(16 * 16);
+      const inkGrid = new Uint16Array(256), lumaSum = new Float32Array(256), lumaCnt = new Uint16Array(256), lumaGrid = new Float32Array(256);
+      const qInkGrid = new Uint16Array(256), qLumaSum = new Float32Array(256), qLumaCnt = new Uint16Array(256), qLumaGrid = new Float32Array(256);
+      const optInkGrid = new Uint16Array(256), optLumaSum = new Float32Array(256), optLumaCnt = new Uint16Array(256), optLumaGrid = new Float32Array(256);
 
-      const qInkGrid = new Uint16Array(16 * 16);
-      const qLumaSum = new Float32Array(16 * 16);
-      const qLumaCnt = new Uint16Array(16 * 16);
-      const qLumaGrid = new Float32Array(16 * 16);
-
-      const optInkGrid = new Uint16Array(16 * 16);
-      const optLumaSum = new Float32Array(16 * 16);
-      const optLumaCnt = new Uint16Array(16 * 16);
-      const optLumaGrid = new Float32Array(16 * 16);
-
-      // Masked interior: excludes top header/timer (y < 21), optional Spectator lock pill, and live chat (y >= 93).
-      const xMin = 4;
-      const xMax = 92;
-      // Top header ('Detik Tersisa', timer, progress bar) masked from change detection
+      const xMin = 4, xMax = 92;
       const yInkStart = 21;
-      const dynSplitPx = cardLayout.found ? Math.round(96 * (cardLayout.optStartPct / 100)) : 36;
+      const dynSplitPx = cardLayout.found ? Math.round(96 * (cardLayout.optStartPct / 100)) : 35;
       const yQEnd = Math.max(yInkStart + 5, Math.min(54, Math.round(96 * (cardLayout.splitPct / 100))));
       const yOptStart = cardLayout.found ? Math.max(yQEnd, Math.min(60, dynSplitPx)) : (yQEnd + 1);
       const yMax = 94;
@@ -2187,14 +2187,10 @@
           const chroma = maxC - minC;
           const luma = 0.299 * r + 0.587 * g + 0.114 * b;
 
-          if (inCardRoi && b > 130 && (b - r) >= 35 && (b - g) >= 5) {
-            activeBluePx++;
-          }
+          if (inCardRoi && b > 130 && (b - r) >= 35 && (b - g) >= 5) activeBluePx++;
           if (inX && isOptionsBand && y < yMax) {
             optAreaPx++;
-            if (b > 130 && (b - r) >= 35 && (b - g) >= 5) {
-              optBluePx++;
-            }
+            if (b > 130 && (b - r) >= 35 && (b - g) >= 5) optBluePx++;
           }
 
           if (inInterior) {
@@ -2203,33 +2199,19 @@
             const cIdx = cellY * 16 + Math.floor(x / 6);
             lumaSum[cIdx] += luma;
             lumaCnt[cIdx]++;
-            if (isQuestionBand) {
-              qLumaSum[cIdx] += luma;
-              qLumaCnt[cIdx]++;
-            } else if (isOptionsBand) {
-              optLumaSum[cIdx] += luma;
-              optLumaCnt[cIdx]++;
-            }
-            if (r > 205 && g > 205 && b > 205 && chroma < 35) {
-              whiteCount++;
-            }
+            if (isQuestionBand) { qLumaSum[cIdx] += luma; qLumaCnt[cIdx]++; }
+            else if (isOptionsBand) { optLumaSum[cIdx] += luma; optLumaCnt[cIdx]++; }
+            if (r > 205 && g > 205 && b > 205 && chroma < 35) whiteCount++;
             if (isOptionsBand && chroma < 45) {
               if (luma < 185) veryDarkOptPx++;
               else if (luma < 215) greyOptPx++;
             }
-            const hasInkPx = isOptionsBand
-              ? (luma < 205 && chroma < 45)
-              : (luma < 185 && chroma < 45);
+            const hasInkPx = isOptionsBand ? (luma < 205 && chroma < 45) : (luma < 185 && chroma < 45);
             if (hasInkPx) {
               inkCount++;
               inkGrid[cIdx]++;
-              if (isQuestionBand) {
-                qInkCount++;
-                qInkGrid[cIdx]++;
-              } else if (isOptionsBand) {
-                optInkCount++;
-                optInkGrid[cIdx]++;
-              }
+              if (isQuestionBand) { qInkCount++; qInkGrid[cIdx]++; }
+              else if (isOptionsBand) { optInkCount++; optInkGrid[cIdx]++; }
             }
           }
 
@@ -2255,7 +2237,6 @@
       const resultRatio = resAreaPx > 0 ? (resultColorCount / resAreaPx) : 0;
       const optResultRatio = optResAreaPx > 0 ? (optResColorCount / optResAreaPx) : 0;
       const optBlueRatio = optAreaPx > 0 ? (optBluePx / optAreaPx) : 0;
-      // Only treat green/red inside BLOK OPSI A-D as reveal when QUIZ_ACTIVE (never fire on pre-quiz/post-quiz screens)
       const isAnswerReveal = (sessionState === "QUIZ_ACTIVE") && (optResultRatio >= 0.035);
       const isActiveVisual = (activeBluePx >= 18) || (veryDarkOptPx >= 15);
       const isSpectatorVisual = (activeBluePx < 12) && (veryDarkOptPx < 10) && (qInkCount >= 10);
@@ -2307,9 +2288,7 @@
         for (let r = 0; r < 16; r++) {
           const srcR = r - dy;
           if (srcR < 0 || srcR >= 16) continue;
-          for (let c = 0; c < 16; c++) {
-            shifted[r * 16 + c] = b[srcR * 16 + c];
-          }
+          for (let c = 0; c < 16; c++) shifted[r * 16 + c] = b[srcR * 16 + c];
         }
         const d = gridDiff(a, shifted);
         if (d < best) best = d;
@@ -2321,10 +2300,7 @@
       if (!a || !b || a.length !== b.length) return 1.0;
       let diffSum = 0, cnt = 0;
       for (let i = 0; i < a.length; i++) {
-        if (a[i] >= 0 && b[i] >= 0) {
-          diffSum += Math.abs(a[i] - b[i]);
-          cnt++;
-        }
+        if (a[i] >= 0 && b[i] >= 0) { diffSum += Math.abs(a[i] - b[i]); cnt++; }
       }
       if (cnt === 0) return 0.0;
       return (diffSum / cnt) / 255.0;
@@ -2455,24 +2431,18 @@
       if (!streamActive || video.readyState < 2 || video.videoWidth === 0) return;
 
       scanTickMod = (scanTickMod + 1) % 2;
-      if (autoCardToggle.checked && scanTickMod === 0) {
-        syncAutoCardNow();
-      }
+      if (autoCardToggle.checked && scanTickMod === 0) syncAutoCardNow();
 
       const info = analyzeCardFrame();
       if (autoCardToggle.checked && detectedCardBox) {
         if (detectedCardBox.isActiveUpper) {
           activeStatsBlueTicks++;
           specUpperTicks = 0;
-          if (activeStatsBlueTicks >= 4 && sessionSpectatorMode) {
-            sessionSpectatorMode = false;
-          }
+          if (activeStatsBlueTicks >= 4 && sessionSpectatorMode) sessionSpectatorMode = false;
         } else if (detectedCardBox.isSpectator) {
           specUpperTicks++;
           activeStatsBlueTicks = 0;
-          if (specUpperTicks >= 2) {
-            sessionSpectatorMode = true;
-          }
+          if (specUpperTicks >= 2) sessionSpectatorMode = true;
         } else {
           activeStatsBlueTicks = 0;
           specUpperTicks = 0;
@@ -2501,7 +2471,6 @@
       const isCleanQuestion = (info.whiteRatio >= 0.32) && (info.resultRatio < 0.003) && (info.inkCount >= 16) && (info.inkCount <= 3800) && (info.inkCount >= 24 || info.qInkCount >= 10);
       const hasTallCard = autoCardToggle.checked ? Boolean(detectedCardBox !== null) : (info.whiteRatio >= 0.32 && info.inkCount >= 16);
 
-      // Zero-false-fallback guard in Auto-Lock mode: when no tall quiz card exists, check Blue Summary Card or hold Lobby / Ended state
       if (autoCardToggle.checked && detectedCardBox === null && cardState !== "AWAITING_OPTIONS" && !isSolving) {
         if (detectedPostQuizSummary) {
           sessionState = "POST_QUIZ_ENDED";
@@ -2546,7 +2515,6 @@
         }
       }
 
-      // Top-level Session Lifecycle Guard: PRE_QUIZ_LOBBY & POST_QUIZ_ENDED (0 auto requests)
       if (sessionState === "PRE_QUIZ_LOBBY") {
         if (hasTallCard && isCleanQuestion) {
           sessionState = "QUIZ_ACTIVE";
@@ -2591,7 +2559,6 @@
       }
 
       if (cardState === "SPECTATOR_PAUSED") {
-        // Hard 0-request latch: ONLY exit on Start Penonton, manual solve, session end, or genuine Active Mode card (>=400ms)
         const genuineActiveCard = Boolean(
           autoCardToggle.checked && detectedCardBox && !detectedCardBox.isSpectator && detectedCardBox.hasBlueTimerBar && detectedCardBox.topPct < 29.5
         );
@@ -2683,7 +2650,6 @@
       const dSolvedFull = gridDiff(info.inkGrid, lastSolvedGrid);
       const dSolvedPct = Math.round(dSolvedFull * 100);
 
-      // 1. State == SOLVED: wait strictly for green/red answer key OR genuine new question (NEVER exit on blue selection or top explanation pill shift)
       if (cardState === "SOLVED") {
         if (blueLockActive) {
           resultTicks = 0;
@@ -2732,13 +2698,10 @@
         return;
       }
 
-      // 2. State == AWAITING_OPTIONS (or in-flight Phase 1 ready-state)
       if ((cardState === "AWAITING_OPTIONS" || (isSolving && inFlightPhase === "QUESTION_ONLY")) && optionsPlaceholderSnapshot) {
         if (isResultOrBlank) {
           resultTicks++;
-          if (resultTicks >= 2) {
-            resetCardToIdle(false);
-          }
+          if (resultTicks >= 2) resetCardToIdle(false);
           autoStatusEl.textContent = `[#${solvedCount}/10 ${lockTag}] HASIL/RESET | H/M:${resPct}%`;
           return;
         }
@@ -2780,7 +2743,6 @@
         return;
       }
 
-      // 3. State == IDLE: prevent re-firing identical already-solved full card or duplicate Phase-1 snapshot
       if (lastSolvedGrid && dSolvedFull < 0.18 && (!lastSolvedQuestionGrid || dSolvedQ < 0.18)) {
         resetQuestionWindow();
         autoStatusEl.textContent = `[#${solvedCount}/10 ${lockTag}] SIAGA | Beda:${dSolvedPct}%`;
@@ -2823,9 +2785,7 @@
         }
       }
 
-      if (source === "manual") {
-        syncAutoCardNow();
-      }
+      if (source === "manual") syncAutoCardNow();
       const preCheck = capturedInfo || analyzeCardFrame();
       const predSpec = Boolean(
         (detectedCardBox && detectedCardBox.isSpectator) || (preCheck && preCheck.isSpectatorVisual && !preCheck.isActiveVisual)
@@ -2904,8 +2864,6 @@
           : detectActivePhoneViewport();
         const vw = vp.w || video.videoWidth;
         const vh = vp.h || video.videoHeight;
-        // Strict unified full-height Active Android Screen crop (black bars & Windows title bar trimmed ONLY)
-        // preserving exact vertical aspect ratio so frontend & backend share identical coordinates!
         const sx = vp.x;
         const sy = vp.y;
         const sw = Math.max(40, vw);
@@ -2927,11 +2885,8 @@
 
         const imgBlob = await new Promise((resolve) => {
           sendCanvas.toBlob((wb) => {
-            if (wb && wb.type === 'image/webp' && wb.size > 0) {
-              resolve(wb);
-            } else {
-              sendCanvas.toBlob((jb) => resolve(jb), 'image/jpeg', 0.76);
-            }
+            if (wb && wb.type === 'image/webp' && wb.size > 0) resolve(wb);
+            else sendCanvas.toBlob((jb) => resolve(jb), 'image/jpeg', 0.76);
           }, 'image/webp', 0.74);
         });
         const formData = new FormData();
@@ -2950,9 +2905,7 @@
 
         const res = await fetch('/solve', {
           method: 'POST',
-          headers: {
-            'X-Session-Token': SESSION_TOKEN
-          },
+          headers: { 'X-Session-Token': SESSION_TOKEN },
           body: formData,
           cache: 'no-store',
           signal: ctrl.signal
@@ -3044,7 +2997,6 @@
           throw new Error(data.error || `HTTP ${res.status}`);
         }
 
-        // Phase 1: QUESTION_ONLY -> non-blocking preview banner, silent TTS, NO dedup mark
         if (data.phase === "QUESTION_ONLY") {
           cardState = "AWAITING_OPTIONS";
           lastRenderedAnswer = null;
@@ -3066,7 +3018,6 @@
           confRow.style.display = "flex";
           confBadge.className = "conf-pill conf-presolve";
           if (waitingOnly) {
-            // Never show an empty PREDICTED (xx%) card or an AI error reason before options A-D appear
             answerText.textContent = "Menunggu opsi A-D...";
             confBadge.textContent = "[SIAP-SIAP] Menunggu opsi A-D...";
             reasoningBox.style.display = "none";
@@ -3105,7 +3056,6 @@
           return;
         }
 
-        // Phase 2 or simultaneous FULL_CARD -> mark solved & fire TTS
         sessionState = "QUIZ_ACTIVE";
         quizCardGoneSince = 0;
         solvedCount++;

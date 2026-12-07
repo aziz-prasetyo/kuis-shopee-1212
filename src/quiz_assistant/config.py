@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+from dataclasses import dataclass
 from getpass import getpass
 from typing import Any
 
@@ -897,3 +898,70 @@ def load_api_key(allow_interactive: bool = True) -> str:
         raise RuntimeError("SUMOPOD_API_KEY kosong.")
     os.environ["SUMOPOD_API_KEY"] = entered
     return entered
+
+
+@dataclass(frozen=True)
+class LayoutCalibration:
+    """Immutable 1080x2400 (9:20) Shopee Kuis 12.12 viewport & sub-block geometry constants."""
+
+    target_width: int = 1080
+    target_height: int = 2400
+    target_aspect: float = 0.45
+    min_aspect: float = 0.38
+    max_aspect: float = 0.62
+    min_vw: int = 240
+    min_vh: int = 560
+
+    # Upper stats & screen-state bands (normalized to trimmed phone viewport)
+    active_stats_y0: float = 0.115
+    active_stats_y1: float = 0.215
+    active_stats_blue_min: float = 0.38
+    spectator_blue_max: float = 0.12
+    spectator_card_top_min: float = 0.260
+
+    # Card height window (excludes short Ruang Tunggu cards & bottom nav overlay > 0.82)
+    card_scan_y0: float = 0.180
+    card_scan_y1: float = 0.820
+    card_min_height_frac: float = 0.270
+    card_max_height_frac: float = 0.560
+
+    # Post-Quiz Summary (Hasil Akhir) blue card + gold coin + Klaim CTA
+    summary_blue_y0: float = 0.240
+    summary_blue_y1: float = 0.370
+    summary_blue_ratio_min: float = 0.55
+    summary_cta_y0: float = 0.515
+    summary_cta_y1: float = 0.605
+    summary_cta_blue_min: float = 0.40
+
+    # Card-internal vertical bounds (normalized to snapped card height ch)
+    mask_timer_min: float = 0.085
+    mask_timer_max: float = 0.185
+    mask_timer_chrome_pad: float = 0.008
+    mask_timer_ink_margin: float = 0.012
+    question_ink_luma_max: float = 115.0
+
+    # Spectator inner lock pill ("Hanya pemain aktif yang bisa menjawab")
+    spec_pill_min_gap_above_opt: float = 0.004
+    spec_pill_height_default: float = 0.072
+    spec_pill_top_offset_min: float = 0.110
+    spec_pill_top_offset_max: float = 0.055
+
+    # Options A-D grid clamps & pitch
+    active_opt_top_min: float = 0.340
+    active_opt_top_max: float = 0.400
+    active_pitch_default: float = 0.148
+    active_pitch_min: float = 0.140
+    active_pitch_max: float = 0.155
+
+    spectator_opt_top_min: float = 0.390
+    spectator_opt_top_max: float = 0.445
+    spectator_pitch_default: float = 0.140
+    spectator_pitch_min: float = 0.132
+    spectator_pitch_max: float = 0.148
+
+    bottom_d_min: float = 0.945
+    bottom_d_max: float = 0.975
+    options_gap_pad: float = 0.012
+
+
+LAYOUT_CALIBRATION = LayoutCalibration()
