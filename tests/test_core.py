@@ -12042,7 +12042,6 @@ def test_night_turbo_time_gating_and_ui_craft(monkeypatch) -> None:
     assert 'w-[84px] px-3 shrink-0' in html_src
     assert 'w-[92px] px-3 shrink-0' in html_src
     assert "healthBadge.textContent = `TLS " not in html_src
-    assert 'id="btnSpectatorStop" class="inline-flex items-center justify-center' in html_src
     assert 'id="shareHintAlert"' in html_src
     assert "Klik Pilih Layar HP, lalu parkir kursor di luar jendela HP." in html_src
     assert 'fill="currentColor"' in html_src and '<circle cx="12" cy="12" r="10"/>' in html_src
@@ -12057,6 +12056,20 @@ def test_night_turbo_time_gating_and_ui_craft(monkeypatch) -> None:
     assert "#letterBox:empty" not in html_src
     assert "—" not in html_src
     assert "&mdash;" not in html_src
+
+    # Polish pass smoke checks
+    assert 'id="spectatorStateBadge" class="w-[126px] shrink-0 whitespace-nowrap' in html_src
+    assert 'id="btnSpectatorStop" class="w-[144px] h-9 inline-flex items-center justify-center gap-2 shrink-0 whitespace-nowrap' in html_src
+    assert 'id="btnSpectatorStart" class="w-[144px] h-9 inline-flex items-center justify-center gap-2 shrink-0 whitespace-nowrap' in html_src
+    assert "Mode Penonton dihentikan paksa" not in html_src
+    assert "function renderSpectatorPausedState(" in html_src
+    assert "PEMANTAUAN DIJEDA" in html_src
+    assert "MODE PENONTON" in html_src
+    assert "function setPhaseIndicator(" in html_src
+    assert 'id="heroPhasePing"' not in html_src
+    assert 'id="heroPhaseDot" class="w-2.5 h-2.5 rounded-full shrink-0' in html_src
+    assert "outline: none !important;" in html_src
+    assert "focus:outline-none focus-visible:outline-none focus:ring-0" in html_src
 
 
 
