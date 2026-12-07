@@ -1,0 +1,8 @@
+_ref_logs/
+_ref_questions/
+_ref_screens/
+dist/
+graphify-out/
+__pycache__/
+*.pyc
+.venv/

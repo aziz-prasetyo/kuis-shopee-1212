@@ -6,22 +6,30 @@ import base64
 import io
 import json
 import logging
+import queue
 import secrets
+import sys
+import threading
+import time
+from collections import deque
 from typing import Any
 
 import flask.cli
-from flask import Flask, Response, jsonify, render_template, request
+from flask import Flask, Response, jsonify, render_template, request, stream_with_context
 from PIL import Image
 
 from .config import (
     BACKUP_MODEL,
     CAPTURE_POLL_MS,
+    DEFAULT_NIGHT_TURBO,
     DEFAULT_PROFILE,
     DEFAULT_SEARCH_MODE,
     DEFAULT_STOP_ON_SPECTATOR,
     MODEL_PROFILES,
+    NIGHT_TURBO_MODEL,
     PRIMARY_MODEL,
     STABLE_CONSECUTIVE_FRAMES,
+    is_night_turbo_window,
     load_api_key,
     resolve_profile_key,
     resolve_transition_settle_ms,
@@ -55,27 +63,136 @@ def _decode_binary_image(raw_bytes: bytes) -> Image.Image | None:
         return None
 
 
-def serve_app(app: Flask, host: str, port: int, threads: int = 8) -> None:
-    """Run Flask app via multi-threaded Waitress WSGI (graceful Werkzeug fallback if absent)."""
-    if not callable(app) and hasattr(app, "run"):
-        app.run(host=host, port=int(port), threaded=True, use_reloader=False)
-        return
-    try:
-        from waitress import serve as _waitress_serve
+class QuizEventBus:
+    """Thread-safe monotonic event ring buffer & pub/sub bus for SSE streaming."""
 
-        _waitress_serve(
-            app,
-            host=host,
-            port=int(port),
-            threads=max(4, int(threads)),
-            channel_timeout=30,
-            cleanup_interval=15,
-            _quiet=True,
-        )
-        return
-    except ImportError:
-        pass
-    app.run(host=host, port=int(port), threaded=True, use_reloader=False)
+    def __init__(self, maxlen: int = 400) -> None:
+        self._lock = threading.Lock()
+        self._seq = 0
+        self._buffer: deque[dict[str, Any]] = deque(maxlen=maxlen)
+        self._subscribers: set[queue.Queue[dict[str, Any] | None]] = set()
+        self._last_state: dict[str, Any] = {}
+
+    def emit(self, event_type: str, data: dict[str, Any]) -> dict[str, Any]:
+        payload_data = dict(data or {})
+        with self._lock:
+            self._seq += 1
+            ev = {
+                "seq": self._seq,
+                "event": str(event_type or "log"),
+                "data": payload_data,
+                "ts": round(time.time(), 3),
+            }
+            self._buffer.append(ev)
+            if ev["event"] == "state":
+                self._last_state.update(payload_data)
+            subs = list(self._subscribers)
+        for q in subs:
+            try:
+                q.put_nowait(ev)
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    q.put_nowait(ev)
+                except queue.Full:
+                    pass
+        return ev
+
+    def snapshot_since(self, last_seq: int = 0) -> list[dict[str, Any]]:
+        with self._lock:
+            return [ev for ev in self._buffer if int(ev.get("seq", 0)) > last_seq]
+
+    def last_state(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self._last_state)
+
+    def current_seq(self) -> int:
+        with self._lock:
+            return self._seq
+
+    def subscribe(self) -> queue.Queue[dict[str, Any] | None]:
+        q: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=256)
+        with self._lock:
+            self._subscribers.add(q)
+        return q
+
+    def unsubscribe(self, q: queue.Queue[dict[str, Any] | None]) -> None:
+        with self._lock:
+            self._subscribers.discard(q)
+
+
+class _StdoutEventTee(io.TextIOBase):
+    """Forward writes to wrapped stdout immediately and mirror lines to QuizEventBus."""
+
+    def __init__(self, wrapped: Any, bus: QuizEventBus) -> None:
+        self._wrapped = wrapped
+        self._bus = bus
+        self._lock = threading.Lock()
+        self._buf = ""
+
+    def write(self, s: str) -> int:
+        res = self._wrapped.write(s)
+        if not s:
+            return res
+        lines_to_emit: list[str] = []
+        with self._lock:
+            self._buf += s
+            while "\n" in self._buf:
+                line, self._buf = self._buf.split("\n", 1)
+                clean = line.rstrip("\r")
+                if clean.strip():
+                    lines_to_emit.append(clean)
+        for line in lines_to_emit:
+            low = line.lower()
+            lvl = (
+                "error"
+                if ("[error" in low or "gagal" in low or "traceback" in low)
+                else ("warn" if ("[warn" in low or "perlu cek" in low or "fallback" in low) else "info")
+            )
+            self._bus.emit("log", {"line": line, "level": lvl})
+        return res
+
+    def flush(self) -> None:
+        self._wrapped.flush()
+
+    @property
+    def encoding(self) -> str:
+        return getattr(self._wrapped, "encoding", "utf-8")
+
+
+def serve_app(app: Flask, host: str, port: int, threads: int = 16) -> None:
+    """Run Flask app via multi-threaded Waitress WSGI (graceful Werkzeug fallback if absent)."""
+    bus = app.extensions.get("quiz_event_bus") if hasattr(app, "extensions") else None
+    orig_stdout = sys.stdout
+    if isinstance(bus, QuizEventBus) and not isinstance(orig_stdout, _StdoutEventTee):
+        sys.stdout = _StdoutEventTee(orig_stdout, bus)
+    try:
+        if not callable(app) and hasattr(app, "run"):
+            app.run(host=host, port=int(port), threaded=True, use_reloader=False)
+            return
+        try:
+            from waitress import serve as _waitress_serve
+
+            _waitress_serve(
+                app,
+                host=host,
+                port=int(port),
+                threads=max(16, int(threads)),
+                send_bytes=1,
+                channel_timeout=30,
+                cleanup_interval=15,
+                _quiet=True,
+            )
+            return
+        except ImportError:
+            pass
+        app.run(host=host, port=int(port), threaded=True, use_reloader=False)
+    finally:
+        if sys.stdout is not orig_stdout:
+            sys.stdout = orig_stdout
 
 
 def create_app(
@@ -85,6 +202,7 @@ def create_app(
     default_search_mode: str = DEFAULT_SEARCH_MODE,
     transition_settle_ms: int | None = None,
     default_stop_on_spectator: bool | None = None,
+    default_night_turbo: bool | None = None,
 ) -> tuple[Flask, str, QuizSolver]:
     """Create and configure the Flask app, session token, and QuizSolver."""
     default_profile = resolve_profile_key(default_profile)
@@ -101,12 +219,45 @@ def create_app(
         solver.set_spectator_stopped(bool(default_stop_on_spectator))
     elif DEFAULT_STOP_ON_SPECTATOR:
         solver.set_spectator_stopped(True)
+    _fallback_night_turbo = bool(DEFAULT_NIGHT_TURBO)
+
+    def _get_night_turbo() -> bool:
+        if not is_night_turbo_window():
+            return False
+        fn = getattr(solver, "is_night_turbo", None)
+        return bool(fn()) if callable(fn) else _fallback_night_turbo
+
+    def _set_night_turbo(val: bool) -> bool:
+        nonlocal _fallback_night_turbo
+        eff_val = bool(val) and is_night_turbo_window()
+        _fallback_night_turbo = eff_val
+        fn = getattr(solver, "set_night_turbo", None)
+        return bool(fn(eff_val)) if callable(fn) else _fallback_night_turbo
+
+    def _get_spectator_stopped() -> bool:
+        fn = getattr(solver, "is_spectator_stopped", None)
+        return bool(fn()) if callable(fn) else False
+
+    if default_night_turbo is not None:
+        _set_night_turbo(bool(default_night_turbo))
+    elif DEFAULT_NIGHT_TURBO:
+        _set_night_turbo(True)
 
     token = session_token or secrets.token_urlsafe(16)
     app = Flask(__name__, template_folder="templates")
     app.json.compact = True
     app.json.sort_keys = False
+    event_bus = QuizEventBus(maxlen=400)
+    app.extensions["quiz_event_bus"] = event_bus
+    if hasattr(solver, "set_event_emitter"):
+        solver.set_event_emitter(event_bus.emit)
+    if getattr(solver, "client", None) is not None and hasattr(solver.client, "set_event_hook"):
+        solver.client.set_event_hook(event_bus.emit)
     solver.client.start_keepalive_heartbeat()
+
+    def _emit_route_log(line: str, level: str = "info") -> None:
+        if not isinstance(sys.stdout, _StdoutEventTee):
+            event_bus.emit("log", {"line": line, "level": level})
 
     def _is_authorized() -> bool:
         return (
@@ -122,14 +273,117 @@ def create_app(
                 "default_profile": default_profile,
                 "primary_model": PRIMARY_MODEL,
                 "backup_model": BACKUP_MODEL,
+                "night_turbo": _get_night_turbo(),
+                "night_turbo_allowed": is_night_turbo_window(),
+                "night_turbo_model": NIGHT_TURBO_MODEL,
                 "profiles": list(MODEL_PROFILES.keys()),
                 "transition_settle_ms": settle_ms,
                 "capture_poll_ms": CAPTURE_POLL_MS,
                 "effective_poll_ms": effective_poll_ms,
                 "stable_consecutive_frames": STABLE_CONSECUTIVE_FRAMES,
-                "stop_on_spectator": solver.is_spectator_stopped(),
+                "stop_on_spectator": _get_spectator_stopped(),
             }
         ), 200
+
+    @app.route("/config", methods=["GET", "POST"])
+    def config_endpoint() -> tuple[Any, int]:
+        if not _is_authorized():
+            return jsonify({"error": "unauthorized"}), 403
+        allowed = is_night_turbo_window()
+        note = ""
+        if request.method == "POST":
+            payload = request.get_json(silent=True) or {}
+            if "night_turbo" in payload:
+                requested = bool(payload.get("night_turbo"))
+                enabled = _set_night_turbo(requested)
+                if requested and not allowed:
+                    note = "Turbo Malam nonaktif otomatis di luar 20:00-08:00 WIB."
+                    msg = "[CONFIG] Turbo Malam: OFF (di luar jendela 20:00-08:00 WIB)"
+                else:
+                    msg = (
+                        f"[CONFIG] Turbo Malam: ON ({NIGHT_TURBO_MODEL} untuk TEXT-ONLY)"
+                        if enabled
+                        else "[CONFIG] Turbo Malam: OFF (Stack Standar)"
+                    )
+                print(msg, flush=True)
+                _emit_route_log(msg, "info")
+                event_bus.emit(
+                    "state",
+                    {
+                        "night_turbo": enabled,
+                        "night_turbo_allowed": allowed,
+                        "night_turbo_model": NIGHT_TURBO_MODEL,
+                    },
+                )
+        resp_body: dict[str, Any] = {
+            "ok": True,
+            "night_turbo": _get_night_turbo(),
+            "night_turbo_allowed": allowed,
+            "night_turbo_model": NIGHT_TURBO_MODEL,
+            "stop_on_spectator": _get_spectator_stopped(),
+            "default_profile": default_profile,
+            "default_search_mode": default_search_mode,
+            "transition_settle_ms": settle_ms,
+        }
+        if note:
+            resp_body["night_turbo_note"] = note
+        return jsonify(resp_body), 200
+
+    @app.route("/events")
+    def events_stream() -> Response | tuple[Any, int]:
+        if not _is_authorized():
+            return jsonify({"error": "unauthorized"}), 403
+        raw_since = request.headers.get("Last-Event-ID") or request.args.get("since") or "0"
+        try:
+            since_seq = max(0, int(raw_since))
+        except (TypeError, ValueError):
+            since_seq = 0
+        once_only = str(request.args.get("once") or "").strip().lower() in ("1", "true", "yes")
+
+        def _format_sse(seq: int, ev_name: str, data_obj: dict[str, Any]) -> str:
+            return f"id: {seq}\nevent: {ev_name}\ndata: {json.dumps(data_obj, ensure_ascii=False)}\n\n"
+
+        @stream_with_context
+        def _gen():
+            sub_q = event_bus.subscribe()
+            sent_seq = since_seq
+            try:
+                init_state = {
+                    **event_bus.last_state(),
+                    "night_turbo": _get_night_turbo(),
+                    "night_turbo_allowed": is_night_turbo_window(),
+                    "night_turbo_model": NIGHT_TURBO_MODEL,
+                    "spectator_stopped": _get_spectator_stopped(),
+                    "default_profile": default_profile,
+                }
+                yield _format_sse(max(sent_seq, event_bus.current_seq()), "state", init_state)
+                for ev in event_bus.snapshot_since(sent_seq):
+                    ev_seq = int(ev.get("seq", 0))
+                    if ev_seq > sent_seq:
+                        sent_seq = ev_seq
+                        yield _format_sse(ev_seq, str(ev.get("event") or "log"), dict(ev.get("data") or {}))
+                if once_only:
+                    return
+                while True:
+                    try:
+                        ev = sub_q.get(timeout=10.0)
+                    except queue.Empty:
+                        yield ": keepalive\n\n"
+                        continue
+                    if ev is None:
+                        break
+                    ev_seq = int(ev.get("seq", 0))
+                    if ev_seq <= sent_seq:
+                        continue
+                    sent_seq = ev_seq
+                    yield _format_sse(ev_seq, str(ev.get("event") or "log"), dict(ev.get("data") or {}))
+            finally:
+                event_bus.unsubscribe(sub_q)
+
+        resp = Response(_gen(), mimetype="text/event-stream")
+        resp.headers["Cache-Control"] = "no-cache, no-transform"
+        resp.headers["X-Accel-Buffering"] = "no"
+        return resp
 
     @app.route("/")
     def index() -> Response:
@@ -148,7 +402,10 @@ def create_app(
             capture_poll_ms=CAPTURE_POLL_MS,
             effective_poll_ms=effective_poll_ms,
             stable_consecutive_frames=STABLE_CONSECUTIVE_FRAMES,
-            default_stop_on_spectator=solver.is_spectator_stopped(),
+            default_stop_on_spectator=_get_spectator_stopped(),
+            default_night_turbo=_get_night_turbo(),
+            night_turbo_allowed=is_night_turbo_window(),
+            night_turbo_model=NIGHT_TURBO_MODEL,
         )
         return Response(html, mimetype="text/html")
 
@@ -210,7 +467,10 @@ def create_app(
         if action in ("stop", "pause", "disable", "off"):
             stopped = solver.set_spectator_stopped(True)
             cancelled = solver.cancel_inflight(spectator_only=True)
-            print(f"[SPECTATOR-CONTROL] action=stop cancelled={cancelled}", flush=True)
+            msg_stop = f"[SPECTATOR-CONTROL] action=stop cancelled={cancelled}"
+            print(msg_stop, flush=True)
+            _emit_route_log(msg_stop, "warn")
+            event_bus.emit("state", {"phase": "SPECTATOR_PAUSED", "spectator": True, "spectator_stopped": stopped})
             return jsonify(
                 {
                     "ok": True,
@@ -222,6 +482,8 @@ def create_app(
         if action in ("start", "resume", "enable", "on"):
             stopped = solver.set_spectator_stopped(False)
             print("[SPECTATOR-CONTROL] action=start", flush=True)
+            _emit_route_log("[SPECTATOR-CONTROL] action=start", "info")
+            event_bus.emit("state", {"spectator_stopped": stopped})
             return jsonify(
                 {
                     "ok": True,
@@ -361,6 +623,19 @@ def create_app(
             )
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
+        if isinstance(body, dict) and not isinstance(sys.stdout, _StdoutEventTee):
+            phase_b = str(body.get("phase") or "")
+            if phase_b == "FULL_CARD":
+                _emit_route_log(
+                    f"[{body.get('decision', 'SOLVED')} | {body.get('payload_mode', 'TEXT-ONLY')}] "
+                    f"{body.get('model', '')} -> JAWABAN: {body.get('answer', '')}",
+                    "warn" if body.get("needs_check") else "info",
+                )
+            elif phase_b == "QUESTION_ONLY":
+                _emit_route_log(
+                    f"[PRESOLVE | {body.get('decision', 'PREDICTED')}] {body.get('predicted_answer', '')}",
+                    "info",
+                )
         return jsonify(body), status
 
     return app, token, solver

@@ -165,7 +165,38 @@ def detect_active_phone_viewport(
                     vh = vy2 - vy1
                     title_trimmed = True
 
-    if vx1 <= 2 and vy1 <= 2 and vx2 >= (w - 2) and vy2 >= (h - 2) and not title_trimmed:
+    # Stage-0B: Trim top Android status bar (0..5.5%) and bottom Android 3-button nav bar (93.5%..100%)
+    sys_trimmed = False
+    if vh >= 160 and vw >= 80:
+        max_top_sys = min(vy2 - vy1 - 80, max(3, int(vh * 0.055)))
+        top_sys = 0
+        while top_sys < max_top_sys:
+            row_b = arr[vy1 + top_sys, vx1:vx2].astype(np.float32, copy=False)
+            rl = 0.299 * row_b[:, 0] + 0.587 * row_b[:, 1] + 0.114 * row_b[:, 2]
+            if float((rl < 30.0).mean()) >= 0.68:
+                top_sys += 1
+            else:
+                break
+        if top_sys >= 3:
+            vy1 += top_sys
+            sys_trimmed = True
+
+        cur_vh = vy2 - vy1
+        max_bot_sys = min(cur_vh - 80, max(3, int(cur_vh * 0.065)))
+        bot_sys = 0
+        while bot_sys < max_bot_sys:
+            row_b = arr[vy2 - 1 - bot_sys, vx1:vx2].astype(np.float32, copy=False)
+            rl = 0.299 * row_b[:, 0] + 0.587 * row_b[:, 1] + 0.114 * row_b[:, 2]
+            if float((rl < 30.0).mean()) >= 0.68:
+                bot_sys += 1
+            else:
+                break
+        if bot_sys >= 3:
+            vy2 -= bot_sys
+            sys_trimmed = True
+        vh = vy2 - vy1
+
+    if vx1 <= 2 and vy1 <= 2 and vx2 >= (w - 2) and vy2 >= (h - 2) and not title_trimmed and not sys_trimmed:
         return (0, 0, w, h), False
     return (vx1, vy1, vw, vh), True
 
@@ -908,8 +939,8 @@ def count_visual_option_rows(
             | ((g > r + 20) & (g > 85))
             | ((r > g + 35) & (r > 165))
         )
-        is_dark_ink = (luma < 190) & (chroma < 52) & (~is_orange_dot)
-        has_container_px = (diff_w >= 10) & (~is_orange_dot)
+        is_dark_ink = (luma < 205.0) & (chroma < 56) & (~is_orange_dot)
+        has_container_px = ((diff_w >= 5) | (luma < 244.0)) & (~is_orange_dot)
 
         bx0, bx1 = max(0, int(sw * 0.03)), min(sw, int(sw * 0.15))
         tx0, tx1 = max(bx1, int(sw * 0.14)), min(sw, int(sw * 0.88))

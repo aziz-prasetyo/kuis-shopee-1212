@@ -42,8 +42,32 @@ def is_default_thinking_model(model_id: str) -> bool:
 SUMOPOD_BASE_URL = os.getenv("SUMOPOD_BASE_URL", "https://ai.sumopod.com/v1").rstrip("/")
 SUMOPOD_USER_INFO_URL = os.getenv("SUMOPOD_USER_INFO_URL", "https://ai.sumopod.com/v2/user/info")
 
-PRIMARY_MODEL = "gpt-5.6-luna"
-BACKUP_MODEL = "gemini/gemini-3.1-flash-lite"
+PRIMARY_MODEL = "gpt-6-luna"
+BACKUP_MODEL = "claude-haiku-5-5"
+NIGHT_TURBO_MODEL = "deepseek-v4.1-flash:night"
+DEFAULT_NIGHT_TURBO = os.getenv("QUIZ_NIGHT_TURBO", "0").strip().lower() in ("1", "true", "yes")
+
+
+def is_night_turbo_window(now_wib: Any = None) -> bool:
+    """Return True strictly during 20:00–07:59 WIB (UTC+7); False during 08:00–19:59 WIB."""
+    from datetime import datetime, timedelta, timezone
+
+    wib_tz = timezone(timedelta(hours=7))
+    if now_wib is None:
+        dt = datetime.now(wib_tz)
+    elif getattr(now_wib, "tzinfo", None) is None:
+        dt = now_wib
+    else:
+        dt = now_wib.astimezone(wib_tz)
+    return bool(dt.hour >= 20 or dt.hour < 8)
+
+MODEL_RUNTIME_FALLBACKS: dict[str, str] = {
+    "gpt-6-luna": "gpt-5.6-luna",
+    "gemini/gemini-3.8-flash": "gemini/gemini-3.5-flash",
+    "claude-haiku-5-5": "gemini/gemini-3.5-flash-lite",
+    "gemini/gemini-3.5-flash-lite": "gemini/gemini-3.1-flash-lite",
+    "deepseek-v4.1-flash:night": "gpt-6-luna",
+}
 
 MODEL_SPECS: dict[str, dict[str, Any]] = {
     "gemini/gemini-3-flash-preview": {
@@ -115,6 +139,24 @@ MODEL_SPECS: dict[str, dict[str, Any]] = {
     },
     "gemini/gemini-3.8-flash": {
         "short": "gemini-3.8-flash",
+        "vote_label": "G3.8",
+        "provider": "google",
+        "provider_code": "G",
+        "supports_vision": True,
+        "supports_json_object": True,
+        "supports_json_schema": True,
+        "supports_reasoning_effort": True,
+        "supports_thinking_extra_body": False,
+        "supports_temperature": True,
+        "supports_top_p": True,
+        "supports_seed": False,
+        "default_reasoning_effort": "low",
+        "est_in_per_1m": 0.75,
+        "est_out_per_1m": 3.75,
+    },
+    "gemini/gemini-3.5-flash-lite": {
+        "short": "gemini-3.5-flash-lite",
+        "vote_label": "G3.5L",
         "provider": "google",
         "provider_code": "G",
         "supports_vision": True,
@@ -128,22 +170,6 @@ MODEL_SPECS: dict[str, dict[str, Any]] = {
         "default_reasoning_effort": "low",
         "est_in_per_1m": 0.30,
         "est_out_per_1m": 2.50,
-    },
-    "gemini/gemini-3.5-flash-lite": {
-        "short": "gemini-3.5-flash-lite",
-        "provider": "google",
-        "provider_code": "G",
-        "supports_vision": True,
-        "supports_json_object": True,
-        "supports_json_schema": True,
-        "supports_reasoning_effort": True,
-        "supports_thinking_extra_body": False,
-        "supports_temperature": True,
-        "supports_top_p": True,
-        "supports_seed": False,
-        "default_reasoning_effort": "low",
-        "est_in_per_1m": 0.10,
-        "est_out_per_1m": 0.40,
     },
     "claude-sonnet-5-5": {
         "short": "claude-sonnet-5-5",
@@ -177,6 +203,7 @@ MODEL_SPECS: dict[str, dict[str, Any]] = {
     },
     "claude-haiku-5-5": {
         "short": "claude-haiku-5-5",
+        "vote_label": "Haiku",
         "provider": "anthropic",
         "provider_code": "C",
         "supports_vision": True,
@@ -255,6 +282,7 @@ MODEL_SPECS: dict[str, dict[str, Any]] = {
     },
     "gpt-6-luna": {
         "short": "gpt-6-luna",
+        "vote_label": "Luna",
         "provider": "openai",
         "provider_code": "O",
         "supports_vision": True,
@@ -262,9 +290,13 @@ MODEL_SPECS: dict[str, dict[str, Any]] = {
         "supports_json_schema": True,
         "supports_reasoning_effort": True,
         "supports_thinking_extra_body": False,
-        "default_reasoning_effort": "low",
-        "est_in_per_1m": 0.25,
-        "est_out_per_1m": 2.00,
+        "supports_temperature": True,
+        "supports_top_p": True,
+        "supports_seed": True,
+        "default_reasoning_effort": None,
+        "default_max_tokens": 768,
+        "est_in_per_1m": 0.10,
+        "est_out_per_1m": 0.50,
     },
     "gpt-4.1-mini": {
         "short": "gpt-4.1-mini",
@@ -339,6 +371,7 @@ MODEL_SPECS: dict[str, dict[str, Any]] = {
     },
     "deepseek-v4.1-flash:night": {
         "short": "v4.1-night",
+        "vote_label": "DS-Night",
         "provider": "deepseek",
         "provider_code": "D",
         "supports_vision": False,
@@ -438,8 +471,8 @@ MODEL_SPECS: dict[str, dict[str, Any]] = {
         "supports_reasoning_effort": True,
         "supports_thinking_extra_body": False,
         "default_reasoning_effort": None,
-        "default_max_tokens": 768,
-        "min_max_tokens": 0,
+        "default_max_tokens": 1024,
+        "min_max_tokens": 1024,
         "est_in_per_1m": 0.50,
         "est_out_per_1m": 3.00,
     },
@@ -676,32 +709,34 @@ MODEL_PROFILES: dict[str, dict[str, Any]] = {
         "label": "Eco-Smart (Murah, Cepat, & Tepat)",
         "routing": "eco_smart",
         "payload_preference": "text_first",
-        "primary_model": "gpt-5.6-luna",
-        "verifier_model": "gemini/gemini-3.1-flash-lite",
+        "primary_model": "gpt-6-luna",
+        "verifier_model": "claude-haiku-5-5",
         "riddle_primary_model": "qwen4-max",
         "riddle_primary_reasoning_effort": None,
         "riddle_primary_thinking_budget": 160,
         "riddle_primary_max_tokens": 480,
         "riddle_dual_cutoff_sec": 7.2,
-        "riddle_verifier_model": "gemini/gemini-3.5-flash",
-        "cipher_verifier_model": "gemini/gemini-3.5-flash",
-        "lyric_verifier_model": "gemini/gemini-3.5-flash",
-        "fast_hedge_model": "gemini/gemini-3.1-flash-lite",
-        "wordplay_seeds_model": "gemini/gemini-3.1-flash-lite",
-        "wordplay_seeds_max_tokens": 110,
-        "wordplay_seeds_timeout_sec": 2.4,
-        "fast_backup_model": "gemini/gemini-3.1-flash-lite",
+        "riddle_verifier_model": "gemini/gemini-3.8-flash",
+        "cipher_verifier_model": "gemini/gemini-3.8-flash",
+        "lyric_verifier_model": "gemini/gemini-3.8-flash",
+        "emoji_verifier_model": "gemini/gemini-3.8-flash",
+        "pop_culture_verifier_model": "gemini/gemini-3.8-flash",
+        "fast_hedge_model": "claude-haiku-5-5",
+        "wordplay_seeds_model": "claude-haiku-5-5",
+        "wordplay_seeds_max_tokens": 180,
+        "wordplay_seeds_timeout_sec": 2.0,
+        "fast_backup_model": "claude-haiku-5-5",
         "fast_backup_trigger_sec": 3.6,
         "fast_backup_max_tokens": 280,
         "joke_hedge_trigger_sec": 3.8,
-        "joke_hedge_model": "gpt-5.6-luna",
+        "joke_hedge_model": "gpt-6-luna",
         "joke_hedge_reasoning_effort": "low",
         "joke_hedge_max_tokens": 320,
-        "vision_fallback_model": "gemini/gemini-3.1-flash-lite",
-        "vision_secondary_fallback_model": "gemini/gemini-3-flash-preview",
-        "verifier_vision_fallback": "gemini/gemini-3.1-flash-lite",
-        "hedge_vision_fallback": "gemini/gemini-3.1-flash-lite",
-        "backup_model": "gemini/gemini-3.1-flash-lite",
+        "vision_fallback_model": "claude-haiku-5-5",
+        "vision_secondary_fallback_model": "gemini/gemini-3.8-flash",
+        "verifier_vision_fallback": "claude-haiku-5-5",
+        "hedge_vision_fallback": "gemini/gemini-3.5-flash-lite",
+        "backup_model": "gemini/gemini-3.5-flash-lite",
         "authority_priority": ["primary", "verifier"],
         "primary_reasoning_effort": None,
         "primary_max_tokens": 768,
@@ -725,7 +760,7 @@ MODEL_PROFILES: dict[str, dict[str, Any]] = {
         "hedge_trigger_sec": 2.6,
         "presolve_hedge_trigger_sec": 1.9,
         "hedge_grace_sec": 0.35,
-        "emergency_rescue_model": "gemini/gemini-3.5-flash",
+        "emergency_rescue_model": "gemini/gemini-3.8-flash",
         "emergency_rescue_reasoning_effort": "low",
         "emergency_rescue_max_tokens": 384,
         "emergency_rescue_trigger_sec": 5.0,
@@ -755,12 +790,12 @@ MODEL_PROFILES: dict[str, dict[str, Any]] = {
         "image_detail": "high",
     },
     "pay_to_win": {
-        "label": "Pay-to-Win (D-Day 3-Vendor: G3.5-Flash + GPT-5.6-Luna + Qwen4-Max)",
+        "label": "Pay-to-Win (D-Day 3-Vendor: G3.8-Flash + GPT-6-Luna + Qwen4-Max)",
         "routing": "tri_ensemble",
         "payload_preference": "text_first",
         "primary_model": "qwen4-max",
-        "backup_model": "gpt-5.6-luna",
-        "flagship_models": ("qwen4-max", "gemini/gemini-3.5-flash"),
+        "backup_model": "gpt-6-luna",
+        "flagship_models": ("qwen4-max", "gemini/gemini-3.8-flash"),
         "ensemble_models": [
             {
                 "model_id": "qwen4-max",
@@ -769,33 +804,33 @@ MODEL_PROFILES: dict[str, dict[str, Any]] = {
                 "code": "Q4",
                 "reasoning_effort": None,
                 "max_tokens": 1024,
-                "vision_fallback_model": "gemini/gemini-3.1-flash-lite",
-                "vision_fallback_label": "G3.1-Lite",
-                "vision_fallback_code": "G3.1L",
+                "vision_fallback_model": "gemini/gemini-3.5-flash-lite",
+                "vision_fallback_label": "G3.5-Lite",
+                "vision_fallback_code": "G3.5L",
                 "vision_fallback_max_tokens": 512,
                 "vision_fallback_reasoning_effort": "low",
                 "priority": 1,
             },
             {
-                "model_id": "gemini/gemini-3.5-flash",
-                "label": "G3.5-Flash",
+                "model_id": "gemini/gemini-3.8-flash",
+                "label": "G3.8-Flash",
                 "provider": "google",
-                "code": "G3.5",
+                "code": "G3.8",
                 "reasoning_effort": "low",
                 "max_tokens": 1024,
                 "priority": 2,
             },
             {
-                "model_id": "gpt-5.6-luna",
-                "label": "GPT-5.6-Luna",
+                "model_id": "gpt-6-luna",
+                "label": "GPT-6-Luna",
                 "provider": "openai",
                 "code": "Luna",
                 "reasoning_effort": None,
                 "max_tokens": 1024,
-                "vision_fallback_model": "gpt-4o",
-                "vision_fallback_label": "GPT-4o",
-                "vision_fallback_code": "4o",
-                "vision_fallback_max_tokens": 320,
+                "vision_fallback_model": "claude-haiku-5-5",
+                "vision_fallback_label": "Haiku-5.5",
+                "vision_fallback_code": "Haiku",
+                "vision_fallback_max_tokens": 1024,
                 "priority": 3,
             },
         ],
@@ -803,29 +838,37 @@ MODEL_PROFILES: dict[str, dict[str, Any]] = {
         "ensemble_cutoff_sec": ENSEMBLE_CUTOFF_SEC,
         "riddle_dual_cutoff_sec": 7.2,
         "zero_result_deadline_sec": 8.0,
-        "wordplay_seeds_model": "gemini/gemini-3.1-flash-lite",
-        "wordplay_seeds_max_tokens": 110,
-        "wordplay_seeds_timeout_sec": 2.4,
-        "fast_backup_model": "gemini/gemini-3.1-flash-lite",
-        "fast_backup_trigger_sec": 3.6,
-        "fast_backup_max_tokens": 280,
+        "wordplay_seeds_model": "claude-haiku-5-5",
+        "wordplay_seeds_max_tokens": 180,
+        "wordplay_seeds_timeout_sec": 2.0,
         "joke_hedge_trigger_sec": 3.8,
-        "joke_hedge_model": "gpt-5.6-luna",
+        "joke_hedge_model": "gpt-6-luna",
         "joke_hedge_reasoning_effort": "low",
         "joke_hedge_max_tokens": 320,
-        "arbiter_immediate_risk_prefixes": ("lyric_pop:", "cipher_decode:", "riddle_pun:", "riddle_state:", "riddle_joke:", "trick_logic:"),
+        "arbiter_immediate_risk_prefixes": (
+            "emoji_visual_puzzle:",
+            "lyric_translation:",
+            "lyric_pop:",
+            "pop_culture_media:",
+            "cipher_decode:",
+            "riddle_pun:",
+            "riddle_state:",
+            "riddle_joke:",
+            "trick_logic:",
+        ),
         "arbiter_stall_trigger_sec": 2.6,
         "symmetric_stall_backup_sec": 3.6,
         "split_zero_byte_grace_sec": 2.2,
         "split_zero_byte_cap_sec": 5.8,
         "single_zero_byte_release_sec": 5.4,
         "complex_single_zero_byte_release_sec": 6.2,
-        "fast_backup_model": "gemini/gemini-3.1-flash-lite",
-        "fast_backup_label": "G3.1-Lite",
-        "fast_backup_code": "G3.1L",
+        "fast_backup_model": "claude-haiku-5-5",
+        "fast_backup_label": "Haiku-5.5",
+        "fast_backup_code": "Haiku",
         "fast_backup_reasoning_effort": None,
         "fast_backup_thinking_budget": 0,
         "fast_backup_max_tokens": 280,
+        "fast_backup_trigger_sec": 3.6,
         "thinking_enabled": True,
         "reasoning_effort": "low",
         "max_tokens": 1024,
@@ -912,25 +955,25 @@ class LayoutCalibration:
     min_vw: int = 240
     min_vh: int = 560
 
-    # Upper stats & screen-state bands (normalized to trimmed phone viewport)
-    active_stats_y0: float = 0.115
-    active_stats_y1: float = 0.215
+    # Upper stats & screen-state bands (normalized to Stage-0B pure-app phone viewport)
+    active_stats_y0: float = 0.092
+    active_stats_y1: float = 0.185
     active_stats_blue_min: float = 0.38
     spectator_blue_max: float = 0.12
-    spectator_card_top_min: float = 0.260
+    spectator_card_top_min: float = 0.240
 
-    # Card height window (excludes short Ruang Tunggu cards & bottom nav overlay > 0.82)
-    card_scan_y0: float = 0.180
-    card_scan_y1: float = 0.820
+    # Card height window (excludes short Ruang Tunggu cards & bottom nav overlay)
+    card_scan_y0: float = 0.175
+    card_scan_y1: float = 0.840
     card_min_height_frac: float = 0.270
     card_max_height_frac: float = 0.560
 
     # Post-Quiz Summary (Hasil Akhir) blue card + gold coin + Klaim CTA
-    summary_blue_y0: float = 0.240
-    summary_blue_y1: float = 0.370
+    summary_blue_y0: float = 0.215
+    summary_blue_y1: float = 0.355
     summary_blue_ratio_min: float = 0.55
-    summary_cta_y0: float = 0.515
-    summary_cta_y1: float = 0.605
+    summary_cta_y0: float = 0.525
+    summary_cta_y1: float = 0.610
     summary_cta_blue_min: float = 0.40
 
     # Card-internal vertical bounds (normalized to snapped card height ch)

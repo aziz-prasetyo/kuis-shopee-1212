@@ -56,6 +56,7 @@ QUIZ_JSON_SCHEMA: dict[str, Any] = {
         "has_alt_interpretation": {"type": "boolean"},
         "alt_letter": {"type": "string", "enum": ["", "A", "B", "C", "D"]},
         "backup_letter": {"type": "string", "enum": ["", "A", "B", "C", "D"]},
+        "backup_reason": {"type": "string"},
     },
     "required": [
         "reasoning",
@@ -67,6 +68,7 @@ QUIZ_JSON_SCHEMA: dict[str, Any] = {
         "has_alt_interpretation",
         "alt_letter",
         "backup_letter",
+        "backup_reason",
     ],
     "additionalProperties": False,
 }
@@ -161,7 +163,7 @@ WEB_SEARCH_TOOL: dict[str, Any] = {
 USER_VISION_PROMPT = (
     "Baca soal serta opsi A-D secara teliti, verifikasi hitungan/aturan di 'reasoning' lebih dulu (maks 18 kata), "
     "lalu pastikan 'letter' dan 'text' persis sama dengan kesimpulan Anda dalam JSON Reason-First "
-    "(reasoning, letter, text, confidence_tier, domain, question_type, has_alt_interpretation, alt_letter, backup_letter) "
+    "(reasoning, letter, text, confidence_tier, domain, question_type, has_alt_interpretation, alt_letter, backup_letter, backup_reason) "
     "tanpa menyalin ulang soal/opsi."
 )
 
@@ -172,26 +174,40 @@ RIDDLE_STATE_USER_ADDENDUM = (
 )
 
 RIDDLE_PUN_USER_ADDENDUM = (
-    "[Audit 4 Opsi Plesetan (pikir <=90 kata):]\n"
+    "[Audit 7-Lensa Plesetan A-D (pikir <=95 kata):]\n"
     "1) Uji SEMUA opsi A, B, C, D berurutan terhadap [WORDPLAY_SEEDS]—jangan berhenti di ide pertama.\n"
-    "2) Utamakan opsi receh/sehari-hari di atas jebakan harfiah atau metafora lokasi fisik: cek akar slang + "
-    "akhiran (-in/-an) berbunyi aksi/frasa harian, komponen harfiah, & mengeja pelafalan Indonesia (hanya kemiripan bunyi ucapan). "
-    "TOLAK pemecahan suku kata atau akronim mengada-ada yang tidak lazim dipakai; pilih pun natural yang langsung klik.\n"
-    "3) Kembalikan JSON ringkas: letter, answer, backup_letter, alasan (1 kalimat mekanisme pun), "
-    "confidence_tier, question_type='PUN_JOKE_AMBIGUOUS', has_alt_interpretation=true, alt_letter, "
-    "punchline_type, punchline_strength (EXACT_CLASSIC_PUN|PLAUSIBLE_PUN|STRETCHED_OR_LITERAL), "
-    "en_idioms, phonetic_hits."
+    "2) Cek 7 mekanisme umum: (1) idiom/bunyi EN-ID; (2) akar slang + akhiran (-in/-an) & mengeja pelafalan Indonesia / singkatan; (3) akhiran/suku kata berbunyi sapaan/aksi Indonesia; "
+    "(4) bahan tersembunyi/bidak/sub-komponen lalu uji bunyi & harfiahnya; (5) nama mirip bunyi + warna/atribut; "
+    "(6) geser 1 vokal/acara/sains bermakna ganda; (7) jebakan urutan kata atau metafora lokasi fisik pada teks soal.\n"
+    "TOLAK pemecahan suku kata, akronim mengada-ada, atau hanya kemiripan bunyi ucapan yang tidak lazim; pilih pun natural yang langsung klik. "
+    "3) Kembalikan JSON ringkas: letter, answer, backup_letter, backup_reason (<=14 kata alasan opsi ke-2), "
+    "alasan (1 kalimat mekanisme pun), confidence_tier, question_type='PUN_JOKE_AMBIGUOUS', "
+    "has_alt_interpretation=true, alt_letter, punchline_type, "
+    "punchline_strength (EXACT_CLASSIC_PUN|PLAUSIBLE_PUN|STRETCHED_OR_LITERAL), en_idioms, phonetic_hits."
 )
 
 RIDDLE_JOKE_USER_ADDENDUM = (
-    "[Audit 4 Opsi Receh (pikir <=90 kata):]\n"
+    "[Audit 7-Lensa Receh A-D (pikir <=95 kata):]\n"
     "1) Uji SEMUA opsi A, B, C, D berurutan terhadap [WORDPLAY_SEEDS]—jangan berhenti di ide pertama.\n"
-    "2) Utamakan opsi sederhana/sehari-hari di atas jebakan buku teks: cek (a) akar slang 2-suku-kata + "
-    "akhiran (-in/-an) berbunyi aksi/frasa harian, (b) komponen harfiah, (c) pun suku kata/EN-ID. "
-    "TOLAK akronim mengada-ada atau pemecahan suku kata paksaan yang tidak lazim; pilih logika receh natural yang langsung klik.\n"
-    "3) Kembalikan JSON ringkas: letter, answer, backup_letter, alasan (1 kalimat mekanisme pun), "
-    "confidence_tier, question_type='PUN_JOKE_AMBIGUOUS', has_alt_interpretation=true, alt_letter, "
-    "punchline_type, punchline_strength (EXACT_CLASSIC_PUN|PLAUSIBLE_PUN|STRETCHED_OR_LITERAL)."
+    "2) Cek 7 mekanisme umum: (1) idiom/bunyi EN-ID; (2) akar slang 2-suku-kata + (-in/-an); (3) suku kata/akhiran berbunyi sapaan/aksi; "
+    "(4) bahan tersembunyi/komponen harfiah/bidak khas opsi lalu cek bunyi & harfiahnya; (5) ganti nama mirip bunyi + atribut; "
+    "(6) geser vokal/acara/makna ganda sains; (7) jebakan urutan harfiah soal.\n"
+    "TOLAK akronim mengada-ada atau pemecahan suku kata paksaan; pilih logika receh natural yang langsung klik. "
+    "3) Kembalikan JSON ringkas: letter, answer, backup_letter, backup_reason (<=14 kata alasan opsi ke-2), "
+    "alasan (1 kalimat mekanisme pun), confidence_tier, question_type='PUN_JOKE_AMBIGUOUS', "
+    "has_alt_interpretation=true, alt_letter, punchline_type, "
+    "punchline_strength (EXACT_CLASSIC_PUN|PLAUSIBLE_PUN|STRETCHED_OR_LITERAL)."
+)
+
+EMOJI_VISUAL_ADDENDUM = (
+    "[Aturan Teka-Teki Emoji/Visual]: Baca SEMUA emoji dari kiri ke kanan secara cermat (ikon objek, ekspresi, aksi, latar, tempat); "
+    "rangkai makna visual atau plot yang terbentuk lalu petakan ke judul/istilah paling tepat pada opsi A-D tanpa menebak acak."
+)
+
+LYRIC_TRANSLATION_ADDENDUM = (
+    "[Protokol Lirik Terjemahan Anti-Halusinasi]: 1) Terjemahkan balik kutipan lirik secara mental ke teks asli Indonesia/Inggris "
+    "(uji padanan harfiah maupun puitis); 2) Cocokkan HANYA dengan lagu hits nyata milik tiap opsi A-D—DILARANG keras mengarang judul lagu fiktif; "
+    "3) Verifikasi pasangan tepat penyanyi dan judul lagu sebelum memilih, dan isi backup_letter + backup_reason jika masih ragu."
 )
 
 STRING_COUNT_PUZZLE_ADDENDUM = (
@@ -241,6 +257,10 @@ def _normalize_archetype_kind(riddle_mode: str | bool = "", archetype_tag: str =
             continue
         if raw.startswith("string_count_puzzle:") or raw == "string_count_puzzle":
             return "string_count"
+        if raw.startswith("emoji_visual_puzzle:") or raw == "emoji_visual_puzzle":
+            return "emoji_visual"
+        if raw.startswith("lyric_translation:") or raw == "lyric_translation":
+            return "lyric_translation"
         if raw.startswith("trick_logic:") or raw == "trick_logic":
             return "trick_logic"
         if raw.startswith("niche_local_trivia:") or raw == "niche_local_trivia":
@@ -270,7 +290,11 @@ def _append_archetype_addenda(
         parts.append(RIDDLE_STATE_USER_ADDENDUM)
 
     arch = _normalize_archetype_kind(riddle_mode, archetype_tag)
-    if arch == "string_count":
+    if arch == "emoji_visual":
+        parts.append(EMOJI_VISUAL_ADDENDUM)
+    elif arch == "lyric_translation":
+        parts.append(LYRIC_TRANSLATION_ADDENDUM)
+    elif arch == "string_count":
         parts.append(STRING_COUNT_PUZZLE_ADDENDUM)
     elif arch == "trick_logic":
         parts.append(TRICK_LOGIC_ADDENDUM)
@@ -421,7 +445,7 @@ def build_ocr_fallback_user_prompt(
             f"```\n{clean_text}\n```\n\n"
             f"Baca soal serta opsi A-D dari teks OCR tersebut, verifikasi hitungan/aturan di 'reasoning' lebih dulu ({word_lim}), "
             "lalu pastikan 'letter' dan 'text' persis sama dengan kesimpulan tersebut dalam JSON ringkas urutan Reason-First "
-            "(reasoning, letter, text, confidence_tier, domain, question_type, has_alt_interpretation, alt_letter, backup_letter) "
+            "(reasoning, letter, text, confidence_tier, domain, question_type, has_alt_interpretation, alt_letter, backup_letter, backup_reason) "
             "tanpa menyalin ulang soal atau daftar opsi."
         ]
     if ev:
@@ -456,7 +480,8 @@ def build_riddle_lateral_system_prompt(
         '"confidence_tier":"HIGH_LOGIC|MODERATE_UNCERTAIN|LOW_GUESS",'
         '"punchline_type":"SYLLABLE_SYNONYM_PUN|LITERALIZED_COMPONENT|DOUBLE_MEANING|PHONETIC_PUN|LITERAL_OR_METAPHOR",'
         '"question_type":"PUN_JOKE_AMBIGUOUS","has_alt_interpretation":true,"alt_letter":"<literal decoy letter or empty>",'
-        '"backup_letter":"<second strongest option != letter or empty>"}'
+        '"backup_letter":"<second strongest option != letter or empty>",'
+        '"backup_reason":"<1 crisp sentence <=14 words why 2nd option is plausible or empty>"}'
     )
 
 
@@ -513,7 +538,8 @@ def build_system_prompt(
         '"letter": "A|B|C|D", "text": "<exact option text matching the reasoning conclusion without translating>", '
         f'"confidence_tier": "{"|".join(CONFIDENCE_TIERS)}", "domain": "{"|".join(DOMAIN_ENUM)}", '
         f'"question_type": "{"|".join(QUESTION_TYPE_ENUM)}", "has_alt_interpretation": false, "alt_letter": "", '
-        '"backup_letter": "<strongest backup option != letter whenever unsure or competing, else empty>"}. '
+        '"backup_letter": "<strongest backup option != letter whenever unsure or competing, else empty>", '
+        '"backup_reason": "<concise 1-sentence Indonesian rationale for backup option or empty>"}. '
         "Return ONLY the valid JSON object (no markdown fences) and do NOT include 'question' or 'options' fields."
         if json_mode
         else "5. COMPACT OUTPUT: Output STRICTLY one line: LETTER. EXACT OPTION TEXT."

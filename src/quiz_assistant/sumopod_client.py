@@ -24,6 +24,8 @@ from .config import (
     FORCE_IPV4,
     HARD_DEADLINE_SEC,
     KEEPALIVE_EXPIRY_SEC,
+    MODEL_RUNTIME_FALLBACKS,
+    NIGHT_TURBO_MODEL,
     RATE_LIMIT_COOLDOWN_SEC,
     SUMOPOD_BASE_URL,
     SUMOPOD_USER_INFO_URL,
@@ -803,6 +805,16 @@ def _extract_balanced_json_object(raw_text: str) -> dict[str, Any] | None:
         direct = json.loads(text)
         if isinstance(direct, dict):
             return direct
+        if isinstance(direct, list):
+            for item in direct:
+                if isinstance(item, dict):
+                    content = item.get("content")
+                    if isinstance(content, str) and content.strip():
+                        nested = _extract_balanced_json_object(content)
+                        if nested is not None:
+                            return nested
+                    if str(item.get("letter", "")).strip().upper()[:1] in ("A", "B", "C", "D"):
+                        return item
     except Exception:
         pass
 
@@ -949,6 +961,7 @@ def parse_quiz_response(raw_text: str) -> dict[str, Any]:
     has_alt_interpretation = False
     alt_letter_raw: Any = ""
     backup_letter_raw: Any = ""
+    backup_reason_raw: Any = ""
     idiom_variants: list[str] = []
     phonetic_scan: dict[str, str] = {}
 
@@ -985,6 +998,7 @@ def parse_quiz_response(raw_text: str) -> dict[str, Any]:
         has_alt_interpretation = _parse_bool_flag(parsed_obj.get("has_alt_interpretation", False))
         alt_letter_raw = parsed_obj.get("alt_letter", "")
         backup_letter_raw = parsed_obj.get("backup_letter", "")
+        backup_reason_raw = parsed_obj.get("backup_reason") or parsed_obj.get("alt_reason") or ""
         idiom_variants = _normalize_idiom_variants(
             parsed_obj.get("en_idioms") if parsed_obj.get("en_idioms") is not None else parsed_obj.get("idiom_variants")
         )
@@ -1031,12 +1045,16 @@ def parse_quiz_response(raw_text: str) -> dict[str, Any]:
             m_bkp = re.search(r'"backup_letter"\s*:\s*"([A-Da-d])"', raw)
             if m_bkp:
                 backup_letter_raw = m_bkp.group(1)
+            m_br = re.search(r'"(?:backup_reason|alt_reason)"\s*:\s*"((?:[^"\\]|\\.)*)', raw)
+            if m_br:
+                backup_reason_raw = m_br.group(1)
         else:
             letter, body, _ = parse_answer_text(raw)
             tier_name, self_conf = "MODERATE_UNCERTAIN", TIER_SCORE_MAP["MODERATE_UNCERTAIN"]
 
     alt_letter = _normalize_alt_letter(alt_letter_raw, letter)
     backup_letter = _normalize_alt_letter(backup_letter_raw, letter)
+    backup_reason = _flatten_reasoning_text(backup_reason_raw)
     if reasoning and re.fullmatch(r"[A-Da-d][\.\)\:\-]?", reasoning.strip()):
         reasoning = "Respons terpotong sebelum penjelasan lengkap — cek opsi di layar."
     if letter in options and not body:
@@ -1052,6 +1070,7 @@ def parse_quiz_response(raw_text: str) -> dict[str, Any]:
         "has_alt_interpretation": has_alt_interpretation,
         "alt_letter": alt_letter,
         "backup_letter": backup_letter,
+        "backup_reason": backup_reason,
         "en_idioms": idiom_variants,
         "phonetic_hits": phonetic_scan,
         "idiom_variants": idiom_variants,
@@ -1158,30 +1177,47 @@ def _normalize_seed_list(raw_val: Any, *, limit: int = 6, max_len: int = 40) -> 
 
 
 def parse_wordplay_seeds_response(raw_text: str) -> dict[str, Any]:
-    """Parse compact Phase-1 wordplay cue JSON (slang_synonyms, syllable_splits, en_idioms)."""
+    """Parse compact Phase-1 wordplay cue JSON across unified canonical and legacy keys."""
     raw = _strip_markdown_fences(raw_text)
     parsed_obj = _extract_balanced_json_object(raw)
-    slang_synonyms: list[str] = []
-    syllable_splits: list[str] = []
+    slang_roots: list[str] = []
+    syllable_puns: list[str] = []
+    literal_traits: list[str] = []
     en_idioms: list[str] = []
     if parsed_obj is not None:
-        slang_synonyms = _normalize_seed_list(parsed_obj.get("slang_synonyms"), limit=6, max_len=32)
-        syllable_splits = _normalize_seed_list(parsed_obj.get("syllable_splits"), limit=5, max_len=40)
-        en_idioms = _normalize_seed_list(parsed_obj.get("en_idioms"), limit=3, max_len=48)
+        slang_roots = _normalize_seed_list(
+            parsed_obj.get("slang_roots") or parsed_obj.get("slang_synonyms"),
+            limit=6,
+            max_len=36,
+        )
+        syllable_puns = _normalize_seed_list(
+            parsed_obj.get("syllable_puns") or parsed_obj.get("syllable_splits"),
+            limit=5,
+            max_len=44,
+        )
+        literal_traits = _normalize_seed_list(parsed_obj.get("literal_traits"), limit=4, max_len=44)
+        en_idioms = _normalize_seed_list(parsed_obj.get("en_idioms"), limit=4, max_len=48)
     elif raw:
-        for key_name, target_limit, max_c, dest in (
-            ("slang_synonyms", 6, 32, slang_synonyms),
-            ("syllable_splits", 5, 40, syllable_splits),
-            ("en_idioms", 3, 48, en_idioms),
+        for key_names, target_limit, max_c, dest in (
+            (("slang_roots", "slang_synonyms"), 6, 36, slang_roots),
+            (("syllable_puns", "syllable_splits"), 5, 44, syllable_puns),
+            (("literal_traits",), 4, 44, literal_traits),
+            (("en_idioms",), 4, 48, en_idioms),
         ):
-            m_arr = re.search(rf'"{key_name}"\s*:\s*\[([^\]]*)', raw)
-            if m_arr:
-                items = re.findall(r'"((?:[^"\\]|\\.)*)"', m_arr.group(1))
-                dest.extend(_normalize_seed_list(items, limit=target_limit, max_len=max_c))
+            for key_name in key_names:
+                m_arr = re.search(rf'"{key_name}"\s*:\s*\[([^\]]*)', raw)
+                if m_arr:
+                    items = re.findall(r'"((?:[^"\\]|\\.)*)"', m_arr.group(1))
+                    dest.extend(_normalize_seed_list(items, limit=target_limit, max_len=max_c))
+                    if dest:
+                        break
     return {
-        "slang_synonyms": slang_synonyms,
-        "syllable_splits": syllable_splits,
+        "slang_roots": slang_roots,
+        "syllable_puns": syllable_puns,
+        "literal_traits": literal_traits,
         "en_idioms": en_idioms,
+        "slang_synonyms": slang_roots,
+        "syllable_splits": syllable_puns,
         "parsed_json": parsed_obj is not None,
     }
 
@@ -1279,6 +1315,8 @@ class SumoPodClient:
         self.keepalive_idle_sec = max(1.0, float(keepalive_idle_sec))
         self._last_http_activity_ts = time.time()
         self._last_g35_call_at = 0.0
+        self._last_model_call_at: dict[str, float] = {}
+        self._event_hook: Any = None
         self._keepalive_stop = threading.Event()
         self._keepalive_thread: threading.Thread | None = None
         self._http_lock = threading.RLock()
@@ -1906,6 +1944,38 @@ class SumoPodClient:
                 except Exception:
                     pass
 
+    def set_event_hook(self, hook: Any) -> None:
+        """Register an optional (level, tag, message) callback for live SSE warning forwarding."""
+        self._event_hook = hook
+
+    def _emit_client_warn(self, tag: str, message: str) -> None:
+        print(f"[{tag}] {message}", flush=True)
+        hook = getattr(self, "_event_hook", None)
+        if callable(hook):
+            try:
+                hook("log", {"line": f"[{tag}] {message}", "level": "warn", "tag": tag})
+                if tag == "NIGHT-TURBO-FALLBACK":
+                    hook("state", {"night_turbo_warning": message})
+            except Exception:
+                pass
+
+    @staticmethod
+    def _fallback_candidate_for(model_id: str, exc: Exception, tried: set[str]) -> str | None:
+        status = extract_status_code(exc)
+        low = str(exc).lower()
+        is_night = model_id == NIGHT_TURBO_MODEL
+        unavailable = (
+            status in (404, 403)
+            or (is_night and (status in (400, 403, 404, 429, 503) or "night" in low or "available" in low or "window" in low))
+            or any(k in low for k in ("model_not_found", "does not exist", "unknown model", "unsupported model", "not available"))
+        )
+        if not unavailable:
+            return None
+        cand = MODEL_RUNTIME_FALLBACKS.get(model_id)
+        if cand and cand not in tried:
+            return cand
+        return None
+
     def complete_quiz(
         self,
         model_id: str,
@@ -1930,10 +2000,19 @@ class SumoPodClient:
         """Invoke SumoPod streaming chat completion with 400 isolation and max-1-round search."""
         if fresh_socket is not None:
             fresh_connection = bool(fresh_socket)
-        elif model_id == "gemini/gemini-3.5-flash" and (time.time() - getattr(self, "_last_g35_call_at", 0.0)) > 20.0:
-            fresh_connection = True
-        if model_id == "gemini/gemini-3.5-flash":
+        else:
+            last_map = getattr(self, "_last_model_call_at", {})
+            last_ts = last_map.get(model_id, 0.0)
+            if model_id in ("gemini/gemini-3.5-flash", "gemini/gemini-3.8-flash") and (
+                time.time() - getattr(self, "_last_g35_call_at", 0.0)
+            ) > 18.0:
+                fresh_connection = True
+            elif last_ts > 0.0 and (time.time() - last_ts) > 18.0:
+                fresh_connection = True
+        if model_id in ("gemini/gemini-3.5-flash", "gemini/gemini-3.8-flash"):
             self._last_g35_call_at = time.time()
+        if hasattr(self, "_last_model_call_at"):
+            self._last_model_call_at[model_id] = time.time()
         clean_text_prompt = (text_prompt or "").strip()
         if (not clean_text_prompt) and b64_img is None and img_bytes is not None:
             b64_img = base64.b64encode(img_bytes).decode("ascii")
@@ -1942,13 +2021,20 @@ class SumoPodClient:
         stream_enabled = bool(profile.get("stream", True))
         max_400_retries = 10
         ev_text = (presearch_evidence or "").strip()
-        spec = get_model_spec(model_id)
+        tried_models: set[str] = {model_id}
 
         for _ in range(max_400_retries):
             if cancel_event is not None and cancel_event.is_set():
                 raise TimeoutError(f"Cancelled {model_id}")
+            spec = get_model_spec(model_id)
             caps = get_model_caps(model_id)
             if caps.disabled:
+                fb_dis = MODEL_RUNTIME_FALLBACKS.get(model_id)
+                if fb_dis and fb_dis not in tried_models and (deadline - time.time()) > 0.9:
+                    self._emit_client_warn("MODEL-FALLBACK", f"{model_id} disabled -> fallback ke {fb_dis}")
+                    model_id = fb_dis
+                    tried_models.add(fb_dis)
+                    continue
                 raise RuntimeError(f"Model {model_id} disabled after repeated HTTP 400 rejections")
 
             if progress is not None:
@@ -1991,6 +2077,14 @@ class SumoPodClient:
             except Exception as exc:
                 if cancel_event is not None and cancel_event.is_set():
                     raise TimeoutError(f"Cancelled {model_id}") from exc
+                fb_next = self._fallback_candidate_for(model_id, exc, tried_models)
+                if fb_next and (deadline - time.time()) > 0.9:
+                    tag_fb = "NIGHT-TURBO-FALLBACK" if model_id == NIGHT_TURBO_MODEL else "MODEL-FALLBACK"
+                    self._emit_client_warn(tag_fb, f"{model_id} tidak tersedia ({extract_status_code(exc) or type(exc).__name__}) -> fallback ke {fb_next}")
+                    model_id = fb_next
+                    tried_models.add(fb_next)
+                    fresh_connection = True
+                    continue
                 status = extract_status_code(exc)
                 if status == 400:
                     can_retry, degraded = degrade_model_caps_on_400(model_id, str(exc), used_features)
@@ -2318,7 +2412,7 @@ class SumoPodClient:
         stream_enabled = bool(profile.get("stream", True))
         max_400_retries = 8
         ev_text = (presearch_evidence or "").strip()
-        spec = get_model_spec(model_id)
+        tried_ps: set[str] = {model_id}
 
         sys_prompt = build_presolve_system_prompt(search_mode=search_mode)
         user_prompt = build_presolve_user_prompt(
@@ -2336,8 +2430,15 @@ class SumoPodClient:
         for _ in range(max_400_retries):
             if cancel_event is not None and cancel_event.is_set():
                 raise TimeoutError(f"Cancelled presolve {model_id}")
+            spec = get_model_spec(model_id)
             caps = get_model_caps(model_id)
             if caps.disabled:
+                fb_dis = MODEL_RUNTIME_FALLBACKS.get(model_id)
+                if fb_dis and fb_dis not in tried_ps and (deadline - time.time()) > 0.8:
+                    self._emit_client_warn("MODEL-FALLBACK", f"Presolve {model_id} disabled -> fallback ke {fb_dis}")
+                    model_id = fb_dis
+                    tried_ps.add(fb_dis)
+                    continue
                 raise RuntimeError(f"Model {model_id} disabled after repeated HTTP 400 rejections")
 
             if progress is not None:
@@ -2380,6 +2481,14 @@ class SumoPodClient:
             except Exception as exc:
                 if cancel_event is not None and cancel_event.is_set():
                     raise TimeoutError(f"Cancelled presolve {model_id}") from exc
+                fb_ps = self._fallback_candidate_for(model_id, exc, tried_ps)
+                if fb_ps and (deadline - time.time()) > 0.8:
+                    tag_fb = "NIGHT-TURBO-FALLBACK" if model_id == NIGHT_TURBO_MODEL else "MODEL-FALLBACK"
+                    self._emit_client_warn(tag_fb, f"Presolve {model_id} -> fallback ke {fb_ps}")
+                    model_id = fb_ps
+                    tried_ps.add(fb_ps)
+                    fresh_connection = True
+                    continue
                 status = extract_status_code(exc)
                 if status == 400:
                     can_retry, degraded = degrade_model_caps_on_400(model_id, str(exc), used_features)
@@ -2520,11 +2629,17 @@ class SumoPodClient:
         ]
 
         local_effort_override: str | None = profile.get("reasoning_effort", "none")
+        tried_seeds: set[str] = {model_id}
         for _ in range(6):
             if cancel_event is not None and cancel_event.is_set():
                 raise TimeoutError(f"Cancelled wordplay seeds {model_id}")
             caps = get_model_caps(model_id)
             if caps.disabled:
+                fb_s = MODEL_RUNTIME_FALLBACKS.get(model_id)
+                if fb_s and fb_s not in tried_seeds and (deadline - time.time()) > 0.5:
+                    model_id = fb_s
+                    tried_seeds.add(fb_s)
+                    continue
                 raise RuntimeError(f"Model {model_id} disabled after repeated HTTP 400 rejections")
             if progress is not None:
                 progress.set_turn("turn1", model_id=model_id, reset_content=True)
@@ -2537,7 +2652,7 @@ class SumoPodClient:
                 "thinking_enabled": False,
                 "thinking_budget": 0,
                 "reasoning_effort": local_effort_override,
-                "max_tokens": min(140, int(profile.get("max_tokens", 110))),
+                "max_tokens": min(220, int(profile.get("max_tokens", 180))),
                 "bypass_thinking_floor": True,
                 "use_json_schema": bool(profile.get("use_json_schema", False)),
             }
@@ -2573,6 +2688,12 @@ class SumoPodClient:
             except Exception as exc:
                 if cancel_event is not None and cancel_event.is_set():
                     raise TimeoutError(f"Cancelled wordplay seeds {model_id}") from exc
+                fb_s = self._fallback_candidate_for(model_id, exc, tried_seeds)
+                if fb_s and (deadline - time.time()) > 0.5:
+                    model_id = fb_s
+                    tried_seeds.add(fb_s)
+                    fresh_connection = True
+                    continue
                 status = extract_status_code(exc)
                 if status == 400:
                     err_low = str(exc).lower()

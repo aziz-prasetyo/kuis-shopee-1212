@@ -248,6 +248,21 @@ _POST_QUIZ_ENDED_RE = re.compile(
 )
 
 
+_SOAL_NUM_RE = re.compile(r"\bsoal\s*(\d{1,2})\s*/\s*\d{1,2}\b", re.I)
+
+
+def extract_question_number(text: str) -> int | None:
+    """Extract current question index N from UI chrome like 'Soal 9/10'."""
+    m = _SOAL_NUM_RE.search(text or "")
+    if not m:
+        return None
+    try:
+        num = int(m.group(1))
+        return num if 1 <= num <= 50 else None
+    except (TypeError, ValueError):
+        return None
+
+
 def classify_non_quiz_screen(full_text: str) -> Literal["PRE_QUIZ_LOBBY", "POST_QUIZ_ENDED", ""]:
     """Distinguish Pre-Quiz Lobby countdown screens and Post-Quiz Summary screens without leakage."""
     txt = normalize_ocr_whitespace(full_text or "")
@@ -397,8 +412,9 @@ _OPT_DEP_SPELLING_RE = re.compile(
     re.I,
 )
 _OPT_DEP_STATEMENT_RE = re.compile(
-    r"\b(?:kata\s+(?:baku|tidak\s+baku)|pernyataan|kalimat|pilihan|opsi|pasangan|urutan)\s+"
-    r"yang\s+(?:benar|tepat|salah|sesuai|tidak\s+sesuai|efektif|baku)\b",
+    r"(?:\b(?:kata\s+(?:baku|tidak\s+baku)|pernyataan|kalimat|pilihan|opsi|pasangan|urutan)\s+"
+    r"yang\s+(?:seluruh\s+)?(?:penulisannya|menggunakan|memakai|mengandung|benar|tepat|salah|sesuai|tidak\s+sesuai|efektif|baku)\b"
+    r"|\bmanakah\s+(?:kalimat|pernyataan|pilihan|opsi|kata)\b)",
     re.I,
 )
 _OPT_DEP_SEMANTIC_UNSPEC_RE = re.compile(
@@ -952,7 +968,12 @@ def should_presearch(ocr_text: str) -> bool:
         return False
     if extract_quoted_spans(txt):
         return True
-    return bool(_PRESEARCH_KW_RE.search(txt) or _NICHE_LOCAL_TRIVIA_RE.search(txt))
+    return bool(
+        _PRESEARCH_KW_RE.search(txt)
+        or _NICHE_LOCAL_TRIVIA_RE.search(txt)
+        or _LYRIC_TRANSLATION_RE.search(txt)
+        or _POP_CULTURE_MEDIA_RE.search(txt)
+    )
 
 
 def extract_ocr_options(ocr_text: str) -> list[str]:
@@ -1006,12 +1027,30 @@ RISK_KEYWORDS = (
     "ri",
 )
 
+_EMOJI_CHAR_RE = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]")
+_EMOJI_VISUAL_RE = re.compile(
+    r"\btebak\s+(?:judul\s+)?(?:film|lagu|kata|hewan|kota|negara|makanan|minuman|tokoh|merek|benda)\s*[:\-]?\s*$",
+    re.I,
+)
+_EMOJI_VISUAL_INLINE_RE = re.compile(
+    r"\btebak\s+(?:judul\s+)?(?:film|lagu|kata|hewan|kota|negara|makanan|minuman|tokoh|merek|benda)\s*[:\-]\s*(.+)$",
+    re.I,
+)
+_LYRIC_TRANSLATION_RE = re.compile(
+    r"(?:\b(?:terjemahan\s+(?:bebas|lirik|lagu)|(?:lirik|lagu)\s+terjemahan|arti\s+lirik|diterjemahkan(?:\s+(?:secara\s+)?bebas)?)\b"
+    r"|\b(?:tebak|siapa|apa)\s+(?:penyanyi|judul\s+lagu|judul|band|grup)\b[^?\n]{0,45}\b(?:terjemahan|dari\s+lirik)\b)",
+    re.I,
+)
 _LYRIC_POP_CUE_RE = re.compile(
     r"\b(?:lirik|lagu|penyanyi|band|album|dipopulerkan|dinyanyikan|vokalis)\b",
     re.I,
 )
+_POP_CULTURE_MEDIA_RE = re.compile(
+    r"\b(?:serial|anime|soundtrack|ost|pemeran(?:\s+utama)?|aktor|aktris|box\s+office|oscar|grammy|billboard)\b",
+    re.I,
+)
 _CIPHER_DECODE_CUE_RE = re.compile(
-    r"\b(?:terjemahkan|sandi|dekode|kode\s+rahasia|enkripsi|ubah\s+kata|sisipan)\b",
+    r"\b(?:terjemahkan|sandi|dekode|kode\s+rahasia|enkripsi|ubah\s+kata|sisipan|caesar|atbash|morse|a1z26|akrostik|rot[\s\-]*\d+|geser\s+\d+)\b",
     re.I,
 )
 _RISK_KW_RE = re.compile(
@@ -1057,11 +1096,17 @@ _RIDDLE_JOKE_WHY_RE = re.compile(
     re.I,
 )
 _RIDDLE_JOKE_START_RE = re.compile(
-    r"^(?:pekerjaan|profesi|cabang\s+olahraga|olahraga|hewan|binatang|buah|sayur|"
-    r"benda|barang|makanan|minuman|kota|negara|kendaraan|alat|huruf)\s+yang\s+"
-    r"(?:selalu|sering|suka|tidak\s+pernah|paling\s+"
-    r"(?:berat|ringan|jauh|dekat|siap|lama|cepat|tinggi|rendah|"
-    r"besar|kecil|manis|pahit|kuat|sabar|malas|rajin|lucu|aneh))\b",
+    r"(?:^(?:bagian(?:\s+pada|\s+dari)?\s+\w+|pekerjaan|profesi|cabang\s+olahraga|olahraga|hewan|binatang|buah|sayur|"
+    r"benda|barang|makanan|minuman|kota|negara|kendaraan|alat|huruf|sesuatu|hal|tumbuhan)\b.{0,35}\byang\s+"
+    r"(?:selalu|sering|suka|tidak\s+pernah|gak\s+pernah|nggak\s+pernah|paling\s+"
+    r"(?:berat|ringan|jauh|dekat|siap|lama|cepat|tinggi|rendah|rendah\s+hati|ramah|"
+    r"besar|kecil|manis|pahit|kuat|sabar|malas|rajin|lucu|aneh))\b"
+    r"|\b(?:pekerjaan|profesi|cabang\s+olahraga|olahraga|hewan|binatang|buah|sayur|"
+    r"benda|barang|makanan|minuman|kota|negara|kendaraan|alat|tumbuhan)\s+yang\s+"
+    r"(?:selalu|sering|suka|tidak\s+pernah|paling\s+[a-z\s]{3,20})\b"
+    r"|\b(?:kalau\s+ada|jika\s+ada|bagaimana\s+kalau)\b.{3,45}\b(?:siapa|apa|mana)\b"
+    r"|^(?:mana|siapa|apa)\s+yang\s+(?:lebih\s+)?(?:duluan|pertama|lebih\s+dulu)\b"
+    r"|^(?:apa\s+yang\s+(?:dikatakan|diucapkan|dibilang|dilakukan))\b)",
     re.I,
 )
 _STRING_COUNT_PUZZLE_RE = re.compile(
@@ -1095,21 +1140,40 @@ _SCIENTIFIC_OR_HISTORICAL_RE = re.compile(
 )
 
 
+def detect_emoji_visual_puzzle(question_text: str) -> str | None:
+    """Detect visual/emoji rebus prompts where Tesseract drops symbol clusters."""
+    flat = re.sub(r"\s+", " ", strip_spectator_banner_text(question_text or "")).strip()
+    if not flat:
+        return None
+    flat_clean = re.sub(r"^(?:q\s*[:\-]?\s*|\d{1,2}\s+)", "", flat, flags=re.I).strip()
+    if _EMOJI_CHAR_RE.search(flat_clean):
+        return "emoji_visual_puzzle:emoji"
+    q_only = "\n".join(ln for ln in flat_clean.splitlines() if not _OPTION_LINE_RE.match(ln.strip())).strip()
+    if _EMOJI_VISUAL_RE.search(q_only):
+        return "emoji_visual_puzzle:tebak visual"
+    m_in = _EMOJI_VISUAL_INLINE_RE.search(q_only)
+    if m_in:
+        tail = re.sub(r"[^A-Za-z0-9]", "", m_in.group(1) or "")
+        if len(tail) <= 4:
+            return "emoji_visual_puzzle:tebak visual"
+    return None
+
+
 def detect_riddle_joke(question_text: str) -> str | None:
     """Return 'riddle_joke:<cue>' on general Indonesian joke/tebak-tebakan question templates."""
     flat = re.sub(r"\s+", " ", strip_spectator_banner_text(question_text or "")).strip()
     if not flat:
         return None
     flat_clean = re.sub(r"^(?:q\s*[:\-]?\s*|\d{1,2}\s+)", "", flat, flags=re.I).strip()
-    m_start = _RIDDLE_JOKE_START_RE.search(flat_clean)
-    if m_start:
-        cue = re.sub(r"\s+", " ", m_start.group(0).lower()).strip()[:24]
-        return f"riddle_joke:{cue}"
     if _NICHE_LOCAL_TRIVIA_RE.search(flat_clean):
         return None
     m_cat = _RIDDLE_JOKE_CATEGORY_RE.search(flat_clean)
     if m_cat:
         cue = re.sub(r"\s+", " ", m_cat.group(0).lower()).strip()[:24]
+        return f"riddle_joke:{cue}"
+    m_start = _RIDDLE_JOKE_START_RE.search(flat_clean)
+    if m_start:
+        cue = re.sub(r"\s+", " ", m_start.group(0).lower()).strip()[:24]
         return f"riddle_joke:{cue}"
     if _SCIENTIFIC_OR_HISTORICAL_RE.search(flat_clean):
         return None
@@ -1171,11 +1235,41 @@ def _detect_math_word_risk(question_text: str) -> str | None:
     return f"math_word:{cue}"
 
 
+def question_has_emoji_clusters(
+    raw_card_rgb: Image.Image | None,
+    question_box: tuple[int, int, int, int] | None,
+) -> bool:
+    """Detect compact multi-hue high-saturation emoji clusters inside BLOK SOAL (ignoring amber bulbs)."""
+    if question_box is None or raw_card_rgb is None:
+        return False
+    x1, y1, x2, y2 = question_box
+    w, h = raw_card_rgb.size
+    cx1, cy1 = max(0, int(x1)), max(0, int(y1))
+    cx2, cy2 = min(w, int(x2)), min(h, int(y2))
+    if cx2 <= cx1 + 8 or cy2 <= cy1 + 8:
+        return False
+    rgb = raw_card_rgb if raw_card_rgb.mode == "RGB" else raw_card_rgb.convert("RGB")
+    arr = np.asarray(rgb.crop((cx1, cy1, cx2, cy2)), dtype=np.int16)
+    if arr.size == 0:
+        return False
+    r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
+    chroma = arr.max(axis=2) - arr.min(axis=2)
+    sat_mask = chroma > 70
+    if float(sat_mask.mean()) < 0.006:
+        return False
+    pure_red_px = int((sat_mask & (r >= g + 45) & (r >= b + 45)).sum())
+    green_px = int((sat_mask & (g >= r + 15) & (g >= b + 15)).sum())
+    blue_px = int((sat_mask & (b >= r + 20) & (b >= g + 15)).sum())
+    yellow_px = int((sat_mask & (r > 180) & (g > 155) & (b < 120) & ((r - g) < 45)).sum())
+    hue_buckets = sum(1 for c in (pure_red_px, green_px, blue_px, yellow_px) if c >= 10)
+    return hue_buckets >= 2
+
+
 def question_has_embedded_graphic(
     raw_card_rgb: Image.Image,
     question_box: tuple[int, int, int, int] | None,
 ) -> bool:
-    """Return True if >2.5% of question_box area contains saturated colored pixels (flags/artwork/logos)."""
+    """Return True if question_box contains saturated artwork/flags/logos OR compact emoji clusters."""
     if question_box is None or raw_card_rgb is None:
         return False
     x1, y1, x2, y2 = question_box
@@ -1189,7 +1283,7 @@ def question_has_embedded_graphic(
     if arr.size == 0:
         return False
     chroma = arr.max(axis=2) - arr.min(axis=2)
-    return float((chroma > 45).mean()) > 0.025
+    return float((chroma > 45).mean()) > 0.025 or question_has_emoji_clusters(rgb, question_box)
 
 
 @dataclass
@@ -1234,12 +1328,19 @@ def classify_card_risk(
         combined_clean = "\n".join([q_clean] + [structured.options[k] for k in ("A", "B", "C", "D") if structured.options.get(k)]).strip()
         if not combined_clean:
             return False, "standard"
+        emoji_tag = detect_emoji_visual_puzzle(q_clean)
+        if emoji_tag:
+            return True, emoji_tag
         m_ciph = _CIPHER_DECODE_CUE_RE.search(re.sub(r"\s+", " ", q_clean).strip())
         if m_ciph:
             cue = re.sub(r"\s+", " ", m_ciph.group(0).lower()).strip()[:24]
             return True, f"cipher_decode:{cue}"
+        m_ltrans = _LYRIC_TRANSLATION_RE.search(q_clean)
+        if m_ltrans:
+            cue = re.sub(r"\s+", " ", m_ltrans.group(0).lower()).strip()[:24]
+            return True, f"lyric_translation:{cue}"
         m_lyr = _LYRIC_POP_CUE_RE.search(re.sub(r"\s+", " ", q_clean).strip())
-        if m_lyr and not _RIDDLE_JOKE_CATEGORY_RE.search(q_clean):
+        if m_lyr:
             cue = re.sub(r"\s+", " ", m_lyr.group(0).lower()).strip()[:24]
             return True, f"lyric_pop:{cue}"
         m_str = _STRING_COUNT_PUZZLE_RE.search(q_clean)
@@ -1271,6 +1372,10 @@ def classify_card_risk(
         if m_kw:
             kw_label = re.sub(r"\s+", " ", m_kw.group(0).lower()).strip()
             return True, f"keyword:{kw_label}"
+        m_pop = _POP_CULTURE_MEDIA_RE.search(q_clean)
+        if m_pop:
+            cue = re.sub(r"\s+", " ", m_pop.group(0).lower()).strip()[:24]
+            return True, f"pop_culture_media:{cue}"
         cands = [c for c in opt_bodies if len(c) >= 12]
         for i in range(len(cands)):
             for j in range(i + 1, len(cands)):
@@ -1294,12 +1399,19 @@ def classify_card_risk(
         if not re.match(r"^\s*[A-D]\s*[\.\)\:\-]\s*", ln, re.I)
     ]
     q_only_flat = re.sub(r"\s+", " ", " ".join(q_only_lines)).strip() or flat_cleaned
+    emoji_tag = detect_emoji_visual_puzzle(q_only_flat)
+    if emoji_tag:
+        return True, emoji_tag
     m_ciph = _CIPHER_DECODE_CUE_RE.search(flat_cleaned)
     if m_ciph:
         cue = re.sub(r"\s+", " ", m_ciph.group(0).lower()).strip()[:24]
         return True, f"cipher_decode:{cue}"
+    m_ltrans = _LYRIC_TRANSLATION_RE.search(q_only_flat)
+    if m_ltrans:
+        cue = re.sub(r"\s+", " ", m_ltrans.group(0).lower()).strip()[:24]
+        return True, f"lyric_translation:{cue}"
     m_lyr = _LYRIC_POP_CUE_RE.search(flat_cleaned)
-    if m_lyr and not _RIDDLE_JOKE_CATEGORY_RE.search(q_only_flat):
+    if m_lyr:
         cue = re.sub(r"\s+", " ", m_lyr.group(0).lower()).strip()[:24]
         return True, f"lyric_pop:{cue}"
     m_str = _STRING_COUNT_PUZZLE_RE.search(q_only_flat)
@@ -1336,6 +1448,11 @@ def classify_card_risk(
         kw_label = re.sub(r"\s+", " ", m_kw.group(0).lower()).strip()
         return True, f"keyword:{kw_label}"
 
+    m_pop = _POP_CULTURE_MEDIA_RE.search(q_only_flat)
+    if m_pop:
+        cue = re.sub(r"\s+", " ", m_pop.group(0).lower()).strip()[:24]
+        return True, f"pop_culture_media:{cue}"
+
     # Check near-miss similarity across extracted option texts and non-UI lines >= 12 chars
     opt_bodies = [re.sub(r"\s+", " ", o).strip().lower() for o in extract_ocr_options(cleaned)]
     raw_lines = [
@@ -1360,14 +1477,15 @@ def classify_card_risk(
     return False, "standard"
 
 
-def extract_ocr_question_and_options(ocr_text: str) -> tuple[str, dict[str, str]]:
-    """Extract question text and A-D option dictionary locally from OCR output."""
+def extract_ocr_question_and_options(ocr_text: str, *, options_only: bool = False) -> tuple[str, dict[str, str]]:
+    """Extract question text and multi-line-aware A-D option dictionary locally from OCR output."""
     cleaned = _clean_ocr_lines(ocr_text)
     if not cleaned:
         return "", {}
 
     options: dict[str, str] = {}
     q_lines: list[str] = []
+    last_opt: str | None = None
     for ln in cleaned.splitlines():
         if _UI_NOISE_LINE_RE.search(ln):
             continue
@@ -1378,7 +1496,15 @@ def extract_ocr_question_and_options(ocr_text: str) -> tuple[str, dict[str, str]
             body = _strip_repeated_option_badge(ltr, _strip_selected_badge_text(m.group(3)))
             if ltr in ("A", "B", "C", "D") and body and ltr not in options:
                 options[ltr] = body
+                last_opt = ltr
                 continue
+        ln_cont = _clean_leading_option_artifacts(_strip_selected_badge_text(ln))
+        if last_opt is not None and ln_cont and re.search(r"[A-Za-z0-9]", ln_cont):
+            if options_only or (len(ln_cont) <= 64 and not ln_cont.endswith("?")):
+                options[last_opt] = normalize_ocr_whitespace(f"{options[last_opt]} {ln_cont}")
+                continue
+        if options_only:
+            continue
         ln_q = re.sub(r"^Q:\s*", "", ln).strip()
         ln_q = re.sub(r"^\s*(?:[©®@\(\[]+[)\]]*\s*(?:[a-z]{2,3}\s+)?|\d{1,2}\s+(?=[A-Za-z]))", "", ln_q).strip()
         if len(ln_q) <= 2 or re.fullmatch(r"\d{1,2}", ln_q):
@@ -1421,291 +1547,6 @@ def extract_presearch_queries(ocr_text: str) -> tuple[str, str]:
         general_query = question_core[:140]
 
     return general_query.strip(), lrclib_query.strip()
-
-
-def detect_active_phone_viewport(
-    img_or_bytes: Image.Image | bytes,
-) -> tuple[tuple[int, int, int, int], bool]:
-    """Detect tight active non-black phone viewport (vx, vy, vw, vh) removing black sidebars/letterboxes."""
-    if isinstance(img_or_bytes, Image.Image):
-        rgb = img_or_bytes if img_or_bytes.mode == "RGB" else img_or_bytes.convert("RGB")
-    else:
-        with Image.open(io.BytesIO(img_or_bytes)) as _im:
-            rgb = _im.convert("RGB")
-    w, h = rgb.size
-    if w < 32 or h < 32:
-        return (0, 0, w, h), False
-
-    arr = np.asarray(rgb, dtype=np.uint8)
-    sx = max(1, w // 240)
-    sy = max(1, h // 240)
-    sub = arr[::sy, ::sx]
-    sub_f = sub.astype(np.float32, copy=False)
-    luma = 0.299 * sub_f[:, :, 0] + 0.587 * sub_f[:, :, 1] + 0.114 * sub_f[:, :, 2]
-    non_black = (luma > 16.0) | (sub.max(axis=2) > 22)
-
-    col_active = (luma.mean(axis=0) > 14.0) | (non_black.mean(axis=0) > 0.06)
-    row_active = (luma.mean(axis=1) > 14.0) | (non_black.mean(axis=1) > 0.06)
-    cx = np.where(col_active)[0]
-    ry = np.where(row_active)[0]
-    if cx.size == 0 or ry.size == 0:
-        return (0, 0, w, h), False
-
-    vx1 = max(0, int(cx[0]) * sx)
-    vx2 = min(w, (int(cx[-1]) + 1) * sx)
-    vy1 = max(0, int(ry[0]) * sy)
-    vy2 = min(h, (int(ry[-1]) + 1) * sy)
-
-    def _is_active_col(px_x: int) -> bool:
-        col = arr[:, px_x]
-        cf = col.astype(np.float32, copy=False)
-        cl = 0.299 * cf[:, 0] + 0.587 * cf[:, 1] + 0.114 * cf[:, 2]
-        return bool(cl.mean() > 14.0 or ((cl > 16.0) | (col.max(axis=1) > 22)).mean() > 0.06)
-
-    def _is_active_row(px_y: int) -> bool:
-        row = arr[px_y, vx1:vx2]
-        if row.size == 0:
-            return False
-        rf = row.astype(np.float32, copy=False)
-        rl = 0.299 * rf[:, 0] + 0.587 * rf[:, 1] + 0.114 * rf[:, 2]
-        return bool(rl.mean() > 14.0 or ((rl > 16.0) | (row.max(axis=1) > 22)).mean() > 0.06)
-
-    for px_x in range(max(0, vx1 - sx), min(vx2, vx1 + sx + 1)):
-        if _is_active_col(px_x):
-            vx1 = px_x
-            break
-    for px_x in range(min(w - 1, vx2 + sx), max(vx1, vx2 - sx - 1) - 1, -1):
-        if _is_active_col(px_x):
-            vx2 = px_x + 1
-            break
-    for px_y in range(max(0, vy1 - sy), min(vy2, vy1 + sy + 1)):
-        if _is_active_row(px_y):
-            vy1 = px_y
-            break
-    for px_y in range(min(h - 1, vy2 + sy), max(vy1, vy2 - sy - 1) - 1, -1):
-        if _is_active_row(px_y):
-            vy2 = px_y + 1
-            break
-
-    vw = vx2 - vx1
-    vh = vy2 - vy1
-    if vw <= 0 or vh <= 0 or (vw * vh) < int(0.15 * w * h):
-        return (0, 0, w, h), False
-
-    # Strip bright monochrome Windows window title bar sitting immediately above dark Android status bar
-    title_trimmed = False
-    top_cap = min(64, max(20, int(vh * 0.085)))
-    if vh >= 120 and vw >= 80 and (vy1 + top_cap + 10) < vy2:
-        top_band = arr[vy1 : vy1 + top_cap, vx1:vx2].astype(np.float32, copy=False)
-        tb_luma = 0.299 * top_band[:, :, 0] + 0.587 * top_band[:, :, 1] + 0.114 * top_band[:, :, 2]
-        tb_chroma = top_band.max(axis=2) - top_band.min(axis=2)
-        row_mean_luma = tb_luma.mean(axis=1)
-        row_mean_chroma = tb_chroma.mean(axis=1)
-        row_dark_frac = (tb_luma < 55.0).mean(axis=1)
-        is_bright_chrome = (row_mean_luma >= 180.0) & (row_mean_chroma <= 28.0)
-
-        # Allow 0..2px thin top window border, then contiguous bright bar (min ~12-18px scaled) followed by dark Android status bar
-        min_bar_px = max(12, min(22, int(round(18.0 * (vh / 960.0)))))
-        bar_start = -1
-        bar_end = -1
-        for ry_i in range(0, min(6, len(is_bright_chrome))):
-            if is_bright_chrome[ry_i]:
-                bar_start = ry_i
-                break
-        if bar_start >= 0:
-            cur_end = bar_start
-            while cur_end < len(is_bright_chrome) and is_bright_chrome[cur_end]:
-                cur_end += 1
-            bar_h = cur_end - bar_start
-            if min_bar_px <= bar_h <= 58:
-                # Inspect up to 16 rows immediately below bright bar for dark horizontal Android status bar (mean luma < 55 across >=75%)
-                sb_start = cur_end
-                sb_end = min(len(row_dark_frac), sb_start + max(8, int(vh * 0.035)))
-                dark_sb_rows = int(((row_mean_luma[sb_start:sb_end] < 55.0) & (row_dark_frac[sb_start:sb_end] >= 0.75)).sum())
-                if dark_sb_rows >= 3:
-                    vy1 += cur_end
-                    vh = vy2 - vy1
-                    title_trimmed = True
-
-    if vx1 <= 2 and vy1 <= 2 and vx2 >= (w - 2) and vy2 >= (h - 2) and not title_trimmed:
-        return (0, 0, w, h), False
-    return (vx1, vy1, vw, vh), True
-
-
-def crop_to_active_phone_viewport(
-    pil_img: Image.Image,
-) -> tuple[Image.Image, tuple[int, int, int, int], bool]:
-    """Crop PIL RGB image to its active non-black phone viewport (vx, vy, vw, vh)."""
-    rgb = pil_img if pil_img.mode == "RGB" else pil_img.convert("RGB")
-    (vx, vy, vw, vh), trimmed = detect_active_phone_viewport(rgb)
-    if not trimmed:
-        return rgb, (vx, vy, vw, vh), False
-    return rgb.crop((vx, vy, vx + vw, vy + vh)), (vx, vy, vw, vh), True
-
-
-def detect_white_card_bbox(pil_img: Image.Image) -> dict[str, Any]:
-    """Deterministic white-card bounding-box detector (<15ms, Pillow + NumPy) immune to black bars."""
-    raw_rgb = pil_img if pil_img.mode == "RGB" else pil_img.convert("RGB")
-    rgb, (vp_x, vp_y, _, _), vp_trimmed = crop_to_active_phone_viewport(raw_rgb)
-    w, h = rgb.size
-    if w < 80 or h < 120:
-        ow, oh = raw_rgb.size
-        return {
-            "found": False,
-            "bbox": (0, 0, ow, oh),
-            "top_pct": 0,
-            "bot_pct": 100,
-            "mode": "ACTIVE",
-            "p5_luma": 0.0,
-            "tag": "FULL",
-            "viewport_trimmed": vp_trimmed,
-        }
-
-    arr = np.asarray(rgb, dtype=np.uint8)
-    step = 2 if (w >= 240 and h >= 480) else 1
-    sub_all = arr[::step, ::step]
-    sh, sw = sub_all.shape[:2]
-
-    y1_s = max(0, int(sh * 0.18))
-    y2_s = min(sh, int(sh * 0.82))
-    band = sub_all[y1_s:y2_s, :]
-    if band.size == 0:
-        bx1, by1, bx2, by2 = int(w * 0.04), int(h * 0.26), int(w * 0.96), int(h * 0.69)
-        return {
-            "found": False,
-            "bbox": (bx1, by1, bx2, by2),
-            "top_pct": 26,
-            "bot_pct": 69,
-            "mode": "ACTIVE",
-            "p5_luma": 0.0,
-            "tag": "FALLBACK(26-69%)",
-        }
-
-    mn = band.min(axis=2)
-    mx = band.max(axis=2)
-    is_w = (mn >= 218) & ((mx - mn) <= 32)
-
-    cx1_s = max(0, int(sw * 0.12))
-    cx2_s = min(sw, int(sw * 0.88))
-    cov = is_w[:, cx1_s:cx2_s].mean(axis=1)
-    core = cov >= 0.68
-
-    # Side margins keep internal card rows (question text, blue progress bar, lock banner, green/red reveal rows)
-    # contiguous, while true orange outer background rejection (g_c > 80) blocks false bridges outside the card.
-    lm = is_w[:, int(sw * 0.06) : max(int(sw * 0.06) + 1, int(sw * 0.10))].mean(axis=1) >= 0.50
-    rm = is_w[:, int(sw * 0.90) : max(int(sw * 0.90) + 1, int(sw * 0.94))].mean(axis=1) >= 0.50
-    r_c = band[:, cx1_s:cx2_s, 0].astype(np.int16)
-    g_c = band[:, cx1_s:cx2_s, 1].astype(np.int16)
-    b_c = band[:, cx1_s:cx2_s, 2].astype(np.int16)
-    is_orange = (r_c > 180) & (g_c > 80) & ((r_c - b_c) > 55)
-    not_orange = is_orange.mean(axis=1) < 0.25
-    in_card = core | (lm & rm & not_orange)
-
-    closed = in_card.copy()
-    for i in range(1, len(closed) - 1):
-        if (not closed[i]) and closed[i - 1] and closed[i + 1]:
-            closed[i] = True
-
-    spans: list[tuple[int, int]] = []
-    cur: int | None = None
-    for idx, flag in enumerate(closed):
-        if flag and cur is None:
-            cur = idx
-        elif (not flag) and cur is not None:
-            if float(core[cur:idx].mean()) >= 0.35:
-                spans.append((cur, idx))
-            cur = None
-    if cur is not None and float(core[cur:].mean()) >= 0.35:
-        spans.append((cur, len(closed)))
-
-    valid = [
-        (a + y1_s, b + y1_s, (b - a) / float(sh))
-        for a, b in spans
-        if 0.27 <= ((b - a) / float(sh)) <= 0.56
-    ]
-    if valid:
-        sy1_s, sy2_s, _ = max(valid, key=lambda x: x[2])
-        span_w = is_w[sy1_s - y1_s : sy2_s - y1_s, :]
-        col_cov = span_w.mean(axis=0)
-        xs = np.where(col_cov >= 0.50)[0]
-        x1 = max(0, int(xs[0]) * step - 4) if xs.size else int(w * 0.04)
-        x2 = min(w, (int(xs[-1]) + 1) * step + 4) if xs.size else int(w * 0.96)
-        if (x2 - x1) >= int(w * 0.76):
-            y1 = max(0, sy1_s * step - 4)
-            y2 = min(h, sy2_s * step + 4)
-            ch = max(1, y2 - y1)
-            cw = max(1, x2 - x1)
-            opt_patch = arr[
-                y1 + int(ch * 0.42) : max(y1 + int(ch * 0.42) + 1, y2 - int(ch * 0.03)),
-                x1 + int(cw * 0.06) : max(x1 + int(cw * 0.06) + 1, x2 - int(cw * 0.06)),
-            ]
-            p5, dark_cnt = _measure_patch_dark_p5(opt_patch)
-            # Multi-signal Active vs Spectator check above the white quiz card (y = 11%..21%)
-            upper_stats = sub_all[max(0, int(sh * 0.11)) : max(1, int(sh * 0.21)), cx1_s:cx2_s].astype(np.int16)
-            upper_blue_ratio = 0.0
-            if upper_stats.size > 0:
-                ub = (upper_stats[:, :, 2] > (upper_stats[:, :, 0] + 45)) & (upper_stats[:, :, 2] > 120)
-                upper_blue_ratio = float(ub.mean())
-            upper_s = sub_all[max(0, int(sh * 0.06)) : max(1, sy1_s - 2), cx1_s:cx2_s]
-            upper_white_cnt = 0
-            if upper_s.size > 0:
-                u_mn = upper_s.min(axis=2)
-                u_mx = upper_s.max(axis=2)
-                u_row = ((u_mn >= 220) & ((u_mx - u_mn) <= 30)).mean(axis=1) >= 0.65
-                in_u = False
-                for uf in u_row:
-                    if uf and not in_u:
-                        upper_white_cnt += 1
-                        in_u = True
-                    elif not uf:
-                        in_u = False
-            is_spec_upper = (upper_blue_ratio < 0.12) and (upper_white_cnt >= 2) and (sy1_s >= int(sh * 0.28))
-            mode = "SPECTATOR" if ((dark_cnt >= 30 and p5 > 65.0) or is_spec_upper) else "ACTIVE"
-            top_pct = max(0, int(round((y1 / float(h)) * 100.0)))
-            bot_pct = min(100, int(round((y2 / float(h)) * 100.0)))
-            return {
-                "found": True,
-                "bbox": (x1 + vp_x, y1 + vp_y, x2 + vp_x, y2 + vp_y),
-                "top_pct": top_pct,
-                "bot_pct": bot_pct,
-                "mode": mode,
-                "upper_stacked_cards": upper_white_cnt,
-                "upper_blue_ratio": round(upper_blue_ratio, 3),
-                "p5_luma": round(p5, 1),
-                "tag": f"CARD-BOX({top_pct}-{bot_pct}%) mode={mode}",
-            }
-
-    bx1, by1, bx2, by2 = int(w * 0.04), int(h * 0.26), int(w * 0.96), int(h * 0.69)
-    opt_patch = arr[
-        by1 + int((by2 - by1) * 0.42) : max(by1 + 1, by2 - int((by2 - by1) * 0.03)),
-        bx1 + int((bx2 - bx1) * 0.06) : max(bx1 + 1, bx2 - int((bx2 - bx1) * 0.06)),
-    ]
-    p5, dark_cnt = _measure_patch_dark_p5(opt_patch)
-    mode = "SPECTATOR" if (dark_cnt >= 30 and p5 > 65.0) else "ACTIVE"
-    return {
-        "found": False,
-        "bbox": (bx1 + vp_x, by1 + vp_y, bx2 + vp_x, by2 + vp_y),
-        "top_pct": 26,
-        "bot_pct": 69,
-        "mode": mode,
-        "p5_luma": round(p5, 1),
-        "tag": f"FALLBACK(26-69%) mode={mode}",
-    }
-
-
-def _measure_patch_dark_p5(rgb_or_gray_arr: np.ndarray) -> tuple[float, int]:
-    """Compute 5th-percentile dark-pixel luminance (<200) to distinguish gray Spectator ink."""
-    if rgb_or_gray_arr.size == 0:
-        return 255.0, 0
-    if rgb_or_gray_arr.ndim == 3:
-        arr = rgb_or_gray_arr.astype(np.float32, copy=False)
-        luma = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
-    else:
-        luma = rgb_or_gray_arr.astype(np.float32, copy=False)
-    dark = luma[luma < 200.0]
-    if dark.size == 0:
-        return 255.0, 0
-    return float(np.percentile(dark, 5)), int(dark.size)
 
 
 def measure_card_dark_p5(pil_img: Image.Image) -> tuple[float, int]:
@@ -2003,7 +1844,7 @@ def extract_structured_card_ocr(
             raw_q_txt = out_by_slot.get("Q", "")
             raw_b2_txt = out_by_slot.get("B2", "")
 
-            _, opts = extract_ocr_question_and_options(raw_b2_txt)
+            _, opts = extract_ocr_question_and_options(raw_b2_txt, options_only=True)
             # Upward expansion recovery (<50ms): if Option A missing or A==B or <4 distinct options, expand Block-2 upward +12% of card_h
             dup_a_b = bool(
                 opts.get("A")
@@ -2018,7 +1859,7 @@ def extract_structured_card_ocr(
                         up_pre = _preprocess_ocr_strip(b2_up_crop, low_contrast_boost=is_spec_visual, is_option=True)
                         up_raw = _recognize_with_optional_psm(engine, up_pre, psm=6)
                         if up_raw:
-                            _, up_opts = extract_ocr_question_and_options(up_raw)
+                            _, up_opts = extract_ocr_question_and_options(up_raw, options_only=True)
                             for k_u in ("A", "B", "C", "D"):
                                 if up_opts.get(k_u) and (k_u == "A" and (dup_a_b or not opts.get("A")) or not opts.get(k_u)):
                                     opts[k_u] = up_opts[k_u]

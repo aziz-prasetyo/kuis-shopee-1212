@@ -16,14 +16,18 @@ from typing import Any
 
 from PIL import Image
 
+from .cipher_solver import solve_cipher_deterministically
 from .config import (
     BACKUP_MODEL,
     CACHE_TTL_SEC,
+    DEFAULT_NIGHT_TURBO,
     DEFAULT_PROFILE,
     DEFAULT_SEARCH_MODE,
     DEFAULT_STOP_ON_SPECTATOR,
     ENSEMBLE_CUTOFF_SEC,
     HARD_DEADLINE_SEC,
+    NIGHT_TURBO_MODEL,
+    is_night_turbo_window,
     PRIMARY_HOLD_BUFFER_SEC,
     PRIMARY_MODEL,
     VISION_MAX_LONG_EDGE,
@@ -48,6 +52,7 @@ from .ocr_guard import (
     extract_ocr_options,
     extract_ocr_question_and_options,
     extract_presearch_queries,
+    extract_question_number,
     extract_structured_card_ocr,
     has_tesseract,
     has_valid_four_options,
@@ -57,6 +62,7 @@ from .ocr_guard import (
     is_option_dependent_question,
     normalize_vision_jpeg,
     question_has_embedded_graphic,
+    question_has_emoji_clusters,
     run_local_ocr_guard,
     should_presearch,
     strip_card_boilerplate,
@@ -178,19 +184,56 @@ def _riddle_kind(risk_reason: str) -> str:
     return ""
 
 
+def _is_gemini_pro_flash(model_id: str) -> bool:
+    """Return True for flagship non-lite Gemini Flash models (3.8-flash and 3.5-flash)."""
+    low = str(model_id or "").strip().lower()
+    return ("gemini-3.8-flash" in low or "gemini-3.5-flash" in low) and ("lite" not in low)
+
+
+def _preferred_gemini_flash(prof: dict[str, Any] | None = None) -> str:
+    """Return configured flagship Gemini Flash verifier/escalation model ID."""
+    if prof:
+        for k in ("riddle_verifier_model", "emergency_rescue_model", "lyric_verifier_model"):
+            val = str(prof.get(k) or "").strip()
+            if val:
+                return val
+    return "gemini/gemini-3.8-flash"
+
+
 def _eco_verifier_for_risk(prof: dict[str, Any], risk_reason: str) -> str:
-    """Resolve Eco-Smart verifier seat uniformly across riddle, cipher, lyric, and novel risk archetypes."""
+    """Resolve Eco-Smart verifier seat uniformly across riddle, emoji, lyric, cipher, pop-culture, and niche archetypes."""
     r_kind = _riddle_kind(risk_reason)
     risk_low = str(risk_reason or "").strip().lower()
     if r_kind in ("pun", "joke") and prof.get("riddle_verifier_model"):
         return str(prof["riddle_verifier_model"])
+    if risk_low.startswith("emoji_visual_puzzle:"):
+        return str(prof.get("emoji_verifier_model") or _preferred_gemini_flash(prof))
+    if risk_low.startswith(("lyric_translation:", "lyric_pop:")) and prof.get("lyric_verifier_model"):
+        return str(prof["lyric_verifier_model"])
+    if risk_low.startswith(("pop_culture_media:", "keyword:film", "keyword:sutradara", "keyword:judul")):
+        return str(prof.get("pop_culture_verifier_model") or _preferred_gemini_flash(prof))
     if risk_low.startswith("cipher_decode:") and prof.get("cipher_verifier_model"):
         return str(prof["cipher_verifier_model"])
-    if risk_low.startswith("lyric_pop:") and prof.get("lyric_verifier_model"):
-        return str(prof["lyric_verifier_model"])
     if risk_low.startswith(("string_count_puzzle:", "trick_logic:", "niche_local_trivia:")) or risk_low == "quoted-text":
-        return "gemini/gemini-3.5-flash"
-    return str(prof.get("verifier_model") or "gemini/gemini-3.1-flash-lite")
+        return _preferred_gemini_flash(prof)
+    return str(prof.get("verifier_model") or "claude-haiku-5-5")
+
+
+def _resolve_backup_reason(
+    needs_check: bool,
+    *,
+    alt_letter: str = "",
+    secondary_reasoning: str = "",
+    backup_reason: str = "",
+) -> str:
+    """Guarantee a concise Indonesian explanation for Opsi Cadangan whenever needs_check=True."""
+    if not needs_check or not alt_letter:
+        return ""
+    for cand in (secondary_reasoning, backup_reason):
+        s = re.sub(r"\s+", " ", str(cand or "")).strip()
+        if s and len(s) > 4:
+            return s
+    return f"Alternatif ke-2 paling kuat (opsi {alt_letter}) berdasarkan pembandingan A-D."
 
 
 def _resolve_backup_fields(
@@ -1125,6 +1168,10 @@ def _merge_epistemic_fields(
     chosen["has_alt_interpretation"] = has_alt
     chosen["alt_letter"] = merged_alt
     chosen["secondary_letter"] = other_letter if disagreed else ""
+    if disagreed:
+        sec_r = str(other.get("reasoning") or other.get("alasan") or "").strip()
+        if sec_r:
+            chosen["secondary_reasoning"] = sec_r
     return chosen
 
 
@@ -1173,11 +1220,14 @@ def calibrate_confidence(
 
     risk_is_riddle = bool(_riddle_kind(risk_reason))
     is_riddle_card = (qtype == "PUN_JOKE_AMBIGUOUS") or risk_is_riddle
-    is_lyric_pop = (qtype == "LYRIC_POP_CULTURE") or (not qtype and domain == "ARTS_POP_CULTURE")
-    is_cipher_card = (qtype == "LANGUAGE_CIPHER") or str(risk_reason or "").strip().lower().startswith("cipher_decode:")
-    is_flash35_survivor = ("gemini-3.5-flash" in str(winning_model or "").lower()) or (
-        "gemini-3.5-flash" in str(rescue_model_short or "").lower()
+    risk_low_cal = str(risk_reason or "").strip().lower()
+    is_lyric_pop = (
+        (qtype == "LYRIC_POP_CULTURE")
+        or risk_low_cal.startswith(("lyric_pop:", "lyric_translation:"))
+        or (not qtype and domain == "ARTS_POP_CULTURE")
     )
+    is_cipher_card = (qtype == "LANGUAGE_CIPHER") or risk_low_cal.startswith("cipher_decode:")
+    is_flash35_survivor = _is_gemini_pro_flash(str(winning_model or "")) or _is_gemini_pro_flash(str(rescue_model_short or ""))
 
     tags: list[str] = [tier]
     if qtype:
@@ -1462,6 +1512,9 @@ def calibrate_confidence(
             conf_pct = max(35, min(cap, cap - penalty))
             return conf_pct, " | ".join(tags), True, final_alt
         if not is_primary_authority:
+            if (not is_risky) and tier == "VERIFIED_FACT" and (not truncated_recovery):
+                conf_pct = max(35, min(86, 86 - penalty))
+                return conf_pct, " | ".join(tags), conf_pct < 70, final_alt
             tags.append("Secondary-Single")
             base_cap = 76 if (is_flash35_survivor and qtype in ("", "FACTUAL")) else 72
             cap = 62 if tier == "MODERATE_UNCERTAIN" else (48 if tier == "LOW_GUESS" else base_cap)
@@ -1517,7 +1570,7 @@ def extract_ocr_last_resort_answer(
         "question": " ".join(q_lines)[:180],
         "options": options,
         "domain": "-",
-        "reasoning": "Waktu habis tanpa respons model (fallback OCR — wajib cek layar!)",
+        "reasoning": "Waktu habis tanpa respons model (fallback OCR, wajib cek layar!).",
         "confidence_tier": "LOW_GUESS",
         "self_confidence": 35,
         "letter": chosen_ltr,
@@ -1549,6 +1602,9 @@ class QuizSolver:
         self._presolve_lock = threading.Lock()
         self._spectator_stopped: bool = bool(DEFAULT_STOP_ON_SPECTATOR)
         self._spectator_lock = threading.Lock()
+        self._night_turbo: bool = bool(DEFAULT_NIGHT_TURBO)
+        self._night_lock = threading.Lock()
+        self._event_emitter: Any = None
         self._inflight_lock = threading.Lock()
         self._inflight_seq: int = 0
         self._active_handles: dict[int, _InFlightHandle] = {}
@@ -1560,6 +1616,70 @@ class QuizSolver:
     def pre_solve_cache_lock(self) -> threading.Lock:
         """Lock serializing atomic check-and-register operations on the Phase-1 pre-solve cache."""
         return self._presolve_lock
+
+    def is_night_turbo(self) -> bool:
+        """Return whether manual Turbo Malam (deepseek-v4.1-flash:night) mode is active within 20:00–08:00 WIB."""
+        with self._night_lock:
+            return bool(self._night_turbo and is_night_turbo_window())
+
+    def set_night_turbo(self, enabled: bool) -> bool:
+        """Manually enable/disable Turbo Malam, gated to 20:00–08:00 WIB."""
+        with self._night_lock:
+            self._night_turbo = bool(enabled) and is_night_turbo_window()
+            return self._night_turbo
+
+    def set_event_emitter(self, emitter: Any) -> None:
+        """Register an optional (event_type, data_dict) callback for SSE broadcasting."""
+        self._event_emitter = emitter
+
+    def _emit_event(self, event_type: str, data: dict[str, Any]) -> None:
+        cb = getattr(self, "_event_emitter", None)
+        if callable(cb):
+            try:
+                cb(event_type, data)
+            except Exception:
+                pass
+
+    def _effective_profile(
+        self,
+        prof_key: str,
+        *,
+        payload_mode: str = "TEXT-ONLY",
+        force_vision: bool = False,
+    ) -> dict[str, Any]:
+        """Return profile dict applying manual Night-Turbo overrides strictly to non-Vision seats."""
+        base = get_profile(prof_key)
+        effective_night_turbo = bool(self.is_night_turbo() and is_night_turbo_window())
+        if (not effective_night_turbo) or payload_mode == "VISION" or force_vision:
+            return base
+        in_cd, _ = is_model_in_cooldown(NIGHT_TURBO_MODEL)
+        if in_cd or get_model_caps(NIGHT_TURBO_MODEL).disabled:
+            eff_fb = dict(base)
+            eff_fb["_night_turbo_fallback"] = True
+            return eff_fb
+        eff = dict(base)
+        eff["_night_turbo_applied"] = True
+        if str(eff.get("routing")) == "eco_smart":
+            if "luna" in str(eff.get("primary_model") or "").lower():
+                eff["primary_model"] = NIGHT_TURBO_MODEL
+                eff["primary_reasoning_effort"] = "low"
+                eff["primary_max_tokens"] = max(1024, int(eff.get("primary_max_tokens", 1024)))
+        elif str(eff.get("routing")) == "tri_ensemble":
+            new_ens: list[dict[str, Any]] = []
+            for m in eff.get("ensemble_models") or []:
+                mc = dict(m)
+                if "luna" in str(mc.get("model_id") or "").lower():
+                    mc["model_id"] = NIGHT_TURBO_MODEL
+                    mc["label"] = "DS-V4.1-Night"
+                    mc["provider"] = "deepseek"
+                    mc["code"] = "DSN"
+                    mc["reasoning_effort"] = "low"
+                    mc["max_tokens"] = max(1024, int(mc.get("max_tokens", 1024)))
+                new_ens.append(mc)
+            eff["ensemble_models"] = new_ens
+            eff["ensemble_provider_priority"] = ["alibaba", "google", "deepseek"]
+            eff["backup_model"] = NIGHT_TURBO_MODEL
+        return eff
 
     def is_spectator_stopped(self) -> bool:
         with self._spectator_lock:
@@ -1845,12 +1965,24 @@ class QuizSolver:
         is_riddle_joke = (riddle_norm in ("joke", "riddle_joke")) or risk_lower.startswith("riddle_joke:")
         is_riddle_state = (riddle_norm in ("state", "riddle_state")) or risk_lower.startswith("riddle_state:")
         is_riddle_risk = is_riddle_pun or is_riddle_joke or is_riddle_state
-        is_deep_risk = is_riddle_pun or is_riddle_joke or risk_lower.startswith(("cipher_decode:", "lyric_pop:"))
+        is_deep_risk = is_riddle_pun or is_riddle_joke or risk_lower.startswith(
+            ("cipher_decode:", "lyric_pop:", "lyric_translation:", "emoji_visual_puzzle:", "pop_culture_media:")
+        )
         arbiter_prefixes = tuple(
             str(p).strip().lower()
             for p in (
                 prof.get("arbiter_immediate_risk_prefixes")
-                or ("lyric_pop:", "cipher_decode:", "riddle_pun:", "riddle_state:", "riddle_joke:", "trick_logic:")
+                or (
+                    "lyric_pop:",
+                    "lyric_translation:",
+                    "cipher_decode:",
+                    "riddle_pun:",
+                    "riddle_state:",
+                    "riddle_joke:",
+                    "trick_logic:",
+                    "emoji_visual_puzzle:",
+                    "pop_culture_media:",
+                )
             )
         )
         is_high_complexity_risk = is_riddle_risk or risk_lower.startswith(arbiter_prefixes)
@@ -1908,7 +2040,7 @@ class QuizSolver:
                     effort = None
                     max_tok = 480
                     thinking_budget = 160
-                if (is_riddle_joke or is_riddle_pun) and "gemini-3.5-flash" in mid.lower():
+                if (is_riddle_joke or is_riddle_pun) and _is_gemini_pro_flash(mid):
                     effort = "low"
                     max_tok = 560
                     thinking_budget = 192
@@ -2073,13 +2205,13 @@ class QuizSolver:
             nonlocal fast_backup_launched
             if fast_backup_launched:
                 return False
-            b_mid = str(prof.get("fast_backup_model") or "gemini/gemini-3.1-flash-lite")
+            b_mid = str(prof.get("fast_backup_model") or "gemini/gemini-3.5-flash-lite")
             if get_model_caps(b_mid).disabled or any(s["model_id"] == b_mid for s in slots):
                 return False
             if time.time() >= ensemble_cutoff - 0.15:
                 return False
             b_spec = get_model_spec(b_mid)
-            b_code = str(prof.get("fast_backup_code") or "G3.1L")
+            b_code = str(prof.get("fast_backup_code") or b_spec.get("provider_code") or "G3.5L")
             b_label = str(prof.get("fast_backup_label") or b_spec.get("short") or b_mid)
             b_effort = prof.get("fast_backup_reasoning_effort", None)
             b_tb = int(prof.get("fast_backup_thinking_budget", 0))
@@ -2281,7 +2413,7 @@ class QuizSolver:
                     is_conc = 1 if _classify_punchline_mechanism(res)[0] else 0
                     is_amb = 1 if str(res.get("question_type") or "").strip().upper() == "PUN_JOKE_AMBIGUOUS" else 0
                     mid_s = str(res.get("model") or slots_by_idx.get(si, {}).get("model_id") or "").lower()
-                    is_g35 = 1 if "gemini-3.5-flash" in mid_s else 0
+                    is_g35 = 1 if _is_gemini_pro_flash(mid_s) else 0
                     return (-is_strong, -ps_val, -tier_val, -is_conc, -is_amb, -is_g35, _priority_key(si, res))
 
                 return min(completed.keys(), key=_joke_seat_rank)
@@ -2310,7 +2442,7 @@ class QuizSolver:
                     top_idxs,
                     key=lambda si: (
                         0
-                        if slots_by_idx[si]["model_id"] == "gpt-5.6-luna"
+                        if "luna" in slots_by_idx[si]["model_id"].lower()
                         else (1 if slots_by_idx[si]["provider"] == "openai" else 2),
                         _priority_key(si, completed[si]),
                     ),
@@ -2430,6 +2562,11 @@ class QuizSolver:
             if sec_letter:
                 out["secondary_letter"] = sec_letter
                 out["alt_letter"] = sec_letter
+                sec_reason = str(
+                    completed[dissenters[0]].get("reasoning") or completed[dissenters[0]].get("alasan") or ""
+                ).strip()
+                if sec_reason and not out.get("secondary_reasoning"):
+                    out["secondary_reasoning"] = sec_reason
             elif objective_agree_qtypes:
                 out["alt_letter"] = ""
             else:
@@ -2518,7 +2655,7 @@ class QuizSolver:
                 if len(completed) == 1:
                     sole_idx = next(iter(completed.keys()))
                     sole_sl = slots_by_idx[sole_idx]
-                    skip_deep_flash = (sole_sl["model_id"] == "gemini/gemini-3.5-flash") and is_deep_risk
+                    skip_deep_flash = _is_gemini_pro_flash(sole_sl["model_id"]) and is_deep_risk
                 if not skip_deep_flash:
                     _maybe_launch_fast_backup(elapsed_t)
 
@@ -2567,7 +2704,8 @@ class QuizSolver:
                 )
                 if first_vote_at is None:
                     first_vote_at = now_t
-                capped_pg = min(1.0, max(0.0, 5.8 - (first_vote_at - t_start)))
+                base_pg = 1.6 if risk_lower.startswith("lyric_translation:") else 1.0
+                capped_pg = min(base_pg, max(0.0, 5.8 - (first_vote_at - t_start)))
                 single_grace_dl = min(ensemble_cutoff, first_vote_at + capped_pg, t_start + 5.8)
                 grace_expired = now_t >= single_grace_dl
                 zero_byte_expired = sole_tier == "VERIFIED_FACT" and elapsed_t >= single_release_sec and pending_all_zero
@@ -2731,12 +2869,26 @@ class QuizSolver:
         cipher_verifier_m = str(prof.get("cipher_verifier_model") or "")
         lyric_verifier_m = str(prof.get("lyric_verifier_model") or "")
         is_cipher_decode_risk = str(risk_reason or "").lower().startswith("cipher_decode:")
-        is_lyric_pop_risk = str(risk_reason or "").lower().startswith("lyric_pop:")
+        is_lyric_translation = str(risk_reason or "").lower().startswith("lyric_translation:")
+        is_lyric_pop_risk = str(risk_reason or "").lower().startswith(("lyric_pop:", "lyric_translation:"))
+        is_emoji_visual_risk = str(risk_reason or "").lower().startswith("emoji_visual_puzzle:")
+        is_pop_culture_risk = str(risk_reason or "").lower().startswith("pop_culture_media:")
         is_math_word_risk = str(risk_reason or "").lower().startswith("math_word:")
-        is_deep_risk = (r_kind in ("pun", "joke")) or is_cipher_decode_risk or is_lyric_pop_risk
+        is_deep_risk = (
+            (r_kind in ("pun", "joke"))
+            or is_cipher_decode_risk
+            or is_lyric_pop_risk
+            or is_emoji_visual_risk
+            or is_pop_culture_risk
+        )
         use_riddle_verifier = (r_kind in ("pun", "joke")) and bool(riddle_verifier_m)
         use_cipher_verifier = (not use_riddle_verifier) and is_cipher_decode_risk and bool(cipher_verifier_m)
-        use_lyric_verifier = (not use_riddle_verifier) and (not use_cipher_verifier) and is_lyric_pop_risk and bool(lyric_verifier_m)
+        use_lyric_verifier = (
+            (not use_riddle_verifier)
+            and (not use_cipher_verifier)
+            and (is_lyric_pop_risk or is_emoji_visual_risk or is_pop_culture_risk)
+            and bool(lyric_verifier_m)
+        )
         def _usable(mid: str) -> bool:
             in_cd, _ = is_model_in_cooldown(mid)
             return bool(mid) and not get_model_caps(mid).disabled and not in_cd
@@ -2749,11 +2901,11 @@ class QuizSolver:
             primary_m = riddle_primary_m
             using_riddle_lateral_duo = True
 
-        hedge_m = prof.get("fast_hedge_model") or "gemini/gemini-3.1-flash-lite"
-        vision_fb_m = prof.get("vision_fallback_model") or "gemini/gemini-3.1-flash-lite"
-        vision_sec_fb_m = prof.get("vision_secondary_fallback_model") or "gemini/gemini-3-flash-preview"
-        verifier_vis_fb = prof.get("verifier_vision_fallback") or "gemini/gemini-3.1-flash-lite"
-        hedge_vis_fb = prof.get("hedge_vision_fallback") or "gemini/gemini-3.1-flash-lite"
+        hedge_m = prof.get("fast_hedge_model") or "gemini/gemini-3.5-flash-lite"
+        vision_fb_m = prof.get("vision_fallback_model") or "gemini/gemini-3.5-flash-lite"
+        vision_sec_fb_m = prof.get("vision_secondary_fallback_model") or "gemini/gemini-3.8-flash"
+        verifier_vis_fb = prof.get("verifier_vision_fallback") or "gemini/gemini-3.5-flash-lite"
+        hedge_vis_fb = prof.get("hedge_vision_fallback") or "gemini/gemini-3.5-flash-lite"
 
         def _role_profile(
             mid: str,
@@ -2829,7 +2981,7 @@ class QuizSolver:
                     max_tokens=int(prof.get("riddle_primary_max_tokens", 480)),
                     bypass_thinking_floor=True,
                 )
-            elif "gemini-3.5-flash" in low_m:
+            elif _is_gemini_pro_flash(low_m):
                 rp.update(
                     thinking_enabled=True,
                     reasoning_effort=str(prof.get("riddle_joke_verifier_reasoning_effort") or "low"),
@@ -2901,7 +3053,7 @@ class QuizSolver:
                 "riddle_mode": r_kind,
                 "archetype_tag": risk_reason,
             }
-            if fresh or (model_id == "gemini/gemini-3.5-flash" and r_kind in ("joke", "pun")):
+            if fresh or (_is_gemini_pro_flash(model_id) and r_kind in ("joke", "pun")):
                 submit_kw["fresh_socket"] = True
             if wordplay_seeds:
                 submit_kw["wordplay_seeds"] = wordplay_seeds
@@ -2975,7 +3127,7 @@ class QuizSolver:
                 v_concrete, _ = _classify_punchline_mechanism(v_res)
                 p_ambig = str(p_res.get("question_type") or "").strip().upper() == "PUN_JOKE_AMBIGUOUS"
                 v_ambig = str(v_res.get("question_type") or "").strip().upper() == "PUN_JOKE_AMBIGUOUS"
-                v_is_g35 = "gemini-3.5-flash" in str(v_mid).lower()
+                v_is_g35 = _is_gemini_pro_flash(str(v_mid))
                 p_is_q4 = "qwen4-max" in str(p_mid).lower()
                 if v_strong and p_weak:
                     winner_role = "verifier"
@@ -3010,7 +3162,7 @@ class QuizSolver:
                 v_scan = _phonetic_scan_matches_letter(v_res) or (str(v_res.get("letter") or "").strip().upper()[:1] in auto_scored)
                 p_concrete, _ = _classify_punchline_mechanism(p_res)
                 v_concrete, _ = _classify_punchline_mechanism(v_res)
-                v_is_g35 = "gemini-3.5-flash" in str(v_mid).lower()
+                v_is_g35 = _is_gemini_pro_flash(str(v_mid))
                 p_is_q4 = "qwen4-max" in str(p_mid).lower()
                 if p_scan and not v_scan:
                     winner_role = "primary"
@@ -3043,8 +3195,8 @@ class QuizSolver:
                 elif v_rank > p_rank:
                     winner_role = "verifier"
                     tier_override = v_rank >= 4 and p_rank <= 2
-                elif (is_lyric_pop_risk or is_cipher_decode_risk) and (
-                    v_mid == "gemini/gemini-3.5-flash" or v_mid in (lyric_verifier_m, cipher_verifier_m)
+                elif (is_lyric_pop_risk or is_cipher_decode_risk or is_emoji_visual_risk or is_pop_culture_risk) and (
+                    _is_gemini_pro_flash(str(v_mid)) or v_mid in (lyric_verifier_m, cipher_verifier_m)
                 ):
                     winner_role = "verifier"
                 else:
@@ -3074,7 +3226,7 @@ class QuizSolver:
         hedge_at = t_start + float(prof.get("hedge_trigger_sec", 2.6))
         hedge_grace_sec = float(prof.get("hedge_grace_sec", 0.35))
         if r_kind in ("joke", "pun"):
-            emerg_m = str(prof.get("fast_backup_model") or "gemini/gemini-3.1-flash-lite")
+            emerg_m = str(prof.get("fast_backup_model") or "gemini/gemini-3.5-flash-lite")
             if payload_mode == "VISION" and not get_model_caps(emerg_m).vision:
                 emerg_m = vision_sec_fb_m
             emerg_prof = _role_profile(emerg_m, None, "fast_backup_max_tokens", 280)
@@ -3084,10 +3236,10 @@ class QuizSolver:
             emerg_prof["max_tokens"] = int(prof.get("fast_backup_max_tokens", 280))
             emerg_prof["bypass_thinking_floor"] = True
         elif using_riddle_lateral_duo and _usable(prof["primary_model"]):
-            emerg_m = str(prof["primary_model"])  # gpt-5.6-luna emergency fallback when Q4+G3.5 stall/error
+            emerg_m = str(prof["primary_model"])  # gpt-6-luna emergency fallback when Q4+G3.8 stall/error
             emerg_prof = _role_profile(emerg_m, "primary_reasoning_effort", "deep_primary_max_tokens", 1024)
         else:
-            emerg_m = str(prof.get("emergency_rescue_model") or "gemini/gemini-3.5-flash")
+            emerg_m = str(prof.get("emergency_rescue_model") or _preferred_gemini_flash(prof))
             if payload_mode == "VISION" and not get_model_caps(emerg_m).vision:
                 emerg_m = verifier_vis_fb if get_model_caps(verifier_vis_fb).vision else vision_sec_fb_m
             emerg_prof = _role_profile(
@@ -3164,13 +3316,15 @@ class QuizSolver:
                 use_riddle_verifier
                 or use_cipher_verifier
                 or use_lyric_verifier
-                or (active_v_model == "gemini/gemini-3.5-flash")
+                or _is_gemini_pro_flash(active_v_model)
             )
             partner_grace = float(
                 prof.get("escalated_partner_grace_sec", 3.4)
                 if is_escalated_verifier
                 else prof.get("partner_grace_sec", 2.6)
             )
+            if is_lyric_translation:
+                partner_grace = max(partner_grace, 1.6)
             if is_deep_risk:
                 primary_first_cap = float(prof.get("deep_partner_cap_sec", 6.2))
                 if r_kind == "pun" and "riddle_pun_partner_cap_sec" in prof:
@@ -3289,7 +3443,8 @@ class QuizSolver:
                     if r_kind == "pun":
                         _log_pun_scan(alias, res)
                     now_done = time.time()
-                    remaining_grace = min(1.0, max(0.0, 5.8 - (now_done - t_start)))
+                    pg_cap = 1.6 if str(risk_reason or "").strip().lower().startswith("lyric_translation:") else 1.0
+                    remaining_grace = min(pg_cap, max(0.0, 5.8 - (now_done - t_start)))
                     eff_partner_grace = min(partner_grace, remaining_grace)
                     partner_hard_cap = t_start + 5.8
                     primary_partner_dl = min(dual_cutoff, now_done + eff_partner_grace, t_start + primary_first_cap, partner_hard_cap)
@@ -3660,17 +3815,18 @@ class QuizSolver:
                 if not needs_adapt:
                     return res, "ECO-SOLO", hedge_launched
 
+                flash_esc_m = _preferred_gemini_flash(prof)
                 rem_for_g35 = hard_deadline - time.time()
                 g35_upgradable = (
                     tier_p in ("MODERATE_UNCERTAIN", "LOW_GUESS")
                     and rem_for_g35 >= 2.8
-                    and primary_m != "gemini/gemini-3.5-flash"
-                    and _usable("gemini/gemini-3.5-flash")
+                    and not _is_gemini_pro_flash(primary_m)
+                    and _usable(flash_esc_m)
                 )
                 if (
                     hedge_res is not None
                     and hedge_m == verifier_m
-                    and verifier_m != "gemini/gemini-3.5-flash"
+                    and not _is_gemini_pro_flash(verifier_m)
                     and not g35_upgradable
                 ):
                     return _resolve_authority(
@@ -3685,11 +3841,11 @@ class QuizSolver:
                 rem_raw = hard_deadline - time.time()
                 use_adaptive_g35 = (
                     (elapsed_b <= 2.6 or (tier_p in ("MODERATE_UNCERTAIN", "LOW_GUESS") and rem_raw >= 2.8))
-                    and primary_m != "gemini/gemini-3.5-flash"
-                    and _usable("gemini/gemini-3.5-flash")
+                    and not _is_gemini_pro_flash(primary_m)
+                    and _usable(flash_esc_m)
                 )
                 if use_adaptive_g35:
-                    adapt_m = "gemini/gemini-3.5-flash"
+                    adapt_m = flash_esc_m
                     adapt_dl = (
                         min(hard_deadline, max(t_start + 5.8, time.time() + 3.0))
                         if tier_p in ("MODERATE_UNCERTAIN", "LOW_GUESS") and rem_raw >= 2.8
@@ -3747,11 +3903,11 @@ class QuizSolver:
                 if (
                     tier_p in ("MODERATE_UNCERTAIN", "LOW_GUESS")
                     and rem_budget >= 2.8
-                    and esc_m != "gemini/gemini-3.5-flash"
-                    and _usable("gemini/gemini-3.5-flash")
-                    and primary_m != "gemini/gemini-3.5-flash"
+                    and not _is_gemini_pro_flash(esc_m)
+                    and _usable(flash_esc_m)
+                    and not _is_gemini_pro_flash(primary_m)
                 ):
-                    esc_m = "gemini/gemini-3.5-flash"
+                    esc_m = flash_esc_m
                     esc_prof = _role_profile(esc_m, None, None, 480)
                     esc_prof["thinking_enabled"] = True
                     esc_prof["thinking_budget"] = 160
@@ -3888,14 +4044,14 @@ class QuizSolver:
         r_kind = _riddle_kind(risk_reason)
         risk_lower = str(risk_reason or "").strip().lower()
         is_cipher_decode = risk_lower.startswith("cipher_decode:")
-        is_lyric_pop = risk_lower.startswith("lyric_pop:")
+        is_lyric_pop = risk_lower.startswith(("lyric_pop:", "lyric_translation:", "pop_culture_media:"))
         is_deep_risk = (r_kind == "pun") or is_cipher_decode or is_lyric_pop
         riddle_verifier_m = str(prof.get("riddle_verifier_model") or "")
         cipher_verifier_m = str(prof.get("cipher_verifier_model") or "")
         lyric_verifier_m = str(prof.get("lyric_verifier_model") or "")
         verifier_m = _eco_verifier_for_risk(prof, risk_reason)
-        hedge_m = str(prof.get("fast_hedge_model") or "gemini/gemini-3.1-flash-lite")
-        emerg_m = str(prof.get("emergency_rescue_model") or "gemini/gemini-3.5-flash")
+        hedge_m = str(prof.get("fast_hedge_model") or "gemini/gemini-3.5-flash-lite")
+        emerg_m = str(prof.get("emergency_rescue_model") or _preferred_gemini_flash(prof))
 
         def _usable(mid: str) -> bool:
             in_cd, _ = is_model_in_cooldown(mid)
@@ -3975,7 +4131,11 @@ class QuizSolver:
             p_res: dict[str, Any] | None = None
             v_res: dict[str, Any] | None = None
             dual_cutoff = min(t_start + float(prof.get("dual_cutoff_sec", 6.6)), hard_deadline - 0.15)
-            partner_grace = float(prof.get("escalated_partner_grace_sec", 3.4) if active_v == "gemini/gemini-3.5-flash" else prof.get("partner_grace_sec", 2.6))
+            partner_grace = float(
+                prof.get("escalated_partner_grace_sec", 3.4)
+                if _is_gemini_pro_flash(active_v)
+                else prof.get("partner_grace_sec", 2.6)
+            )
             emerg_at = t_start + float(prof.get("risky_emergency_rescue_sec", 5.4))
             emerg_launched = False
             release_at: float | None = None
@@ -4053,7 +4213,7 @@ class QuizSolver:
                     return chosen, "ECO-CONSENSUS"
                 p_rk = _EPISTEMIC_TIER_RANK.get(str(p_res.get("confidence_tier") or "HIGH_LOGIC"), 3)
                 v_rk = _EPISTEMIC_TIER_RANK.get(str(v_res.get("confidence_tier") or "HIGH_LOGIC"), 3)
-                if v_rk > p_rk or (v_rk == p_rk and (is_lyric_pop or is_cipher_decode or r_kind == "pun") and active_v == "gemini/gemini-3.5-flash"):
+                if v_rk > p_rk or (v_rk == p_rk and (is_lyric_pop or is_cipher_decode or r_kind == "pun") and _is_gemini_pro_flash(active_v)):
                     chosen = dict(v_res)
                     other = p_res
                     chosen["tier_override"] = v_rk >= 4 and p_rk <= 2
@@ -4178,7 +4338,7 @@ class QuizSolver:
             max_tok = int(member.get("max_tokens", spec.get("default_max_tokens", 768)))
             thinking_budget: int | None = None
             read_to = float(prof.get("read_timeout_sec", 6.5))
-            if "gemini-3.5-flash" in mid.lower():
+            if _is_gemini_pro_flash(mid):
                 thinking_budget = 96
                 effort = None
                 max_tok = 480
@@ -4332,7 +4492,7 @@ class QuizSolver:
                     arbiter_launched = True
                     _launch(arbiter_slot)
             if (not fast_backup_launched) and len(completed) == 1 and elapsed_t >= sym_backup_trig and now_t < ensemble_cutoff - 0.15:
-                b_mid = str(prof.get("fast_backup_model") or "gemini/gemini-3.1-flash-lite")
+                b_mid = str(prof.get("fast_backup_model") or "gemini/gemini-3.5-flash-lite")
                 in_cd_b, _ = is_model_in_cooldown(b_mid)
                 if not get_model_caps(b_mid).disabled and not in_cd_b and not any(s["model_id"] == b_mid for s in slots):
                     sole_i = next(iter(completed))
@@ -4343,7 +4503,7 @@ class QuizSolver:
                         b_sl = {
                             "idx": b_idx,
                             "model_id": b_mid,
-                            "code": str(prof.get("fast_backup_code") or "G3.1L"),
+                            "code": str(prof.get("fast_backup_code") or get_model_spec(b_mid).get("provider_code") or "G3.5L"),
                             "provider": "google",
                             "provider_rank": provider_priority.index("google") if "google" in provider_priority else 99,
                             "priority": 4,
@@ -4383,7 +4543,7 @@ class QuizSolver:
                     completed.keys(),
                     key=lambda si: (
                         -_EPISTEMIC_TIER_RANK.get(str(completed[si].get("confidence_tier") or "HIGH_LOGIC"), 3),
-                        0 if (r_kind == "state" and slots_by_idx[si]["model_id"] == "gpt-5.6-luna") else 1,
+                        0 if (r_kind == "state" and "luna" in slots_by_idx[si]["model_id"].lower()) else 1,
                         slots_by_idx[si]["priority"],
                         slots_by_idx[si]["provider_rank"],
                     ),
@@ -4406,7 +4566,7 @@ class QuizSolver:
     ) -> PreSolveResult:
         """Worker executing profile-aware Question-Only pre-solve and populating PreSolveResult."""
         t0 = time.time()
-        prof = get_profile(prof_key)
+        prof = self._effective_profile(prof_key, payload_mode="TEXT-ONLY")
         is_risky, risk_reason = classify_card_risk(clean_q)
         routing = str(prof.get("routing") or "eco_smart")
         hard_deadline = t0 + float(prof.get("hard_deadline_sec", 7.8))
@@ -4548,8 +4708,9 @@ class QuizSolver:
     ) -> PreSolveResult:
         """Phase-1 ultra-fast non-thinking linguistic cue extraction (never guesses an answer)."""
         t0 = time.time()
-        prof = get_profile(prof_key)
-        model = str(prof.get("wordplay_seeds_model") or "gemini/gemini-3.1-flash-lite")
+        prof = self._effective_profile(prof_key, payload_mode="TEXT-ONLY")
+        model = str(prof.get("wordplay_seeds_model") or "claude-haiku-5-5")
+        seeds_spec = get_model_spec(model)
         timeout = min(2.0, float(prof.get("wordplay_seeds_timeout_sec", 2.0)))
         seeds: dict[str, list[str]] = {}
         in_cd, _ = is_model_in_cooldown(model)
@@ -4561,8 +4722,8 @@ class QuizSolver:
                 **prof,
                 "thinking_enabled": False,
                 "thinking_budget": 0,
-                "reasoning_effort": "none",
-                "max_tokens": max(115, int(prof.get("wordplay_seeds_max_tokens", 115))),
+                "reasoning_effort": seeds_spec.get("default_reasoning_effort"),
+                "max_tokens": max(180, int(prof.get("wordplay_seeds_max_tokens", 180))),
                 "read_timeout_sec": timeout,
                 "stream": True,
                 "use_json_schema": False,
@@ -4743,32 +4904,62 @@ class QuizSolver:
                 entry = existing
                 fut = existing.future
                 print(f"[PRESOLVE-DEDUP] {prof_key} key={entry.question_key} attached to in-flight Future", flush=True)
-            elif is_option_dependent_question(clean_q):
-                deferred = PreSolveResult(
-                    question_key=q_key,
-                    question_text=clean_q,
-                    profile_key=prof_key,
-                    status="DEFERRED_OPTION_DEPENDENT",
-                    confidence_tier="LOW_GUESS",
-                    option_dependent=True,
-                    reasoning="Pertanyaan memerlukan membaca opsi A-D terlebih dahulu.",
-                    confidence_pct=0,
-                    needs_check=True,
-                    decision="SKIPPED_OPTION_DEPENDENT",
-                )
-                entry = _PreSolveCacheEntry(
-                    question_key=q_key,
-                    profile_key=prof_key,
-                    created_at=time.time(),
-                    normalized_question=norm_q,
-                    is_spectator=bool(is_spectator),
-                    result=deferred,
-                )
-                self._presolve_cache[cache_id] = entry
-                print(f"[PRESOLVE-DEFER] {prof_key} key={q_key} option_dependent=True (0 kuota)", flush=True)
-                return deferred
             else:
                 _, q_risk_reason = classify_card_risk(clean_q)
+                if str(q_risk_reason or "").lower().startswith("emoji_visual_puzzle:"):
+                    deferred_emoji = PreSolveResult(
+                        question_key=q_key,
+                        question_text=clean_q,
+                        profile_key=prof_key,
+                        status="DEFERRED_EMOJI",
+                        confidence_tier="LOW_GUESS",
+                        question_type="PUN_JOKE_AMBIGUOUS",
+                        option_dependent=True,
+                        is_risky=True,
+                        risk_reason=q_risk_reason,
+                        reasoning="Teka-teki emoji memerlukan visual gambar langsung di Phase 2.",
+                        confidence_pct=0,
+                        needs_check=True,
+                        decision="SKIPPED_EMOJI",
+                    )
+                    entry = _PreSolveCacheEntry(
+                        question_key=q_key,
+                        profile_key=prof_key,
+                        created_at=time.time(),
+                        normalized_question=norm_q,
+                        is_spectator=bool(is_spectator),
+                        result=deferred_emoji,
+                    )
+                    self._presolve_cache[cache_id] = entry
+                    print(
+                        f"[PRESOLVE-DEFER] {prof_key} key={q_key} emoji={q_risk_reason} (0 kuota)",
+                        flush=True,
+                    )
+                    return deferred_emoji
+                if is_option_dependent_question(clean_q):
+                    deferred = PreSolveResult(
+                        question_key=q_key,
+                        question_text=clean_q,
+                        profile_key=prof_key,
+                        status="DEFERRED_OPTION_DEPENDENT",
+                        confidence_tier="LOW_GUESS",
+                        option_dependent=True,
+                        reasoning="Pertanyaan memerlukan membaca opsi A-D terlebih dahulu.",
+                        confidence_pct=0,
+                        needs_check=True,
+                        decision="SKIPPED_OPTION_DEPENDENT",
+                    )
+                    entry = _PreSolveCacheEntry(
+                        question_key=q_key,
+                        profile_key=prof_key,
+                        created_at=time.time(),
+                        normalized_question=norm_q,
+                        is_spectator=bool(is_spectator),
+                        result=deferred,
+                    )
+                    self._presolve_cache[cache_id] = entry
+                    print(f"[PRESOLVE-DEFER] {prof_key} key={q_key} option_dependent=True (0 kuota)", flush=True)
+                    return deferred
                 r_kind_p1 = _riddle_kind(q_risk_reason)
                 if r_kind_p1 == "state":
                     deferred_riddle = PreSolveResult(
@@ -4825,6 +5016,15 @@ class QuizSolver:
                         flush=True,
                     )
                 else:
+                    eff_ps_ev = presearch_evidence
+                    if str(q_risk_reason or "").lower().startswith("cipher_decode:"):
+                        cipher_p1 = solve_cipher_deterministically(clean_q, None)
+                        if cipher_p1 and cipher_p1.summary:
+                            eff_ps_ev = (
+                                f"[CIPHER-DETERMINISTIC]\n{cipher_p1.summary}\n\n{eff_ps_ev}"
+                                if eff_ps_ev
+                                else f"[CIPHER-DETERMINISTIC]\n{cipher_p1.summary}"
+                            )
                     entry = _PreSolveCacheEntry(
                         question_key=q_key,
                         profile_key=prof_key,
@@ -4840,7 +5040,7 @@ class QuizSolver:
                         clean_q=clean_q,
                         prof_key=prof_key,
                         s_mode=s_mode,
-                        presearch_evidence=presearch_evidence,
+                        presearch_evidence=eff_ps_ev,
                         presearch_meta=presearch_meta,
                         entry=entry,
                     )
@@ -4926,7 +5126,7 @@ class QuizSolver:
     ) -> tuple[dict[str, Any], int]:
         """Solve a Shopee 12.12 quiz screenshot with proactive pre-search, 2-phase cache, and Zero-ERR fallback."""
         prof_key = resolve_profile_key(profile_key)
-        prof = get_profile(prof_key)
+        prof = self._effective_profile(prof_key)
         s_mode = normalize_search_mode(search_mode)
         effective_stop_on_spectator = (
             self.is_spectator_stopped() if stop_on_spectator is None else bool(stop_on_spectator)
@@ -4952,7 +5152,7 @@ class QuizSolver:
                 "speak_tts": False,
                 "spectator": False,
                 "next_state": "WAITING_NEXT_QUESTION",
-                "reason": "Kunci jawaban tampil — Menunggu soal berikutnya...",
+                "reason": "Kunci jawaban tampil. Menunggu soal berikutnya...",
                 "ocr_ms": reveal_ms,
                 "llm_ms": 0,
                 "stats": self.get_stats_snapshot(prof_key),
@@ -5015,6 +5215,11 @@ class QuizSolver:
         raw_text_for_reveal = str(ocr_text or "")
         if ocr_meta is not None and not isinstance(ocr_meta, dict) and getattr(ocr_meta, "raw_text", ""):
             raw_text_for_reveal = str(ocr_meta.raw_text)
+        question_no = extract_question_number(f"{raw_text_for_reveal}\n{ocr_question or ''}")
+        if str(risk_reason or "").lower().startswith("emoji_visual_puzzle:") or (
+            raw_rgb_for_graphic is not None and question_has_emoji_clusters(raw_rgb_for_graphic, struct_q_box)
+        ):
+            force_vision = True
         session_phase = classify_non_quiz_screen(raw_text_for_reveal) or (
             str(getattr(ocr_meta, "session_phase", "") or "")
             if (ocr_meta is not None and not isinstance(ocr_meta, dict))
@@ -5025,44 +5230,53 @@ class QuizSolver:
                 session_phase = "POST_QUIZ_ENDED"
         if source == "auto" and session_phase in ("PRE_QUIZ_LOBBY", "POST_QUIZ_ENDED"):
             reason_msg = (
-                "Layar lobi — kuis belum dimulai."
+                "Layar lobi, kuis belum dimulai."
                 if session_phase == "PRE_QUIZ_LOBBY"
                 else "Sesi kuis telah berakhir."
             )
             print(f"[SKIP-0KUOTA] {session_phase} terdeteksi (Guard {ocr_ms}ms)", flush=True)
-            return {
+            out_sess = {
                 "phase": session_phase,
                 "skip": True,
                 "ignored": True,
                 "speak_tts": False,
                 "spectator": False,
+                "question_no": question_no,
+                "night_turbo": self.is_night_turbo(),
                 "reason": reason_msg,
                 "ocr_ms": ocr_ms,
                 "llm_ms": 0,
                 "stats": self.get_stats_snapshot(prof_key),
-            }, 200
+            }
+            self._emit_event("state", {"phase": session_phase, "spectator": False, "question_no": question_no, "night_turbo": self.is_night_turbo()})
+            return out_sess, 200
         if source == "auto" and (
             is_answer_reveal_card(None, raw_text_for_reveal)
             or (phase_img is not None and run_local_ocr_guard is _DEFAULT_RUN_LOCAL_OCR_GUARD and is_answer_reveal_visual(phase_img))
         ):
             print(f"[SKIP-0KUOTA] Layar Kunci Jawaban terdeteksi (ANSWER_REVEAL | Guard {ocr_ms}ms)", flush=True)
-            return {
+            out_rev = {
                 "phase": "ANSWER_REVEAL",
                 "skip": True,
                 "ignored": True,
                 "speak_tts": False,
                 "spectator": is_spectator,
+                "question_no": question_no,
+                "night_turbo": self.is_night_turbo(),
                 "next_state": "WAITING_NEXT_QUESTION",
-                "reason": "Kunci jawaban tampil — Menunggu soal berikutnya...",
+                "reason": "Kunci jawaban tampil. Menunggu soal berikutnya...",
                 "ocr_ms": ocr_ms,
                 "llm_ms": 0,
                 "stats": self.get_stats_snapshot(prof_key),
-            }, 200
+            }
+            self._emit_event("state", {"phase": "ANSWER_REVEAL", "spectator": is_spectator, "question_no": question_no, "night_turbo": self.is_night_turbo()})
+            return out_rev, 200
 
         card_phase = detect_card_phase(ocr_meta, phase_img)
 
         if source == "auto" and is_spectator and effective_stop_on_spectator:
             print(f"[SKIP-0KUOTA] Mode Penonton dihentikan (Guard {ocr_ms}ms)", flush=True)
+            self._emit_event("state", {"phase": "SPECTATOR_PAUSED", "spectator": True, "question_no": question_no, "night_turbo": self.is_night_turbo()})
             return {
                 "phase": "NOT_QUIZ",
                 "skip": True,
@@ -5072,19 +5286,24 @@ class QuizSolver:
                 "is_spectator": True,
                 "spectator_paused": True,
                 "spectator_stopped": True,
+                "question_no": question_no,
+                "night_turbo": self.is_night_turbo(),
                 "reason": "Mode Penonton dihentikan manual",
                 "stats": self.get_stats_snapshot(prof_key),
             }, 200
 
         if card_phase == "READY_NO_QUESTION" and source == "auto":
             print(f"[SKIP-0KUOTA] Kartu siap-siap tanpa teks pertanyaan (READY_NO_QUESTION | Guard {ocr_ms}ms)", flush=True)
+            self._emit_event("state", {"phase": "READY_NO_QUESTION", "spectator": is_spectator, "question_no": question_no, "night_turbo": self.is_night_turbo()})
             return {
                 "phase": "READY_NO_QUESTION",
                 "skip": True,
                 "ignored": True,
                 "speak_tts": False,
                 "spectator": is_spectator,
-                "reason": "Kartu siap-siap — Menunggu teks pertanyaan...",
+                "question_no": question_no,
+                "night_turbo": self.is_night_turbo(),
+                "reason": "Kartu siap-siap, menunggu teks pertanyaan...",
                 "ocr_ms": ocr_ms,
                 "llm_ms": 0,
                 "stats": self.get_stats_snapshot(prof_key),
@@ -5200,10 +5419,12 @@ class QuizSolver:
                     "reason": "Pre-solve dibatalkan",
                     "stats": self.get_stats_snapshot(prof_key),
                 }, 200
-            return {
+            q1_payload = {
                 "phase": "QUESTION_ONLY",
                 "ignored": False,
                 "spectator": is_spectator,
+                "question_no": question_no,
+                "night_turbo": self.is_night_turbo(),
                 "question_key": pre_res.question_key,
                 "question": pre_res.question_text or clean_q,
                 "presolve_status": pre_res.status,
@@ -5231,7 +5452,9 @@ class QuizSolver:
                 "total_sec": round(time.time() - t_start, 2),
                 "stats": self.get_stats_snapshot(prof_key),
                 "balance": self.client.get_cached_balance(),
-            }, 200
+            }
+            self._emit_event("state", {"phase": "QUESTION_ONLY", "spectator": is_spectator, "question_no": question_no, "question": q1_payload["question"], "night_turbo": self.is_night_turbo(), "decision": pre_res.decision, "predicted_answer": pre_res.canonical_answer})
+            return q1_payload, 200
 
         if source == "auto":
             if card_phase == "NOT_QUIZ" or is_non_quiz or (has_tesseract() and guard_len < 12 and card_phase != "FULL_CARD"):
@@ -5330,6 +5553,7 @@ class QuizSolver:
                 cache_key=cache_key,
                 t_start=t_start,
                 lock_opt_ms=lock_opt_ms,
+                question_no=question_no,
             )
         finally:
             self._release_phase2_inflight(p2_slot_key)
@@ -5361,6 +5585,7 @@ class QuizSolver:
         cache_key: str,
         t_start: float,
         lock_opt_ms: int | None = None,
+        question_no: int | None = None,
     ) -> tuple[dict[str, Any], int]:
         complete_ocr = bool((ocr_question or "").strip()) and has_valid_four_options(ocr_options)
         presolve_en_idioms: list[str] | None = None
@@ -5440,12 +5665,18 @@ class QuizSolver:
                                 ps_res.needs_check,
                                 votes=ps_res.votes,
                             )
+                            ps_alt_reason = _resolve_backup_reason(
+                                ps_res.needs_check,
+                                alt_letter=ps_alt_ltr,
+                            )
                             payload_match = {
                                 "phase": "FULL_CARD",
                                 "speak_tts": True,
                                 "answer": full_ans,
                                 "letter": ps_match.letter,
                                 "text": ps_match.option_text,
+                                "question_no": question_no,
+                                "night_turbo": self.is_night_turbo(),
                                 "question_key": normalize_question_key(ocr_question),
                                 "question": ocr_question,
                                 "options": dict(ocr_options),
@@ -5455,6 +5686,8 @@ class QuizSolver:
                                 "alt_letter": ps_alt_ltr,
                                 "alt_answer": ps_alt_ans,
                                 "alt_source": ps_alt_src,
+                                "alt_reason": ps_alt_reason,
+                                "backup_reason": ps_alt_reason,
                                 "backup_letter": ps_alt_ltr,
                                 "reasoning": ps_res.reasoning,
                                 "confidence_tier": ps_res.confidence_tier,
@@ -5507,6 +5740,7 @@ class QuizSolver:
                                 flush=True,
                             )
                             self._release_phase2_inflight(p2_slot_key, payload_match, 200)
+                            self._emit_event("state", {k: payload_match.get(k) for k in ("phase", "answer", "letter", "text", "question", "question_no", "confidence_pct", "confidence_tier", "needs_check", "alt_letter", "alt_answer", "alt_source", "alt_reason", "decision", "model", "spectator", "night_turbo", "payload_mode")})
                             return {
                                 **payload_match,
                                 "stats": self.get_stats_snapshot(prof_key),
@@ -5545,10 +5779,18 @@ class QuizSolver:
                         fb_why = "embedded_graphic" if has_graphic else ("force_vision" if force_vision else "incomplete_ocr")
                         print(f"[PHASE2-FALLBACK] reason={fb_why}", flush=True)
 
-        # Optional OCR-triggered pre-search with strict option/phrase relevance filtering
+        # Pure-Python deterministic cipher pre-solve (<5ms) + optional OCR-triggered pre-search
         presearch_evidence: str | None = None
         presearch_meta: dict[str, Any] | None = None
         presearch_elapsed_sec = 0.0
+        cipher_res = solve_cipher_deterministically(ocr_question, ocr_options)
+        if cipher_res and cipher_res.summary:
+            presearch_evidence = f"[CIPHER-DETERMINISTIC]\n{cipher_res.summary}"
+            print(
+                f"[CIPHER-SOLVER] {cipher_res.method} -> "
+                f"{cipher_res.verified_letter or '-'}:{cipher_res.verified_answer or cipher_res.summary[:60]}",
+                flush=True,
+            )
         if s_mode != "off" and should_presearch(ocr_text):
             gen_q, lrc_q = extract_presearch_queries(ocr_text)
             cand_opts = extract_ocr_options(ocr_text)
@@ -5570,7 +5812,8 @@ class QuizSolver:
                 )
                 presearch_elapsed_sec = min(presearch_cap_sec, max(0.0, time.time() - t_ps0))
                 if s_res.get("ok") and s_res.get("summary"):
-                    presearch_evidence = str(s_res["summary"])
+                    web_sum = str(s_res["summary"])
+                    presearch_evidence = f"{presearch_evidence}\n\n{web_sum}" if presearch_evidence else web_sum
                     presearch_meta = {
                         "query": lrc_q or gen_q,
                         "elapsed_ms": int(s_res.get("elapsed_ms", 0)),
@@ -5667,6 +5910,19 @@ class QuizSolver:
         hedge_launched = False
         errors: list[str] = []
 
+        prof = self._effective_profile(prof_key, payload_mode=payload_mode, force_vision=force_vision)
+        if prof.get("_night_turbo_fallback"):
+            print(
+                f"[NIGHT-TURBO-FALLBACK] {NIGHT_TURBO_MODEL} tidak tersedia -> fallback {prof['primary_model']}",
+                flush=True,
+            )
+            self._emit_event(
+                "state",
+                {
+                    "night_turbo": self.is_night_turbo(),
+                    "night_turbo_warning": f"{NIGHT_TURBO_MODEL} tidak tersedia, dialihkan ke {prof['primary_model']}",
+                },
+            )
         routing = prof.get("routing")
         req_handle = self._register_inflight_handle(is_spectator=is_spectator)
         try:
@@ -5812,7 +6068,7 @@ class QuizSolver:
         sec_letter = str(result.get("secondary_letter") or "").strip().upper()[:1]
         reasoning = str(result.get("reasoning") or "").strip()
         if reasoning and re.fullmatch(r"[A-Da-d][\.\)\:\-]?", reasoning):
-            reasoning = "Respons terpotong sebelum penjelasan lengkap — cek opsi di layar."
+            reasoning = "Respons terpotong sebelum penjelasan lengkap, cek opsi di layar."
         letter = result["letter"]
         body = result.get("text") or ""
         if letter in options and not body:
@@ -5866,6 +6122,12 @@ class QuizSolver:
             model_backup=model_backup_ltr,
             sec_letter=sec_letter,
         )
+        alt_reason = _resolve_backup_reason(
+            needs_check,
+            alt_letter=final_alt,
+            secondary_reasoning=str(result.get("secondary_reasoning") or ""),
+            backup_reason=str(result.get("backup_reason") or ""),
+        )
         lang = detect_lang_profile(f"{question} {format_options_line(options)}")
         tts_lang = detect_tts_lang(body, lang)
         total_dt = time.time() - t_start
@@ -5877,6 +6139,8 @@ class QuizSolver:
             "answer": full_ans,
             "letter": letter,
             "text": body,
+            "question_no": question_no,
+            "night_turbo": self.is_night_turbo(),
             "question_key": normalize_question_key(question or ocr_question),
             "question": question,
             "options": options,
@@ -5886,6 +6150,8 @@ class QuizSolver:
             "alt_letter": final_alt,
             "alt_answer": alt_answer,
             "alt_source": alt_source,
+            "alt_reason": alt_reason,
+            "backup_reason": alt_reason,
             "backup_letter": model_backup_ltr or final_alt,
             "reasoning": reasoning,
             "confidence_tier": tier_name,
@@ -5951,6 +6217,7 @@ class QuizSolver:
         )
 
         self._release_phase2_inflight(p2_slot_key, payload_out, 200)
+        self._emit_event("state", {k: payload_out.get(k) for k in ("phase", "answer", "letter", "text", "question", "question_no", "confidence_pct", "confidence_tier", "needs_check", "alt_letter", "alt_answer", "alt_source", "alt_reason", "decision", "model", "spectator", "night_turbo", "payload_mode")})
         return {
             **payload_out,
             "stats": self.get_stats_snapshot(prof_key),
