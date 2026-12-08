@@ -1674,6 +1674,8 @@ class QuizSolver:
         self._night_lock = threading.Lock()
         self._night_turbo_zero_stalls: int = 0
         self._night_turbo_cooldown_until: float = 0.0
+        self._model_zero_stalls: dict[str, int] = {}
+        self._model_cooldown_until: dict[str, float] = {}
         self._event_emitter: Any = None
         self._inflight_lock = threading.Lock()
         self._inflight_seq: int = 0
@@ -1720,12 +1722,47 @@ class QuizSolver:
         """Return profile dict applying manual Night-Turbo overrides strictly to non-Vision seats."""
         base = get_profile(prof_key)
         effective_night_turbo = bool(self.is_night_turbo() and is_night_turbo_window())
-        if (not effective_night_turbo) or payload_mode == "VISION" or force_vision:
+        if payload_mode == "VISION" or force_vision:
+            return base
+        if not effective_night_turbo:
+            if str(base.get("routing")) == "eco_smart" and self._is_model_in_cooldown(str(base.get("primary_model") or "")):
+                eff_cd = dict(base)
+                eff_cd["primary_model"] = "claude-haiku-5-5"
+                eff_cd["primary_reasoning_effort"] = None
+                eff_cd["primary_thinking_budget"] = 0
+                eff_cd["primary_max_tokens"] = 220
+                eff_cd["fast_hedge_model"] = "gemini/gemini-3.8-flash"
+                eff_cd["hedge_trigger_sec"] = 2.20
+                eff_cd["_primary_cooldown_fallback"] = True
+                return eff_cd
+            if str(base.get("routing")) == "tri_ensemble":
+                raw_ens = list(base.get("ensemble_models") or [])
+                if any(self._is_model_in_cooldown(str(m.get("model_id") or "")) for m in raw_ens):
+                    eff_cd = dict(base)
+                    eff_cd["ensemble_models"] = [
+                        (
+                            {
+                                **dict(m),
+                                "model_id": "claude-haiku-5-5",
+                                "label": "Haiku 5.5",
+                                "provider": "anthropic",
+                                "code": "Haiku",
+                                "reasoning_effort": None,
+                                "thinking_budget": 0,
+                                "max_tokens": 240,
+                            }
+                            if self._is_model_in_cooldown(str(m.get("model_id") or ""))
+                            else dict(m)
+                        )
+                        for m in raw_ens
+                    ]
+                    eff_cd["_primary_cooldown_fallback"] = True
+                    return eff_cd
             return base
         in_cd, _ = is_model_in_cooldown(NIGHT_TURBO_MODEL)
         with self._night_lock:
             turbo_cb_active = time.time() < self._night_turbo_cooldown_until
-        if in_cd or turbo_cb_active or get_model_caps(NIGHT_TURBO_MODEL).disabled:
+        if in_cd or turbo_cb_active or self._is_model_in_cooldown(NIGHT_TURBO_MODEL) or get_model_caps(NIGHT_TURBO_MODEL).disabled:
             eff_fb = dict(base)
             eff_fb["_night_turbo_fallback"] = True
             if turbo_cb_active and str(eff_fb.get("routing")) == "eco_smart":
@@ -1733,6 +1770,8 @@ class QuizSolver:
                 eff_fb["primary_reasoning_effort"] = None
                 eff_fb["primary_thinking_budget"] = 0
                 eff_fb["primary_max_tokens"] = 220
+                eff_fb["fast_hedge_model"] = "gemini/gemini-3.8-flash"
+                eff_fb["hedge_trigger_sec"] = 2.20
             return eff_fb
         eff = dict(base)
         eff["_night_turbo_applied"] = True
@@ -1758,32 +1797,79 @@ class QuizSolver:
             eff["backup_model"] = NIGHT_TURBO_MODEL
         return eff
 
-    def _record_night_turbo_outcome(self, model_id: str, bytes_received: int, *, succeeded: bool) -> None:
-        """Trip a 90s circuit breaker after 2 consecutive bytes=0 stalls on NIGHT_TURBO_MODEL."""
-        if str(model_id or "").strip().lower() != NIGHT_TURBO_MODEL.lower():
+    _PRIMARY_STALL_BREAKER_MODELS: tuple[str, ...] = ("gpt-6-luna", NIGHT_TURBO_MODEL)
+
+    def _is_model_in_cooldown(self, model_id: str) -> bool:
+        key = str(model_id or "").strip().lower()
+        if not key:
+            return False
+        now = time.time()
+        with self._night_lock:
+            until = self._model_cooldown_until.get(key, 0.0)
+            if key == NIGHT_TURBO_MODEL.lower():
+                until = max(until, self._night_turbo_cooldown_until)
+            if until > now:
+                return True
+            if key in self._model_cooldown_until:
+                self._model_cooldown_until.pop(key, None)
+                self._model_zero_stalls[key] = 0
+            if key == NIGHT_TURBO_MODEL.lower() and self._night_turbo_cooldown_until > 0.0:
+                self._night_turbo_cooldown_until = 0.0
+                self._night_turbo_zero_stalls = 0
+            return False
+
+    def _record_model_success(self, model_id: str, bytes_received: int = 1) -> None:
+        key = str(model_id or "").strip().lower()
+        if not key or bytes_received <= 0:
             return
         with self._night_lock:
-            if succeeded and bytes_received > 0:
+            self._model_zero_stalls[key] = 0
+            self._model_cooldown_until.pop(key, None)
+            if key == NIGHT_TURBO_MODEL.lower():
                 self._night_turbo_zero_stalls = 0
-                return
-            if bytes_received == 0:
-                self._night_turbo_zero_stalls += 1
-                if self._night_turbo_zero_stalls >= 2:
-                    self._night_turbo_cooldown_until = time.time() + 90.0
+                self._night_turbo_cooldown_until = 0.0
+
+    def _record_model_stall(self, model_id: str, bytes_received: int = 0) -> None:
+        key = str(model_id or "").strip().lower()
+        if bytes_received != 0 or key not in {m.lower() for m in self._PRIMARY_STALL_BREAKER_MODELS}:
+            return
+        with self._night_lock:
+            cnt = self._model_zero_stalls.get(key, 0) + 1
+            self._model_zero_stalls[key] = cnt
+            if key == NIGHT_TURBO_MODEL.lower():
+                self._night_turbo_zero_stalls = cnt
+            if cnt >= 2:
+                until = time.time() + 90.0
+                self._model_cooldown_until[key] = until
+                self._model_zero_stalls[key] = 0
+                if key == NIGHT_TURBO_MODEL.lower():
+                    self._night_turbo_cooldown_until = until
                     self._night_turbo_zero_stalls = 0
                     print(
                         "[TURBO-COOLDOWN] 2 consecutive bytes=0 stalls on deepseek-v4.1-flash:night -> "
                         "routing fast text primary to claude-haiku-5-5 for 90s",
                         flush=True,
                     )
-                    self._emit_event(
-                        "log",
-                        {
-                            "line": "[TURBO-COOLDOWN] DS-Night stall 2x -> fallback sementara ke claude-haiku-5-5 (90d).",
-                            "level": "warn",
-                            "ts": time.time(),
-                        },
-                    )
+                print(
+                    f"[MODEL-COOLDOWN] {model_id} paused 90s after 2 consecutive stalls -> "
+                    "routing primary to claude-haiku-5-5",
+                    flush=True,
+                )
+                self._emit_event(
+                    "log",
+                    {
+                        "line": f"[MODEL-COOLDOWN] {model_id} stall 2x -> fallback sementara ke claude-haiku-5-5 (90d).",
+                        "level": "warn",
+                        "ts": time.time(),
+                    },
+                )
+
+    def _record_night_turbo_outcome(self, model_id: str, bytes_received: int, *, succeeded: bool) -> None:
+        """Record model outcome into the universal per-model 90s stall circuit breaker."""
+        if succeeded and bytes_received > 0:
+            self._record_model_success(model_id, bytes_received)
+        elif bytes_received == 0 or not succeeded:
+            self._record_model_stall(model_id, bytes_received)
 
     def is_spectator_stopped(self) -> bool:
         with self._spectator_lock:
@@ -2160,6 +2246,11 @@ class QuizSolver:
                     thinking_budget = 80
 
             provider = str(member.get("provider") or spec.get("provider") or "openai").lower()
+            if "haiku" in mid.lower() and payload_mode != "VISION":
+                haiku_cap = 340 if (is_deep_risk or is_riddle_risk) else 240
+                max_tok = min(max_tok, haiku_cap)
+                thinking_budget = 0
+                effort = None
             slots.append(
                 {
                     "idx": idx,
@@ -2607,11 +2698,14 @@ class QuizSolver:
                         _launch_slot(sl)
                         continue
                     failed[si] = msg
+                    if not sl["cancel_event"].is_set():
+                        self._record_model_stall(mid, sl["prog"].snapshot()["bytes_received"])
                     if is_transient_error(exc) and not sl["cancel_event"].is_set():
                         record_transient_error(mid, status_code=status, error_msg=str(exc))
                     continue
 
                 if res.get("letter") in ("A", "B", "C", "D"):
+                    self._record_model_success(mid, max(1, sl["prog"].snapshot()["bytes_received"]))
                     completed[si] = res
                 if (
                     verified_match_letter
@@ -3152,7 +3246,13 @@ class QuizSolver:
             cancel_ev: threading.Event | None = None,
             fail_on_vision_400: bool = False,
         ) -> Future[dict[str, Any]]:
-            if external_handle is not None and cancel_ev is not None:
+            if "haiku" in str(model_id).lower() and payload_mode != "VISION":
+                haiku_cap = 340 if (r_kind or is_deep_risk or is_math_word_risk) else 240
+                r_prof = dict(r_prof)
+                r_prof["max_tokens"] = min(int(r_prof.get("max_tokens", haiku_cap)), haiku_cap)
+                r_prof["thinking_enabled"] = False
+                r_prof["thinking_budget"] = 0
+                r_prof["reasoning_effort"] = None
                 external_handle.register_seat(cancel_ev, prog)
             submit_kw: dict[str, Any] = {
                 "model_id": model_id,
@@ -3342,7 +3442,11 @@ class QuizSolver:
             hard_deadline - 0.1,
         )
         hedge_at = t_start + float(prof.get("hedge_trigger_sec", 2.6))
-        early_zero_hedge_at = t_start + min(1.60, float(prof.get("hedge_trigger_sec", 2.6)))
+        early_zero_hedge_at = (
+            hedge_at
+            if prof.get("_primary_cooldown_fallback")
+            else t_start + min(1.60, float(prof.get("hedge_trigger_sec", 2.6)))
+        )
         hedge_grace_sec = float(prof.get("hedge_grace_sec", 0.35))
         if r_kind in ("joke", "pun"):
             emerg_m = str(prof.get("fast_backup_model") or "gemini/gemini-3.5-flash-lite")
@@ -3542,6 +3646,9 @@ class QuizSolver:
                     except Exception as exc:
                         status = extract_status_code(exc)
                         errors.append(f"{mid}({status or type(exc).__name__}): {str(exc)[:100]}")
+                        _fail_prog = active_p_prog if role == "primary" else (v_prog if role == "verifier" else (h3_prog if role == "haiku3" else emerg_prog))
+                        if not (p_cancel if role == "primary" else (v_cancel if role == "verifier" else (h3_cancel if role == "haiku3" else e_cancel))).is_set():
+                            self._record_model_stall(mid, _fail_prog.snapshot()["bytes_received"])
                         print(
                             f"[CONCURRENT-DROP {alias}] {type(exc).__name__}: {str(exc)[:100]} "
                             f"(t={time.time() - t_start:.2f}s)",
@@ -4562,6 +4669,11 @@ class QuizSolver:
             elif "luna" in mid.lower():
                 read_to = 2.4
             provider = str(member.get("provider") or spec.get("provider") or "openai").lower()
+            if "haiku" in mid.lower() and payload_mode != "VISION":
+                haiku_cap = 340 if (is_deep_risk or is_riddle_risk) else 240
+                max_tok = min(max_tok, haiku_cap)
+                thinking_budget = 0
+                effort = None
             slots.append(
                 {
                     "idx": idx,
@@ -6358,9 +6470,16 @@ class QuizSolver:
         if reasoning and re.fullmatch(r"[A-Da-d][\.\)\:\-]?", reasoning):
             reasoning = "Respons terpotong sebelum penjelasan lengkap, cek opsi di layar."
         letter = result["letter"]
-        body = result.get("text") or ""
-        if letter in options and not body:
-            body = options[letter]
+        body = str(result.get("text") or "").strip()
+        if letter in options and str(options[letter] or "").strip():
+            opt_body = str(options[letter]).strip()
+            if (
+                not body
+                or bool(result.get("json_fallback"))
+                or bool(result.get("partial_stream"))
+                or len(opt_body) > len(body)
+            ):
+                body = opt_body
 
         # Deterministic Phonetic Rescue Against Literal Metaphor Decoys
         r_kind_cur = _riddle_kind(risk_reason)

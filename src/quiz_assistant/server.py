@@ -584,8 +584,13 @@ def create_app(
                 if raw_lock_opt_ms is not None:
                     parts_log.append(f"lock_opt_ms={max(0, int(round(float(raw_lock_opt_ms))))}ms")
                 if parts_log:
+                    target_str = (
+                        f"(target_q={settle_ms}ms target_opt={opt_settle_ms}ms)"
+                        if lock_opt_ms_val is not None
+                        else f"(target={settle_ms}ms)"
+                    )
                     print(
-                        f"[AUTO-LOCK] {' '.join(parts_log)} (target={settle_ms}ms)",
+                        f"[AUTO-LOCK] {' '.join(parts_log)} {target_str}",
                         flush=True,
                     )
             except (TypeError, ValueError):
