@@ -86,12 +86,20 @@ def decode_a1z26(text: str) -> str:
     return "".join(chr(64 + n) for n in nums)
 
 
-def decode_morse(text: str) -> str:
+def decode_morse(text: str, *, allow_keyword_bypass: bool = False) -> str:
     """Decode dot-dash Morse tokens into uppercase alphanumeric text."""
     m = re.search(r"([.\-]{1,6}(?:\s+[.\-]{1,6}|(?:\s*/\s*[.\-]{1,6}))+)", text or "")
     if not m:
         return ""
     raw = m.group(1).replace("/", " / ")
+    toks = [t for t in raw.split() if t != "/"]
+    if not toks:
+        return ""
+    if not allow_keyword_bypass:
+        multi_sym = sum(1 for t in toks if len(t) >= 2)
+        has_dash = any("-" in t for t in toks)
+        if len(toks) < 3 or multi_sym < 2 or not has_dash:
+            return ""
     words: list[str] = []
     cur: list[str] = []
     for tok in raw.split():
@@ -170,7 +178,8 @@ def solve_cipher_deterministically(
     candidates: dict[str, str] = {}
 
     # 1. Morse detection
-    morse_out = decode_morse(q)
+    has_morse_kw = bool(re.search(r"\b(?:morse|sandi|kode)\b", q, re.I))
+    morse_out = decode_morse(q, allow_keyword_bypass=has_morse_kw)
     if morse_out:
         candidates["morse"] = morse_out
         ltr, ans = _match_decoded_to_options(morse_out, clean_opts)

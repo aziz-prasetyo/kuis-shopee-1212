@@ -627,6 +627,35 @@ def get_model_spec(model_id: str) -> dict[str, Any]:
 
 ALL_KNOWN_MODELS = tuple(MODEL_SPECS.keys())
 
+# Authoritative provider capability matrix (fail-closed gating in sumopod_client / solver).
+# vision=False -> never send image payloads; thinking=False -> never send thinking/thinking_budget/reasoning_effort.
+MODEL_CAPABILITIES: dict[str, dict[str, bool]] = {
+    "gpt-6-luna": {"vision": False, "thinking": False},
+    "claude-haiku-5-5": {"vision": True, "thinking": False},
+    "claude-sonnet-5-5": {"vision": True, "thinking": False},
+    "gemini/gemini-3.8-flash": {"vision": True, "thinking": True},
+    "qwen4-max": {"vision": True, "thinking": True},
+    "qwen3.8-flash": {"vision": True, "thinking": True},
+    "deepseek-v4.1-flash:night": {"vision": False, "thinking": True},
+    "gemini/gemini-3.5-flash-lite": {"vision": True, "thinking": False},
+    "gemini/gemini-3.1-flash-lite": {"vision": True, "thinking": True},
+    "gpt-5.6-luna": {"vision": True, "thinking": False},
+}
+
+
+def model_supports_vision(model_id: str) -> bool:
+    """Return the registry vision flag (defaults to spec-level support for unlisted models)."""
+    entry = MODEL_CAPABILITIES.get(str(model_id or "").strip())
+    if entry is not None:
+        return bool(entry["vision"])
+    return bool(MODEL_SPECS.get(str(model_id or "").strip(), {}).get("supports_vision", True))
+
+
+def model_supports_thinking(model_id: str) -> bool:
+    """Return the registry thinking flag (unlisted models keep legacy behavior = True)."""
+    entry = MODEL_CAPABILITIES.get(str(model_id or "").strip())
+    return True if entry is None else bool(entry["thinking"])
+
 CONNECT_TIMEOUT_SEC = 2.2
 HARD_DEADLINE_SEC = float(os.getenv("QUIZ_HARD_DEADLINE_SEC", "7.8"))
 PAY_TO_WIN_HARD_DEADLINE_SEC = float(os.getenv("QUIZ_PAY_TO_WIN_HARD_DEADLINE_SEC", "8.2"))

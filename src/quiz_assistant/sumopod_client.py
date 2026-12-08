@@ -34,6 +34,8 @@ from .config import (
     WEB_SEARCH_TIMEOUT_SEC,
     get_model_spec,
     is_default_thinking_model,
+    model_supports_thinking,
+    model_supports_vision,
     resolve_force_ipv4,
 )
 from .ocr_guard import extract_high_contrast_text
@@ -93,7 +95,7 @@ def _default_caps_for_model(model_id: str) -> ModelCapabilities:
     return ModelCapabilities(
         json_schema=bool(spec.get("supports_json_schema", True)),
         json_object=bool(spec.get("supports_json_object", True)),
-        vision=bool(spec.get("supports_vision", True)),
+        vision=model_supports_vision(model_id),
         thinking=bool(spec.get("supports_thinking_extra_body", False)),
         temperature=bool(spec.get("supports_temperature", True)),
         top_p=bool(spec.get("supports_top_p", True)),
@@ -959,6 +961,7 @@ def parse_quiz_response(raw_text: str) -> dict[str, Any]:
     punchline_type = ""
     punchline_strength = ""
     has_alt_interpretation = False
+    is_literal_metaphor = False
     alt_letter_raw: Any = ""
     backup_letter_raw: Any = ""
     backup_reason_raw: Any = ""
@@ -996,15 +999,29 @@ def parse_quiz_response(raw_text: str) -> dict[str, Any]:
         punchline_type = _normalize_punchline_type(parsed_obj.get("punchline_type"))
         punchline_strength = _normalize_punchline_strength(parsed_obj.get("punchline_strength"))
         has_alt_interpretation = _parse_bool_flag(parsed_obj.get("has_alt_interpretation", False))
+        is_literal_metaphor = _parse_bool_flag(parsed_obj.get("is_literal_metaphor", False))
         alt_letter_raw = parsed_obj.get("alt_letter", "")
         backup_letter_raw = parsed_obj.get("backup_letter", "")
         backup_reason_raw = parsed_obj.get("backup_reason") or parsed_obj.get("alt_reason") or ""
-        idiom_variants = _normalize_idiom_variants(
-            parsed_obj.get("en_idioms") if parsed_obj.get("en_idioms") is not None else parsed_obj.get("idiom_variants")
+        merged_idioms: list[str] = []
+        seen_idioms: set[str] = set()
+        for src_key in ("idioms", "en_idioms", "en_id_idioms", "idiom_variants", "slang_roots", "slang"):
+            for item in _normalize_idiom_variants(parsed_obj.get(src_key)):
+                low = item.lower()
+                if low not in seen_idioms:
+                    seen_idioms.add(low)
+                    merged_idioms.append(item)
+        idiom_variants = merged_idioms[:8]
+        raw_pun_hits = (
+            parsed_obj.get("pun_hits")
+            if parsed_obj.get("pun_hits") is not None
+            else (
+                parsed_obj.get("phonetic_hits")
+                if parsed_obj.get("phonetic_hits") is not None
+                else parsed_obj.get("phonetic_scan")
+            )
         )
-        phonetic_scan = _normalize_phonetic_scan(
-            parsed_obj.get("phonetic_hits") if parsed_obj.get("phonetic_hits") is not None else parsed_obj.get("phonetic_scan")
-        )
+        phonetic_scan = _normalize_phonetic_scan(raw_pun_hits)
     else:
         m_ltr = re.search(r'"letter"\s*:\s*"([A-Da-d])"', raw)
         if m_ltr:
@@ -1039,6 +1056,9 @@ def parse_quiz_response(raw_text: str) -> dict[str, Any]:
             m_ha = re.search(r'"has_alt_interpretation"\s*:\s*(true|false|"true"|"false")', raw, flags=re.I)
             if m_ha:
                 has_alt_interpretation = _parse_bool_flag(m_ha.group(1).strip('"'))
+            m_ilm = re.search(r'"is_literal_metaphor"\s*:\s*(true|false|"true"|"false")', raw, flags=re.I)
+            if m_ilm:
+                is_literal_metaphor = _parse_bool_flag(m_ilm.group(1).strip('"'))
             m_alt = re.search(r'"alt_letter"\s*:\s*"([A-Da-d])"', raw)
             if m_alt:
                 alt_letter_raw = m_alt.group(1)
@@ -1056,7 +1076,7 @@ def parse_quiz_response(raw_text: str) -> dict[str, Any]:
     backup_letter = _normalize_alt_letter(backup_letter_raw, letter)
     backup_reason = _flatten_reasoning_text(backup_reason_raw)
     if reasoning and re.fullmatch(r"[A-Da-d][\.\)\:\-]?", reasoning.strip()):
-        reasoning = "Respons terpotong sebelum penjelasan lengkap — cek opsi di layar."
+        reasoning = "Respons terpotong sebelum penjelasan lengkap, cek opsi di layar."
     if letter in options and not body:
         body = options[letter]
     full = f"{letter}. {body}" if (letter and body) else (letter or body or "Tidak terbaca")
@@ -1068,9 +1088,12 @@ def parse_quiz_response(raw_text: str) -> dict[str, Any]:
         "punchline_type": punchline_type,
         "punchline_strength": punchline_strength,
         "has_alt_interpretation": has_alt_interpretation,
+        "is_literal_metaphor": is_literal_metaphor,
         "alt_letter": alt_letter,
         "backup_letter": backup_letter,
         "backup_reason": backup_reason,
+        "idioms": idiom_variants,
+        "pun_hits": phonetic_scan,
         "en_idioms": idiom_variants,
         "phonetic_hits": phonetic_scan,
         "idiom_variants": idiom_variants,
@@ -1483,6 +1506,8 @@ class SumoPodClient:
         wordplay_seeds: dict[str, Any] | str | None = None,
         archetype_tag: str = "",
     ) -> tuple[dict[str, Any], dict[str, bool], bool]:
+        if not str(model_id or "").strip():
+            raise ValueError("Empty model_id rejected before SumoPod API call")
         clean_text_prompt = (text_prompt or "").strip()
         use_text_first = bool(clean_text_prompt) and (messages_override is None)
         use_vision = (not use_text_first) and bool(b64_img) and caps.vision
@@ -1619,13 +1644,14 @@ class SumoPodClient:
             used_features["json_object"] = True
 
         extra_body: dict[str, Any] = {}
-        thinking_enabled = bool(profile.get("thinking_enabled", True))
-        if spec.get("supports_thinking_extra_body") and caps.thinking:
+        thinking_capable = model_supports_thinking(model_id)
+        thinking_enabled = bool(profile.get("thinking_enabled", True)) and thinking_capable
+        if thinking_capable and spec.get("supports_thinking_extra_body") and caps.thinking:
             extra_body["thinking"] = {"type": "enabled" if thinking_enabled else "disabled"}
             used_features["thinking"] = True
 
-        effort = profile.get("reasoning_effort")
-        tb_raw = profile.get("thinking_budget")
+        effort = profile.get("reasoning_effort") if thinking_capable else None
+        tb_raw = profile.get("thinking_budget") if thinking_capable else None
         provider = str(spec.get("provider") or "").strip().lower()
         active_thinking_budget = 0
 
@@ -1655,15 +1681,19 @@ class SumoPodClient:
                 effort = None
         elif tb_raw is not None and caps.thinking_budget:
             tb_val = min(128, max(0, int(tb_raw))) if use_vision else max(0, int(tb_raw))
-            if provider == "google":
-                if tb_val == 0 and spec.get("supports_reasoning_effort") and caps.reasoning_effort and effort is None:
+            if "haiku" in str(model_id or "").lower() and tb_val > 0:
+                arch_low = str(archetype_tag or "").strip().lower()
+                haiku_cap = 96 if "math" in arch_low else 128
+                tb_val = min(tb_val, haiku_cap)
+            if tb_val == 0 or (not thinking_enabled):
+                effort = None
+                if provider == "google" and spec.get("supports_reasoning_effort") and caps.reasoning_effort and profile.get("reasoning_effort") is None:
                     effort = "none"
-                elif tb_val > 0 and thinking_enabled:
-                    active_thinking_budget = tb_val
-                    # Enforce explicit capped thinking budget instead of uncapped reasoning_effort='low'
-                    extra_body["thinking_budget"] = tb_val
-                    used_features["thinking_budget"] = True
-                    effort = None
+            elif provider == "google":
+                active_thinking_budget = tb_val
+                extra_body["thinking_budget"] = tb_val
+                used_features["thinking_budget"] = True
+                effort = None
             elif tb_val > 0 and thinking_enabled:
                 active_thinking_budget = tb_val
                 extra_body["thinking_budget"] = tb_val
@@ -1687,6 +1717,8 @@ class SumoPodClient:
         if (active_thinking_budget > 0) or (use_vision and provider == "google"):
             floor_min = 512 if ((use_vision and provider == "google") or r_kind in ("joke", "pun") or active_thinking_budget >= 160) else 0
             kwargs["max_tokens"] = max(int(kwargs["max_tokens"]), active_thinking_budget + 320, floor_min)
+            if "haiku" in str(model_id or "").lower() and active_thinking_budget > 0:
+                kwargs["max_tokens"] = min(int(kwargs["max_tokens"]), 420)
 
         if extra_body:
             kwargs["extra_body"] = extra_body
@@ -2013,6 +2045,8 @@ class SumoPodClient:
             self._last_g35_call_at = time.time()
         if hasattr(self, "_last_model_call_at"):
             self._last_model_call_at[model_id] = time.time()
+        if not str(model_id or "").strip():
+            raise ValueError("Empty model_id rejected before SumoPod API call")
         clean_text_prompt = (text_prompt or "").strip()
         if (not clean_text_prompt) and b64_img is None and img_bytes is not None:
             b64_img = base64.b64encode(img_bytes).decode("ascii")

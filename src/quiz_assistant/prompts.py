@@ -174,29 +174,19 @@ RIDDLE_STATE_USER_ADDENDUM = (
 )
 
 RIDDLE_PUN_USER_ADDENDUM = (
-    "[Audit 7-Lensa Plesetan A-D (pikir <=95 kata):]\n"
-    "1) Uji SEMUA opsi A, B, C, D berurutan terhadap [WORDPLAY_SEEDS]—jangan berhenti di ide pertama.\n"
-    "2) Cek 7 mekanisme umum: (1) idiom/bunyi EN-ID; (2) akar slang + akhiran (-in/-an) & mengeja pelafalan Indonesia / singkatan; (3) akhiran/suku kata berbunyi sapaan/aksi Indonesia; "
-    "(4) bahan tersembunyi/bidak/sub-komponen lalu uji bunyi & harfiahnya; (5) nama mirip bunyi + warna/atribut; "
-    "(6) geser 1 vokal/acara/sains bermakna ganda; (7) jebakan urutan kata atau metafora lokasi fisik pada teks soal.\n"
-    "TOLAK pemecahan suku kata, akronim mengada-ada, atau hanya kemiripan bunyi ucapan yang tidak lazim; pilih pun natural yang langsung klik. "
-    "3) Kembalikan JSON ringkas: letter, answer, backup_letter, backup_reason (<=14 kata alasan opsi ke-2), "
-    "alasan (1 kalimat mekanisme pun), confidence_tier, question_type='PUN_JOKE_AMBIGUOUS', "
-    "has_alt_interpretation=true, alt_letter, punchline_type, "
-    "punchline_strength (EXACT_CLASSIC_PUN|PLAUSIBLE_PUN|STRETCHED_OR_LITERAL), en_idioms, phonetic_hits."
+    "[Audit Plesetan A-D (pikir <=85 kata):]\n"
+    "1) Sebelum memilih huruf, wajib isi \"idioms\" (key PERTAMA) dengan 3-5 idiom Inggris & sinonim gaul Indonesia dari sifat/aksi soal (JANGAN kosong), lalu uji SEMUA opsi A-D terhadap [WORDPLAY_SEEDS].\n"
+    "2) Cek bunyi EN-ID (ow/ou->au, ee/ea->i, oo->u), akhiran sapaan/aksi, komponen tersembunyi, & geser vokal; tandai \"is_literal_metaphor\":true jika jawaban hanya metafora harfiah tanpa plesetan.\n"
+    "3) JSON wajib (idioms PERTAMA): idioms, letter, answer, pun_hits, is_literal_metaphor, punchline_strength (EXACT_CLASSIC_PUN|PLAUSIBLE_PUN|STRETCHED_OR_LITERAL), "
+    "punchline_type, question_type='PUN_JOKE_AMBIGUOUS', confidence_tier, alasan, backup_letter (!=letter), backup_reason."
 )
 
 RIDDLE_JOKE_USER_ADDENDUM = (
-    "[Audit 7-Lensa Receh A-D (pikir <=95 kata):]\n"
-    "1) Uji SEMUA opsi A, B, C, D berurutan terhadap [WORDPLAY_SEEDS]—jangan berhenti di ide pertama.\n"
-    "2) Cek 7 mekanisme umum: (1) idiom/bunyi EN-ID; (2) akar slang 2-suku-kata + (-in/-an); (3) suku kata/akhiran berbunyi sapaan/aksi; "
-    "(4) bahan tersembunyi/komponen harfiah/bidak khas opsi lalu cek bunyi & harfiahnya; (5) ganti nama mirip bunyi + atribut; "
-    "(6) geser vokal/acara/makna ganda sains; (7) jebakan urutan harfiah soal.\n"
-    "TOLAK akronim mengada-ada atau pemecahan suku kata paksaan; pilih logika receh natural yang langsung klik. "
-    "3) Kembalikan JSON ringkas: letter, answer, backup_letter, backup_reason (<=14 kata alasan opsi ke-2), "
-    "alasan (1 kalimat mekanisme pun), confidence_tier, question_type='PUN_JOKE_AMBIGUOUS', "
-    "has_alt_interpretation=true, alt_letter, punchline_type, "
-    "punchline_strength (EXACT_CLASSIC_PUN|PLAUSIBLE_PUN|STRETCHED_OR_LITERAL)."
+    "[Audit Receh A-D (pikir <=85 kata):]\n"
+    "1) Sebelum memilih huruf, wajib isi \"idioms\" (key PERTAMA) dengan 3-5 idiom Inggris & sinonim gaul Indonesia dari sifat/aksi soal (JANGAN kosong), lalu uji SEMUA opsi A-D terhadap [WORDPLAY_SEEDS].\n"
+    "2) Cek bunyi EN-ID, akhiran sapaan/aksi, komponen harfiah, & makna ganda; tolak akronim mengada-ada; tandai \"is_literal_metaphor\":true jika hanya kiasan serius tanpa plesetan.\n"
+    "3) JSON wajib (idioms PERTAMA): idioms, letter, answer, pun_hits, is_literal_metaphor, punchline_strength (EXACT_CLASSIC_PUN|PLAUSIBLE_PUN|STRETCHED_OR_LITERAL), "
+    "punchline_type, question_type='PUN_JOKE_AMBIGUOUS', confidence_tier, alasan, backup_letter (!=letter), backup_reason."
 )
 
 EMOJI_VISUAL_ADDENDUM = (
@@ -474,14 +464,35 @@ def build_riddle_lateral_system_prompt(
     if not json_mode:
         return "Indonesian lateral-joke solver. Think <=80 bullet words, output: LETTER. OPTION TEXT."
     return (
-        "Indonesian lateral-joke solver. Think in <=80 bullet words; reject forced syllable-splits or invented acronyms; prefer natural everyday Indonesian pun. Emit ONLY valid JSON:\n"
-        '{"letter":"A|B|C|D","answer":"<exact option text>",'
-        '"alasan":"<1 crisp Indonesian sentence <=20 words naming exact wordplay/literal punchline>",'
+        "Indonesian Shopee-quiz lateral-joke solver. Indonesian quiz riddles almost always use cheesy wordplay "
+        "(plesetan bunyi / tebak-tebakan receh / bapak-bapak), bilingual EN<->ID phonetic puns, slang/gaul splits, "
+        "embedded greetings, 2-hop hidden components, or double-meaning science dad-jokes — NOT serious or poetic metaphors.\n"
+        "DECISION RULE: First fill \"idioms\" with 3-5 English idioms/phrases AND Indonesian slang synonyms for the prompt's key trait/action. "
+        "Scan ALL 4 options A-D for sound-alike puns (EN<->ID or ID<->ID), embedded syllables, hidden components, or dad-jokes. "
+        "If ONE option has a crisp wordplay/phonetic pun or double-meaning joke, ALWAYS choose it and REJECT serious/literal metaphor decoys. "
+        "Set \"is_literal_metaphor\":true if an answer relies purely on literal/poetic symbolism without wordplay. "
+        "Think <=70 bullet words; reject invented acronyms. Emit ONLY valid JSON with \"idioms\" FIRST:\n"
+        '{"idioms":["<3-5 concrete EN idioms & ID gaul synonyms of prompt trait before picking letter, never empty>"],'
+        '"letter":"A|B|C|D","answer":"<exact option text>",'
+        '"pun_hits":{"<letter>":"<detected phonetic/suffix pun>"},'
+        '"is_literal_metaphor":false,'
+        '"punchline_strength":"EXACT_CLASSIC_PUN|PLAUSIBLE_PUN|STRETCHED_OR_LITERAL",'
+        '"alasan":"<1 crisp Indonesian sentence <=18 words naming exact pun/punchline>",'
         '"confidence_tier":"HIGH_LOGIC|MODERATE_UNCERTAIN|LOW_GUESS",'
         '"punchline_type":"SYLLABLE_SYNONYM_PUN|LITERALIZED_COMPONENT|DOUBLE_MEANING|PHONETIC_PUN|LITERAL_OR_METAPHOR",'
-        '"question_type":"PUN_JOKE_AMBIGUOUS","has_alt_interpretation":true,"alt_letter":"<literal decoy letter or empty>",'
-        '"backup_letter":"<second strongest option != letter or empty>",'
-        '"backup_reason":"<1 crisp sentence <=14 words why 2nd option is plausible or empty>"}'
+        '"question_type":"PUN_JOKE_AMBIGUOUS","has_alt_interpretation":true,"alt_letter":"<competing letter or empty>",'
+        '"backup_letter":"<second strongest option A-D != letter>",'
+        '"backup_reason":"<1 crisp Indonesian sentence <=14 words>"}'
+    )
+
+
+def build_phonetic_scout_prompt(question_text: str) -> str:
+    """Build ultra-fast non-thinking scout prompt returning idioms & slang for the core trait."""
+    q_clean = (question_text or "").strip()
+    return (
+        f"Soal: {q_clean}\n"
+        "Ekstrak 4-6 idiom/ekspresi Inggris dan sinonim gaul Indonesia untuk sifat/aksi utama soal (JANGAN menebak jawaban). "
+        'Output ONLY JSON: {"idioms":["..."],"slang":["..."]}'
     )
 
 
@@ -530,58 +541,31 @@ def build_system_prompt(
     )
 
     output_rule = (
-        "5. REASON-FIRST COMPACT JSON (NO QUESTION/OPTIONS TRANSCRIPTION): Derive your conclusion inside 'reasoning' FIRST, "
-        "then set 'letter' and 'text' to match THAT EXACT conclusion without contradiction. "
-        "ALWAYS write 'reasoning' as a single plain-text sentence (never a dict or list) in the SAME language as the question: "
-        "English questions MUST have English reasoning; Indonesian questions MUST have Indonesian reasoning. Emit keys in this EXACT Reason-First order: "
-        '{"reasoning": "<1 crisp sentence MAX 18 words in the SAME language as the question verifying the rule/calc/pun first>", '
-        '"letter": "A|B|C|D", "text": "<exact option text matching the reasoning conclusion without translating>", '
+        "5. REASON-FIRST JSON (NO QUESTION/OPTIONS COPY): Write 'reasoning' first (single plain-text sentence <=18 words in the question's language), "
+        "then match 'letter' and 'text' to it. Keys in exact order: "
+        '{"reasoning": "<1 crisp sentence <=18 words>", "letter": "A|B|C|D", "text": "<exact option text>", '
         f'"confidence_tier": "{"|".join(CONFIDENCE_TIERS)}", "domain": "{"|".join(DOMAIN_ENUM)}", '
         f'"question_type": "{"|".join(QUESTION_TYPE_ENUM)}", "has_alt_interpretation": false, "alt_letter": "", '
-        '"backup_letter": "<strongest backup option != letter whenever unsure or competing, else empty>", '
-        '"backup_reason": "<concise 1-sentence Indonesian rationale for backup option or empty>"}. '
-        "Return ONLY the valid JSON object (no markdown fences) and do NOT include 'question' or 'options' fields."
+        '"backup_letter": "<strongest backup != letter if unsure, else empty>", '
+        '"backup_reason": "<1-sentence Indonesian rationale or empty>"}. '
+        "Return ONLY valid JSON without markdown fences."
         if json_mode
         else "5. COMPACT OUTPUT: Output STRICTLY one line: LETTER. EXACT OPTION TEXT."
     )
 
     return (
-        f"You are an expert, rigorously factual multiple-choice quiz solver analyzing {grounding_src} "
-        "(Indonesian, English, or mixed). Follow these 6 rules strictly:\n"
-        "1. FULL VISUAL GROUNDING & UI ISOLATION: Read the exact question and all four options (A, B, C, D) silently from the card, "
-        "including faded gray spectator options. Do NOT waste output tokens transcribing them into JSON. "
-        "Strictly ignore the circular countdown timer number at the top-left of the card, 'Detik Tersisa', "
-        "'Hanya pemain aktif yang bisa menjawab', player/coin counts, and chat—never treat the timer number or lock banner "
-        "as part of the question. Verify the exact letter (A, B, C, or D) on the same horizontal row as your chosen answer value, "
-        "especially for short or single-digit options.\n"
-        "2. CHARACTER-EXACT READING, RIDDLES & WORDPLAY ANALYSIS: Read every digit, thousands separator, currency symbol, "
-        "unit/math/degree symbol, negations/exclusions ('BUKAN', 'KECUALI', 'TIDAK', 'NOT', 'EXCEPT'), superlatives, and "
-        "boundary/inclusion conditions with 100% precision. "
-        "For State-Change / Ambiguous Riddles: when a physical-state riddle asks how many items remain without specifying future elapsed time, "
-        "check the immediate literal physical state vs. any assumed future-depletion reading; if both readings map to different options A-D, "
-        "set question_type='PUN_JOKE_AMBIGUOUS', has_alt_interpretation=true, and put the competing option letter in alt_letter. "
-        "For Humor / Personification Puns: whenever a question attributes a human personality trait, emotion, or speech to a non-human object, "
-        "organism, or scientific concept, actively test every option A-D aloud for Indonesian-English phonetic puns or sound-alike wordplay "
-        "(homophones or multi-word idiom puns) BEFORE settling on a literal spatial/physical analogy; always set question_type='PUN_JOKE_AMBIGUOUS', "
-        "and if both a pun and a literal metaphor exist among options, prefer the clever phonetic/idiom pun when clearly valid AND set "
-        "has_alt_interpretation=true with the runner-up in alt_letter. "
-        "Classify objective arithmetic, calendar, biology, geometry, spatial, order-swap, or impossible-premise biological/physical trick questions "
-        "that have ONE indisputable objective factual outcome once read carefully as 'DEDUCTIVE_LOGIC', 'MATH_LOGIC', or 'FACTUAL' "
-        "(NEVER 'PUN_JOKE_AMBIGUOUS'). For numeric word problems involving intervals, spacing, endpoints, discounts, or two-variable equations, "
-        "explicitly write out the formula or enumerate boundary positions starting from 0 (intervals = length/step; inclusive points = intervals + 1, "
-        "never + 2) before choosing A/B/C/D. Reserve 'PUN_JOKE_AMBIGUOUS' strictly "
-        "for subjective humor, cross-lingual/phonetic puns, dad jokes, or physical-state riddles with genuinely competing literal vs. implicit interpretations.\n"
-        "3. NEAR-MISS & UNIFORMITY CHECK: When two or more options differ by only one word, syllable, digit, or spelling, "
-        "compare their exact differences. NEVER pick an option just because a surface word from the prompt appears verbatim in it. "
-        "For word-substitution, syllable-insertion, or letter-cipher decoding questions, apply the exact inverse rule uniformly to "
-        "EVERY word from the very first word to the last—never skip transforming a word just because its encoded form looks like a real "
-        "dictionary word—then match the exact decoded string against options A-D.\n"
-        "4. ANTI-HALLUCINATION & LYRIC/POP-CULTURE GROUNDING: Keep internal reasoning brief (under ~250 tokens). NEVER invent song titles, "
-        "artist names, or facts, and NEVER write vague circular excuses. When `[EXTERNAL VERIFICATION EVIDENCE]` is present in the user message, "
-        "ground facts strictly in it. For songs, lyrics, quotes, films, or pop-culture trivia, set question_type='LYRIC_POP_CULTURE' and select "
-        "'VERIFIED_FACT' ONLY if 100% certain of the exact real title/creator; if uncertain, set confidence_tier to 'MODERATE_UNCERTAIN' or "
-        "'LOW_GUESS', set has_alt_interpretation=true, fill 'backup_letter' (!= letter), and state 'Tidak yakin / perlu cek layar'. "
-        "NEVER use VERIFIED_FACT for local/niche pop-culture or campaign trivia if uncertain or unverified offline. Reserve 'HIGH_LOGIC' for solid multi-step deductions.\n"
+        f"Expert factual multiple-choice quiz solver analyzing {grounding_src} (ID/EN). Follow 6 rules:\n"
+        "1. VISUAL GROUNDING: Read question and options A-D silently (including faded spectator options). Ignore countdown timer, "
+        "'Detik Tersisa', 'Hanya pemain aktif yang bisa menjawab', player/coin counts, and chat. Match exact row letter A-D.\n"
+        "2. PRECISION, LOGIC & PUNS: Read digits, currency, units, negations ('BUKAN','KECUALI','TIDAK','NOT','EXCEPT'), and endpoint rules exactly. "
+        "For math word problems (intervals, spacing, endpoints, discounts, 2-variable systems), compute formula (intervals=length/step; inclusive=intervals+1) before choosing A-D. "
+        "For objective math/logic/science/trick-premise questions, set question_type='DEDUCTIVE_LOGIC', 'MATH_LOGIC', or 'FACTUAL' (NEVER 'PUN_JOKE_AMBIGUOUS'). "
+        "For humor/personification/state riddles with competing pun vs literal readings, test A-D for EN-ID phonetic puns, set question_type='PUN_JOKE_AMBIGUOUS', "
+        "has_alt_interpretation=true, put runner-up in alt_letter, and prefer a valid pun over a literal metaphor.\n"
+        "3. NEAR-MISS & CIPHERS: Compare near-miss options word-by-word; never pick solely on surface word overlap. Apply cipher/substitution inverse rules uniformly to EVERY word.\n"
+        "4. ANTI-HALLUCINATION: Keep internal reasoning concise. Never invent titles/facts; ground in [EXTERNAL VERIFICATION EVIDENCE] if present. "
+        "For songs/lyrics/pop-culture, set question_type='LYRIC_POP_CULTURE' and use VERIFIED_FACT only if 100% certain; otherwise use MODERATE_UNCERTAIN/LOW_GUESS, "
+        "backup_letter (!=letter), and 'Tidak yakin / perlu cek layar'.\n"
         f"{output_rule}\n"
         f"{search_rule}"
     )

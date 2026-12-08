@@ -578,15 +578,14 @@
       </div>
 
       <!-- Right Column: Response Hero + Controls + Open Settings -->
-      <div class="flex flex-col gap-3.5">
+      <div class="flex flex-col gap-3.5 min-w-0 max-w-full">
         <!-- Main High-Contrast Answer Hero Card -->
-        <section id="resultCard" class="result-card">
-          <div class="flex flex-wrap items-center justify-between gap-2 pb-3 mb-4 border-b border-slate-100">
-            <div class="flex items-center gap-2">
+        <section id="resultCard" class="result-card min-w-0 max-w-full overflow-hidden">
+          <div class="flex items-center justify-between gap-3 pb-3 mb-4 border-b border-slate-100 min-w-0">
+            <div class="flex items-center gap-2 shrink-0">
               <span id="heroPhaseDot" class="w-2.5 h-2.5 rounded-full shrink-0 bg-[#EE4D2D]"></span>
-              <span id="heroPhaseTitle" class="text-xs font-bold uppercase tracking-wider text-slate-700">SIAP MENJAWAB</span>
+              <span id="heroPhaseTitle" class="text-xs font-bold uppercase tracking-wider text-slate-700 whitespace-nowrap">SIAP MENJAWAB</span>
             </div>
-            <div id="meta" class="text-xs font-medium text-slate-500 tabular-nums"></div>
           </div>
 
           <div id="shareHintAlert" class="flex items-center gap-2.5 rounded-lg border border-sky-200 bg-sky-50/90 px-3.5 py-2.5 mb-4 text-xs sm:text-sm font-medium text-sky-900">
@@ -621,7 +620,16 @@
           </div>
 
           <div id="reasoningBox" class="mt-3.5 p-3 rounded-xl bg-slate-50 border-l-4 border-slate-300 text-sm leading-relaxed text-slate-700" style="display:none;"></div>
-          <div id="liveStateBanner" class="live-state-strip state-idle mt-4">Hubungkan layar HP untuk mulai memantau.</div>
+          <div id="cardFooterBar" class="mt-4 pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 min-w-0">
+            <div class="inline-flex items-center gap-2 min-w-0">
+              <svg id="cardFooterSpinner" class="hidden w-3.5 h-3.5 animate-spin text-[#EE4D2D] shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>
+              <div id="liveStateBanner" class="live-state-strip state-idle">Hubungkan layar HP untuk mulai memantau.</div>
+            </div>
+            <div class="inline-flex items-center gap-1.5 min-w-0 max-w-full ml-auto">
+              <svg id="metaClockIcon" class="hidden w-3.5 h-3.5 text-slate-400 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+              <div id="meta" class="min-w-0 truncate text-xs font-medium text-slate-500 tabular-nums"></div>
+            </div>
+          </div>
         </section>
 
         <!-- Solid High-Contrast Mode Buttons & Action Buttons -->
@@ -856,6 +864,8 @@
     const confBadge = document.getElementById('confBadge');
     const reasoningBox = document.getElementById('reasoningBox');
     const metaEl = document.getElementById('meta');
+    const metaClockIcon = document.getElementById('metaClockIcon');
+    const cardFooterSpinner = document.getElementById('cardFooterSpinner');
     const shareHintAlert = document.getElementById('shareHintAlert');
     const liveStateBanner = document.getElementById('liveStateBanner');
     const balanceBadge = document.getElementById('balanceBadge');
@@ -1001,6 +1011,7 @@
     let optStableFrames = 0;
     let optThreeBandSince = 0;
     let optFourBandSince = 0;
+    let optionFirstSeenAt = 0;
     let awaitingVisibleOptTicks = 0;
 
     let resultTicks = 0;
@@ -1074,6 +1085,7 @@
       optStableFrames = 0;
       optThreeBandSince = 0;
       optFourBandSince = 0;
+      optionFirstSeenAt = 0;
       awaitingVisibleOptTicks = 0;
     }
 
@@ -1441,6 +1453,8 @@
       } else {
         reasoningBox.style.display = "none";
       }
+      if (metaClockIcon) metaClockIcon.classList.toggle('hidden', !(metaText && String(metaText).trim()));
+      if (cardFooterSpinner) cardFooterSpinner.classList.add('hidden');
       if (metaText !== null) {
         metaEl.textContent = metaText;
       }
@@ -1497,6 +1511,8 @@
       reasoningBox.style.display = "none";
       reasoningBox.textContent = "";
       metaEl.textContent = "";
+      if (metaClockIcon) metaClockIcon.classList.add('hidden');
+      if (cardFooterSpinner) cardFooterSpinner.classList.add('hidden');
 
       if (isSpecIdle) {
         setPhaseIndicator('MODE PENONTON', 'purple', isScreenStreamActive);
@@ -1620,7 +1636,11 @@
         confRow.style.display = "none";
         reasoningBox.style.display = "none";
         metaEl.textContent = "";
+      if (metaClockIcon) metaClockIcon.classList.add('hidden');
+      if (cardFooterSpinner) cardFooterSpinner.classList.add('hidden');
       }
+      if (metaClockIcon) metaClockIcon.classList.add('hidden');
+      if (cardFooterSpinner) cardFooterSpinner.classList.add('hidden');
       autoStatusEl.textContent = "Mode Penonton dihentikan. Tekan Start untuk lanjut (0 Kuota).";
     }
 
@@ -3106,6 +3126,12 @@
         qPrevLumaGrid = info.qLumaGrid;
         qStableSince = now;
         qStableFrames = 0;
+        if (info.hasVisibleOptions) {
+          optPrevGrid = info.optInkGrid;
+          optPrevLumaGrid = info.optLumaGrid;
+          optFourBandSince = Number(info.visibleBandCount || 0) === 4 ? now : 0;
+          optThreeBandSince = Number(info.visibleBandCount || 0) >= 3 ? now : 0;
+        }
         autoStatusEl.textContent = `[#${solvedCount}/10 ${lockTag}] STABILISASI_Q 0/${TRANSITION_SETTLE_MS}ms (0/${REQUIRED_STABLE_FRAMES}f) | Beda:${dSolvedPct}%`;
         return true;
       }
@@ -3115,19 +3141,70 @@
       qPrevGrid = info.qInkGrid;
       qPrevLumaGrid = info.qLumaGrid;
 
+      let optMad1Stage = 0.0;
+      if (info.hasVisibleOptions && optPrevLumaGrid) {
+        optMad1Stage = lumaGridDiff(info.optLumaGrid, optPrevLumaGrid) * 255.0;
+      }
+      if (info.hasVisibleOptions) {
+        if (optionFirstSeenAt === 0) optionFirstSeenAt = now;
+        optPrevGrid = info.optInkGrid;
+        optPrevLumaGrid = info.optLumaGrid;
+        const bCnt = Number(info.visibleBandCount || 0);
+        if (bCnt === 4) {
+          if (optFourBandSince === 0) optFourBandSince = now;
+          optThreeBandSince = 0;
+        } else if (bCnt >= 3) {
+          if (optThreeBandSince === 0) optThreeBandSince = now;
+          optFourBandSince = 0;
+        }
+      } else {
+        optionFirstSeenAt = 0;
+      }
+
       if (dPrevInk < 0.10 && dPrevLuma < 0.035) {
         if (qStableSince === 0) qStableSince = now;
         qStableFrames++;
         const lockQMs = Math.max(0, Math.round(now - qStableSince));
-        if (qStableFrames >= REQUIRED_STABLE_FRAMES && lockQMs >= Math.max(0, TRANSITION_SETTLE_MS - 10)) {
-          resetQuestionWindow();
-          resetOptionsWindow();
-          resultTicks = 0;
+        const isOneStageOpts = Boolean(info.hasVisibleOptions);
+        const targetSettleMs = isOneStageOpts ? Math.max(TRANSITION_SETTLE_MS, optionSettleMs) : TRANSITION_SETTLE_MS;
+        const bCnt = Number(info.visibleBandCount || 0);
+        const optAgeMs = (isOneStageOpts && optionFirstSeenAt > 0) ? Math.max(0, Math.round(now - optionFirstSeenAt)) : lockQMs;
+        const oneStageBandsReady = (!isOneStageOpts) || (bCnt === 4) || (optThreeBandSince > 0 && (now - optThreeBandSince) >= 440);
+        const fourElapsed = optFourBandSince > 0 ? Math.max(0, Math.round(now - optFourBandSince)) : 0;
+        const oneStageMaxCap = isOneStageOpts && bCnt === 4 && fourElapsed >= 550;
+        const oneStageMotionOk = (!isOneStageOpts) || (optMad1Stage <= 2.5) || oneStageMaxCap;
+
+        if (
+          oneStageMaxCap
+          || (
+            qStableFrames >= REQUIRED_STABLE_FRAMES
+            && lockQMs >= Math.max(0, targetSettleMs - 10)
+            && (!isOneStageOpts || optAgeMs >= Math.max(0, optionSettleMs - 10))
+            && oneStageBandsReady
+            && oneStageMotionOk
+          )
+        ) {
           syncAutoCardNow();
           const freshInfo = analyzeCardFrame();
           if (freshInfo.resultRatio >= 0.003) return true;
+          if (freshInfo.hasVisibleOptions) {
+            if (optionFirstSeenAt === 0) {
+              optionFirstSeenAt = now;
+              return true;
+            }
+            const freshOptAge = Math.max(0, Math.round(now - optionFirstSeenAt));
+            if (!oneStageMaxCap && freshOptAge < Math.max(0, optionSettleMs - 10)) {
+              return true;
+            }
+          }
+          const finalLockOptMs = freshInfo.hasVisibleOptions
+            ? Math.max(lockQMs, optionFirstSeenAt > 0 ? Math.round(now - optionFirstSeenAt) : lockQMs)
+            : null;
+          resetQuestionWindow();
+          resetOptionsWindow();
+          resultTicks = 0;
           lastLockQMs = lockQMs;
-          lastLockOptMs = null;
+          lastLockOptMs = finalLockOptMs;
           activeQuestionGrid = freshInfo.qInkGrid;
           activeFullGridSnapshot = freshInfo.inkGrid;
           lastPhase1Snapshot = { qInkGrid: freshInfo.qInkGrid, ts: Date.now() };
@@ -3136,14 +3213,20 @@
             lumaGrid: freshInfo.optLumaGrid,
             inkCount: freshInfo.optInkCount
           };
-          console.info(
-            `[AUTO-LOCK-Q] Question sub-region settled | lock_q_ms=${lockQMs}ms (${REQUIRED_STABLE_FRAMES}f @ ${EFFECTIVE_POLL_MS}ms, target=${TRANSITION_SETTLE_MS}ms) | Beda=${dSolvedPct}%`
-          );
+          if (freshInfo.hasVisibleOptions) {
+            console.info(
+              `[AUTO-LOCK] lock_q_ms=${lockQMs}ms lock_opt_ms=${finalLockOptMs}ms (target_q=${TRANSITION_SETTLE_MS}ms target_opt=${optionSettleMs}ms)`
+            );
+          } else {
+            console.info(
+              `[AUTO-LOCK-Q] Question sub-region settled | lock_q_ms=${lockQMs}ms (${REQUIRED_STABLE_FRAMES}f @ ${EFFECTIVE_POLL_MS}ms, target_q=${TRANSITION_SETTLE_MS}ms target_opt=${optionSettleMs}ms) | Beda=${dSolvedPct}%`
+            );
+          }
           autoStatusEl.textContent = `TERKUNCI Q (lock_q=${lockQMs}ms) | Beda:${dSolvedPct}%`;
-          solveNow("auto", freshInfo, lockQMs, null, "INITIAL");
+          solveNow("auto", freshInfo, lockQMs, lastLockOptMs, "INITIAL");
           return true;
         }
-        autoStatusEl.textContent = `[#${solvedCount}/10 ${lockTag}] STABILISASI_Q ${lockQMs}/${TRANSITION_SETTLE_MS}ms (${qStableFrames}/${REQUIRED_STABLE_FRAMES}f) | Beda:${dSolvedPct}%`;
+        autoStatusEl.textContent = `[#${solvedCount}/10 ${lockTag}] STABILISASI_Q ${lockQMs}/${targetSettleMs}ms (${qStableFrames}/${REQUIRED_STABLE_FRAMES}f) | Beda:${dSolvedPct}%`;
         return true;
       }
 
@@ -3397,7 +3480,9 @@
           resetQuestionWindow();
           resetOptionsWindow();
           setLiveStateBanner("SPECTATOR_PAUSED", "Mode Penonton dihentikan. Tekan Start untuk lanjut (0 Kuota).");
-          autoStatusEl.textContent = "Mode Penonton dihentikan. Tekan Start untuk lanjut (0 Kuota).";
+          if (metaClockIcon) metaClockIcon.classList.add('hidden');
+      if (cardFooterSpinner) cardFooterSpinner.classList.add('hidden');
+      autoStatusEl.textContent = "Mode Penonton dihentikan. Tekan Start untuk lanjut (0 Kuota).";
           return;
         }
       }
@@ -3686,7 +3771,13 @@
         confRow.style.display = "none";
         reasoningBox.style.display = "none";
         reasoningBox.textContent = "";
-        metaEl.textContent = `SumoPod AI (${profileSelect.options[profileSelect.selectedIndex].text})...`;
+        metaEl.textContent = "";
+      if (metaClockIcon) metaClockIcon.classList.add('hidden');
+      if (cardFooterSpinner) cardFooterSpinner.classList.add('hidden');
+        if (metaClockIcon) metaClockIcon.classList.add('hidden');
+        if (cardFooterSpinner) cardFooterSpinner.classList.remove('hidden');
+        setPhaseIndicator('MEMPROSES SOAL', 'cobalt');
+        setLiveStateBanner("SOLVING_PHASE2", "Memproses soal...");
       }
 
       if (source === "manual") {
@@ -3879,7 +3970,9 @@
             }
           }
           const decTag = data.decision ? ` [${data.decision}]` : "";
-          metaEl.textContent = `[FASE-1 SIAP-SIAP]${decTag} | ${elapsed}d (Guard ${data.ocr_ms}ms + LLM ${data.llm_ms}ms${lockQTag}) | ${data.model || '-'}`;
+          metaEl.textContent = `${elapsed.replace('.', ',')} d · Presolve · Siap`;
+          if (metaClockIcon) metaClockIcon.classList.remove('hidden');
+          if (cardFooterSpinner) cardFooterSpinner.classList.add('hidden');
           setLiveStateBanner("AWAITING_OPTIONS", `Fase-1 siap (${psStatus}), menunggu opsi A-D...`);
           autoStatusEl.textContent = `[#${solvedCount}/10] SIAP-SIAP: tunggu opsi A-D (${psStatus})`;
           setTimeout(() => {
@@ -3898,7 +3991,7 @@
           if (!lastRenderedAnswer && (data.letter || data.text || data.answer)) {
             renderSolvedAnswerCard(
               data,
-              `#${solvedCount}/10 [SUDAH DIJAWAB | 0 Kuota] | ${data.answer || '-'}`
+              `0,00 d · Lokal · Terjawab`
             );
           }
           enterWaitingNextQuestion(preCheck, curLockTag, null, "Selesai dijawab, menunggu kunci jawaban...");
@@ -3930,17 +4023,30 @@
         const confPct = typeof data.confidence_pct === 'number' ? data.confidence_pct : 80;
         const needsCheck = Boolean(data.needs_check) || confPct < 70;
 
-        const langTag = lang.toUpperCase();
-        const riskTag = data.is_risky ? " [RISK]" : "";
-        const specTag = data.spectator ? " [PENONTON]" : "";
-        const decTag = data.decision ? ` [${data.decision}]` : "";
-        const webTag = data.search_used ? " +WEB" : "";
-        const votesTag = data.votes_str ? ` | votes=${data.votes_str}` : "";
-        const payloadTag = data.payload_mode ? ` [${data.payload_mode}]` : "";
-        const thTag = data.thoughts ? ` think=${data.thoughts}` : "";
-        const lockQPart = (typeof lockQMs === 'number') ? ` lock_q=${lockQMs}ms` : "";
-        const lockOptPart = (typeof lockOptMs === 'number') ? ` lock_opt=${lockOptMs}ms` : "";
-        const metaSummary = `#${solvedCount}/10 [${langTag}]${decTag}${payloadTag}${riskTag}${webTag} | ${elapsed}d (Guard ${data.ocr_ms}ms + LLM ${data.llm_ms}ms${thTag}${lockQPart}${lockOptPart})${votesTag} | ${data.model}${specTag}`;
+        function formatCompactSolveMeta(elapsedSec, d) {
+          const elapsedId = `${String(elapsedSec || '0.00').replace('.', ',')} d`;
+          const rawM = String((d && d.model) || '').toLowerCase();
+          let modelLabel = String((d && d.model) || 'AI').split('/').pop();
+          if (rawM.includes('gpt-6-luna') || rawM.includes('luna')) modelLabel = 'GPT-6 Luna';
+          else if (rawM.includes('3.8-flash')) modelLabel = 'G3.8 Flash';
+          else if (rawM.includes('3.5-flash')) modelLabel = 'G3.5 Flash';
+          else if (rawM.includes('qwen4-max')) modelLabel = 'Qwen4 Max';
+          else if (rawM.includes('haiku')) modelLabel = 'Haiku 5.5';
+          else if (rawM.includes('deepseek') && rawM.includes('night')) modelLabel = 'DS Night';
+
+          const dec = String((d && d.decision) || '').toUpperCase();
+          const pmode = String((d && d.payload_mode) || '').toUpperCase();
+          let sourceLabel = 'Tunggal';
+          if (dec.includes('PRESOLVE')) sourceLabel = 'Presolve';
+          else if (pmode.includes('VISION')) sourceLabel = 'Vision';
+          else if (dec.includes('CONSENSUS') || dec.includes('MAJORITY')) sourceLabel = 'Konsensus';
+          else if (dec.includes('HEDGE')) sourceLabel = 'Hedge';
+          else if (dec.includes('EMERGENCY') || dec.includes('RESCUE')) sourceLabel = 'Darurat';
+
+          return `${elapsedId} · ${modelLabel} · ${sourceLabel}`;
+        }
+
+        const metaSummary = formatCompactSolveMeta(elapsed, data);
         renderSolvedAnswerCard(data, metaSummary);
         setLiveStateBanner("SOLVED", "Selesai dijawab, menunggu kunci jawaban...");
         if (data.speak_tts !== false) {
