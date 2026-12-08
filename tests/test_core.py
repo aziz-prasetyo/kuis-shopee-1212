@@ -12202,7 +12202,7 @@ def test_overhaul_pun_math_rescue_morse_and_1stage_settle(monkeypatch) -> None:
     assert "function formatCompactSolveMeta(" in html_src
     assert 'id="cardFooterBar"' in html_src
     assert 'id="cardFooterSpinner"' in html_src
-    assert 'id="meta" class="truncate leading-none"' in html_src
+    assert 'id="meta" class="inline-flex items-center h-5 leading-none truncate"' in html_src
     assert "result-card min-w-0 max-w-full overflow-hidden" in html_src
     assert "optionFirstSeenAt" in html_src
     assert "def _run_pun_tiebreaker(" in solver_src
@@ -12320,9 +12320,11 @@ def test_footer_alignment_universal_stall_breaker_text_fallback_stopwords_and_au
     # 1. Response Card footer vertical alignment & telemetry span structure
     html_src = (Path(__file__).resolve().parents[1] / "src" / "quiz_assistant" / "templates" / "index.html").read_text(encoding="utf-8")
     assert 'id="cardFooterBar" class="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between gap-3 min-h-[36px]' in html_src
-    assert 'id="responseFooterTelemetry" class="inline-flex items-center justify-end gap-1.5 text-xs font-medium text-slate-500 leading-none tabular-nums min-w-0 max-w-full ml-auto"' in html_src
-    assert 'id="metaClockIcon" class="hidden w-3.5 h-3.5 shrink-0 block text-slate-400"' in html_src
-    assert '<span id="meta" class="truncate leading-none"></span>' in html_src
+    assert 'id="responseFooterTelemetry" class="hidden inline-flex items-center justify-end gap-1.5 h-5 text-xs font-medium text-slate-500 tabular-nums min-w-0 max-w-full ml-auto"' in html_src
+    assert 'id="metaClockIcon" class="w-3.5 h-3.5 shrink-0 block text-slate-400"' in html_src
+    assert '<span id="meta" class="inline-flex items-center h-5 leading-none truncate"></span>' in html_src
+    assert "responseFooterTelemetryEl.classList.toggle('hidden', !clean)" in html_src
+    assert "style.display" not in html_src.split("function setFooterTelemetry", 1)[1].split("}", 1)[0]
     assert "margin-top: 14px;" not in html_src.split(".live-state-strip {", 1)[1].split("}", 1)[0]
 
     # 2. Universal per-model stall circuit breaker (gpt-6-luna 2x bytes=0 -> 90s cooldown -> Haiku primary + G3.8 hedge)
@@ -12419,6 +12421,124 @@ def test_footer_alignment_universal_stall_breaker_text_fallback_stopwords_and_au
     assert resp_lock.status_code == 200
     out_lock = capsys.readouterr().out
     assert "[AUTO-LOCK] lock_q_ms=215ms lock_opt_ms=335ms (target_q=220ms target_opt=330ms)" in out_lock
+
+
+def test_deterministic_exact_pun_promotion_single_survivor_calibration_and_2150ms_hedge(monkeypatch) -> None:
+    from unittest.mock import MagicMock
+    from quiz_assistant import config as cfg
+    from quiz_assistant import solver as solver_mod
+    from quiz_assistant.sumopod_client import SumoPodClient, reset_model_caps
+
+    reset_model_caps()
+    client = SumoPodClient(api_key="sk-test", openai_client=MagicMock())
+    solver = solver_mod.QuizSolver(client=client)
+    try:
+        # 1. Unique exact phonetic hit (>= 0.98) vs 0-hit literal choice -> instant deterministic promotion (0 tie-breaker calls)
+        tie_calls: list[dict[str, Any]] = []
+        monkeypatch.setattr(solver, "_run_pun_tiebreaker", lambda **kw: (tie_calls.append(kw) or (False, None)))
+        exact_ocr = (
+            "Tebak-tebakan apa yang jawabannya ada pada bunyi?\n"
+            "A. Bangku Kayu\nB. Zelta Kuning\nC. Sofa Empuk\nD. Lemari Kaca"
+        )
+        monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(exact_ocr), False, False, 5, exact_ocr))
+        monkeypatch.setattr(
+            client,
+            "complete_quiz",
+            lambda **kw: {
+                "letter": "A",
+                "text": "Bangku Kayu",
+                "answer": "A. Bangku Kayu",
+                "reasoning": "Secara harfiah tempat duduk terbuat dari kayu.",
+                "confidence_tier": "HIGH_LOGIC",
+                "question_type": "PUN_JOKE_AMBIGUOUS",
+                "is_literal_metaphor": False,
+                "idioms": ["zelta vibes"],
+                "model": kw["model_id"],
+            },
+        )
+        res_exact, st_exact = solver.solve_card_image(
+            _make_dummy_jpeg_bytes(),
+            source="manual",
+            profile_key="eco_smart",
+            bypass_cache=True,
+        )
+        assert st_exact == 200
+        assert len(tie_calls) == 0
+        assert res_exact["letter"] == "B"
+        assert res_exact["confidence_pct"] == 76
+        assert res_exact["needs_check"] is True
+        assert res_exact["alt_letter"] == "A"
+        assert "kayu" in res_exact["alt_reason"].lower()
+
+        # 2. Borderline tie-breaker (0.86 <= score < 0.98) timeout falls back safely when score >= 0.92 & literal_metaphor=True
+        monkeypatch.setattr(
+            solver_mod,
+            "scan_phonetic_puns",
+            lambda idioms, opts, **kw: {"C": {"score": 0.94, "token": "krispa", "option_part": "krispi", "idiom": "krispa"}},
+        )
+        monkeypatch.setattr(solver, "_run_pun_tiebreaker", lambda **kw: (tie_calls.append(kw) or (False, None)))
+        border_ocr = (
+            "Tebak istilah kata ganda apa yang lucu?\n"
+            "A. Batu Kali\nB. Air Sungai\nC. Krispi Enak\nD. Daun Hijau"
+        )
+        monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(border_ocr), False, False, 5, border_ocr))
+        monkeypatch.setattr(
+            client,
+            "complete_quiz",
+            lambda **kw: {
+                "letter": "A",
+                "text": "Batu Kali",
+                "answer": "A. Batu Kali",
+                "reasoning": "Batu kali adalah benda fisik.",
+                "confidence_tier": "HIGH_LOGIC",
+                "question_type": "PUN_JOKE_AMBIGUOUS",
+                "is_literal_metaphor": True,
+                "idioms": ["krispa"],
+                "model": kw["model_id"],
+            },
+        )
+        res_bd, st_bd = solver.solve_card_image(
+            _make_dummy_jpeg_bytes(),
+            source="manual",
+            profile_key="eco_smart",
+            bypass_cache=True,
+        )
+        assert st_bd == 200
+        assert len(tie_calls) == 1
+        assert res_bd["letter"] == "C"
+        assert res_bd["confidence_pct"] == 76
+        assert res_bd["needs_check"] is True
+        assert res_bd["alt_letter"] == "A"
+
+        # 3. Single-survivor riddle_pun with unique >= 0.95 phonetic hit calibrates to >= 84%, needs_check=False
+        conf_single, _, need_single, _ = solver_mod.calibrate_confidence(
+            tier_name="VERIFIED_FACT",
+            decision="ECO-SINGLE",
+            question_type="PUN_JOKE_AMBIGUOUS",
+            primary_letter="C",
+            risk_reason="riddle_pun:synthetic",
+            is_risky=True,
+            pun_confirmed=True,
+            is_literal_metaphor=False,
+            has_alt_interpretation=False,
+            pun_confirmed_unique_score=1.0,
+        )
+        assert conf_single >= 84 and need_single is False
+
+        # 4. Healthy primary bytes==0 hedge threshold = 2.15s; tightens to 1.50s after 1 stall
+        eco_p = cfg.get_profile("eco_smart")
+        assert solver._factual_zero_byte_hedge_sec("gpt-6-luna", eco_p) == 2.15
+        solver._record_model_stall("gpt-6-luna", 0)
+        assert solver._factual_zero_byte_hedge_sec("gpt-6-luna", eco_p) == 1.50
+
+        # 5. Sibling drop marks abort timestamp cleanly and resets/refreshes on mark_sibling_aborted()
+        assert client._last_abort_ts > 0.0
+        client._last_abort_ts = 0.0
+        client.mark_sibling_aborted()
+        assert client._last_abort_ts > 0.0
+    finally:
+        client.close()
+        reset_model_caps()
 
 
 

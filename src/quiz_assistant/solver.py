@@ -1234,6 +1234,8 @@ def calibrate_confidence(
     is_literal_metaphor: bool = False,
     punchline_strength: str = "",
     math_verified: bool = False,
+    deterministic_pun_promoted: bool = False,
+    pun_confirmed_unique_score: float = 0.0,
 ) -> tuple[int, str, bool, str]:
     """Deterministic epistemic confidence calibration shared by eco_smart and pay_to_win."""
     tier = (tier_name or "HIGH_LOGIC").strip().upper()
@@ -1331,6 +1333,10 @@ def calibrate_confidence(
             or (ps_norm == "STRETCHED_OR_LITERAL")
             or (is_pun_or_joke_risk and not has_confirmed_pun_or_classic)
         )
+        if deterministic_pun_promoted:
+            tags.append("Pun-Exact-Promote")
+            conf_pct = max(35, min(76, 76 - penalty))
+            return conf_pct, " | ".join(tags), True, final_alt
         if (
             (is_consensus or is_majority)
             and (is_pun_or_joke_risk or pun_confirmed or ps_norm in ("EXACT_CLASSIC_PUN", "PLAUSIBLE_PUN"))
@@ -1351,6 +1357,18 @@ def calibrate_confidence(
         elif decision == "JOKE-HEDGE-RESCUE":
             cap = 66
             tags.append(f"Joke-Hedge-Rescue{suffix}")
+        elif (
+            (is_eco_single or is_tri_single or is_emerg_rescue or is_early_fast)
+            and pun_confirmed
+            and (not is_literal_metaphor)
+            and (not has_alt_interpretation)
+            and tier in ("VERIFIED_FACT", "HIGH_LOGIC")
+            and pun_confirmed_unique_score >= 0.95
+        ):
+            tags.append("Pun-Confirmed")
+            cap = 88 if tier == "VERIFIED_FACT" else 84
+            conf_pct = max(35, min(cap, cap - penalty))
+            return conf_pct, " | ".join(tags), bool(truncated_recovery or conf_pct < 70), final_alt
         elif is_eco_single:
             cap = 58
             tags.append("Eco-Single")
@@ -1864,6 +1882,20 @@ class QuizSolver:
                     },
                 )
 
+    def _get_model_stall_count(self, model_id: str) -> int:
+        key = str(model_id or "").strip().lower()
+        with self._night_lock:
+            return int(self._model_zero_stalls.get(key, 0))
+
+    def _factual_zero_byte_hedge_sec(self, primary_model: str, prof: dict[str, Any]) -> float:
+        """Return bytes=0 factual hedge threshold: 2.15s healthy, 1.50s after 1 prior stall."""
+        configured = float(prof.get("hedge_trigger_sec", 2.6))
+        if prof.get("_primary_cooldown_fallback"):
+            return configured
+        stalls = self._get_model_stall_count(primary_model)
+        base_zero_sec = 1.50 if stalls >= 1 else 2.15
+        return min(configured, base_zero_sec)
+
     def _record_night_turbo_outcome(self, model_id: str, bytes_received: int, *, succeeded: bool) -> None:
         """Record model outcome into the universal per-model 90s stall circuit breaker."""
         if succeeded and bytes_received > 0:
@@ -2207,12 +2239,14 @@ class QuizSolver:
             mid = str(member.get("model_id") or "")
             if not mid:
                 continue
+            swapped_to_claude = False
             if (
                 payload_mode != "VISION"
                 and (is_riddle_pun or is_riddle_joke or risk_lower.startswith("lyric_translation:"))
                 and "luna" in mid.lower()
             ):
                 mid = "claude-sonnet-5-5" if not get_model_caps("claude-sonnet-5-5").disabled else "claude-haiku-5-5"
+                swapped_to_claude = True
             thinking_budget: int | None = None
             vis_fb_mid = str(member.get("vision_fallback_model") or "")
             spec = get_model_spec(mid)
@@ -2229,9 +2263,11 @@ class QuizSolver:
                     thinking_budget = 128
                 vis_fb_mid = ""
             else:
-                label = str(member.get("label") or spec.get("vote_label") or spec.get("short") or mid)
-                code = str(member.get("code") or spec.get("provider_code") or mid[0].upper())
-                effort = member.get("reasoning_effort", spec.get("default_reasoning_effort"))
+                label = str(spec.get("short") or mid) if swapped_to_claude else str(member.get("label") or spec.get("vote_label") or spec.get("short") or mid)
+                code = str(spec.get("provider_code") or "Sonnet") if swapped_to_claude else str(member.get("code") or spec.get("provider_code") or mid[0].upper())
+                effort = None if swapped_to_claude else member.get("reasoning_effort", spec.get("default_reasoning_effort"))
+                if swapped_to_claude:
+                    thinking_budget = 0
                 default_mtok = int(spec.get("default_max_tokens", 768 if (effort and str(effort).lower() != "none") else 320))
                 max_tok = int(member.get("max_tokens", default_mtok))
                 if is_deep_risk:
@@ -2520,6 +2556,8 @@ class QuizSolver:
                 sl["prog"].abort_stream()
                 f_rem.cancel()
                 cancelled.append(sl["model_id"])
+            if pending and hasattr(self.client, "mark_sibling_aborted"):
+                self.client.mark_sibling_aborted()
             pending.clear()
             return cancelled
 
@@ -3442,11 +3480,7 @@ class QuizSolver:
             hard_deadline - 0.1,
         )
         hedge_at = t_start + float(prof.get("hedge_trigger_sec", 2.6))
-        early_zero_hedge_at = (
-            hedge_at
-            if prof.get("_primary_cooldown_fallback")
-            else t_start + min(1.60, float(prof.get("hedge_trigger_sec", 2.6)))
-        )
+        early_zero_hedge_at = t_start + self._factual_zero_byte_hedge_sec(primary_m, prof)
         hedge_grace_sec = float(prof.get("hedge_grace_sec", 0.35))
         if r_kind in ("joke", "pun"):
             emerg_m = str(prof.get("fast_backup_model") or "gemini/gemini-3.5-flash-lite")
@@ -3515,16 +3549,38 @@ class QuizSolver:
                 pending[p_fut] = "primary"
             if v_fut is not None:
                 pending[v_fut] = "verifier"
-            print(
-                f"[ECO-SMART RISKY | {payload_mode} | {risk_reason}] Concurrent: {active_p_model} + {active_v_model} "
-                f"(cutoff={max(0.1, dual_cutoff - t_start):.2f}s)",
-                flush=True,
-            )
-
+            h3_cancel = threading.Event()
+            h3_prog = CallProgress(model_id="claude-haiku-5-5")
+            h3_res: dict[str, Any] | None = None
             p_res: dict[str, Any] | None = None
             v_res: dict[str, Any] | None = None
             emergency_res: dict[str, Any] | None = None
             risky_emerg_launched = False
+            launch_seats_desc = [active_p_model, active_v_model]
+            if (
+                r_kind in ("pun", "joke")
+                and payload_mode != "VISION"
+                and not get_model_caps("claude-haiku-5-5").disabled
+                and "haiku" not in str(active_p_model).lower()
+                and "haiku" not in str(active_v_model).lower()
+            ):
+                h3_prof = _role_profile("claude-haiku-5-5", None, "fast_backup_max_tokens", 280)
+                h3_prof.update(
+                    thinking_enabled=False,
+                    thinking_budget=0,
+                    reasoning_effort=None,
+                    max_tokens=280,
+                    bypass_thinking_floor=True,
+                )
+                h3_fut = _submit("claude-haiku-5-5", h3_prof, True, h3_prog, h3_cancel)
+                pending[h3_fut] = "haiku3"
+                risky_emerg_launched = True
+                launch_seats_desc.append("claude-haiku-5-5")
+            print(
+                f"[ECO-SMART RISKY | {payload_mode} | {risk_reason}] Concurrent: {' + '.join(launch_seats_desc)} "
+                f"(cutoff={max(0.1, dual_cutoff - t_start):.2f}s)",
+                flush=True,
+            )
             risky_emerg_sec = (
                 float(prof.get("fast_backup_trigger_sec", 3.6))
                 if r_kind in ("joke", "pun")
@@ -3570,6 +3626,8 @@ class QuizSolver:
                         mid_d, prog_d, cancel_d = active_p_model, active_p_prog, p_cancel
                     elif role_d == "verifier":
                         mid_d, prog_d, cancel_d = active_v_model, v_prog, v_cancel
+                    elif role_d == "haiku3":
+                        mid_d, prog_d, cancel_d = "claude-haiku-5-5", h3_prog, h3_cancel
                     else:
                         mid_d, prog_d, cancel_d = emerg_m, emerg_prog, e_cancel
                     snap_d = prog_d.snapshot()
@@ -3601,29 +3659,30 @@ class QuizSolver:
                     cancel_d.set()
                     prog_d.abort_stream()
                     fut_d.cancel()
+                if pending and hasattr(self.client, "mark_sibling_aborted"):
+                    self.client.mark_sibling_aborted()
                 pending.clear()
 
-            h3_cancel = threading.Event()
-            h3_prog = CallProgress(model_id="claude-haiku-5-5")
-            h3_res: dict[str, Any] | None = None
-            if (
-                r_kind in ("pun", "joke")
-                and payload_mode != "VISION"
-                and not get_model_caps("claude-haiku-5-5").disabled
-                and "haiku" not in str(active_p_model).lower()
-                and "haiku" not in str(active_v_model).lower()
-            ):
-                h3_prof = _role_profile("claude-haiku-5-5", None, "fast_backup_max_tokens", 280)
-                h3_prof.update(
-                    thinking_enabled=False,
-                    thinking_budget=0,
-                    reasoning_effort=None,
-                    max_tokens=280,
-                    bypass_thinking_floor=True,
-                )
-                h3_fut = _submit("claude-haiku-5-5", h3_prof, True, h3_prog, h3_cancel)
-                pending[h3_fut] = "haiku3"
-                risky_emerg_launched = True  # Already launched at t=0; no redundant late Haiku rescue
+            def _has_unique_phonetic_corroboration(cand: dict[str, Any], min_score: float = 0.95) -> bool:
+                ltr_c = str(cand.get("letter") or "").strip().upper()[:1]
+                if ltr_c not in ("A", "B", "C", "D"):
+                    return False
+                if str(cand.get("confidence_tier") or "").strip().upper() not in ("VERIFIED_FACT", "HIGH_LOGIC"):
+                    return False
+                if bool(cand.get("is_literal_metaphor", False)):
+                    return False
+                opts_map = {**(ocr_options or {}), **(cand.get("options") or {})}
+                idioms_c = [
+                    str(x).strip()
+                    for x in list(cand.get("idioms") or cand.get("en_idioms") or [])
+                    + list(presolve_en_idioms or [])
+                    + list((wordplay_seeds or {}).get("en_idioms") or [])
+                    if str(x).strip()
+                ]
+                if not idioms_c or not opts_map:
+                    return False
+                hits_c = scan_phonetic_puns(idioms_c, opts_map, min_score=min_score)
+                return len(hits_c) == 1 and ltr_c in hits_c and float(hits_c[ltr_c].get("score") or 0.0) >= min_score
 
             def _harvest_scout_idioms() -> None:
                 return None
@@ -3778,6 +3837,31 @@ class QuizSolver:
                             early_release_at = secondary_protect_dl
                             early_release_decision = "ECO-SINGLE"
                             early_release_reason = "Timeout: missed primary-protect"
+                    if (
+                        r_kind in ("pun", "joke")
+                        and ((p_res is not None) ^ (v_res is not None))
+                        and pending
+                    ):
+                        surv_p = p_res if p_res is not None else v_res
+                        if surv_p is not None and _has_unique_phonetic_corroboration(surv_p, 0.95):
+                            def _prog_for_role(r_name: str) -> CallProgress:
+                                if r_name == "primary":
+                                    return active_p_prog
+                                if r_name == "verifier":
+                                    return v_prog
+                                if r_name == "haiku3":
+                                    return h3_prog
+                                return emerg_prog
+                            all_partners_0b = all(
+                                _prog_for_role(r_name).snapshot()["bytes_received"] == 0
+                                for r_name in pending.values()
+                            )
+                            if (now_done - t_start) >= 3.2 and all_partners_0b:
+                                early_release_at = now_done
+                            elif all_partners_0b:
+                                early_release_at = min(early_release_at or dual_cutoff, now_done + 0.8)
+                            early_release_decision = early_release_decision or "ECO-SINGLE"
+                            early_release_reason = "Phonetic-confirmed early release"
                     if p_res is not None and v_res is not None:
                         _harvest_scout_idioms()
                         _drop_pending_partners("Both partners resolved", allow_salvage=False)
@@ -3991,6 +4075,8 @@ class QuizSolver:
             emerg_prog.abort_stream()
             for f_rem in list(pending_s.keys()):
                 f_rem.cancel()
+            if pending_s and hasattr(self.client, "mark_sibling_aborted"):
+                self.client.mark_sibling_aborted()
 
         def _branch_b_diag(role_name: str, prog_obj: CallProgress) -> str:
             b_cnt = prog_obj.snapshot()["bytes_received"]
@@ -5922,8 +6008,8 @@ class QuizSolver:
                     "temperature": 0.0,
                 },
                 search_mode="off",
-                hard_deadline=time.time() + min(1.5, float(timeout_sec)),
-                fresh_socket=False,
+                hard_deadline=time.time() + min(1.4, float(timeout_sec)),
+                fresh_socket=True,
                 text_prompt=tie_prompt,
             )
             promoted = (
@@ -6498,36 +6584,87 @@ class QuizSolver:
             r_kind_cur in ("pun", "joke") and all_idioms_union and options
         ) else {}
         pun_confirmed = (letter in phon_hits_map) or _phonetic_scan_matches_letter(result)
+        pun_confirmed_unique_score = 0.0
+        if len(phon_hits_map) == 1 and letter in phon_hits_map:
+            pun_confirmed_unique_score = float(phon_hits_map[letter].get("score") or 0.0)
         is_lit_meta = bool(result.get("is_literal_metaphor", False))
         p_strength_u = str(result.get("punchline_strength") or "").strip().upper()
+        unique_exact_puns = [
+            (ltr_p, hit_p)
+            for ltr_p, hit_p in phon_hits_map.items()
+            if float(hit_p.get("score") or 0.0) >= 0.98
+        ]
         strong_alt_puns = [
             (ltr_p, hit_p)
             for ltr_p, hit_p in phon_hits_map.items()
-            if ltr_p != letter and float(hit_p.get("score") or 0.0) >= 0.88
+            if ltr_p != letter and float(hit_p.get("score") or 0.0) >= 0.86
         ]
+        deterministic_pun_promoted = False
         if (
+            r_kind_cur in ("pun", "joke")
+            and (letter not in phon_hits_map)
+            and len(unique_exact_puns) == 1
+            and unique_exact_puns[0][0] != letter
+        ):
+            cand_p_ltr, cand_p_hit = unique_exact_puns[0]
+            orig_w = letter
+            orig_reason = reasoning
+            letter = cand_p_ltr
+            body = options.get(cand_p_ltr, body)
+            reasoning = (
+                f"Plesetan fonetik cocok tepat ({cand_p_hit.get('token')} ~ {cand_p_hit.get('option_part')}) "
+                f"dari ungkapan '{cand_p_hit.get('idiom')}'."
+            )
+            result["letter"] = cand_p_ltr
+            result["text"] = body
+            result["reasoning"] = reasoning
+            result["backup_letter"] = orig_w
+            result["alt_letter"] = orig_w
+            raw_alt = orig_w
+            has_alt = True
+            result["backup_reason"] = orig_reason or f"Opsi {orig_w} merupakan alternatif harfiah awal."
+            result["pun_match_win"] = True
+            result["deterministic_pun_promoted"] = True
+            deterministic_pun_promoted = True
+            pun_confirmed = True
+            pun_confirmed_unique_score = float(cand_p_hit.get("score") or 1.0)
+            print(
+                f"[PUN-EXACT-PROMOTE] Promoted {cand_p_ltr} over 0-hit {orig_w} "
+                f"(score={pun_confirmed_unique_score:.2f}, {cand_p_hit.get('token')}~{cand_p_hit.get('option_part')})",
+                flush=True,
+            )
+        elif (
             r_kind_cur in ("pun", "joke")
             and len(strong_alt_puns) == 1
             and ((letter not in phon_hits_map) or is_lit_meta or p_strength_u == "STRETCHED_OR_LITERAL")
         ):
             cand_p_ltr, cand_p_hit = strong_alt_puns[0]
-            tie_rem = min(1.5, max(0.0, hard_deadline - time.time()))
-            promoted, tie_res = self._run_pun_tiebreaker(
-                question=question,
-                options=options,
-                literal_letter=letter,
-                pun_letter=cand_p_ltr,
-                pun_hit=cand_p_hit,
-                timeout_sec=tie_rem,
-            )
+            cand_score = float(cand_p_hit.get("score") or 0.0)
+            elapsed_now = time.time() - t_llm_start
+            promoted = False
+            tie_res: dict[str, Any] | None = None
+            if 0.86 <= cand_score < 0.98 and elapsed_now <= 4.2:
+                tie_rem = min(1.4, max(0.0, hard_deadline - time.time()))
+                promoted, tie_res = self._run_pun_tiebreaker(
+                    question=question,
+                    options=options,
+                    literal_letter=letter,
+                    pun_letter=cand_p_ltr,
+                    pun_hit=cand_p_hit,
+                    timeout_sec=tie_rem,
+                )
             if promoted and tie_res is not None:
                 orig_w = letter
                 letter = cand_p_ltr
                 body = options.get(cand_p_ltr, body)
+                reasoning = str(tie_res.get("reasoning") or reasoning or "")
                 result["letter"] = cand_p_ltr
                 result["text"] = body
-                result["reasoning"] = str(tie_res.get("reasoning") or result.get("reasoning") or "")
+                result["reasoning"] = reasoning
                 result["backup_letter"] = orig_w
+                result["alt_letter"] = orig_w
+                raw_alt = orig_w
+                has_alt = True
                 result["backup_reason"] = str(
                     tie_res.get("backup_reason") or f"Opsi {orig_w} merupakan alternatif harfiah."
                 )
@@ -6538,7 +6675,34 @@ class QuizSolver:
                     f"({cand_p_hit.get('token')}~{cand_p_hit.get('option_part')})",
                     flush=True,
                 )
-            if not promoted and not result.get("backup_letter"):
+            elif cand_score >= 0.92 and is_lit_meta and (letter not in phon_hits_map):
+                orig_w = letter
+                orig_reason = reasoning
+                letter = cand_p_ltr
+                body = options.get(cand_p_ltr, body)
+                reasoning = (
+                    f"Plesetan fonetik cocok kuat ({cand_p_hit.get('token')} ~ {cand_p_hit.get('option_part')}) "
+                    f"dari ungkapan '{cand_p_hit.get('idiom')}'."
+                )
+                result["letter"] = cand_p_ltr
+                result["text"] = body
+                result["reasoning"] = reasoning
+                result["backup_letter"] = orig_w
+                result["alt_letter"] = orig_w
+                raw_alt = orig_w
+                has_alt = True
+                result["backup_reason"] = orig_reason or f"Opsi {orig_w} merupakan alternatif harfiah awal."
+                result["pun_match_win"] = True
+                result["deterministic_pun_promoted"] = True
+                deterministic_pun_promoted = True
+                pun_confirmed = True
+                pun_confirmed_unique_score = cand_score
+                print(
+                    f"[PUN-EXACT-PROMOTE] Tie-breaker fallback promoted {cand_p_ltr} over literal {orig_w} "
+                    f"(score={cand_score:.2f}, {cand_p_hit.get('token')}~{cand_p_hit.get('option_part')})",
+                    flush=True,
+                )
+            if (not promoted) and (not deterministic_pun_promoted) and not result.get("backup_letter"):
                 result["backup_letter"] = cand_p_ltr
                 result["backup_reason"] = (
                     f"Kemungkinan plesetan bunyi '{cand_p_hit.get('token')}' -> '{cand_p_hit.get('option_part')}'."
@@ -6583,6 +6747,8 @@ class QuizSolver:
             is_literal_metaphor=is_lit_meta,
             punchline_strength=p_strength_u,
             math_verified=bool(math_res and math_res.matched_letter == letter),
+            deterministic_pun_promoted=deterministic_pun_promoted,
+            pun_confirmed_unique_score=pun_confirmed_unique_score,
         )
         model_backup_ltr = str(result.get("backup_letter") or "").strip().upper()[:1]
         p_strength = str(result.get("punchline_strength") or "").strip().upper()

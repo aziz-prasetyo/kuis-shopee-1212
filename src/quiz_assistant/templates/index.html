@@ -247,15 +247,9 @@
       color: #374151;
     }
 
-    #meta {
-      font-size: 11.5px;
-      font-weight: 600;
-      color: var(--text-muted);
-      margin-bottom: 10px;
-      font-variant-numeric: tabular-nums;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
+    #responseFooterTelemetry.hidden,
+    #cardFooterSpinner.hidden {
+      display: none;
     }
 
     .live-state-strip {
@@ -620,17 +614,17 @@
           </div>
 
           <div id="reasoningBox" class="mt-3.5 p-3 rounded-xl bg-slate-50 border-l-4 border-slate-300 text-sm leading-relaxed text-slate-700" style="display:none;"></div>
-          <div id="cardFooterBar" class="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between gap-3 min-h-[36px] text-xs text-slate-500 min-w-0">
+          <div id="cardFooterBar" class="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between gap-3 min-h-[36px]">
             <div class="inline-flex items-center gap-2 min-w-0">
               <svg id="cardFooterSpinner" class="hidden w-3.5 h-3.5 animate-spin text-[#EE4D2D] shrink-0 block" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>
               <div id="liveStateBanner" class="live-state-strip state-idle">Hubungkan layar HP untuk mulai memantau.</div>
             </div>
-            <div id="responseFooterTelemetry" class="inline-flex items-center justify-end gap-1.5 text-xs font-medium text-slate-500 leading-none tabular-nums min-w-0 max-w-full ml-auto">
-              <svg id="metaClockIcon" class="hidden w-3.5 h-3.5 shrink-0 block text-slate-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <div id="responseFooterTelemetry" class="hidden inline-flex items-center justify-end gap-1.5 h-5 text-xs font-medium text-slate-500 tabular-nums min-w-0 max-w-full ml-auto">
+              <svg id="metaClockIcon" class="w-3.5 h-3.5 shrink-0 block text-slate-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <circle cx="12" cy="12" r="10"></circle>
                 <polyline points="12 6 12 12 16 14"></polyline>
               </svg>
-              <span id="meta" class="truncate leading-none"></span>
+              <span id="meta" class="inline-flex items-center h-5 leading-none truncate"></span>
             </div>
           </div>
         </section>
@@ -867,8 +861,15 @@
     const confBadge = document.getElementById('confBadge');
     const reasoningBox = document.getElementById('reasoningBox');
     const metaEl = document.getElementById('meta');
-    const metaClockIcon = document.getElementById('metaClockIcon');
+    const responseFooterTelemetryEl = document.getElementById('responseFooterTelemetry');
     const cardFooterSpinner = document.getElementById('cardFooterSpinner');
+    function setFooterTelemetry(text) {
+      const clean = String(text || "").trim();
+      if (metaEl) metaEl.textContent = clean;
+      if (responseFooterTelemetryEl) {
+        responseFooterTelemetryEl.classList.toggle('hidden', !clean);
+      }
+    }
     const shareHintAlert = document.getElementById('shareHintAlert');
     const liveStateBanner = document.getElementById('liveStateBanner');
     const balanceBadge = document.getElementById('balanceBadge');
@@ -1456,10 +1457,11 @@
       } else {
         reasoningBox.style.display = "none";
       }
-      if (metaClockIcon) metaClockIcon.classList.toggle('hidden', !(metaText && String(metaText).trim()));
       if (cardFooterSpinner) cardFooterSpinner.classList.add('hidden');
       if (metaText !== null) {
-        metaEl.textContent = metaText;
+        setFooterTelemetry(metaText);
+      } else {
+        setFooterTelemetry("");
       }
       lastRenderedAnswer = {
         letter,
@@ -1513,8 +1515,7 @@
       confRow.style.display = "none";
       reasoningBox.style.display = "none";
       reasoningBox.textContent = "";
-      metaEl.textContent = "";
-      if (metaClockIcon) metaClockIcon.classList.add('hidden');
+      setFooterTelemetry("");
       if (cardFooterSpinner) cardFooterSpinner.classList.add('hidden');
 
       if (isSpecIdle) {
@@ -1638,11 +1639,9 @@
         if (backupOptionBar) backupOptionBar.style.display = "none";
         confRow.style.display = "none";
         reasoningBox.style.display = "none";
-        metaEl.textContent = "";
-      if (metaClockIcon) metaClockIcon.classList.add('hidden');
+        setFooterTelemetry("");
       if (cardFooterSpinner) cardFooterSpinner.classList.add('hidden');
       }
-      if (metaClockIcon) metaClockIcon.classList.add('hidden');
       if (cardFooterSpinner) cardFooterSpinner.classList.add('hidden');
       autoStatusEl.textContent = "Mode Penonton dihentikan. Tekan Start untuk lanjut (0 Kuota).";
     }
@@ -3483,7 +3482,7 @@
           resetQuestionWindow();
           resetOptionsWindow();
           setLiveStateBanner("SPECTATOR_PAUSED", "Mode Penonton dihentikan. Tekan Start untuk lanjut (0 Kuota).");
-          if (metaClockIcon) metaClockIcon.classList.add('hidden');
+          setFooterTelemetry("");
       if (cardFooterSpinner) cardFooterSpinner.classList.add('hidden');
       autoStatusEl.textContent = "Mode Penonton dihentikan. Tekan Start untuk lanjut (0 Kuota).";
           return;
@@ -3743,7 +3742,7 @@
         if (backupOptionBar) backupOptionBar.style.display = "none";
         confRow.style.display = "none";
         reasoningBox.style.display = "none";
-        metaEl.textContent = "Pastikan layar HP menyala & tidak di-minimize (0 kuota)";
+        setFooterTelemetry("Pastikan layar HP menyala & tidak di-minimize (0 kuota)");
         return;
       }
 
@@ -3774,10 +3773,7 @@
         confRow.style.display = "none";
         reasoningBox.style.display = "none";
         reasoningBox.textContent = "";
-        metaEl.textContent = "";
-      if (metaClockIcon) metaClockIcon.classList.add('hidden');
-      if (cardFooterSpinner) cardFooterSpinner.classList.add('hidden');
-        if (metaClockIcon) metaClockIcon.classList.add('hidden');
+        setFooterTelemetry("");
         if (cardFooterSpinner) cardFooterSpinner.classList.remove('hidden');
         setPhaseIndicator('MEMPROSES SOAL', 'cobalt');
         setLiveStateBanner("SOLVING_PHASE2", "Memproses soal...");
@@ -3919,7 +3915,7 @@
               if (backupOptionBar) backupOptionBar.style.display = "none";
               confRow.style.display = "none";
               reasoningBox.style.display = "none";
-              metaEl.textContent = `${data.reason} (${elapsed}d | 0 kuota)`;
+              setFooterTelemetry(`${data.reason} (${elapsed}d | 0 kuota)`);
             }
           } else {
             if (!lastRenderedAnswer && cardState !== "WAITING_NEXT_QUESTION") {
@@ -3973,8 +3969,7 @@
             }
           }
           const decTag = data.decision ? ` [${data.decision}]` : "";
-          metaEl.textContent = `${elapsed.replace('.', ',')} d · Presolve · Siap`;
-          if (metaClockIcon) metaClockIcon.classList.remove('hidden');
+          setFooterTelemetry(`${elapsed.replace('.', ',')} d · Presolve · Siap`);
           if (cardFooterSpinner) cardFooterSpinner.classList.add('hidden');
           setLiveStateBanner("AWAITING_OPTIONS", `Fase-1 siap (${psStatus}), menunggu opsi A-D...`);
           autoStatusEl.textContent = `[#${solvedCount}/10] SIAP-SIAP: tunggu opsi A-D (${psStatus})`;
@@ -4066,9 +4061,9 @@
         answerText.textContent = "Error";
         confRow.style.display = "none";
         reasoningBox.style.display = "none";
-        metaEl.textContent = err.name === 'AbortError'
+        setFooterTelemetry(err.name === 'AbortError'
           ? `Timeout ${FETCH_TIMEOUT_MS / 1000}d. Tekan SPASI!`
-          : err.message;
+          : err.message);
         playDing(320);
       } finally {
         clearTimeout(tid);

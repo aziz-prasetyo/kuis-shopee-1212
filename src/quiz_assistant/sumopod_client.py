@@ -1339,6 +1339,7 @@ class SumoPodClient:
         self._last_http_activity_ts = time.time()
         self._last_g35_call_at = 0.0
         self._last_model_call_at: dict[str, float] = {}
+        self._last_abort_ts: float = 0.0
         self._event_hook: Any = None
         self._keepalive_stop = threading.Event()
         self._keepalive_thread: threading.Thread | None = None
@@ -1410,6 +1411,11 @@ class SumoPodClient:
             flush=True,
         )
         return True
+
+    def mark_sibling_aborted(self) -> None:
+        """Record a mid-stream sibling abort so imminent follow-up calls avoid half-closed sockets."""
+        with self._http_lock:
+            self._last_abort_ts = time.time()
 
     def _touch_activity(self) -> None:
         self._last_http_activity_ts = time.time()
@@ -1944,6 +1950,8 @@ class SumoPodClient:
             )
         except Exception as exc:
             if cancel_event is not None and cancel_event.is_set():
+                if not fresh_connection:
+                    self.mark_sibling_aborted()
                 raise TimeoutError(f"Cancelled in-flight request for {model_id}") from exc
             bytes_delta = (
                 progress.snapshot()["bytes_received"] - bytes_before
@@ -2035,11 +2043,15 @@ class SumoPodClient:
         else:
             last_map = getattr(self, "_last_model_call_at", {})
             last_ts = last_map.get(model_id, 0.0)
-            if model_id in ("gemini/gemini-3.5-flash", "gemini/gemini-3.8-flash") and (
-                time.time() - getattr(self, "_last_g35_call_at", 0.0)
-            ) > 18.0:
+            abort_ts = float(getattr(self, "_last_abort_ts", 0.0) or 0.0)
+            now_sock = time.time()
+            if abort_ts > 0.0 and (now_sock - abort_ts) <= 12.0:
                 fresh_connection = True
-            elif last_ts > 0.0 and (time.time() - last_ts) > 18.0:
+            elif model_id in ("gemini/gemini-3.5-flash", "gemini/gemini-3.8-flash") and (
+                now_sock - getattr(self, "_last_g35_call_at", 0.0)
+            ) > 12.0:
+                fresh_connection = True
+            elif last_ts > 0.0 and (now_sock - last_ts) > 12.0:
                 fresh_connection = True
         if model_id in ("gemini/gemini-3.5-flash", "gemini/gemini-3.8-flash"):
             self._last_g35_call_at = time.time()
