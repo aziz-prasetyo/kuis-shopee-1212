@@ -868,23 +868,74 @@ def detect_option_boxes(
             if cand_top >= int(h * min_top_frac):
                 selected = [(selected[0][0], cand_top, selected[0][2], cand_top + med_rh)] + selected[:3]
 
-    # Fail-safe 3-row / drifted Option-A recovery strictly below last bold question text line (luma < 140)
-    if len(selected) == 4 and is_practice_hint:
-        pass
-    # Anchor Option A cleanly against question ink bottom when highlight/projection drifted
+    # Stop question-ink scan immediately before the first option row (left square badge or tinted/bordered option box)
+    q_scan_y0 = max(2, int(h * (0.045 if (is_practice_hint and not has_blue_timer_top) else 0.145)))
+    q_scan_y1 = min(int(h * 0.44), y1 - 20)
+    last_q_ink_y = q_scan_y0
+    if q_scan_y1 > q_scan_y0 + 4:
+        arr_i_q = arr.astype(np.int16)
+        excl_q_y = 0 if (is_practice_hint and not has_blue_timer_top) else int(round(h * 0.175))
+        excl_q_x = int(round(w * 0.22))
+        opt_badge_x0, opt_badge_x1 = int(w * 0.05), max(int(w * 0.05) + 1, int(w * 0.14))
+        opt_mid_x0, opt_mid_x1 = int(w * 0.12), max(int(w * 0.12) + 1, int(w * 0.88))
+        for qy in range(q_scan_y0, q_scan_y1):
+            # Check if this row belongs to an option box (square badge tile OR tinted/bordered option row)
+            if qy >= int(h * (0.14 if (is_practice_hint and not has_blue_timer_top) else 0.24)):
+                b_sl = arr_i_q[qy, opt_badge_x0:opt_badge_x1]
+                b_g = 0.299 * b_sl[:, 0] + 0.587 * b_sl[:, 1] + 0.114 * b_sl[:, 2]
+                b_ch = b_sl.max(axis=1) - b_sl.min(axis=1)
+                has_opt_badge = (
+                    (((b_sl[:, 2] - b_sl[:, 0]) >= 5) & (b_g < 248))
+                    | ((b_ch < 24) & (b_g >= 210) & (b_g <= 246))
+                    | ((b_sl[:, 1] - b_sl[:, 0]) >= 10)
+                    | ((b_sl[:, 0] - b_sl[:, 1]) >= 12)
+                ).mean() >= 0.45
+                m_sl = arr_i_q[qy, opt_mid_x0:opt_mid_x1]
+                m_g = 0.299 * m_sl[:, 0] + 0.587 * m_sl[:, 1] + 0.114 * m_sl[:, 2]
+                m_tint = (
+                    ((m_sl[:, 2] - m_sl[:, 0]) >= 10)
+                    | ((m_sl[:, 1] - m_sl[:, 0]) >= 10)
+                    | ((m_sl[:, 0] - m_sl[:, 1]) >= 12)
+                ).mean() >= 0.35
+                m_border = (m_g <= 242.0).mean() >= 0.65
+                if has_opt_badge or m_tint or m_border:
+                    break
+            row_x0 = excl_q_x if qy < excl_q_y else int(w * 0.04)
+            row_sl = arr_i_q[qy, row_x0 : int(w * 0.92)]
+            row_g = 0.299 * row_sl[:, 0] + 0.587 * row_sl[:, 1] + 0.114 * row_sl[:, 2]
+            row_ch = row_sl.max(axis=1) - row_sl.min(axis=1)
+            if ((row_g < 120.0) & (row_ch <= 45)).sum() >= max(4, int(w * 0.015)):
+                last_q_ink_y = qy
+
+    # Mandatory 4-row bottom-up option stack anchor across ALL Practice & Live states
     pitches_sel = [selected[i + 1][1] - selected[i][1] for i in range(3) if selected[i + 1][1] > selected[i][1]]
     heights_sel = [b[3] - b[1] for b in selected if b[3] > b[1]]
     avg_pitch_px = int(round(float(np.median(pitches_sel)))) if pitches_sel else int(round(h * def_pitch))
     avg_row_h_px = int(round(float(np.median(heights_sel)))) if heights_sel else max(12, int(round(avg_pitch_px * 0.84)))
-    if not is_practice_hint:
-        opt_bottom_px = max(selected[-1][3], min(h - 2, int(round(h * 0.955))))
-        expected_opt_a_top = max(int(round(h * min_top_frac)), opt_bottom_px - 4 * avg_pitch_px)
-        if selected[0][1] > expected_opt_a_top + max(6, int(round(0.25 * avg_row_h_px))):
-            snapped_top = max(int(round(h * min_top_frac)), min(int(round(h * max_top_frac)), expected_opt_a_top))
-            selected = [
-                (selected[i][0], snapped_top + i * avg_pitch_px, selected[i][2], min(h - 2, snapped_top + i * avg_pitch_px + avg_row_h_px))
-                for i in range(4)
-            ]
+    opt_bottom_px = selected[-1][3] if is_practice_hint else max(selected[-1][3], min(h - 2, int(round(h * 0.955))))
+    stack_h_px = opt_bottom_px - selected[0][1]
+    min_q_floor_px = max(int(round(h * min_top_frac)), last_q_ink_y + 4)
+
+    expected_opt_a_top = opt_bottom_px - 3 * avg_pitch_px - avg_row_h_px - 2
+    expected_opt_a_top = max(min_q_floor_px, min(int(round(h * max_top_frac)), expected_opt_a_top))
+
+    needs_bottom_up_snap = (
+        (stack_h_px < int(round(3.55 * avg_pitch_px)))
+        or (selected[0][1] > expected_opt_a_top + max(4, int(round(0.18 * avg_row_h_px))))
+        or (selected[0][1] < min_q_floor_px)
+    )
+    if needs_bottom_up_snap:
+        snapped_top = expected_opt_a_top
+        pitch_snap = max(12, int(round((opt_bottom_px - snapped_top - avg_row_h_px) / 3.0)))
+        selected = [
+            (
+                selected[min(i, len(selected) - 1)][0],
+                snapped_top + i * pitch_snap,
+                selected[min(i, len(selected) - 1)][2],
+                min(h - 2, snapped_top + i * pitch_snap + avg_row_h_px),
+            )
+            for i in range(4)
+        ]
 
     top_a_y = selected[0][1]
     min_top_px = int(round(h * min_top_frac))

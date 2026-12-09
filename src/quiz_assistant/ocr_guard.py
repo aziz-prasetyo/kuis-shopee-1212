@@ -828,10 +828,25 @@ def _clean_ocr_lines(raw_text: str) -> str:
     return "\n".join(ln for ln in lines if ln)
 
 
+def clean_ocr_edge_artifacts(text: str) -> str:
+    """Strip stray leading/trailing OCR border specks and garbage punctuation without altering valid text."""
+    s = str(text or "").strip()
+    if not s:
+        return ""
+    # Strip stray leading/trailing punctuation bursts (preserve valid quotes, brackets, signed numbers +-digit, ?, !, ..., …, %, etc.)
+    s = re.sub(r"^(?:[,.;:~\u2014\u2013_|\\/`^]+|[-+=*](?=[\s,.;:~\-\u2014\u2013_|\\/=+*`^]))\s*", "", s).strip()
+    s = re.sub(r"(?<!\.\.)[,;:~\-\u2014\u2013_|\\/=+*`^]+$", "", s).strip()
+    # Strip leading/trailing low-signal speck token (e.g. 'e@e', 'eee')
+    s = re.sub(r"^(?:[A-Za-z]?@[A-Za-z0-9@]*|([a-z])\1{2,})\s+", "", s).strip()
+    s = re.sub(r"\s+(?:[A-Za-z]?@[A-Za-z0-9@]*|([a-z])\1{2,})$", "", s).strip()
+    return s
+
+
 def normalize_ocr_whitespace(text: str) -> str:
     """Collapse multi-line OCR whitespace and join hyphenated line wraps without altering spaced dashes."""
     collapsed = re.sub(r"\s+", " ", text or "").strip()
-    return re.sub(r"(\w)-\s+(\w)", r"\1-\2", collapsed)
+    joined = re.sub(r"(\w)-\s+(\w)", r"\1-\2", collapsed)
+    return clean_ocr_edge_artifacts(joined)
 
 
 def strip_card_boilerplate(text: str) -> str:
@@ -881,7 +896,8 @@ def is_option_dependent_question(question_text: str) -> bool:
     norm = normalize_ocr_whitespace(re.sub(r"^(?:q\s*:|soal\s*\d+\s*/\s*\d+\s*[:\-]?)\s*", "", cleaned, flags=re.I))
     if not norm:
         return False
-    if OPTION_DEPENDENT_QUESTION_RE.search(norm):
+    norm_unquoted = re.sub(r"['\"“”‘’][^'\"“”‘’]{1,80}['\"“”‘’]", " ", norm)
+    if OPTION_DEPENDENT_QUESTION_RE.search(norm_unquoted):
         return True
     if _OPT_DEP_SPELLING_RE.search(norm) or _OPT_DEP_STATEMENT_RE.search(norm):
         return True

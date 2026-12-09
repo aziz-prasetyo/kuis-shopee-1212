@@ -2965,26 +2965,50 @@
           }
         }
 
-        const qInkMinY = bestStart + Math.floor(bestLen * ((isPractice && !hasBlueTimerBar) ? 0.055 : (hasBlueTimerBar ? 0.145 : 0.105)));
-        const qInkMaxY = bestStart + Math.floor(bestLen * 0.36);
+        const qInkMinY = bestStart + Math.floor(bestLen * ((isPractice && !hasBlueTimerBar) ? 0.045 : (hasBlueTimerBar ? 0.145 : 0.105)));
+        const qInkMaxY = bestStart + Math.floor(bestLen * 0.44);
         const timerExclX = (isPractice && !hasBlueTimerBar) ? leftPct : Math.round(leftPct + (rightPct - leftPct) * 0.22);
         const qBandMinRows = Math.max(2, Math.round(bestLen * 0.022));
+        const qStopOptMinRel = (isPractice && !hasBlueTimerBar) ? 0.14 : 0.24;
+        const qbX0 = Math.max(leftPct + 1, Math.round(leftPct + (rightPct - leftPct) * 0.05));
+        const qbX1 = Math.min(rightPct - 2, Math.round(leftPct + (rightPct - leftPct) * 0.14));
+        const qbColW = Math.max(1, qbX1 - qbX0 + 1);
         let questionFirstInkRel = -1, questionLastInkRel = -1, qInkStart = -1, qInkRun = 0;
         for (let y = qInkMinY; y <= qInkMaxY; y++) {
           const yRel = (y - bestStart) / Math.max(1, bestLen);
+          if (yRel >= qStopOptMinRel) {
+            let optBadgePx = 0, optTintPx = 0, optBorderPx = 0;
+            for (let x = x0; x <= x1; x++) {
+              const idx = (y * W + x) * 4;
+              const r = data[idx], g = data[idx + 1], b = data[idx + 2];
+              const chroma = Math.max(r, g, b) - Math.min(r, g, b);
+              const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+              if (x >= qbX0 && x <= qbX1) {
+                const isBgTile = (((b - r) >= 5 && luma < 248) || (chroma < 24 && luma >= 210 && luma <= 246) || (g - r) >= 10 || (r - g) >= 12);
+                if (isBgTile) optBadgePx++;
+              }
+              if ((b - r) >= 10 || (g - r) >= 10 || (r - g) >= 12) optTintPx++;
+              if (luma <= 242 || chroma >= 12) optBorderPx++;
+            }
+            if ((optBadgePx / qbColW) >= 0.45 || (optTintPx / innerW) >= 0.35 || (optBorderPx / innerW) >= 0.65) {
+              break;
+            }
+          }
           let rowDarkPx = 0;
           for (let x = x0; x <= x1; x++) {
             if (yRel < 0.18 && x < timerExclX) continue;
             const idx = (y * W + x) * 4;
-            const luma = 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
-            if (luma < 95) rowDarkPx++;
+            const r = data[idx], g = data[idx + 1], b = data[idx + 2];
+            const chroma = Math.max(r, g, b) - Math.min(r, g, b);
+            const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+            if (luma < 120 && chroma <= 45) rowDarkPx++;
           }
           if (rowDarkPx >= 2) {
             if (qInkStart < 0) qInkStart = yRel;
             qInkRun++;
             if (qInkRun >= qBandMinRows) {
               if (questionFirstInkRel < 0) questionFirstInkRel = qInkStart;
-              if (yRel < 0.34) questionLastInkRel = yRel;
+              questionLastInkRel = yRel;
             }
           } else {
             qInkStart = -1;
@@ -3216,18 +3240,23 @@
           hasSpectatorPill = false;
           specPillTopPct = 0;
           specPillBotPct = 0;
+          const qFloor = Math.max((maskEndPct + 1.5) / 100, questionLastInkRel > 0 ? (questionLastInkRel + 0.008) : (minOptTopCap / 100));
           if (optBands.length === 4) {
             const yACtr = 0.5 * (optBands[0].y1 + optBands[0].y2);
             const yDCtr = 0.5 * (optBands[3].y1 + optBands[3].y2);
             const pitch4 = Math.max(0.115, (yDCtr - yACtr) / 3);
-            const qFloor = Math.max((maskEndPct + 1.5) / 100, questionLastInkRel > 0 ? (questionLastInkRel + 0.010) : (minOptTopCap / 100));
             const anchorTopRel = Math.max(qFloor, Math.min(optBands[0].y1 - 0.004, yACtr - 0.50 * pitch4));
             const anchorBotRel = Math.min((isPractice && !hasBlueTimerBar) ? 0.855 : 0.975, Math.max(optBands[3].y2 + 0.004, yDCtr + 0.50 * pitch4));
             optStartPct = Math.max(minOptTopCap, Math.min(maxOptTopCap, Math.round(anchorTopRel * 1000) / 10));
             bottomD = anchorBotRel;
           } else {
             const paddedOptPct = Math.max(maskEndPct + 2.0, Math.round((optATopPct - Math.min(optGapPct, 1.5)) * 10) / 10);
-            optStartPct = Math.max(minOptTopCap, Math.min(maxOptTopCap, paddedOptPct));
+            optStartPct = Math.max(minOptTopCap, Math.min(maxOptTopCap, Math.max(qFloor * 100, paddedOptPct)));
+          }
+          // Mandatory 4-Row Geometry Check across Practice & Live states
+          if ((bottomD - (optStartPct / 100)) < 3.55 * pitchP) {
+            const expectedOptATopRel = Math.max(qFloor, Math.min(maxOptTopCap / 100, bottomD - 3 * pitchP - avgRowH - 0.005));
+            optStartPct = Math.max(minOptTopCap, Math.min(maxOptTopCap, Math.round(expectedOptATopRel * 1000) / 10));
           }
         }
 
@@ -3737,7 +3766,7 @@
         const optAgeMs = (isOneStageOpts && optionFirstSeenAt > 0) ? Math.max(0, Math.round(now - optionFirstSeenAt)) : lockQMs;
         const oneStageBandsReady = (!isOneStageOpts) || (bCnt === 4) || (optThreeBandSince > 0 && (now - optThreeBandSince) >= 440);
         const fourElapsed = optFourBandSince > 0 ? Math.max(0, Math.round(now - optFourBandSince)) : 0;
-        const oneStageMaxCap = isOneStageOpts && bCnt === 4 && fourElapsed >= 400;
+        const oneStageMaxCap = isOneStageOpts && bCnt === 4 && fourElapsed >= 370;
         const oneStageMotionOk = (!isOneStageOpts) || (optMad1Stage <= 2.5) || oneStageMaxCap;
 
         if (
@@ -3857,7 +3886,7 @@
       optPrevLumaGrid = info.optLumaGrid;
 
       const fourBandElapsed = optFourBandSince > 0 ? Math.max(0, Math.round(now - optFourBandSince)) : 0;
-      const maxWaitReached = (bandCount === 4 && fourBandElapsed >= 400);
+      const maxWaitReached = (bandCount === 4 && fourBandElapsed >= 370);
       const motionSettled = (dPrevOptInk < 0.10 && optMad <= 2.5);
 
       if (motionSettled || maxWaitReached) {

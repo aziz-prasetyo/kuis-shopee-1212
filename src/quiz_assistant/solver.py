@@ -1011,7 +1011,9 @@ def match_presolve_to_options(
         return MatchResult(matched=False, reason="option_dependent")
     if presolve.confidence_tier not in ("VERIFIED_FACT", "HIGH_LOGIC"):
         return MatchResult(matched=False, reason=f"low_tier:{presolve.confidence_tier}")
-    if presolve.question_type == "PUN_JOKE_AMBIGUOUS" or bool(_riddle_kind(risk_low)):
+    rk = _riddle_kind(risk_low)
+    is_standalone_joke = (rk == "joke")
+    if rk in ("pun", "state") or (presolve.question_type == "PUN_JOKE_AMBIGUOUS" and not is_standalone_joke):
         return MatchResult(matched=False, reason="riddle_or_ambiguous")
 
     clean_opts: dict[str, str] = {}
@@ -1058,10 +1060,12 @@ def match_presolve_to_options(
             matched=False,
             top_score=top_score,
             second_score=second_score,
-            reason="tie_exact",
+            reason="riddle_or_ambiguous" if is_standalone_joke else "tie_exact",
             scores=scores,
         )
-    if top_score >= 0.84 and (top_score - second_score) >= 0.15:
+    min_fuzzy = 0.90 if is_standalone_joke else 0.84
+    min_margin = 0.25 if is_standalone_joke else 0.15
+    if top_score >= min_fuzzy and (top_score - second_score) >= min_margin:
         return MatchResult(
             matched=True,
             letter=top_ltr,
@@ -1070,6 +1074,14 @@ def match_presolve_to_options(
             second_score=second_score,
             matched_via="fuzzy",
             reason="fuzzy_margin",
+            scores=scores,
+        )
+    if is_standalone_joke:
+        return MatchResult(
+            matched=False,
+            top_score=top_score,
+            second_score=second_score,
+            reason="riddle_or_ambiguous",
             scores=scores,
         )
 
@@ -1858,20 +1870,24 @@ class QuizSolver:
         if payload_mode == "VISION" or force_vision:
             return base
         if not effective_night_turbo:
+            g35_ok = (
+                (not self._is_model_in_cooldown("gemini/gemini-3.5-flash-lite"))
+                and (not is_model_in_cooldown("gemini/gemini-3.5-flash-lite")[0])
+                and (not get_model_caps("gemini/gemini-3.5-flash-lite").disabled)
+            )
             if str(base.get("routing")) == "eco_smart" and self._is_model_in_cooldown(str(base.get("primary_model") or "")):
                 eff_cd = dict(base)
-                haiku_ok = (not self._is_model_in_cooldown("claude-haiku-5-5")) and (not is_model_in_cooldown("claude-haiku-5-5")[0]) and (not get_model_caps("claude-haiku-5-5").disabled)
-                if haiku_ok:
-                    eff_cd["primary_model"] = "claude-haiku-5-5"
-                    eff_cd["primary_reasoning_effort"] = None
-                    eff_cd["primary_thinking_budget"] = 0
-                    eff_cd["primary_max_tokens"] = 640
-                    eff_cd["fast_hedge_model"] = "gemini/gemini-3.8-flash"
-                else:
+                if g35_ok:
                     eff_cd["primary_model"] = "gemini/gemini-3.5-flash-lite"
                     eff_cd["primary_reasoning_effort"] = None
                     eff_cd["primary_thinking_budget"] = 0
                     eff_cd["primary_max_tokens"] = 240
+                    eff_cd["fast_hedge_model"] = "claude-haiku-5-5"
+                else:
+                    eff_cd["primary_model"] = "claude-haiku-5-5"
+                    eff_cd["primary_reasoning_effort"] = None
+                    eff_cd["primary_thinking_budget"] = 0
+                    eff_cd["primary_max_tokens"] = 640
                     eff_cd["fast_hedge_model"] = "gemini/gemini-3.8-flash"
                 eff_cd["hedge_trigger_sec"] = 2.20
                 eff_cd["_primary_cooldown_fallback"] = True
@@ -1880,12 +1896,11 @@ class QuizSolver:
                 raw_ens = list(base.get("ensemble_models") or [])
                 if any(self._is_model_in_cooldown(str(m.get("model_id") or "")) for m in raw_ens):
                     eff_cd = dict(base)
-                    haiku_ok = (not self._is_model_in_cooldown("claude-haiku-5-5")) and (not is_model_in_cooldown("claude-haiku-5-5")[0]) and (not get_model_caps("claude-haiku-5-5").disabled)
-                    cd_sub_mid = "claude-haiku-5-5" if haiku_ok else "gemini/gemini-3.5-flash-lite"
-                    cd_sub_lbl = "Haiku 5.5" if haiku_ok else "G3.5-Lite"
-                    cd_sub_prov = "anthropic" if haiku_ok else "google"
-                    cd_sub_code = "Haiku" if haiku_ok else "G3.5L"
-                    cd_sub_tok = 640 if haiku_ok else 240
+                    cd_sub_mid = "gemini/gemini-3.5-flash-lite" if g35_ok else "claude-haiku-5-5"
+                    cd_sub_lbl = "G3.5-Lite" if g35_ok else "Haiku 5.5"
+                    cd_sub_prov = "google" if g35_ok else "anthropic"
+                    cd_sub_code = "G3.5L" if g35_ok else "Haiku"
+                    cd_sub_tok = 240 if g35_ok else 640
                     eff_cd["ensemble_models"] = [
                         (
                             {
@@ -1913,12 +1928,12 @@ class QuizSolver:
             eff_fb = dict(base)
             eff_fb["_night_turbo_fallback"] = True
             if turbo_cb_active and str(eff_fb.get("routing")) == "eco_smart":
-                haiku_ok = (not self._is_model_in_cooldown("claude-haiku-5-5")) and (not is_model_in_cooldown("claude-haiku-5-5")[0]) and (not get_model_caps("claude-haiku-5-5").disabled)
-                eff_fb["primary_model"] = "claude-haiku-5-5" if haiku_ok else "gemini/gemini-3.5-flash-lite"
+                g35_ok_nt = (not self._is_model_in_cooldown("gemini/gemini-3.5-flash-lite")) and (not is_model_in_cooldown("gemini/gemini-3.5-flash-lite")[0]) and (not get_model_caps("gemini/gemini-3.5-flash-lite").disabled)
+                eff_fb["primary_model"] = "gemini/gemini-3.5-flash-lite" if g35_ok_nt else "claude-haiku-5-5"
                 eff_fb["primary_reasoning_effort"] = None
                 eff_fb["primary_thinking_budget"] = 0
-                eff_fb["primary_max_tokens"] = 640 if haiku_ok else 240
-                eff_fb["fast_hedge_model"] = "gemini/gemini-3.8-flash"
+                eff_fb["primary_max_tokens"] = 240 if g35_ok_nt else 640
+                eff_fb["fast_hedge_model"] = "claude-haiku-5-5" if g35_ok_nt else "gemini/gemini-3.8-flash"
                 eff_fb["hedge_trigger_sec"] = 2.20
             return eff_fb
         eff = dict(base)
@@ -2004,7 +2019,15 @@ class QuizSolver:
                         "routing fast text primary to claude-haiku-5-5 for 90s",
                         flush=True,
                     )
-                fb_target = "gemini/gemini-3.5-flash-lite" if key == "claude-haiku-5-5" else "claude-haiku-5-5"
+                g35_avail = (
+                    "gemini/gemini-3.5-flash-lite" not in self._model_cooldown_until
+                    or time.time() >= self._model_cooldown_until.get("gemini/gemini-3.5-flash-lite", 0.0)
+                ) and (not get_model_caps("gemini/gemini-3.5-flash-lite").disabled)
+                fb_target = (
+                    "claude-haiku-5-5"
+                    if key == "gemini/gemini-3.5-flash-lite" or not g35_avail
+                    else "gemini/gemini-3.5-flash-lite"
+                )
                 print(
                     f"[MODEL-COOLDOWN] {model_id} paused 90s after 2 consecutive stalls -> "
                     f"routing primary to {fb_target}",
@@ -7013,6 +7036,10 @@ class QuizSolver:
             if math_res and math_res.summary:
                 presearch_evidence = f"{presearch_evidence}\n{math_res.summary}" if presearch_evidence else math_res.summary
                 print(f"[MATH-SOLVER] {math_res.summary}", flush=True)
+        has_det_verified = bool(
+            (cipher_res is not None and cipher_res.verified_letter)
+            or (math_res is not None and math_res.matched_letter)
+        )
         bg_ps_ev, bg_ps_meta = self._pop_bg_presearch(ocr_question or ocr_text)
         if bg_ps_ev and s_mode != "off":
             presearch_evidence = f"{presearch_evidence}\n\n[WEB_CONTEXT]\n{bg_ps_ev}" if presearch_evidence else f"[WEB_CONTEXT]\n{bg_ps_ev}"
@@ -7023,6 +7050,7 @@ class QuizSolver:
             )
         elif (
             s_mode != "off"
+            and not has_det_verified
             and math_res is None
             and not str(risk_reason or "").lower().startswith("math_word:")
             and not _detect_math_word_risk(ocr_question or ocr_text or "")

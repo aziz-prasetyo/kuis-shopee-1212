@@ -282,8 +282,8 @@ def test_eco_smart_circuit_breaker_and_cooldown_fallback(monkeypatch) -> None:
             bypass_cache=True,
         )
         assert status3 == 200
-        assert body3["model"] == "claude-haiku-5-5"
-        assert fake_openai.chat.completions.create.call_args.kwargs["model"] == "claude-haiku-5-5"
+        assert body3["model"] == "gemini/gemini-3.5-flash-lite"
+        assert fake_openai.chat.completions.create.call_args.kwargs["model"] == "gemini/gemini-3.5-flash-lite"
     finally:
         client.close()
         reset_model_caps()
@@ -6716,7 +6716,7 @@ def test_transition_settle_ms_clamping_server_config_and_masked_frame_stability(
     # 1. Default 220ms settle window & clamping into [150, 500] ms
     monkeypatch.delenv("QUIZ_TRANSITION_SETTLE_MS", raising=False)
     assert cfg.DEFAULT_TRANSITION_SETTLE_MS == 220
-    assert cfg.CAPTURE_POLL_MS == 90
+    assert cfg.CAPTURE_POLL_MS == 75
     assert cfg.STABLE_CONSECUTIVE_FRAMES == 2
     assert cfg.resolve_transition_settle_ms() == 220
     assert cfg.resolve_transition_settle_ms("") == 220
@@ -6747,8 +6747,8 @@ def test_transition_settle_ms_clamping_server_config_and_masked_frame_stability(
         assert r_health.status_code == 200
         h_json = r_health.get_json()
         assert h_json["transition_settle_ms"] == 220
-        assert h_json["capture_poll_ms"] == 90
-        assert h_json["effective_poll_ms"] == 90
+        assert h_json["capture_poll_ms"] == 75
+        assert h_json["effective_poll_ms"] == 75
         assert h_json["stable_consecutive_frames"] == 2
 
         r_idx = tc.get(f"/?t={token}")
@@ -6757,7 +6757,7 @@ def test_transition_settle_ms_clamping_server_config_and_masked_frame_stability(
         assert "500ms" not in html_txt
         assert "AUTO PENUH (stabilisasi 220ms)" in html_txt
         assert "const TRANSITION_SETTLE_MS = 220;" in html_txt
-        assert "const EFFECTIVE_POLL_MS = 90;" in html_txt
+        assert "const EFFECTIVE_POLL_MS = 75;" in html_txt
         assert "const REQUIRED_STABLE_FRAMES = 2;" in html_txt
 
         # Verify clamping flows through create_app when QUIZ_TRANSITION_SETTLE_MS is out of bounds
@@ -12371,7 +12371,7 @@ def test_overhaul_pun_math_rescue_morse_and_1stage_settle(monkeypatch) -> None:
     assert "optionSettleMs" in html_src
     assert "bandCount === 4" in html_src
     assert "optMad <= 2.5" in html_src
-    assert "fourBandElapsed >= 400" in html_src
+    assert "fourBandElapsed >= 370" in html_src
     assert "outline: none !important;" in html_src
     assert "focus:outline-none focus-visible:outline-none focus-ring-0" in html_src or "focus:outline-none focus-visible:outline-none focus:ring-0" in html_src
 
@@ -12406,17 +12406,17 @@ def test_footer_alignment_universal_stall_breaker_text_fallback_stopwords_and_au
         solver._record_model_stall("gpt-6-luna", 0)
         assert solver._is_model_in_cooldown("gpt-6-luna") is True
         out_cb = capsys.readouterr().out
-        assert "[MODEL-COOLDOWN] gpt-6-luna paused 90s after 2 consecutive stalls -> routing primary to claude-haiku-5-5" in out_cb
+        assert "[MODEL-COOLDOWN] gpt-6-luna paused 90s after 2 consecutive stalls -> routing primary to gemini/gemini-3.5-flash-lite" in out_cb
 
         eff_eco = solver._effective_profile("eco_smart", payload_mode="TEXT-ONLY")
-        assert eff_eco["primary_model"] == "claude-haiku-5-5"
-        assert eff_eco["fast_hedge_model"] == "gemini/gemini-3.8-flash"
+        assert eff_eco["primary_model"] == "gemini/gemini-3.5-flash-lite"
+        assert eff_eco["fast_hedge_model"] == "claude-haiku-5-5"
         assert eff_eco["hedge_trigger_sec"] == 2.20
 
         eff_p2w = solver._effective_profile("pay_to_win", payload_mode="TEXT-ONLY")
         ens_ids = [m["model_id"] for m in eff_p2w["ensemble_models"]]
         assert "gpt-6-luna" not in ens_ids
-        assert "claude-haiku-5-5" in ens_ids
+        assert "gemini/gemini-3.5-flash-lite" in ens_ids
 
         # Reset via success and expiry
         solver._record_model_success("gpt-6-luna", 128)
@@ -13164,8 +13164,8 @@ def test_latency_sla_early_salvage_ocr_reuse_and_fast_frontend(monkeypatch, caps
     # 5. Frontend HTML uses 400ms max optMad cap and speaks TTS immediately before refreshBalance
     app, tok, _ = create_app()
     html_src = app.test_client().get(f"/?t={tok}").get_data(as_text=True)
-    assert "fourElapsed >= 400" in html_src
-    assert "fourBandElapsed >= 400" in html_src
+    assert "fourElapsed >= 370" in html_src
+    assert "fourBandElapsed >= 370" in html_src
     idx_render = html_src.index("renderSolvedAnswerCard(data, metaSummary);")
     idx_tts = html_src.index("speakAnswer(letter, text, ttsLang, confPct, needsCheck);", idx_render)
     idx_bal = html_src.index("refreshBalance();", idx_render)
@@ -13976,6 +13976,116 @@ def test_windows_adb_exec_bypass_broken_pipe_shutdown_and_ui_badge(monkeypatch):
     html_src = Path("src/quiz_assistant/templates/index.html").read_text(encoding="utf-8")
     assert "st.transport === 'monkey' ? 'Fast' : (st.transport === 'shell_pipe' ? 'Pipe' : 'Direct')" in html_src
     assert "\u2014" not in html_src
+
+
+def test_practice_all_4_key_positions_skip_presearch_joke_presolve_g35l_cd_and_cleaners(monkeypatch):
+    """Verify Practice A-D box enclosure across A/C keys, cipher presearch skip, joke presolve, G3.5L cooldown, and cleaners."""
+    from PIL import Image, ImageDraw
+    from unittest.mock import MagicMock
+    import quiz_assistant.ocr_guard as og
+    import quiz_assistant.screen_layout as sl
+    import quiz_assistant.solver as solver_mod
+    from quiz_assistant.sumopod_client import SumoPodClient, parse_quiz_response
+
+    # 1. Practice key-reveal with green Option A AND green Option C: A-D enclosed & never clips line 2
+    w, h = 540, 1200
+    for key_idx in (0, 2):
+        im = Image.new("RGB", (w, h), (40, 158, 235))
+        dr = ImageDraw.Draw(im)
+        cx1, cy1, cx2, cy2 = 24, 282, 516, 736
+        dr.rectangle((cx1, cy1, cx2, cy2), fill=(255, 255, 255))
+        # Two-line bold question text
+        dr.rectangle((48, 304, 430, 322), fill=(35, 35, 35))
+        dr.rectangle((48, 328, 360, 346), fill=(35, 35, 35))
+        for idx in range(4):
+            oy1 = 376 + idx * 72
+            oy2 = oy1 + 60
+            is_key = (idx == key_idx)
+            fill_c = (205, 244, 220) if is_key else (255, 255, 255)
+            out_c = (46, 180, 108) if is_key else (216, 222, 230)
+            badge_c = (46, 180, 108) if is_key else (232, 238, 246)
+            dr.rectangle((46, oy1, 494, oy2), outline=out_c, fill=fill_c, width=2)
+            dr.rectangle((56, oy1 + 14, 86, oy1 + 46), fill=badge_c)
+            dr.rectangle((100, oy1 + 22, 300, oy1 + 38), fill=(42, 42, 42))
+        lay = sl.inspect_screen_layout(im)
+        sb = lay["sub_blocks"]
+        assert sb.is_answer_reveal is True
+        assert sb.options_top_frac < sb.option_a_top_frac
+        assert sb.blok_soal_bot_frac <= sb.options_top_frac
+        # Question line 2 bottom (y=346 -> rel=(346-282)/454=0.141) must stay strictly inside BLOK SOAL
+        assert sb.blok_soal_bot_frac > 0.141
+
+    # 2. Standalone riddle_joke PRESOLVE with unique exact match hits PRESOLVE-MATCH
+    ps_joke = solver_mod.PreSolveResult(
+        question_key="qk_joke",
+        question_text="Kenapa jam dinding selalu tepat waktu?",
+        profile_key="eco_smart",
+        status="PREDICTED",
+        canonical_answer="Baterai Penuh",
+        confidence_tier="HIGH_LOGIC",
+        question_type="PUN_JOKE_AMBIGUOUS",
+        is_risky=True,
+        risk_reason="riddle_joke:kenapa",
+        option_dependent=False,
+    )
+    m_joke = solver_mod.match_presolve_to_options(
+        ps_joke,
+        {"A": "Jarum Panjang", "B": "Baterai Penuh", "C": "Kaca Bening", "D": "Angka Bulat"},
+    )
+    assert m_joke.matched is True and m_joke.letter == "B" and m_joke.matched_via == "exact"
+
+    # 3. Deterministic cipher hit skips synchronous [PRE-SEARCH]
+    import io
+    from PIL import Image as _Img
+    from quiz_assistant.server import create_app
+    web_calls = []
+    monkeypatch.setattr(solver_mod, "run_web_search", lambda **kw: web_calls.append(kw) or {"ok": False})
+    monkeypatch.setattr(solver_mod, "should_presearch", lambda _t: True)
+    c_mock = SumoPodClient(api_key="sk-test", openai_client=MagicMock())
+    monkeypatch.setattr(
+        c_mock,
+        "complete_quiz",
+        lambda **kw: {
+            "letter": "A",
+            "text": "BIM",
+            "answer": "A. BIM",
+            "reasoning": "Huruf awal kata membentuk BIM.",
+            "confidence_tier": "VERIFIED_FACT",
+            "model": "gpt-6-luna",
+        },
+    )
+    monkeypatch.setattr(
+        solver_mod,
+        "run_local_ocr_guard",
+        lambda _b: (80, False, False, 4, 'Gabungkan huruf awal dari "Bintang Indah Malam"\nA. BIM\nB. BAM\nC. MIB\nD. SIM'),
+    )
+    s_skip = solver_mod.QuizSolver(client=c_mock)
+    app_sk, tok_sk, _ = create_app(solver=s_skip, session_token="tok_skip_ps")
+    tc_sk = app_sk.test_client()
+    try:
+        buf_sk = io.BytesIO()
+        _Img.new("RGB", (360, 480), (255, 255, 255)).save(buf_sk, format="JPEG")
+        r_sk = tc_sk.post(
+            f"/solve?t={tok_sk}",
+            json={
+                "image": "data:image/jpeg;base64," + __import__("base64").b64encode(buf_sk.getvalue()).decode("ascii"),
+                "source": "manual",
+                "profile": "eco_smart",
+                "search_mode": "always",
+            },
+        )
+        assert r_sk.status_code == 200
+        assert r_sk.get_json()["letter"] == "A"
+        assert web_calls == []
+    finally:
+        s_skip.client.close()
+
+    # 4. parse_quiz_response unescapes \" and OCR cleaner strips edge artifacts without hurting ellipses/quotes
+    parsed_q = parse_quiz_response('{"letter":"C","alasan":"Kata \\"bintang\\" cocok.","tier":"VERIFIED_FACT"}')
+    assert parsed_q["reasoning"] == 'Kata "bintang" cocok.'
+    assert og.normalize_ocr_whitespace(',:,. e@e Apa arti kata "following" ... eee ;,') == 'Apa arti kata "following" ...'
+    assert og.is_option_dependent_question('Apa arti kata "following" dalam bahasa Indonesia?') is False
+
 
 
 

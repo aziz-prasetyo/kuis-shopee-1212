@@ -608,8 +608,18 @@ class AdbClicker:
 
     def _tap_via_monkey(self, adb_bin: str, serial: str, px: int, py: int) -> bool:
         for attempt in range(2):
-            if not self._ensure_monkey_daemon(adb_bin, serial):
-                return False
+            with self._transport_lock:
+                warm_already = (
+                    attempt == 0
+                    and self._monkey_serial == serial
+                    and (
+                        self._monkey_sock is not None
+                        or (self._monkey_bridge_proc is not None and self._monkey_bridge_proc.poll() is None)
+                    )
+                )
+            if not warm_already:
+                if not self._ensure_monkey_daemon(adb_bin, serial):
+                    return False
             with self._transport_lock:
                 try:
                     if self._monkey_sock is not None:

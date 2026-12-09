@@ -1000,6 +1000,7 @@ def _flatten_reasoning_text(raw_val: Any) -> str:
                     return flattened
         except Exception:
             pass
+    txt = txt.replace('\\"', '"').replace("\\'", "'")
     return re.sub(r"\s+", " ", txt).strip()
 
 
