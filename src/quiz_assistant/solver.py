@@ -1315,6 +1315,7 @@ def calibrate_confidence(
     is_literal_metaphor: bool = False,
     punchline_strength: str = "",
     math_verified: bool = False,
+    cipher_verified: bool = False,
     deterministic_pun_promoted: bool = False,
     pun_confirmed_unique_score: float = 0.0,
 ) -> tuple[int, str, bool, str]:
@@ -1577,6 +1578,18 @@ def calibrate_confidence(
         cap = 62 if tier == "MODERATE_UNCERTAIN" else (48 if tier == "LOW_GUESS" else base_d)
         conf_pct = max(35, min(cap, cap - penalty))
         return conf_pct, " | ".join(tags), True, final_alt
+
+    if cipher_verified and tier in ("VERIFIED_FACT", "HIGH_LOGIC") and (
+        is_tri_single or is_eco_single or is_emerg_rescue or is_hedge
+    ):
+        tags.append(
+            "Tri-Single" if is_tri_single
+            else ("Eco-Single" if is_eco_single else (f"Emergency-Rescue{suffix}" if is_emerg_rescue else f"Hedge{suffix}"))
+        )
+        tags.append("Cipher-Verified")
+        cap = 94
+        conf_pct = max(35, min(cap, cap - penalty))
+        return conf_pct, " | ".join(tags), bool(truncated_recovery or conf_pct < 70), ("" if not truncated_recovery else final_alt)
 
     if is_tri_single or is_eco_single:
         if (is_math_word_card or qtype == "MATH_LOGIC") and (
@@ -2632,6 +2645,7 @@ class QuizSolver:
             return self._executor.submit(self.client.complete_quiz, **submit_kw)
 
         def _launch_slot(sl: dict[str, Any]) -> None:
+            sl["submitted_at"] = time.time()
             pending[_submit_slot(sl)] = sl["idx"]
             launched_idxs.add(sl["idx"])
 
@@ -2925,6 +2939,11 @@ class QuizSolver:
                         f"[CONCURRENT-DROP {sl['code']}] {reason_label} (bytes={snap_c['bytes_received']}{rb_tag}, t={now_c - t_start:.2f}s)",
                         flush=True,
                     )
+                    if (
+                        snap_c["bytes_received"] == 0
+                        and (now_c - float(sl.get("submitted_at") or t_start)) >= 1.35
+                    ):
+                        self._record_model_stall(sl["model_id"], 0)
                 sl["cancel_event"].set()
                 sl["prog"].abort_stream()
                 f_rem.cancel()
@@ -3494,7 +3513,7 @@ class QuizSolver:
                 if partial is not None and partial.get("letter") in ("A", "B", "C", "D"):
                     partial["model"] = sl["model_id"]
                     partial["thoughts"] = max(0, len(snap["reasoning_buf"]) // 4)
-                    partial["search_used"] = bool(presearch_evidence)
+                    partial["search_used"] = bool(presearch_evidence and "[WEB_CONTEXT]" in str(presearch_evidence))
                     partials.append((sl["idx"], partial))
                     partial_votes[sl["idx"]] = str(partial["letter"])
 
@@ -4099,6 +4118,8 @@ class QuizSolver:
                             f"(bytes={snap_d['bytes_received']}{rb_d_tag}, t={now_d - t_start:.2f}s)",
                             flush=True,
                         )
+                        if snap_d["bytes_received"] == 0 and (now_d - t_start) >= 1.35:
+                            self._record_model_stall(mid_d, 0)
                     cancel_d.set()
                     prog_d.abort_stream()
                     fut_d.cancel()
@@ -4553,7 +4574,7 @@ class QuizSolver:
                     partial = extract_partial_stream_answer(snap_src["content_buf"], snap_src["reasoning_buf"])
                     if partial is not None and partial.get("letter") in ("A", "B", "C", "D"):
                         partial["model"] = mid
-                        partial["search_used"] = bool(presearch_evidence)
+                        partial["search_used"] = bool(presearch_evidence and "[WEB_CONTEXT]" in str(presearch_evidence))
                         return partial, "STREAM-PARTIAL", False
             return None, "PRIMARY", False
 
@@ -4572,20 +4593,31 @@ class QuizSolver:
 
         hedge_res: dict[str, Any] | None = None
         hedge_release_at: float | None = None
+        hedge_started_at = t_start
         emergency_launched = False
+        emerg_started_at = t_start
         emergency_at = t_start + float(prof.get("emergency_rescue_trigger_sec", 3.0))
         branch_b_stop = min(hard_deadline - 0.15, max(zero_result_stop, hard_deadline - 0.15))
         seat_errors: dict[str, str] = {}
         last_b_early_scan = 0.0
 
         def _abort_branch_b_all() -> None:
+            now_ab = time.time()
             p_cancel.set()
             h_cancel.set()
             e_cancel.set()
             primary_prog.abort_stream()
             hedge_prog.abort_stream()
             emerg_prog.abort_stream()
-            for f_rem in list(pending_s.keys()):
+            for f_rem, role_rem in list(pending_s.items()):
+                if role_rem == "primary":
+                    mid_rem, prog_rem, sub_rem = primary_m, primary_prog, t_start
+                elif role_rem == "hedge":
+                    mid_rem, prog_rem, sub_rem = hedge_m, hedge_prog, hedge_started_at
+                else:
+                    mid_rem, prog_rem, sub_rem = emerg_m, emerg_prog, emerg_started_at
+                if prog_rem.snapshot()["bytes_received"] == 0 and (now_ab - sub_rem) >= 1.35:
+                    self._record_model_stall(mid_rem, 0)
                 f_rem.cancel()
             if pending_s and hasattr(self.client, "mark_sibling_aborted"):
                 self.client.mark_sibling_aborted()
@@ -4653,6 +4685,7 @@ class QuizSolver:
                 and (branch_b_stop - now) >= 0.8
             ):
                 hedge_launched = True
+                hedge_started_at = now
                 record_hedge(primary_m, hedge_m)
                 print(
                     f"[ECO-HEDGE] {primary_m} stall (bytes={p_bytes_now}) at t={now - t_start:.2f}s -> launching {hedge_m} (fresh)",
@@ -4669,6 +4702,7 @@ class QuizSolver:
                 and (branch_b_stop - now) >= 0.55
             ):
                 emergency_launched = True
+                emerg_started_at = now
                 print(
                     f"[BRANCH-B-RESCUE] 0 results at t={now - t_start:.2f}s "
                     f"({_seat_alias(primary_m)} {_branch_b_diag('primary', primary_prog)}, "
@@ -4949,7 +4983,7 @@ class QuizSolver:
                 partial = extract_partial_stream_answer(snap_src["content_buf"], snap_src["reasoning_buf"])
                 if partial is not None and partial.get("letter") in ("A", "B", "C", "D"):
                     partial["model"] = mid
-                    partial["search_used"] = bool(presearch_evidence)
+                    partial["search_used"] = bool(presearch_evidence and "[WEB_CONTEXT]" in str(presearch_evidence))
                     return partial, "STREAM-PARTIAL", hedge_launched
 
         return None, "PRIMARY", hedge_launched
@@ -7483,7 +7517,11 @@ class QuizSolver:
             risk_reason=risk_reason,
             domain=domain,
             is_risky=is_risky,
-            search_used=bool(result.get("search_used")),
+            search_used=bool(
+                result.get("search_used")
+                and s_mode != "off"
+                and str(result.get("search_query") or "").strip()
+            ),
             ocr_fallback=bool(result.get("ocr_fallback")),
             json_fallback=bool(result.get("json_fallback")),
             truncated_recovery=bool(result.get("truncated_recovery")),
@@ -7499,6 +7537,7 @@ class QuizSolver:
             is_literal_metaphor=is_lit_meta,
             punchline_strength=p_strength_u,
             math_verified=bool(math_res and math_res.matched_letter == letter),
+            cipher_verified=bool(cipher_res and cipher_res.verified_letter == letter),
             deterministic_pun_promoted=deterministic_pun_promoted,
             pun_confirmed_unique_score=pun_confirmed_unique_score,
         )

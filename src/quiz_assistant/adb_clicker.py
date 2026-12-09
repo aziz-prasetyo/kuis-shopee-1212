@@ -58,10 +58,13 @@ class AdbClicker:
         self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="adb-tap")
         self._monkey_sock: socket.socket | None = None
         self._monkey_proc: subprocess.Popen[Any] | None = None
+        self._monkey_bridge_proc: subprocess.Popen[str] | None = None
         self._monkey_serial: str = ""
         self._monkey_disabled: bool = False
+        self._monkey_diag_logged: bool = False
         self._shell_proc: subprocess.Popen[str] | None = None
         self._shell_serial: str = ""
+        self._shell_pipe_disabled: bool = False
         self._active_transport: str = "exec"
         self._closed = False
         atexit.register(self.close)
@@ -88,11 +91,35 @@ class AdbClicker:
             except Exception:
                 pass
             self._monkey_sock = None
+        if self._monkey_bridge_proc is not None:
+            for stream_name in ("stdin", "stdout", "stderr"):
+                stream = getattr(self._monkey_bridge_proc, stream_name, None)
+                if callable(getattr(stream, "close", None)):
+                    try:
+                        stream.close()
+                    except (BrokenPipeError, OSError, ValueError):
+                        pass
+            try:
+                self._monkey_bridge_proc.terminate()
+                self._monkey_bridge_proc.wait(timeout=0.4)
+            except (BrokenPipeError, OSError, ValueError, Exception):
+                try:
+                    self._monkey_bridge_proc.kill()
+                except Exception:
+                    pass
+            self._monkey_bridge_proc = None
         if self._monkey_proc is not None:
+            for stream_name in ("stdout", "stderr"):
+                stream = getattr(self._monkey_proc, stream_name, None)
+                if callable(getattr(stream, "close", None)):
+                    try:
+                        stream.close()
+                    except (BrokenPipeError, OSError, ValueError):
+                        pass
             try:
                 self._monkey_proc.terminate()
                 self._monkey_proc.wait(timeout=0.5)
-            except Exception:
+            except (BrokenPipeError, OSError, ValueError, Exception):
                 try:
                     self._monkey_proc.kill()
                 except Exception:
@@ -102,22 +129,36 @@ class AdbClicker:
 
     def _close_shell_locked(self) -> None:
         if self._shell_proc is not None:
-            try:
-                if self._shell_proc.stdin:
-                    self._shell_proc.stdin.write("exit\n")
-                    self._shell_proc.stdin.flush()
-            except Exception:
-                pass
+            for stream_name in ("stdin", "stdout", "stderr"):
+                stream = getattr(self._shell_proc, stream_name, None)
+                if callable(getattr(stream, "close", None)):
+                    try:
+                        stream.close()
+                    except (BrokenPipeError, OSError, ValueError):
+                        pass
             try:
                 self._shell_proc.terminate()
                 self._shell_proc.wait(timeout=0.5)
-            except Exception:
+            except (BrokenPipeError, OSError, ValueError, Exception):
                 try:
                     self._shell_proc.kill()
                 except Exception:
                     pass
             self._shell_proc = None
         self._shell_serial = ""
+
+    @staticmethod
+    def _is_windows_adb(adb_bin: str) -> bool:
+        """Return True when invoking Windows adb.exe (e.g., from WSL2)."""
+        return str(adb_bin or "").strip().lower().endswith(".exe")
+
+    def _shell_pipe_allowed(self, adb_bin: str) -> bool:
+        """Bypass shell_pipe by default on Windows adb.exe unless explicitly opted in."""
+        if self._shell_pipe_disabled:
+            return False
+        if self._is_windows_adb(adb_bin) and os.getenv("QUIZ_ADB_ENABLE_SHELL_PIPE", "").strip() != "1":
+            return False
+        return True
 
     def discover_adb_binary(self) -> str:
         """Locate adb executable via env/explicit config, PATH, or common SDK/scrcpy folders."""
@@ -250,17 +291,79 @@ class AdbClicker:
             pass
         return None
 
-    def _ensure_monkey_daemon(self, adb_bin: str, serial: str) -> socket.socket | None:
-        """Ensure Tier-1 persistent monkey TCP daemon + forward tunnel is warm and healthy."""
+    @staticmethod
+    def _monkey_bridge_send_cmd(proc: subprocess.Popen[str], cmd_line: str) -> str:
+        """Send a single monkey command over persistent shell-nc bridge and read reply."""
+        if proc.stdin is None or proc.stdout is None:
+            raise RuntimeError("bridge stdio unavailable")
+        payload = cmd_line if cmd_line.endswith("\n") else (cmd_line + "\n")
+        proc.stdin.write(payload)
+        proc.stdin.flush()
+        reply = proc.stdout.readline()
+        return str(reply or "").strip()
+
+    def _probe_monkey_bridge(self, proc: subprocess.Popen[str]) -> bool:
+        """Verify toybox/nc monkey bridge health safely without tapping screen."""
+        try:
+            if proc.poll() is not None:
+                return False
+            reply = self._monkey_bridge_send_cmd(proc, "getvar display.width\n")
+            return reply.startswith("OK")
+        except Exception:
+            return False
+
+    def _open_monkey_bridge(self, adb_bin: str, serial: str) -> subprocess.Popen[str] | None:
+        """Open a WSL2-safe non-PTY `adb shell -T` bridge to local device monkey port."""
+        for nc_cmd in (
+            f"toybox nc 127.0.0.1 {self._monkey_port}",
+            f"nc 127.0.0.1 {self._monkey_port}",
+        ):
+            cmd = [adb_bin]
+            if serial:
+                cmd.extend(["-s", serial])
+            cmd.extend(["shell", "-T", nc_cmd])
+            proc: subprocess.Popen[str] | None = None
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    bufsize=1,
+                )
+                if proc.poll() is None and self._probe_monkey_bridge(proc):
+                    return proc
+            except Exception:
+                pass
+            if proc is not None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=0.3)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+        return None
+
+    def _ensure_monkey_daemon(self, adb_bin: str, serial: str) -> bool:
+        """Ensure Tier-1 persistent monkey daemon (TCP forward or WSL2 toybox nc bridge) is warm."""
         with self._transport_lock:
             if self._closed or self._monkey_disabled:
-                return None
-            if self._monkey_sock is not None and self._monkey_serial == serial:
-                if self._probe_monkey_socket(self._monkey_sock):
-                    self._active_transport = "monkey"
-                    return self._monkey_sock
-                self._close_monkey_locked()
-            elif self._monkey_sock is not None:
+                return False
+            if self._monkey_serial == serial:
+                if self._monkey_sock is not None:
+                    if self._probe_monkey_socket(self._monkey_sock):
+                        self._active_transport = "monkey"
+                        return True
+                    self._close_monkey_locked()
+                elif self._monkey_bridge_proc is not None:
+                    if self._probe_monkey_bridge(self._monkey_bridge_proc):
+                        self._active_transport = "monkey"
+                        return True
+                    self._close_monkey_locked()
+            elif self._monkey_sock is not None or self._monkey_bridge_proc is not None:
                 self._close_monkey_locked()
 
             port_str = f"tcp:{self._monkey_port}"
@@ -278,8 +381,10 @@ class AdbClicker:
                 self._monkey_sock = sock
                 self._monkey_serial = serial
                 self._active_transport = "monkey"
-                return sock
+                self._monkey_diag_logged = False
+                return True
 
+            fail_reason = "tcp_unreachable"
             try:
                 m_cmd = [adb_bin]
                 if serial:
@@ -291,30 +396,53 @@ class AdbClicker:
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                 )
-            except Exception:
+            except Exception as exc:
                 self._monkey_proc = None
-                return None
+                self._monkey_disabled = True
+                fail_reason = f"spawn_err:{type(exc).__name__}"
+                if not self._monkey_diag_logged:
+                    self._monkey_diag_logged = True
+                    fallback_name = "shell_pipe" if self._shell_pipe_allowed(adb_bin) else "direct exec"
+                    print(f"[ADB-TRANSPORT] monkey unavailable ({fail_reason}) -> using {fallback_name}", flush=True)
+                return False
 
-            deadline = time.perf_counter() + 0.55
+            deadline = time.perf_counter() + 1.5
             while time.perf_counter() < deadline:
                 if self._monkey_proc.poll() is not None:
+                    fail_reason = f"daemon_exit:{self._monkey_proc.returncode}"
                     self._close_monkey_locked()
-                    return None
+                    break
                 sock = self._connect_monkey_socket()
                 if sock is not None:
                     self._monkey_sock = sock
                     self._monkey_serial = serial
                     self._active_transport = "monkey"
-                    return sock
-                time.sleep(0.05)
+                    self._monkey_diag_logged = False
+                    return True
+                time.sleep(0.15)
+
+            if self._monkey_proc is not None and self._monkey_proc.poll() is None:
+                bridge = self._open_monkey_bridge(adb_bin, serial)
+                if bridge is not None:
+                    self._monkey_bridge_proc = bridge
+                    self._monkey_serial = serial
+                    self._active_transport = "monkey"
+                    self._monkey_diag_logged = False
+                    return True
+                fail_reason = "tcp+toybox_nc_unreachable"
 
             self._close_monkey_locked()
-            return None
+            self._monkey_disabled = True
+            if not self._monkey_diag_logged:
+                self._monkey_diag_logged = True
+                fallback_name = "shell_pipe" if self._shell_pipe_allowed(adb_bin) else "direct exec"
+                print(f"[ADB-TRANSPORT] monkey blocked/unavailable ({fail_reason}) -> using {fallback_name}", flush=True)
+            return False
 
     def _ensure_shell_pipe(self, adb_bin: str, serial: str) -> subprocess.Popen[str] | None:
-        """Ensure Tier-2 persistent `adb shell` pipe is running for fast shell tap fallback."""
+        """Ensure Tier-2 persistent non-PTY `adb shell -T` pipe is running for fast shell tap fallback."""
         with self._transport_lock:
-            if self._closed:
+            if self._closed or self._shell_pipe_disabled:
                 return None
             if self._shell_proc is not None and self._shell_serial == serial and self._shell_proc.poll() is None:
                 return self._shell_proc
@@ -323,7 +451,7 @@ class AdbClicker:
                 cmd = [adb_bin]
                 if serial:
                     cmd.extend(["-s", serial])
-                cmd.append("shell")
+                cmd.extend(["shell", "-T"])
                 proc = subprocess.Popen(
                     cmd,
                     stdin=subprocess.PIPE,
@@ -349,8 +477,9 @@ class AdbClicker:
             serial, dev_err = self.resolve_device(adb_bin)
             if serial and not dev_err:
                 self.query_screen_size(adb_bin, serial)
-                if self._ensure_monkey_daemon(adb_bin, serial) is None:
-                    self._ensure_shell_pipe(adb_bin, serial)
+                if not self._ensure_monkey_daemon(adb_bin, serial):
+                    if self._shell_pipe_allowed(adb_bin):
+                        self._ensure_shell_pipe(adb_bin, serial)
         return self.get_adb_status()
 
     def get_adb_status(self) -> dict[str, Any]:
@@ -380,11 +509,28 @@ class AdbClicker:
                 "error": dev_err or "Tidak ada HP ADB aktif",
             }
         w_px, h_px, sz_err = self.query_screen_size(adb_bin, serial)
-        if w_px > 0 and h_px > 0 and self._monkey_sock is None and not self._monkey_disabled:
+        if (
+            w_px > 0
+            and h_px > 0
+            and self._monkey_sock is None
+            and (self._monkey_bridge_proc is None or self._monkey_bridge_proc.poll() is not None)
+            and not self._monkey_disabled
+        ):
             self._ensure_monkey_daemon(adb_bin, serial)
-        transport = "monkey" if (self._monkey_sock is not None and self._monkey_serial == serial) else (
-            "shell_pipe" if (self._shell_proc is not None and self._shell_proc.poll() is None and self._shell_serial == serial) else "exec"
+        monkey_ready = (
+            self._monkey_serial == serial
+            and (
+                self._monkey_sock is not None
+                or (self._monkey_bridge_proc is not None and self._monkey_bridge_proc.poll() is None)
+            )
         )
+        shell_ready = (
+            self._shell_pipe_allowed(adb_bin)
+            and self._shell_proc is not None
+            and self._shell_proc.poll() is None
+            and self._shell_serial == serial
+        )
+        transport = "monkey" if monkey_ready else ("shell_pipe" if shell_ready else "exec")
         self._active_transport = transport
         return {
             "available": True,
@@ -462,12 +608,16 @@ class AdbClicker:
 
     def _tap_via_monkey(self, adb_bin: str, serial: str, px: int, py: int) -> bool:
         for attempt in range(2):
-            sock = self._ensure_monkey_daemon(adb_bin, serial)
-            if sock is None:
+            if not self._ensure_monkey_daemon(adb_bin, serial):
                 return False
             with self._transport_lock:
                 try:
-                    reply = self._monkey_send_cmd(sock, f"tap {px} {py}\n")
+                    if self._monkey_sock is not None:
+                        reply = self._monkey_send_cmd(self._monkey_sock, f"tap {px} {py}\n")
+                    elif self._monkey_bridge_proc is not None:
+                        reply = self._monkey_bridge_send_cmd(self._monkey_bridge_proc, f"tap {px} {py}\n")
+                    else:
+                        reply = ""
                     if reply.startswith("OK"):
                         self._active_transport = "monkey"
                         return True
@@ -534,16 +684,33 @@ class AdbClicker:
             ms = int(round((time.perf_counter() - t0) * 1000))
             return {"ok": True, "letter": str(letter).upper()[:1], "x": px, "y": py, "ms": ms, "serial": serial, "transport": "monkey", "error": ""}
 
-        # Tier 2: Persistent adb shell pipe (~180-240ms)
-        if self._tap_via_shell_pipe(adb_bin, serial, px, py):
-            ms = int(round((time.perf_counter() - t0) * 1000))
-            return {"ok": True, "letter": str(letter).upper()[:1], "x": px, "y": py, "ms": ms, "serial": serial, "transport": "shell_pipe", "error": ""}
+        # Tier 2: Persistent non-PTY adb shell -T pipe (bypassed on Windows adb.exe; auto-demote if > 500ms)
+        if self._shell_pipe_allowed(adb_bin):
+            t_pipe_0 = time.perf_counter()
+            if self._tap_via_shell_pipe(adb_bin, serial, px, py):
+                pipe_ms = int(round((time.perf_counter() - t_pipe_0) * 1000))
+                if pipe_ms > 500:
+                    self._shell_pipe_disabled = True
+                    with self._transport_lock:
+                        self._close_shell_locked()
+                        self._active_transport = "exec"
+                    print(f"[ADB-TRANSPORT] shell_pipe slow ({pipe_ms}ms > 500ms) -> auto-demoting to exec", flush=True)
+                ms = int(round((time.perf_counter() - t0) * 1000))
+                return {"ok": True, "letter": str(letter).upper()[:1], "x": px, "y": py, "ms": ms, "serial": serial, "transport": "shell_pipe", "error": ""}
 
-        # Tier 3: Standard adb shell input tap fallback
+        # Tier 3: Direct adb shell input tap fallback (zero pipe buffering)
         def _exec_tap() -> tuple[int, str]:
             cmd = [adb_bin, "-s", serial, "shell", "input", "tap", str(px), str(py)]
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1.2, check=False)
-            return proc.returncode, (proc.stderr or proc.stdout or "").strip()
+            proc = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=1.2,
+                check=False,
+            )
+            return proc.returncode, (proc.stderr or "").strip()
 
         try:
             rc, msg = self._executor.submit(_exec_tap).result(timeout=1.35)

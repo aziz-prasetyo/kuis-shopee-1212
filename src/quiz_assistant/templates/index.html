@@ -1598,7 +1598,7 @@
         }
         const st = await r.json();
         if (st && st.connected && st.width > 0 && st.height > 0) {
-          const tMode = st.transport === 'monkey' ? 'Fast' : (st.transport === 'shell_pipe' ? 'Pipe' : 'Exec');
+          const tMode = st.transport === 'monkey' ? 'Fast' : (st.transport === 'shell_pipe' ? 'Pipe' : 'Direct');
           adbStatusText.textContent = `ADB Siap: ${st.width}×${st.height} (${st.serial || 'device'}) · ${tMode}`;
           adbStatusText.className = 'text-[11px] font-semibold text-emerald-700';
         } else {

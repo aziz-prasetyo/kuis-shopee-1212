@@ -804,7 +804,7 @@ def create_app(
                             tap_done_ev.set()
 
                     threading.Thread(target=_run_direct_tap, daemon=True, name="adb-direct-tap").start()
-                    if tap_done_ev.wait(timeout=0.12):
+                    if (_adb_clicker._monkey_disabled is not True) and tap_done_ev.wait(timeout=0.06):
                         if tap_out.get("ok"):
                             body["auto_clicked"] = True
                             body["auto_click_ms"] = int(tap_out.get("ms") or 0)

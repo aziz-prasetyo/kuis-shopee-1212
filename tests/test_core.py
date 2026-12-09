@@ -13725,6 +13725,261 @@ def test_viewport_bar_trim_flush_card_and_adb_invariant():
     assert lay_sel["sub_blocks"].blok_soal_bot_frac <= lay_sel["sub_blocks"].options_top_frac
 
 
+def test_adb_wsl2_monkey_bridge_pipe_demote_hedge_stall_and_cipher_verified(monkeypatch, capsys):
+    """Verify WSL2 toybox nc monkey bridge, slow shell_pipe demotion, stall tracking, and Cipher-Verified calibration."""
+    import io
+    import json
+    import time as _time
+    from unittest.mock import MagicMock
+    import quiz_assistant.adb_clicker as adb_clicker
+    import quiz_assistant.solver as solver_mod
+    from quiz_assistant.sumopod_client import SumoPodClient
+
+    # 1. WSL2 TCP failure falls back to persistent toybox nc monkey bridge (transport == "monkey")
+    clicker = adb_clicker.AdbClicker(adb_path="/usr/bin/adb", serial="DEV1", jitter_px=0, monkey_port=19876)
+    monkeypatch.setattr(clicker, "discover_adb_binary", lambda: "/usr/bin/adb")
+    monkeypatch.setattr(clicker, "resolve_device", lambda _adb: ("DEV1", ""))
+    monkeypatch.setattr(clicker, "query_screen_size", lambda _adb, _ser: (1080, 2400, ""))
+    monkeypatch.setattr(clicker, "_connect_monkey_socket", lambda: None)
+
+    class _FakeBridgeProc:
+        def __init__(self, cmds_seen):
+            self.stdin = io.StringIO()
+            self._cmds = cmds_seen
+            self._replies = []
+            self.returncode = None
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            self.returncode = 0
+
+        def wait(self, timeout=None):
+            return 0
+
+        def kill(self):
+            self.returncode = -9
+
+    class _BridgeStdout:
+        def __init__(self, proc):
+            self._proc = proc
+
+        def readline(self):
+            lines = [ln for ln in self._proc.stdin.getvalue().splitlines() if ln.strip()]
+            if not lines:
+                return ""
+            last = lines[-1]
+            self._proc._cmds.append(last)
+            if last.startswith("getvar"):
+                return "OK:1080\n"
+            if last.startswith("tap "):
+                return "OK\n"
+            return "OK\n"
+
+    seen_cmds: list[str] = []
+    bridge_proc = _FakeBridgeProc(seen_cmds)
+    bridge_proc.stdout = _BridgeStdout(bridge_proc)
+    daemon_proc = MagicMock()
+    daemon_proc.poll.return_value = None
+    popen_calls = []
+
+    def _fake_popen(cmd, **kwargs):
+        popen_calls.append(list(cmd))
+        if "monkey" in cmd:
+            return daemon_proc
+        return bridge_proc
+
+    monkeypatch.setattr(adb_clicker.subprocess, "run", lambda *a, **kw: MagicMock(returncode=0, stdout="", stderr=""))
+    monkeypatch.setattr(adb_clicker.subprocess, "Popen", _fake_popen)
+    # Speed up retry loop
+    orig_perf = adb_clicker.time.perf_counter
+    orig_sleep = adb_clicker.time.sleep
+    t_base = orig_perf()
+    tick = {"n": 0}
+
+    def _fast_perf():
+        tick["n"] += 1
+        if tick["n"] == 2:
+            return t_base + 2.0
+        return orig_perf()
+
+    monkeypatch.setattr(adb_clicker.time, "perf_counter", _fast_perf)
+    monkeypatch.setattr(adb_clicker.time, "sleep", lambda _s: None)
+
+    res_monkey = clicker.tap_option("B", {"leftPct": 4, "rightPct": 96, "topPct": 25, "botPct": 68, "optStartPct": 35, "optEndPct": 95})
+    assert res_monkey["ok"] is True
+    assert res_monkey["transport"] == "monkey"
+    assert any("toybox nc 127.0.0.1 19876" in " ".join(c) for c in popen_calls)
+    assert any(c.startswith("tap ") for c in seen_cmds)
+    clicker.close()
+
+    # 2. Slow shell_pipe (> 500ms) auto-demotes to exec
+    clicker2 = adb_clicker.AdbClicker(adb_path="/usr/bin/adb", serial="DEV2", jitter_px=0)
+    clicker2._monkey_disabled = True
+    monkeypatch.setattr(clicker2, "discover_adb_binary", lambda: "/usr/bin/adb")
+    monkeypatch.setattr(clicker2, "resolve_device", lambda _adb: ("DEV2", ""))
+    monkeypatch.setattr(clicker2, "query_screen_size", lambda _adb, _ser: (1080, 2400, ""))
+
+    def _slow_pipe(_adb, _ser, _px, _py):
+        _time.sleep(0.52)
+        return True
+
+    monkeypatch.setattr(clicker2, "_tap_via_shell_pipe", _slow_pipe)
+    monkeypatch.setattr(adb_clicker.time, "perf_counter", orig_perf)
+    monkeypatch.setattr(adb_clicker.time, "sleep", orig_sleep)
+    res_pipe = clicker2.tap_option("A", {"leftPct": 4, "rightPct": 96, "topPct": 25, "botPct": 68, "optStartPct": 35, "optEndPct": 95})
+    assert res_pipe["ok"] is True
+    assert clicker2._shell_pipe_disabled is True
+    assert clicker2._active_transport == "exec"
+    clicker2.close()
+
+    # 3. Hedge-beaten / early-release bytes=0 stalls trigger MODEL-COOLDOWN on gpt-6-luna
+    class _StallThenHedgeClient(SumoPodClient):
+        def _invoke_and_collect(
+            self,
+            kwargs,
+            model_id,
+            fresh_connection,
+            read_timeout,
+            deadline,
+            progress=None,
+            cancel_event=None,
+        ):
+            if model_id == "gpt-6-luna":
+                for _ in range(45):
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise TimeoutError("cancelled")
+                    _time.sleep(0.05)
+                raise TimeoutError("timeout")
+            payload = {"letter": "B", "alasan": "Fakta langsung terverifikasi.", "tier": "VERIFIED_FACT", "answer": "Pilihan Dua"}
+            raw = json.dumps(payload)
+            if progress is not None:
+                progress.append_content(raw)
+            return {
+                "content": raw,
+                "reasoning": "",
+                "finish_reason": "stop",
+                "usage": {"prompt_tokens": 10, "completion_tokens": 12, "total_tokens": 22},
+                "thoughts": 0,
+            }
+
+    s_hedge = solver_mod.QuizSolver(client=_StallThenHedgeClient(api_key="sk-test", openai_client=MagicMock()))
+    try:
+        ocr_opts = {"A": "Satu", "B": "Pilihan Dua", "C": "Tiga", "D": "Empat"}
+        for _ in range(2):
+            now_t = _time.time()
+            prof_e = s_hedge._effective_profile("eco_smart", payload_mode="TEXT-ONLY")
+            res_e, dec_e, _hl = s_hedge._solve_eco_smart(
+                img_bytes=None,
+                b64_img=None,
+                text_prompt="Ibukota negara X?",
+                payload_mode="TEXT-ONLY",
+                prof=prof_e,
+                s_mode="off",
+                mime_type="image/jpeg",
+                hard_deadline=now_t + 5.2,
+                t_start=now_t,
+                is_risky=False,
+                risk_reason="",
+                presearch_evidence=None,
+                presearch_meta=None,
+                errors=[],
+                ocr_options=ocr_opts,
+            )
+            assert res_e is not None and res_e["letter"] == "B"
+            assert dec_e == "HEDGE-RESCUE"
+        assert s_hedge._is_model_in_cooldown("gpt-6-luna") is True
+        assert "[MODEL-COOLDOWN] gpt-6-luna" in capsys.readouterr().out
+    finally:
+        s_hedge.client.close()
+
+    # 4. CIPHER_VERIFIED early release on single surviving seat -> Conf 94%, needs_check=False, no Web tag
+    conf_c, detail_c, chk_c, _alt_c = solver_mod.calibrate_confidence(
+        tier_name="VERIFIED_FACT",
+        decision="ECO-SINGLE",
+        question_type="LANGUAGE_CIPHER",
+        is_risky=True,
+        search_used=False,
+        is_primary_authority=False,
+        winning_model="claude-haiku-5-5",
+        cipher_verified=True,
+    )
+    assert conf_c == 94
+    assert chk_c is False
+    assert "Cipher-Verified" in detail_c
+    assert "Secondary-Single" not in detail_c
+    assert "Web" not in detail_c
+
+
+def test_windows_adb_exec_bypass_broken_pipe_shutdown_and_ui_badge(monkeypatch):
+    """Verify Windows adb.exe bypasses shell_pipe to direct exec, suppresses BrokenPipeError, and shows Direct/Fast."""
+    from pathlib import Path
+    from unittest.mock import MagicMock
+    import quiz_assistant.adb_clicker as adb_clicker
+
+    # 1. Windows adb.exe with monkey exit 251 -> bypasses shell_pipe and uses direct exec
+    clicker = adb_clicker.AdbClicker(adb_path="/mnt/c/scrcpy/adb.exe", serial="DEV_W", jitter_px=0)
+    monkeypatch.setattr(clicker, "discover_adb_binary", lambda: "/mnt/c/scrcpy/adb.exe")
+    monkeypatch.setattr(clicker, "resolve_device", lambda _adb: ("DEV_W", ""))
+    monkeypatch.setattr(clicker, "query_screen_size", lambda _adb, _ser: (1080, 2400, ""))
+    monkeypatch.setattr(clicker, "_connect_monkey_socket", lambda: None)
+
+    dead_monkey = MagicMock()
+    dead_monkey.poll.return_value = 251
+    dead_monkey.returncode = 251
+    dead_monkey.stdout = None
+    dead_monkey.stderr = None
+
+    popen_cmds = []
+    def _fake_popen(cmd, **kwargs):
+        popen_cmds.append(list(cmd))
+        return dead_monkey
+
+    run_calls = []
+    def _fake_run(cmd, **kwargs):
+        run_calls.append((list(cmd), dict(kwargs)))
+        return MagicMock(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(adb_clicker.subprocess, "Popen", _fake_popen)
+    monkeypatch.setattr(adb_clicker.subprocess, "run", _fake_run)
+
+    st = clicker.warmup()
+    assert st["transport"] == "exec"
+    assert clicker._monkey_disabled is True
+    assert not any("shell" in c and "-T" in c for c in popen_cmds)
+
+    res = clicker.tap_option("B", {"leftPct": 4, "rightPct": 96, "topPct": 25, "botPct": 68, "optStartPct": 35, "optEndPct": 95})
+    assert res["ok"] is True
+    assert res["transport"] == "exec"
+    tap_runs = [c for c in run_calls if "input" in c[0] and "tap" in c[0]]
+    assert len(tap_runs) == 1
+    assert tap_runs[0][1].get("stdin") == adb_clicker.subprocess.DEVNULL
+    assert tap_runs[0][1].get("stdout") == adb_clicker.subprocess.DEVNULL
+    clicker.close()
+
+    # 2. _close_shell_locked suppresses BrokenPipeError on close/terminate
+    clicker_bp = adb_clicker.AdbClicker(adb_path="/usr/bin/adb")
+    broken_stream = MagicMock()
+    broken_stream.close.side_effect = BrokenPipeError(32, "Broken pipe")
+    broken_proc = MagicMock()
+    broken_proc.stdin = broken_stream
+    broken_proc.stdout = broken_stream
+    broken_proc.stderr = None
+    broken_proc.terminate.side_effect = BrokenPipeError(32, "Broken pipe")
+    clicker_bp._shell_proc = broken_proc
+    clicker_bp._close_shell_locked()
+    assert clicker_bp._shell_proc is None
+    clicker_bp.close()
+
+    # 3. UI maps monkey -> Fast and exec -> Direct
+    html_src = Path("src/quiz_assistant/templates/index.html").read_text(encoding="utf-8")
+    assert "st.transport === 'monkey' ? 'Fast' : (st.transport === 'shell_pipe' ? 'Pipe' : 'Direct')" in html_src
+    assert "\u2014" not in html_src
+
+
+
+
 
 
 
