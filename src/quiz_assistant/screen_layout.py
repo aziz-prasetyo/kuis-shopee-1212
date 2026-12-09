@@ -545,6 +545,10 @@ def _select_four_consistent_boxes(
         ):
             ny1 = max(min_a_y, cand3[0][1] - p_min)
             return [(bx1, ny1, bx2, ny1 + med_h)] + cand3
+        # 3-row recovery: on timerless Practice reveal if only B,C,D matched and A sits 1*p above B, prepend A cleanly
+        if is_practice and min_top_frac < 0.25 and (cand3[0][1] - p_min) >= int(card_h * min_top_frac):
+            ny1 = cand3[0][1] - p_min
+            return [(bx1, ny1, bx2, ny1 + med_h)] + cand3
         max_d_bot = int(card_h * (0.86 if is_practice and min_top_frac < 0.25 else 0.985))
         if cand3[2][1] + p_min + med_h <= max_d_bot:
             ny1 = cand3[2][1] + p_min
@@ -1267,14 +1271,17 @@ def inspect_screen_layout(
         blok_soal_bot_frac = spec_top_frac
         options_stack_top_frac = spec_bot_frac
     else:
-        # Mode Aktif & Mode Latihan: BLOK OPSI A-D top padded by inter-option gap above Option A top border
+        # Mode Aktif & Mode Latihan: anchor BLOK OPSI A-D cleanly via 4-row pitch (yA - 0.50*pitch)
         if has_opts_boxes:
-            gaps = [opt_boxes[nxt][1] - opt_boxes[prv][3] for prv, nxt in (("A", "B"), ("B", "C"), ("C", "D"))]
-            valid_gaps = [g for g in gaps if 0 < g <= int(round(ch * 0.06))]
-            opt_gap_px = int(round(float(np.median(valid_gaps)))) if valid_gaps else int(round(ch * cal.active_opt_gap_default))
+            y_a_ctr = 0.5 * (opt_boxes["A"][1] + opt_boxes["A"][3])
+            y_d_ctr = 0.5 * (opt_boxes["D"][1] + opt_boxes["D"][3])
+            pitch_4 = max(12.0, (y_d_ctr - y_a_ctr) / 3.0)
+            opt_top_anchor = int(round(y_a_ctr - 0.50 * pitch_4))
+            opt_top_anchor = min(opt_top_anchor, opt_boxes["A"][1] - 2)
+            options_stack_top_px = max(int(round(mask_end_frac * ch)) + 4, q_box[3] + 2, opt_top_anchor)
         else:
             opt_gap_px = int(round(ch * cal.active_opt_gap_default))
-        options_stack_top_px = max(int(round(mask_end_frac * ch)) + 8, opt_boxes["A"][1] - opt_gap_px)
+            options_stack_top_px = max(int(round(mask_end_frac * ch)) + 8, opt_boxes["A"][1] - opt_gap_px)
         options_stack_top_frac = options_stack_top_px / float(ch)
         blok_soal_bot_frac = options_stack_top_frac
 

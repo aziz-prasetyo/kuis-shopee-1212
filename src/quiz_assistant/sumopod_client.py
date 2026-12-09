@@ -768,8 +768,9 @@ def salvage_early_buffer_commit(
     *,
     model_id: str = "",
     options: dict[str, str] | None = None,
+    require_complete_reason: bool = True,
 ) -> dict[str, Any] | None:
-    """Late-stream (>=3.60s) commit when partial JSON already has closed 'letter' + high 'tier' or matching 'answer'."""
+    """Late-stream commit when partial JSON has 'letter' + high 'tier'/'answer' (and complete 'alasan' before final 0.35s)."""
     c_raw = _strip_markdown_fences(content_buf or "").strip()
     if not c_raw:
         return None
@@ -777,6 +778,11 @@ def salvage_early_buffer_commit(
     if not m_ltr:
         return None
     ltr = m_ltr.group(1).upper()
+    m_alasan = re.search(r'"(?:alasan|reasoning)"\s*:\s*"((?:[^"\\]|\\.)*)"', c_raw)
+    alasan_val = m_alasan.group(1).strip() if m_alasan else ""
+    has_complete_reason = len(alasan_val) >= 12
+    if require_complete_reason and not has_complete_reason:
+        return None
     m_tier = re.search(r'"(?:confidence_tier|tier)"\s*:\s*"([A-Z_]+)"', c_raw)
     tier_val = m_tier.group(1).strip().upper() if m_tier else ""
     tier_ok = tier_val in ("VERIFIED_FACT", "HIGH_LOGIC")
@@ -788,7 +794,7 @@ def salvage_early_buffer_commit(
         n_ans = re.sub(r"[^a-z0-9]+", "", ans_val.lower())
         n_opt = re.sub(r"[^a-z0-9]+", "", opt_text.lower())
         ans_matches_opt = bool(n_ans and n_opt and (n_ans == n_opt or n_ans in n_opt or n_opt in n_ans))
-    if not (tier_ok or ans_matches_opt):
+    if not (tier_ok or ans_matches_opt or has_complete_reason):
         return None
     parsed = parse_quiz_response(c_raw)
     parsed["letter"] = ltr
@@ -798,13 +804,10 @@ def salvage_early_buffer_commit(
     elif ans_val:
         parsed["text"] = ans_val
         parsed["answer"] = f"{ltr}. {ans_val}"
-    if not str(parsed.get("reasoning") or "").strip():
-        if opt_text:
-            parsed["reasoning"] = f"Pilihan {ltr} ({opt_text}) paling sesuai dengan petunjuk soal."
-        elif ans_val:
-            parsed["reasoning"] = f"Pilihan {ltr} ({ans_val}) paling sesuai dengan petunjuk soal."
-        else:
-            parsed["reasoning"] = f"Pilihan {ltr} dipilih berdasarkan logika tercepat dari pembacaan soal."
+    if has_complete_reason and not str(parsed.get("reasoning") or "").strip():
+        parsed["reasoning"] = alasan_val
+    if "paling sesuai dengan petunjuk soal" in str(parsed.get("reasoning") or "").lower():
+        parsed["reasoning"] = ""
     if tier_val in TIER_SCORE_MAP:
         parsed["confidence_tier"] = tier_val
         parsed["self_confidence"] = TIER_SCORE_MAP[tier_val]

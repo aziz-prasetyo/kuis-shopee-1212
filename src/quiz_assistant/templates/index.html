@@ -619,7 +619,7 @@
               <svg id="cardFooterSpinner" class="hidden w-3.5 h-3.5 animate-spin text-[#EE4D2D] shrink-0 block" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>
               <div id="liveStateBanner" class="live-state-strip state-idle">Hubungkan layar HP untuk mulai memantau.</div>
             </div>
-            <div id="responseFooterTelemetry" class="hidden inline-flex items-center justify-end gap-1.5 h-5 text-xs font-medium text-slate-500 tabular-nums min-w-0 max-w-full ml-auto">
+            <div id="responseFooterTelemetry" class="hidden inline-flex items-center justify-end gap-1.5 h-5 text-xs font-medium text-slate-500 tabular-nums shrink-0 whitespace-nowrap ml-auto">
               <svg id="metaClockIcon" class="w-3.5 h-3.5 shrink-0 block text-slate-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <circle cx="12" cy="12" r="10"></circle>
                 <polyline points="12 6 12 12 16 14"></polyline>
@@ -718,38 +718,43 @@
               </div>
             </div>
 
-            <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
-              <label class="flex items-center justify-between gap-3 p-3 rounded-xl border border-slate-200 bg-slate-50/60 cursor-pointer">
-                <div>
+            <div class="flex flex-col divide-y divide-slate-100 rounded-xl border border-slate-200 bg-white overflow-hidden">
+              <label class="flex items-center justify-between gap-4 px-4 py-3 hover:bg-slate-50/70 transition-colors cursor-pointer">
+                <div class="min-w-0 flex-1">
                   <div class="text-xs font-bold text-slate-800">Auto-Kunci Kartu Putih</div>
-                  <div class="text-[11px] text-slate-500">Deteksi otomatis batas kartu kuis</div>
+                  <div class="text-[11px] text-slate-500 mt-0.5">Deteksi otomatis batas kartu kuis di layar HP.</div>
                 </div>
                 <input type="checkbox" id="autoCardToggle" checked class="sr-only peer">
                 <span class="relative w-10 h-5 rounded-full bg-slate-300 peer-checked:bg-[#EE4D2D] transition-colors shrink-0 after:content-[''] after:absolute after:top-0.5 after:left-0.5 after:w-4 after:h-4 after:rounded-full after:bg-white after:transition-transform peer-checked:after:translate-x-5"></span>
               </label>
 
-              <label id="nightTurboWrap" class="flex items-center justify-between gap-3 p-3 rounded-xl border border-slate-200 bg-slate-50/60 cursor-pointer" title="Pakai deepseek-v4.1-flash:night hanya untuk soal teks saat diaktifkan manual pada 20:00-08:00 WIB">
-                <div class="min-w-0">
-                  <div class="text-xs font-bold text-slate-800">Turbo Malam ({{ night_turbo_model | default('deepseek-v4.1-flash:night') }})</div>
-                  <div id="nightTurboHelperText" class="text-[11px] text-slate-500">Memeriksa waktu WIB...</div>
+              <label id="nightTurboWrap" class="flex items-center justify-between gap-4 px-4 py-3 hover:bg-slate-50/70 transition-colors cursor-pointer" title="Pakai deepseek-v4.1-flash:night hanya untuk soal teks saat diaktifkan manual pada 20:00-08:00 WIB">
+                <div class="min-w-0 flex-1">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <span class="text-xs font-bold text-slate-800">Turbo Malam</span>
+                    <span class="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 font-mono text-[10px] font-semibold">{{ night_turbo_model | default('deepseek-v4.1-flash:night') }}</span>
+                  </div>
+                  <div id="nightTurboHelperText" class="text-[11px] text-slate-500 mt-0.5">Aktif otomatis pada 20:00-08:00 WIB.</div>
                 </div>
                 <input type="checkbox" id="nightTurboToggle" class="sr-only peer"{% if default_night_turbo %} checked{% endif %}>
                 <span class="relative w-10 h-5 rounded-full bg-slate-300 peer-checked:bg-indigo-600 transition-colors shrink-0 after:content-[''] after:absolute after:top-0.5 after:left-0.5 after:w-4 after:h-4 after:rounded-full after:bg-white after:transition-transform peer-checked:after:translate-x-5"></span>
               </label>
 
-              <div id="autoClickWrap" class="flex items-center justify-between gap-3 p-3 rounded-xl border border-slate-200 bg-slate-50/60">
-                <div class="min-w-0">
-                  <div class="flex items-center gap-2">
+              <div id="autoClickWrap" class="flex items-center justify-between gap-4 px-4 py-3 hover:bg-slate-50/70 transition-colors">
+                <div class="min-w-0 flex-1">
+                  <div class="flex flex-wrap items-center gap-2">
                     <span class="text-xs font-bold text-slate-800">Auto-Klik Jawaban (ADB)</span>
-                    <button type="button" id="btnRefreshAdb" class="text-[10px] font-semibold text-[#1677FF] hover:underline cursor-pointer" title="Periksa ulang koneksi ADB">Refresh</button>
+                    <span id="adbStatusText" class="text-[11px] text-slate-500">Memeriksa ADB...</span>
                   </div>
-                  <div id="adbStatusText" class="text-[11px] text-slate-500 truncate">Memeriksa ADB...</div>
-                  <div class="text-[10px] text-slate-400">Tap otomatis di HP via ADB (hanya Mode Aktif, tetap bisa diganti manual).</div>
+                  <div class="text-[11px] text-slate-500 mt-0.5">Tap otomatis di HP via ADB (Mode Aktif &amp; Latihan, tetap bisa diganti manual).</div>
                 </div>
-                <label class="inline-flex items-center cursor-pointer shrink-0" aria-label="Toggle Auto-Klik Jawaban (ADB)">
-                  <input type="checkbox" id="autoClickToggle" class="sr-only peer"{% if default_auto_click %} checked{% endif %}>
-                  <span class="relative w-10 h-5 rounded-full bg-slate-300 peer-checked:bg-emerald-600 transition-colors shrink-0 after:content-[''] after:absolute after:top-0.5 after:left-0.5 after:w-4 after:h-4 after:rounded-full after:bg-white after:transition-transform peer-checked:after:translate-x-5"></span>
-                </label>
+                <div class="flex items-center gap-3 shrink-0">
+                  <button type="button" id="btnRefreshAdb" class="text-[11px] font-semibold text-[#1677FF] hover:underline cursor-pointer" title="Periksa ulang koneksi ADB">Refresh</button>
+                  <label class="inline-flex items-center cursor-pointer shrink-0" aria-label="Toggle Auto-Klik Jawaban (ADB)">
+                    <input type="checkbox" id="autoClickToggle" class="sr-only peer"{% if default_auto_click %} checked{% endif %}>
+                    <span class="relative w-10 h-5 rounded-full bg-slate-300 peer-checked:bg-emerald-600 transition-colors shrink-0 after:content-[''] after:absolute after:top-0.5 after:left-0.5 after:w-4 after:h-4 after:rounded-full after:bg-white after:transition-transform peer-checked:after:translate-x-5"></span>
+                  </label>
+                </div>
               </div>
             </div>
 
@@ -975,6 +980,7 @@
     let practiceModeOnTicks = 0;
     let practiceModeOffTicks = 0;
     let practiceSessionActive = false;
+    let wasPracticeSession = false;
     let practiceLobbyAwaySince = 0;
     let lastPhase1Snapshot = null;
 
@@ -1592,11 +1598,12 @@
         }
         const st = await r.json();
         if (st && st.connected && st.width > 0 && st.height > 0) {
-          adbStatusText.textContent = `ADB Siap: ${st.width}x${st.height} (${st.serial || 'device'})`;
-          adbStatusText.className = 'text-[11px] font-semibold text-emerald-700 truncate';
+          const tMode = st.transport === 'monkey' ? 'Fast' : (st.transport === 'shell_pipe' ? 'Pipe' : 'Exec');
+          adbStatusText.textContent = `ADB Siap: ${st.width}×${st.height} (${st.serial || 'device'}) · ${tMode}`;
+          adbStatusText.className = 'text-[11px] font-semibold text-emerald-700';
         } else {
           adbStatusText.textContent = (st && st.error) ? st.error : 'ADB tidak terdeteksi';
-          adbStatusText.className = 'text-[11px] text-slate-500 truncate';
+          adbStatusText.className = 'text-[11px] text-slate-500';
         }
       } catch {
         adbStatusText.textContent = 'ADB tidak terdeteksi';
@@ -1786,17 +1793,19 @@
       resultTicks = 0;
       resetQuestionWindow();
       resetOptionsWindow();
-      const hmLabel = hmPct !== null ? ` | H/M:${hmPct}%` : "";
       const stripMsg = bannerText || "Kunci jawaban tampil. Menunggu soal berikutnya...";
       const isRevealBanner = Boolean(
         (info && info.isAnswerReveal) || (bannerText && String(bannerText).toLowerCase().includes('kunci'))
       );
       if (isRevealBanner) {
         setPhaseIndicator('KUNCI TAMPIL', 'emerald');
-        if (isPracticeMode) practiceSessionActive = true;
+        if (isPracticeMode) {
+          practiceSessionActive = true;
+          wasPracticeSession = true;
+        }
       }
-      setLiveStateBanner("WAITING_NEXT_QUESTION", `${stripMsg}${hmLabel}`);
-      autoStatusEl.textContent = `[#${solvedCount}/${getTotalQuestions()} ${lockTag}] ${stripMsg}${hmLabel}`;
+      setLiveStateBanner("WAITING_NEXT_QUESTION", stripMsg);
+      autoStatusEl.textContent = `[#${solvedCount}/${getTotalQuestions()} ${lockTag}] ${stripMsg}`;
     }
 
     function syncSpectatorControlUI() {
@@ -2306,18 +2315,40 @@
         if (appMode === 'AUTO') resetSession(false, `AUTO PENUH (${TRANSITION_SETTLE_MS}ms): memantau kartu soal...`);
 
         stream.getVideoTracks()[0].onended = () => {
-          streamActive = false;
-          currentStream = null;
-          activeViewport = { x: 0, y: 0, w: 0, h: 0, trimmed: false, titleBarTrimmed: false };
-          cropOverlay.style.display = "none";
-          btnSolve.disabled = true;
-          renderIdleResponseState();
-          showToast("Berbagi layar dihentikan.", 'info');
+          stopCapture();
         };
       } catch (err) {
         showToast("Gagal akses layar: " + err.message, 'error');
       }
     };
+
+    function stopCapture() {
+      if (currentStream) {
+        try { currentStream.getTracks().forEach(t => t.stop()); } catch {}
+        currentStream = null;
+      }
+      streamActive = false;
+      video.srcObject = null;
+      activeViewport = { x: 0, y: 0, w: 0, h: 0, trimmed: false, titleBarTrimmed: false };
+      cropOverlay.style.display = "none";
+      btnSolve.disabled = true;
+      btnSolve.textContent = DEFAULT_BTN_TEXT;
+      wasPracticeSession = false;
+      practiceSessionActive = false;
+      isPracticeMode = false;
+      solvedCount = 0;
+      resetSession(true, "Menunggu layar HP dihubungkan...");
+      if (pvCtx && previewCanvas) {
+        pvCtx.clearRect(0, 0, previewCanvas.width, previewCanvas.height);
+        pvCtx.fillStyle = '#0f172a';
+        pvCtx.fillRect(0, 0, previewCanvas.width, previewCanvas.height);
+      }
+      if (scrcpyViewportInfo) scrcpyViewportInfo.textContent = "Menunggu stream...";
+      renderIdleResponseState();
+      setPhaseIndicator('SIAP MENJAWAB', 'orange');
+      if (autoStatusEl) autoStatusEl.textContent = "Menunggu layar HP dihubungkan...";
+      showToast("Berbagi layar dihentikan.", 'info');
+    }
 
     function updateScrcpyComplianceGuard(vp) {
       if (!scrcpyWarningBanner) return;
@@ -2912,7 +2943,7 @@
         const qInkMaxY = bestStart + Math.floor(bestLen * 0.36);
         const timerExclX = (isPractice && !hasBlueTimerBar) ? leftPct : Math.round(leftPct + (rightPct - leftPct) * 0.22);
         const qBandMinRows = Math.max(2, Math.round(bestLen * 0.022));
-        let questionFirstInkRel = -1, qInkStart = -1, qInkRun = 0;
+        let questionFirstInkRel = -1, questionLastInkRel = -1, qInkStart = -1, qInkRun = 0;
         for (let y = qInkMinY; y <= qInkMaxY; y++) {
           const yRel = (y - bestStart) / Math.max(1, bestLen);
           let rowDarkPx = 0;
@@ -2925,9 +2956,9 @@
           if (rowDarkPx >= 2) {
             if (qInkStart < 0) qInkStart = yRel;
             qInkRun++;
-            if (qInkRun >= qBandMinRows && questionFirstInkRel < 0) {
-              questionFirstInkRel = qInkStart;
-              break;
+            if (qInkRun >= qBandMinRows) {
+              if (questionFirstInkRel < 0) questionFirstInkRel = qInkStart;
+              if (yRel < 0.34) questionLastInkRel = yRel;
             }
           } else {
             qInkStart = -1;
@@ -3045,6 +3076,34 @@
           if (hasSpectatorPill && b.y1 < (specPillBotPct / 100) + 0.004) return false;
           return b.y1 >= bandScanMinRel && b.y1 <= 0.85;
         });
+        // 3-Row Recovery Guard: if only 3 rows (B,C,D) detected on Practice/reveal, check 1*pitch above B for Option A
+        if (optBands.length === 3) {
+          const p3 = (optBands[2].y1 - optBands[0].y1) / 2;
+          const h3 = optBands[0].y2 - optBands[0].y1;
+          const candAY1 = optBands[0].y1 - p3;
+          const minQFloor = Math.max(isPractice && !hasBlueTimerBar ? 0.165 : 0.28, questionLastInkRel > 0 ? (questionLastInkRel + 0.008) : 0.165);
+          if (p3 >= 0.115 && p3 <= 0.185 && candAY1 >= minQFloor) {
+            let hasBadgeOrBox = false;
+            const cy0 = bestStart + Math.floor(bestLen * candAY1);
+            const cy1 = bestStart + Math.floor(bestLen * (candAY1 + h3));
+            let hitRows = 0;
+            for (let cy = cy0; cy <= cy1; cy++) {
+              let bHit = 0;
+              for (let x = bX0; x <= bX1; x++) {
+                const idx = (cy * W + x) * 4;
+                const r = data[idx], g = data[idx + 1], b = data[idx + 2];
+                const chm = Math.max(r, g, b) - Math.min(r, g, b);
+                const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+                if (((b - r) >= 6 && lum < 248) || (chm < 24 && lum >= 195 && lum <= 246) || (g - r >= 10 && g >= 110) || (r - g >= 14 && r >= 165)) bHit++;
+              }
+              if ((bHit / badgeColW) >= 0.20) hitRows++;
+            }
+            if (hitRows >= 2 || isPractice) hasBadgeOrBox = true;
+            if (hasBadgeOrBox) {
+              optBands.unshift({ y1: candAY1, y2: candAY1 + h3, badgeSum: 1, rows: 1 });
+            }
+          }
+        }
         const firstOptContainerRel = optBands.length > 0 ? optBands[0].y1 : -1;
         let optGapPct = 2.0;
         const optPitches = [];
@@ -3133,8 +3192,19 @@
           hasSpectatorPill = false;
           specPillTopPct = 0;
           specPillBotPct = 0;
-          const paddedOptPct = Math.max(maskEndPct + 2.0, Math.round((optATopPct - Math.min(optGapPct, 1.5)) * 10) / 10);
-          optStartPct = Math.max(minOptTopCap, Math.min(maxOptTopCap, paddedOptPct));
+          if (optBands.length === 4) {
+            const yACtr = 0.5 * (optBands[0].y1 + optBands[0].y2);
+            const yDCtr = 0.5 * (optBands[3].y1 + optBands[3].y2);
+            const pitch4 = Math.max(0.115, (yDCtr - yACtr) / 3);
+            const qFloor = Math.max((maskEndPct + 1.5) / 100, questionLastInkRel > 0 ? (questionLastInkRel + 0.010) : (minOptTopCap / 100));
+            const anchorTopRel = Math.max(qFloor, Math.min(optBands[0].y1 - 0.004, yACtr - 0.50 * pitch4));
+            const anchorBotRel = Math.min((isPractice && !hasBlueTimerBar) ? 0.855 : 0.975, Math.max(optBands[3].y2 + 0.004, yDCtr + 0.50 * pitch4));
+            optStartPct = Math.max(minOptTopCap, Math.min(maxOptTopCap, Math.round(anchorTopRel * 1000) / 10));
+            bottomD = anchorBotRel;
+          } else {
+            const paddedOptPct = Math.max(maskEndPct + 2.0, Math.round((optATopPct - Math.min(optGapPct, 1.5)) * 10) / 10);
+            optStartPct = Math.max(minOptTopCap, Math.min(maxOptTopCap, paddedOptPct));
+          }
         }
 
         if ((cardState === "SOLVED" || cardState === "WAITING_NEXT_QUESTION") && lockedOptionsTopPct !== null) {
@@ -3515,7 +3585,8 @@
       const resultRatio = resAreaPx > 0 ? (resultColorCount / resAreaPx) : 0;
       const optResultRatio = optResAreaPx > 0 ? (optResColorCount / optResAreaPx) : 0;
       const optBlueRatio = optAreaPx > 0 ? (optBluePx / optAreaPx) : 0;
-      const isAnswerReveal = (sessionState === "QUIZ_ACTIVE") && (optResultRatio >= 0.035);
+      const hasVisibleCardForReveal = (!autoCardToggle.checked) || Boolean(detectedCardBox !== null);
+      const isAnswerReveal = (sessionState === "QUIZ_ACTIVE") && hasVisibleCardForReveal && (optResultRatio >= 0.035);
       const isActiveVisual = (activeBluePx >= 18) || (veryDarkOptPx >= 15);
       const isSpectatorVisual = (activeBluePx < 12) && (veryDarkOptPx < 10) && (qInkCount >= 10);
 
@@ -3849,13 +3920,15 @@
 
       if (isPracticeMode && hasTallCard && (info.isAnswerReveal || solvedCount >= 1)) {
         practiceSessionActive = true;
+        wasPracticeSession = true;
         practiceLobbyAwaySince = 0;
       }
 
       if (autoCardToggle.checked && detectedCardBox === null && cardState !== "AWAITING_OPTIONS" && !isSolving) {
-        if (isPracticeMode && practiceSessionActive) {
+        if (wasPracticeSession) {
           if (practiceLobbyAwaySince === 0) practiceLobbyAwaySince = Date.now();
-          if ((Date.now() - practiceLobbyAwaySince) >= 2000) {
+          if ((Date.now() - practiceLobbyAwaySince) >= 1500) {
+            wasPracticeSession = false;
             practiceSessionActive = false;
             practiceLobbyAwaySince = 0;
             resetSession(true, "Latihan selesai, kembali ke lobi. Siap mulai sesi baru.");
@@ -4014,8 +4087,8 @@
         if (!revealCleared) {
           resetQuestionWindow();
           resetOptionsWindow();
-          setLiveStateBanner("WAITING_NEXT_QUESTION", `Kunci jawaban tampil. Menunggu soal berikutnya... (H/M:${resPct}%)`);
-          autoStatusEl.textContent = `[#${solvedCount}/${getTotalQuestions()} ${lockTag}] Kunci jawaban tampil. Menunggu soal berikutnya... (H/M:${resPct}%)`;
+          setLiveStateBanner("WAITING_NEXT_QUESTION", "Kunci jawaban tampil. Menunggu soal berikutnya...");
+          autoStatusEl.textContent = `[#${solvedCount}/${getTotalQuestions()} ${lockTag}] Kunci jawaban tampil. Menunggu soal berikutnya...`;
           return;
         }
         if (isCleanQuestion || tallNonRevealWatchdog) {
@@ -4047,8 +4120,8 @@
         }
       }
 
-      const blueLockActive = (info.optBlueRatio >= 0.025 && (info.optBlueRatio - lastSolvedOptBlueRatio) >= 0.015) || (info.optBlueRatio >= 0.06);
-      if (info.isAnswerReveal) {
+      const blueLockActive = hasTallCard && (sessionState === "QUIZ_ACTIVE") && ((info.optBlueRatio >= 0.025 && (info.optBlueRatio - lastSolvedOptBlueRatio) >= 0.015) || (info.optBlueRatio >= 0.06));
+      if (hasTallCard && sessionState === "QUIZ_ACTIVE" && info.isAnswerReveal) {
         enterWaitingNextQuestion(info, lockTag, resPct, "Kunci jawaban tampil. Menunggu soal berikutnya...");
         return;
       }
@@ -4338,6 +4411,19 @@
           is_practice: Boolean(detectedCardBox.isPractice)
         } : null;
 
+        const directOptBoxes = (cardLayout && cardLayout.found) ? {
+          topPct: activeTopPct,
+          botPct: activeBotPct,
+          leftPct: cardLayout.leftPct,
+          rightPct: cardLayout.rightPct,
+          optStartPct: cardLayout.optStartPct,
+          optEndPct: cardLayout.optEndPct
+        } : null;
+        const directVpNorm = (vp && vw > 0 && vh > 0 && video.videoWidth > 0 && video.videoHeight > 0)
+          ? { x: vp.x / video.videoWidth, y: vp.y / video.videoHeight, w: vw / video.videoWidth, h: vh / video.videoHeight }
+          : { x: 0, y: 0, w: 1, h: 1 };
+        const optionsNeutral = Boolean(!preCheck.isAnswerReveal && (preCheck.optBlueRatio || 0) < 0.025);
+
         const imgBlob = await new Promise((resolve) => {
           sendCanvas.toBlob((wb) => {
             if (wb && wb.type === 'image/webp' && wb.size > 0) resolve(wb);
@@ -4355,7 +4441,11 @@
           lock_ms: lockOptMs !== null ? lockOptMs : lockQMs,
           lock_q_ms: lockQMs,
           lock_opt_ms: lockOptMs,
-          card_box: cardBoxPayload
+          card_box: cardBoxPayload,
+          option_boxes: directOptBoxes,
+          viewport_norm: directVpNorm,
+          session_mode: (cardLayout && cardLayout.sessionMode) || (isPracticeMode ? 'PRACTICE' : 'ACTIVE'),
+          options_neutral: optionsNeutral
         }));
 
         const res = await fetch('/solve', {
@@ -4577,8 +4667,17 @@
         lastPhase1Snapshot = null;
 
         const metaSummary = formatCompactSolveMeta(elapsed, data);
-        renderSolvedAnswerCard(data, metaSummary);
-        triggerAutoClickForAnswer(data, preCheck, metaSummary);
+        if (data.auto_clicked === true && letter) {
+          const qKeyDirect = String(data.question_key || `q_${solvedCount}_${String(data.question || '').slice(0, 32)}`).trim();
+          if (qKeyDirect) lastAutoClickedQuestionKey = qKeyDirect;
+          renderSolvedAnswerCard(data, `${metaSummary} · ADB Tap ${letter}`);
+          if (uiPhaseState.label === 'TERJAWAB' || uiPhaseState.label === 'PERLU CEK') {
+            setPhaseIndicator('OPSI DIPILIH', 'cobalt');
+          }
+        } else {
+          renderSolvedAnswerCard(data, metaSummary);
+          triggerAutoClickForAnswer(data, preCheck, metaSummary);
+        }
         if (data.speak_tts !== false) {
           speakAnswer(letter, text, ttsLang, confPct, needsCheck);
         }

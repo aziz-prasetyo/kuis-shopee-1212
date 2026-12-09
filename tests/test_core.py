@@ -1760,9 +1760,9 @@ def test_reason_first_schema_and_partial_extraction() -> None:
 
     assert list(QUIZ_JSON_SCHEMA["properties"].keys()) == [
         "letter",
+        "alasan",
         "answer",
         "tier",
-        "alasan",
         "domain",
         "question_type",
         "has_alt_interpretation",
@@ -1772,9 +1772,9 @@ def test_reason_first_schema_and_partial_extraction() -> None:
     ]
     assert QUIZ_JSON_SCHEMA["required"] == [
         "letter",
+        "alasan",
         "answer",
         "tier",
-        "alasan",
         "domain",
         "question_type",
         "has_alt_interpretation",
@@ -1785,7 +1785,7 @@ def test_reason_first_schema_and_partial_extraction() -> None:
     assert "question" not in QUIZ_JSON_SCHEMA["properties"]
     assert "options" not in QUIZ_JSON_SCHEMA["properties"]
     sys_p = build_system_prompt(search_mode="off", json_mode=True, ocr_text_mode=False)
-    assert "letter-first" in sys_p.lower()
+    assert ("letter+reason-first" in sys_p.lower() or "letter-first" in sys_p.lower())
     assert "anti-hallucination" in sys_p.lower()
     assert "tidak yakin / perlu cek layar" in sys_p.lower()
     assert "letter-first" in USER_VISION_PROMPT.lower()
@@ -10164,7 +10164,7 @@ def test_dynamic_card_snapping_hm_scoping_and_antistall_watchdogs() -> None:
     # 3. Frontend enforces H/M strictly inside options band + 6.5s/8.5s/220ms anti-stall watchdogs
     html = (Path(__file__).resolve().parents[1] / "src" / "quiz_assistant" / "templates" / "index.html").read_text(encoding="utf-8")
     assert "if (inResult && isOptionsBand)" in html
-    assert 'const isAnswerReveal = (sessionState === "QUIZ_ACTIVE") && (optResultRatio >= 0.035);' in html
+    assert 'const isAnswerReveal = (sessionState === "QUIZ_ACTIVE") && hasVisibleCardForReveal && (optResultRatio >= 0.035);' in html
     assert "const softRevealCleared = (waitElapsed >= 6500)" in html
     assert "const tallNonRevealWatchdog = (waitElapsed >= 8500)" in html
     assert "const directSolvedEscape = solvedNewCardSince > 0 && (Date.now() - solvedNewCardSince) >= 220;" in html
@@ -12388,7 +12388,7 @@ def test_footer_alignment_universal_stall_breaker_text_fallback_stopwords_and_au
     # 1. Response Card footer vertical alignment & telemetry span structure
     html_src = (Path(__file__).resolve().parents[1] / "src" / "quiz_assistant" / "templates" / "index.html").read_text(encoding="utf-8")
     assert 'id="cardFooterBar" class="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between gap-3 min-h-[36px]' in html_src
-    assert 'id="responseFooterTelemetry" class="hidden inline-flex items-center justify-end gap-1.5 h-5 text-xs font-medium text-slate-500 tabular-nums min-w-0 max-w-full ml-auto"' in html_src
+    assert 'id="responseFooterTelemetry" class="hidden inline-flex items-center justify-end gap-1.5 h-5 text-xs font-medium text-slate-500 tabular-nums shrink-0 whitespace-nowrap ml-auto"' in html_src
     assert 'id="metaClockIcon" class="w-3.5 h-3.5 shrink-0 block text-slate-400"' in html_src
     assert '<span id="meta" class="inline-flex items-center h-5 leading-none truncate"></span>' in html_src
     assert "responseFooterTelemetryEl.classList.toggle('hidden', !clean)" in html_src
@@ -13062,7 +13062,7 @@ def test_latency_sla_early_salvage_ocr_reuse_and_fast_frontend(monkeypatch, caps
 
     # Letter-First system prompt contains <=12 words instruction
     sys_lf = build_system_prompt(search_mode="off", json_mode=True, ocr_text_mode=False)
-    assert "<=12" in sys_lf and '"letter": "A|B|C|D"' in sys_lf
+    assert ("6-14 words" in sys_lf or "<=12" in sys_lf) and '"letter": "A|B|C|D"' in sys_lf
 
     # 2. Dynamic partner grace caps at <= 0.40s for 0B partners & <= 0.75s when streaming >= 60B
     p0 = CallProgress(model_id="gemini/gemini-3.8-flash")
@@ -13073,7 +13073,7 @@ def test_latency_sla_early_salvage_ocr_reuse_and_fast_frontend(monkeypatch, caps
 
     # 3. Late-stream [EARLY-BUFFER-SALVAGE] commits mid-string Letter-First JSON at t >= 3.60s
     salv = salvage_early_buffer_commit(
-        '{"letter": "C", "answer": "Kota X", "tier": "VERIFIED_FACT", "alasan": "Ibu kota negara sint',
+        '{"letter": "C", "alasan": "Ibu kota negara sintetis ini resmi.", "answer": "Kota X", "tier": "VERIFIED_FACT"',
         model_id="gpt-6-luna",
         options={"A": "Kota W", "B": "Kota Y", "C": "Kota X", "D": "Kota Z"},
     )
@@ -13299,8 +13299,13 @@ def test_adb_clicker_spectator_pill_precision_vendor_pools_and_dynamic_phase_dot
     assert parsed_compact["trait_id_synonyms"] == ["cepat"]
     assert parsed_compact["option_en_map"] == {"A": "stone", "B": "fast"}
     assert parsed_compact["pun_direction"] == "action_pun"
-    salv_nc = salvage_early_buffer_commit('{"letter":"C","tier":"VERIFIED_FACT"', model_id="gpt-6-luna", options={"C": "Gunung Tinggi"})
-    assert salv_nc is not None and salv_nc["reasoning"] and salv_nc["reasoning"] != "-"
+    salv_nc = salvage_early_buffer_commit(
+        '{"letter":"C","tier":"VERIFIED_FACT"',
+        model_id="gpt-6-luna",
+        options={"C": "Gunung Tinggi"},
+        require_complete_reason=False,
+    )
+    assert salv_nc is not None and "paling sesuai dengan petunjuk soal" not in (salv_nc.get("reasoning") or "").lower()
 
     html_src = app.test_client().get(f"/?t={tok}").get_data(as_text=True)
     assert "autoClickToggle" in html_src and "scanFineSpectatorPill" in html_src and "uiPhaseState" in html_src
@@ -13418,6 +13423,206 @@ def test_practice_mode_detection_geometry_and_ui(monkeypatch):
     assert "Mode Latihan" in html_src
     assert "Latihan selesai, kembali ke lobi. Siap mulai sesi baru." in html_src
     assert "\u2014" not in html_src
+
+
+def test_fast_adb_monkey_reason_first_acrostic_practice_cv_and_stacked_ui(monkeypatch):
+    """Verify 3-tier ADB monkey/shell-pipe, direct /solve tap, Letter+Reason-First, acrostic, Practice CV & stacked UI."""
+    import io
+    from PIL import Image, ImageDraw
+    import quiz_assistant.adb_clicker as adb_mod
+    from quiz_assistant.cipher_solver import solve_cipher_deterministically
+    import quiz_assistant.screen_layout as sl
+    import quiz_assistant.server as server_mod
+    from quiz_assistant.server import create_app
+    from quiz_assistant.solver import QuizSolver
+    import quiz_assistant.solver as solver_mod
+    from quiz_assistant.sumopod_client import SumoPodClient, salvage_early_buffer_commit
+
+    # 1. Tier-1 monkey TCP socket tap + getvar health check + Tier-2 shell_pipe fallback
+    sent_cmds: list[str] = []
+
+    class _FakeSock:
+        def __init__(self) -> None:
+            self._replies: list[bytes] = []
+
+        def setsockopt(self, *_a, **_kw) -> None:
+            pass
+
+        def sendall(self, data: bytes) -> None:
+            cmd = data.decode("ascii").strip()
+            sent_cmds.append(cmd)
+            if cmd.startswith("getvar"):
+                self._replies.append(b"OK:1080\n")
+            elif cmd.startswith("tap "):
+                self._replies.append(b"OK\n")
+
+        def recv(self, _n: int) -> bytes:
+            return self._replies.pop(0) if self._replies else b""
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(adb_mod.shutil, "which", lambda c: "/usr/bin/adb" if "adb" in str(c) else None)
+    monkeypatch.setattr(
+        adb_mod.subprocess,
+        "run",
+        lambda cmd, **kw: type(
+            "_R",
+            (),
+            {
+                "returncode": 0,
+                "stdout": (
+                    "List of devices attached\nEMU123\tdevice\n"
+                    if "devices" in cmd
+                    else ("Physical size: 1080x2400\n" if "wm" in cmd else "")
+                ),
+                "stderr": "",
+            },
+        )(),
+    )
+    monkeypatch.setattr(adb_mod.socket, "create_connection", lambda *_a, **_kw: _FakeSock())
+
+    clicker = adb_mod.AdbClicker(adb_path="/usr/bin/adb", jitter_px=0, monkey_port=1080)
+    try:
+        st = clicker.get_adb_status()
+        assert st["connected"] is True and st["transport"] == "monkey"
+        res_tap = clicker.tap_option("B", {"topPct": 25, "botPct": 65, "leftPct": 4, "rightPct": 96, "optStartPct": 35, "optEndPct": 95})
+        assert res_tap["ok"] is True and res_tap["transport"] == "monkey"
+        assert "getvar display.width" in sent_cmds
+        assert any(c.startswith("tap ") for c in sent_cmds)
+    finally:
+        clicker.close()
+
+    # Tier-2 shell_pipe fallback when monkey socket unavailable
+    pipe_cmds: list[str] = []
+
+    class _FakeStdin:
+        def write(self, s: str) -> None:
+            pipe_cmds.append(s.strip())
+
+        def flush(self) -> None:
+            pass
+
+    class _FakeStdout:
+        def readline(self) -> str:
+            return "__TAP_OK__\n"
+
+    class _FakeShellProc:
+        def __init__(self) -> None:
+            self.stdin = _FakeStdin()
+            self.stdout = _FakeStdout()
+
+        def poll(self):
+            return None
+
+        def terminate(self) -> None:
+            pass
+
+        def wait(self, **_kw) -> None:
+            pass
+
+    monkeypatch.setattr(adb_mod.socket, "create_connection", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("refused")))
+    monkeypatch.setattr(adb_mod.subprocess, "Popen", lambda cmd, **kw: _FakeShellProc())
+    clicker2 = adb_mod.AdbClicker(adb_path="/usr/bin/adb", jitter_px=0)
+    clicker2._monkey_disabled = True
+    try:
+        res_p = clicker2.tap_option("C", {"topPct": 25, "botPct": 65, "leftPct": 4, "rightPct": 96, "optStartPct": 35, "optEndPct": 95})
+        assert res_p["ok"] is True and res_p["transport"] == "shell_pipe"
+        assert any("input tap " in c for c in pipe_cmds)
+    finally:
+        clicker2.close()
+
+    # Direct zero-round-trip /solve auto-click dispatch without duplicate tap
+    mock_clicker = MagicMock()
+    mock_clicker.get_adb_status.return_value = {"available": True, "connected": True, "serial": "EMU123", "width": 1080, "height": 2400, "transport": "monkey", "error": ""}
+    mock_clicker.tap_option.return_value = {"ok": True, "letter": "B", "x": 500, "y": 1300, "ms": 11, "transport": "monkey", "error": ""}
+    monkeypatch.setattr(server_mod, "AdbClicker", lambda **kw: mock_clicker)
+    monkeypatch.setattr(server_mod, "DEFAULT_AUTO_CLICK", True)
+    client_s = SumoPodClient(api_key="sk-test", openai_client=MagicMock())
+    monkeypatch.setattr(
+        client_s,
+        "complete_quiz",
+        lambda **kw: {
+            "letter": "B",
+            "text": "Gunung Sintetis",
+            "answer": "B. Gunung Sintetis",
+            "reasoning": "Gunung Sintetis merupakan puncak tertinggi pada peta buatan.",
+            "confidence_tier": "VERIFIED_FACT",
+            "model": "gpt-6-luna",
+        },
+    )
+    monkeypatch.setattr(
+        solver_mod,
+        "run_local_ocr_guard",
+        lambda b: (80, False, False, 4, "Puncak tertinggi peta buatan?\nA. Lembah\nB. Gunung Sintetis\nC. Danau\nD. Pantai"),
+    )
+    solver_s = QuizSolver(client=client_s)
+    app_s, tok_s, _ = create_app(solver=solver_s, session_token="tok_fast_adb")
+    tc_s = app_s.test_client()
+    try:
+        img_buf = io.BytesIO()
+        Image.new("RGB", (360, 480), (255, 255, 255)).save(img_buf, format="JPEG")
+        r_solve = tc_s.post(
+            f"/solve?t={tok_s}",
+            json={
+                "image": "data:image/jpeg;base64," + __import__("base64").b64encode(img_buf.getvalue()).decode("ascii"),
+                "source": "manual",
+                "session_mode": "PRACTICE",
+                "options_neutral": True,
+                "option_boxes": {"topPct": 25, "botPct": 65, "leftPct": 4, "rightPct": 96, "optStartPct": 35, "optEndPct": 95},
+            },
+        )
+        assert r_solve.status_code == 200
+        body_s = r_solve.get_json()
+        assert body_s["auto_clicked"] is True and body_s["auto_click_transport"] == "monkey"
+        assert mock_clicker.tap_option.call_count == 1
+    finally:
+        client_s.close()
+
+    # 2. Salvage waits for complete 'alasan' before cutoff & never uses boilerplate
+    no_reason_buf = '{"letter":"B","answer":"Bintang","tier":"VERIFIED_FACT"'
+    assert salvage_early_buffer_commit(no_reason_buf, options={"B": "Bintang"}, require_complete_reason=True) is None
+    final_salv = salvage_early_buffer_commit(no_reason_buf, options={"B": "Bintang"}, require_complete_reason=False)
+    assert final_salv is not None
+    assert "paling sesuai dengan petunjuk soal" not in (final_salv.get("reasoning") or "").lower()
+
+    # 3. General Acrostic cipher deterministic solver
+    c_first = solve_cipher_deterministically(
+        'Gabungkan huruf awal dari "Bintang Indah Malam"',
+        {"A": "BIM", "B": "BAM", "C": "MIB", "D": "SIM"},
+    )
+    assert c_first is not None and c_first.verified_letter == "A"
+    c_last = solve_cipher_deterministically(
+        'Ambil huruf akhir dari "Surya Alam Nusantara"',
+        {"A": "SAN", "B": "AMA", "C": "NRA", "D": "URA"},
+    )
+    assert c_last is not None and c_last.verified_letter == "B"
+
+    # 4. Practice key-reveal 3-row Option A recovery & clean bounds
+    w, h = 540, 1200
+    prac_rev = Image.new("RGB", (w, h), (40, 158, 235))
+    dr = ImageDraw.Draw(prac_rev)
+    dr.rectangle((24, 280, 516, 740), fill=(255, 255, 255))
+    dr.rectangle((48, 315, 430, 345), fill=(35, 35, 35))
+    for idx in range(4):
+        oy1 = 376 + idx * 72
+        oy2 = oy1 + 60
+        fill_c = (205, 244, 220) if idx == 0 else (255, 255, 255)
+        out_c = (46, 180, 108) if idx == 0 else (210, 214, 220)
+        dr.rectangle((46, oy1, 494, oy2), outline=out_c, fill=fill_c, width=2)
+        dr.rectangle((66, oy1 + 22, 300, oy1 + 38), fill=(38, 38, 38))
+    lay_rev = sl.inspect_screen_layout(prac_rev)
+    assert lay_rev["sub_blocks"].options_top_frac < lay_rev["sub_blocks"].option_a_top_frac
+    assert lay_rev["sub_blocks"].blok_soal_bot_frac <= lay_rev["sub_blocks"].options_top_frac
+
+    # 5. Frontend JS Lobby/NO-CARD flicker guard, disconnect reset, & stacked settings list
+    html_src = tc_s.get(f"/?t={tok_s}").get_data(as_text=True)
+    assert "hasVisibleCardForReveal" in html_src
+    assert "function stopCapture()" in html_src
+    assert "wasPracticeSession" in html_src
+    assert "flex flex-col divide-y divide-slate-100 rounded-xl border border-slate-200 bg-white overflow-hidden" in html_src
+    assert "\u2014" not in html_src
+
 
 
 

@@ -48,9 +48,9 @@ QUIZ_JSON_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
         "letter": {"type": "string", "enum": ["A", "B", "C", "D"]},
+        "alasan": {"type": "string"},
         "answer": {"type": "string"},
         "tier": {"type": "string", "enum": CONFIDENCE_TIERS},
-        "alasan": {"type": "string"},
         "domain": {"type": "string", "enum": DOMAIN_ENUM},
         "question_type": {"type": "string", "enum": QUESTION_TYPE_ENUM},
         "has_alt_interpretation": {"type": "boolean"},
@@ -60,9 +60,9 @@ QUIZ_JSON_SCHEMA: dict[str, Any] = {
     },
     "required": [
         "letter",
+        "alasan",
         "answer",
         "tier",
-        "alasan",
         "domain",
         "question_type",
         "has_alt_interpretation",
@@ -475,9 +475,10 @@ def build_riddle_lateral_system_prompt(
         "(3) _CHECK_ACTION_PUN: 1-hop Indonesian everyday action/attribute sound-alike wordplay -> option; "
         "(4) ID wordplay, embedded syllables, or double-meaning dad-jokes, NOT serious metaphors.\n"
         "ANTI-FABRICATION RULE: Check all 4 options aloud carefully; NEVER invent or force fake puns and NEVER copy raw Indonesian option words into 'idioms'.\n"
-        "Think <=65 bullet words. Emit ONLY valid Letter-First JSON in this exact compact order:\n"
-        '{"letter":"A|B|C|D","tier":"HIGH_LOGIC|MODERATE_UNCERTAIN|LOW_GUESS",'
-        '"alasan":"<1 natural Bahasa Indonesia sentence <=12 words>",'
+        "Think <=65 bullet words. Emit ONLY valid Letter+Reason-First JSON in this exact compact order:\n"
+        '{"letter":"A|B|C|D",'
+        '"alasan":"<1 kalimat konkret Bahasa Indonesia 6-14 kata: jelaskan bunyi plesetan/fakta/logika; DILARANG frasa generik>",'
+        '"tier":"HIGH_LOGIC|MODERATE_UNCERTAIN|LOW_GUESS",'
         '"answer":"<exact option text>",'
         '"id_syn":["<=3 ID synonyms of core trait>"],'
         '"idioms":["<=3 pure EN idioms/phrases, NEVER raw ID options>"],'
@@ -550,11 +551,13 @@ def build_system_prompt(
     )
 
     output_rule = (
-        "5. LETTER-FIRST COMPACT JSON (NO QUESTION/OPTIONS COPY): Emit 'letter', 'answer', 'tier', and 'alasan' FIRST "
-        "(single crisp natural Bahasa Indonesia factual clause <=12 words, even when [WEB_CONTEXT] contains English snippets). Keys in exact order: "
-        '{"letter": "A|B|C|D", "answer": "<exact option text>", '
+        "5. LETTER+REASON-FIRST COMPACT JSON (NO QUESTION/OPTIONS COPY): Emit 'letter' and 'alasan' FIRST "
+        "(1 crisp, concrete natural Bahasa Indonesia sentence of 6-14 words naming the exact fact, formula, cipher rule, or wordplay; "
+        "NEVER use generic boilerplate like 'paling sesuai dengan petunjuk soal'). Keys in exact order: "
+        '{"letter": "A|B|C|D", '
+        '"alasan": "<1 kalimat konkret Bahasa Indonesia 6-14 kata>", '
+        '"answer": "<exact option text>", '
         f'"tier": "{"|".join(CONFIDENCE_TIERS)}", '
-        '"alasan": "<1 klausa fakta Bahasa Indonesia <=12 kata>", '
         f'"domain": "{"|".join(DOMAIN_ENUM)}", '
         f'"question_type": "{"|".join(QUESTION_TYPE_ENUM)}", "has_alt_interpretation": false, "alt_letter": "", '
         '"backup_letter": "<strongest backup != letter if unsure, else empty>", '

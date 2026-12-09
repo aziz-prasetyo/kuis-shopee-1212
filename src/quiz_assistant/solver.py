@@ -3254,6 +3254,7 @@ class QuizSolver:
                     snap_s["reasoning_buf"],
                     model_id=sl_s["model_id"],
                     options=ocr_options,
+                    require_complete_reason=(now_s < (ensemble_cutoff - 0.35)),
                 )
                 if salv_s is not None:
                     print(
@@ -4406,6 +4407,7 @@ class QuizSolver:
                         snap_s["reasoning_buf"],
                         model_id=mid_s,
                         options=ocr_options,
+                        require_complete_reason=(now_s < (dual_cutoff - 0.35)),
                     )
                     if salv_s is not None:
                         print(
@@ -4620,6 +4622,7 @@ class QuizSolver:
                         snap_b["reasoning_buf"],
                         model_id=mid_b,
                         options=ocr_options,
+                        require_complete_reason=(now < (branch_b_stop - 0.35)),
                     )
                     if salv_b is not None:
                         print(
@@ -7294,11 +7297,25 @@ class QuizSolver:
                 or len(opt_body) > len(body)
             ):
                 body = opt_body
-        if not reasoning or reasoning in ("-", "\u2014", "--", "n/a", "null"):
-            if body:
-                reasoning = f"Pilihan {letter} ({body}) paling sesuai dengan petunjuk soal."
+        if (
+            not reasoning
+            or reasoning in ("-", "\u2014", "--", "n/a", "null")
+            or "paling sesuai dengan petunjuk soal" in reasoning.lower()
+        ):
+            r_idioms = [str(x).strip() for x in (result.get("idioms") or []) if str(x).strip()]
+            r_en_map = result.get("option_en_map") if isinstance(result.get("option_en_map"), dict) else {}
+            if math_res is not None and math_res.verified_letter == letter:
+                reasoning = f"Hasil hitungan {math_res.formula} tepat menghasilkan {body or letter}."
+            elif cipher_res is not None and cipher_res.verified_letter == letter:
+                reasoning = f"Aturan sandi {cipher_res.method} membentuk '{body or letter}'."
+            elif r_idioms:
+                reasoning = f"Cocok dengan makna/bunyi '{r_idioms[0]}' terhadap opsi {letter} ({body or letter})."
+            elif letter in r_en_map and r_en_map.get(letter):
+                reasoning = f"Terjemahan '{r_en_map[letter]}' pada opsi {letter} cocok dengan predikat soal."
+            elif body:
+                reasoning = f"Opsi {letter} ({body}) cocok langsung dengan fakta inti pertanyaan."
             else:
-                reasoning = f"Pilihan {letter} dipilih berdasarkan logika tercepat dari pembacaan soal."
+                reasoning = f"Opsi {letter} dipilih berdasarkan kecocokan fakta dan opsi layar."
 
         # Bidirectional Deterministic Phonetic Rescue Against Literal Metaphor Decoys
         r_kind_cur = _riddle_kind(risk_reason)
@@ -7575,10 +7592,12 @@ class QuizSolver:
                     "ts": time.time(),
                 }
 
-        web_tag = " + WebSearch" if (result.get("search_used") and s_mode != "off") else ""
-        if result.get("search_used") and s_mode != "off":
+        search_q_clean = str(result.get("search_query") or "").strip()
+        has_real_search = bool(result.get("search_used") and s_mode != "off" and search_q_clean)
+        web_tag = " + WebSearch" if has_real_search else ""
+        if has_real_search:
             print(
-                f"[SEARCH] q='{(result.get('search_query') or '')[:80]}' "
+                f"[SEARCH] q='{search_q_clean[:80]}' "
                 f"win={result.get('search_provider') or 'none'} {int(result.get('search_ms', 0))}ms "
                 f"diag=[{result.get('search_diag') or '-'}]",
                 flush=True,

@@ -346,6 +346,8 @@ def create_app(
                 print(ac_msg, flush=True)
                 _emit_route_log(ac_msg, "info")
                 event_bus.emit("state", {"auto_click": ac_enabled})
+                if ac_enabled and hasattr(_adb_clicker, "warmup"):
+                    threading.Thread(target=_adb_clicker.warmup, daemon=True).start()
             if payload.get("reset_auto_click_history"):
                 with _auto_click_lock:
                     _auto_clicked_keys.clear()
@@ -508,7 +510,8 @@ def create_app(
         vp_norm = payload.get("viewport_norm")
         res = _adb_clicker.tap_option(letter, opt_boxes, viewport_norm=vp_norm)
         if res.get("ok"):
-            msg = f"[AUTO-CLICK] Tap {res['letter']} ({res['x']},{res['y']}) in {res['ms']}ms"
+            tr_tag = str(res.get("transport") or "exec")
+            msg = f"[AUTO-CLICK:{tr_tag}] Tap {res['letter']} ({res['x']},{res['y']}) in {res['ms']}ms"
             print(msg, flush=True)
             _emit_route_log(msg, "info")
         elif res.get("error"):
@@ -523,6 +526,8 @@ def create_app(
             return jsonify({"error": "unauthorized"}), 403
         try:
             ok, codes, ms, bal = solver.client.warmup_pool()
+            if _get_auto_click() and hasattr(_adb_clicker, "warmup"):
+                threading.Thread(target=_adb_clicker.warmup, daemon=True).start()
             if ok and isinstance(ms, (int, float)) and int(ms) > 0:
                 last_tls_ms[0] = int(round(float(ms)))
                 event_bus.emit("state", {"tls_ms": last_tls_ms[0]})
@@ -745,6 +750,75 @@ def create_app(
                 last_tls_ms[0] = min(999, llm_ms_val)
             if last_tls_ms[0] > 0:
                 body.setdefault("tls_ms", last_tls_ms[0])
+
+            # Direct zero-round-trip backend ADB auto-click dispatch
+            ltr_tap = str(body.get("letter") or "").strip().upper()[:1]
+            eff_smode = str(payload.get("session_mode") or body.get("session_mode") or "").strip().upper()
+            if not eff_smode:
+                eff_smode = "SPECTATOR" if body.get("spectator") else "ACTIVE"
+            opts_neutral = payload.get("options_neutral", True)
+            if isinstance(opts_neutral, str):
+                opts_neutral = opts_neutral.strip().lower() not in ("0", "false", "no")
+            opt_boxes_arg = payload.get("option_boxes") or payload.get("option_norm_boxes")
+            vp_norm_arg = payload.get("viewport_norm")
+            if (
+                _get_auto_click()
+                and ltr_tap in ("A", "B", "C", "D")
+                and not body.get("ignored")
+                and not body.get("skip")
+                and not body.get("already_solved")
+                and body.get("phase") != "QUESTION_ONLY"
+                and eff_smode in ("ACTIVE", "PRACTICE")
+                and not body.get("spectator")
+                and bool(opts_neutral)
+                and isinstance(opt_boxes_arg, dict)
+                and bool(opt_boxes_arg)
+            ):
+                q_tap_key = str(body.get("question_key") or body.get("question") or "").strip()[:64]
+                do_direct_tap = False
+                with _auto_click_lock:
+                    if (not q_tap_key) or (q_tap_key not in _auto_clicked_keys):
+                        if q_tap_key:
+                            _auto_clicked_keys.append(q_tap_key)
+                        do_direct_tap = True
+                if do_direct_tap:
+                    tap_done_ev = threading.Event()
+                    tap_out: dict[str, Any] = {}
+
+                    def _run_direct_tap() -> None:
+                        try:
+                            res_t = _adb_clicker.tap_option(ltr_tap, opt_boxes_arg, viewport_norm=vp_norm_arg)
+                            tap_out.update(res_t or {})
+                            if res_t and res_t.get("ok"):
+                                tr_t = str(res_t.get("transport") or "exec")
+                                t_msg = f"[AUTO-CLICK:{tr_t}] Tap {res_t['letter']} ({res_t['x']},{res_t['y']}) in {res_t['ms']}ms"
+                                print(t_msg, flush=True)
+                                _emit_route_log(t_msg, "info")
+                            elif res_t and res_t.get("error"):
+                                e_msg = f"[AUTO-CLICK-ERR] {ltr_tap}: {res_t['error']}"
+                                print(e_msg, flush=True)
+                                _emit_route_log(e_msg, "warn")
+                        except Exception as exc_tap:
+                            tap_out["error"] = str(exc_tap)
+                        finally:
+                            tap_done_ev.set()
+
+                    threading.Thread(target=_run_direct_tap, daemon=True, name="adb-direct-tap").start()
+                    if tap_done_ev.wait(timeout=0.12):
+                        if tap_out.get("ok"):
+                            body["auto_clicked"] = True
+                            body["auto_click_ms"] = int(tap_out.get("ms") or 0)
+                            body["auto_click_transport"] = str(tap_out.get("transport") or "monkey")
+                        else:
+                            body["auto_clicked"] = False
+                            if q_tap_key:
+                                with _auto_click_lock:
+                                    if q_tap_key in _auto_clicked_keys:
+                                        _auto_clicked_keys.remove(q_tap_key)
+                    else:
+                        body["auto_clicked"] = True
+                        body["auto_click_ms"] = 0
+                        body["auto_click_transport"] = "async"
         if isinstance(body, dict) and not isinstance(sys.stdout, _StdoutEventTee):
             phase_b = str(body.get("phase") or "")
             if phase_b == "FULL_CARD":

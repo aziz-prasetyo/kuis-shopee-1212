@@ -19,7 +19,7 @@ _MORSE_MAP: dict[str, str] = {
 
 _CIPHER_CUE_RE = re.compile(
     r"\b(?:caesar|rot[\s\-]*\d+|atbash|morse|sandi|kode|dekode|enkripsi|a1z26|"
-    r"dibalik|kebalikan|akrostik|huruf\s+(?:pertama|awal|terakhir)|sisipan|"
+    r"dibalik|kebalikan|akrostik|inisial|huruf\s+(?:pertama|awal|terakhir|akhir)|sisipan|"
     r"geser\s+\d+|terjemahkan)\b",
     re.I,
 )
@@ -28,7 +28,7 @@ _PAIR_EXAMPLE_RE = re.compile(
     r"([A-Za-z]{2,20})\s*(?:->|→|=|menjadi|jadi|:)\s*([A-Za-z]{2,20})",
     re.I,
 )
-_TARGET_QUOTE_RE = re.compile(r'["\u201c\u2018\']([A-Za-z0-9\s.\-]{2,40})["\u201d\u2019\']')
+_TARGET_QUOTE_RE = re.compile(r'["\u201c\u2018\']([A-Za-z0-9\s.\-]{2,80})["\u201d\u2019\']')
 
 
 @dataclass(frozen=True)
@@ -309,18 +309,32 @@ def solve_cipher_deterministically(
                         summary=f"[CIPHER_VERIFIED] {lbl}('{tgt}') -> '{dec}' = {ltr}. {ans}",
                     )
 
-        acro = extract_acrostic(tgt, last_letter=("terakhir" in q.lower()))
-        if acro and ("akrostik" in q.lower() or "huruf pertama" in q.lower() or "huruf terakhir" in q.lower()):
-            candidates["acrostic"] = acro
-            ltr, ans = _match_decoded_to_options(acro, clean_opts)
-            if ltr:
-                return CipherResult(
-                    method="acrostic",
-                    decoded_candidates=candidates,
-                    verified_letter=ltr,
-                    verified_answer=ans,
-                    summary=f"[CIPHER_VERIFIED] acrostic('{tgt}') -> '{acro}' = {ltr}. {ans}",
-                )
+    q_low = q.lower()
+    is_acro_last = bool(re.search(r"\bhuruf\s+(?:akhir|terakhir)\b", q_low))
+    is_acro_first = bool(re.search(r"\b(?:akrostik|inisial|huruf\s+(?:awal|pertama))\b", q_low))
+    if is_acro_first or is_acro_last:
+        acro_targets = list(_TARGET_QUOTE_RE.findall(q))
+        for t_extra in targets[:6]:
+            if t_extra not in acro_targets:
+                acro_targets.append(t_extra)
+        if not acro_targets:
+            m_phrase = re.search(r"\b(?:dari|kata|kalimat|frasa)\s+([A-Za-z][A-Za-z\s\-]{4,70})", q, re.I)
+            if m_phrase:
+                acro_targets.append(m_phrase.group(1).strip())
+        for atgt in acro_targets[:6]:
+            acro = extract_acrostic(atgt.strip(), last_letter=is_acro_last)
+            if acro:
+                lbl_a = "acrostic_last" if is_acro_last else "acrostic_first"
+                candidates[lbl_a] = acro
+                ltr, ans = _match_decoded_to_options(acro, clean_opts)
+                if ltr:
+                    return CipherResult(
+                        method=lbl_a,
+                        decoded_candidates=candidates,
+                        verified_letter=ltr,
+                        verified_answer=ans,
+                        summary=f"[CIPHER_VERIFIED] {lbl_a}('{atgt.strip()}') -> '{acro}' = {ltr}. {ans}",
+                    )
 
     if not candidates:
         return None
