@@ -1668,8 +1668,11 @@
       const vp = (activeViewport && activeViewport.w > 0) ? activeViewport : null;
       const vidW = (video && video.videoWidth) || (vp ? vp.w : 1);
       const vidH = (video && video.videoHeight) || (vp ? vp.h : 1);
-      const viewportNorm = (vp && vidW > 0 && vidH > 0)
-        ? { x: vp.x / vidW, y: vp.y / vidH, w: vp.w / vidW, h: vp.h / vidH }
+      const pf = (vp && vp.phoneFrame && vp.phoneFrame.w > 0 && vp.phoneFrame.h > 0)
+        ? vp.phoneFrame
+        : { x: 0, y: 0, w: vidW, h: vidH };
+      const viewportNorm = (vp && pf.w > 0 && pf.h > 0)
+        ? { x: (vp.x - pf.x) / pf.w, y: (vp.y - pf.y) / pf.h, w: vp.w / pf.w, h: vp.h / pf.h }
         : { x: 0, y: 0, w: 1, h: 1 };
 
       fetch('/adb/tap', {
@@ -2488,63 +2491,83 @@
         }
       }
 
-      // Stage-0B: Re-sample to trim Android top status bar (<= 5.5%) and bottom nav bar (<= 6.5%)
+      // Stage-0B: Keep phoneFrameRect uncropped for ADB coordinate normalization,
+      // then trim black Android top notification bar (<= 10%) and bottom nav bar (<= 10%).
+      const pfVy = (!titleBarTrimmed && vy <= rawH * 0.10 && (rawH - vy2) <= rawH * 0.10 && (vw / Math.max(1, rawH)) >= 0.38 && (vw / Math.max(1, rawH)) <= 0.62)
+        ? 0
+        : vy;
+      const pfVh = (pfVy === 0) ? rawH : vh;
+      const phoneFrame = { x: vx, y: pfVy, w: vw, h: pfVh };
+
       vpCtx.drawImage(video, vx, vy, vw, vh, 0, 0, W, H);
       const sbData = vpCtx.getImageData(0, 0, W, H).data;
-      const maxAndroidTopRows = Math.max(3, Math.ceil(H * 0.055));
-      let androidTopRows = 0;
-      for (let y = 0; y < maxAndroidTopRows; y++) {
-        let sumL = 0, sumC = 0, darkCnt = 0;
-        for (let x = 0; x < W; x++) {
+      const xStart = Math.max(0, Math.floor(W * 0.10));
+      const xEnd = Math.min(W, Math.ceil(W * 0.90));
+      const rowSampleSpan = Math.max(1, xEnd - xStart);
+      const isRowBlackBar = (y) => {
+        let darkCnt = 0, appCnt = 0;
+        for (let x = xStart; x < xEnd; x++) {
           const idx = (y * W + x) * 4;
           const r = sbData[idx], g = sbData[idx + 1], b = sbData[idx + 2];
-          const luma = 0.299 * r + 0.587 * g + 0.114 * b;
-          const chroma = Math.max(r, g, b) - Math.min(r, g, b);
-          sumL += luma;
-          sumC += chroma;
-          if (luma < 55) darkCnt++;
+          if (r <= 36 && g <= 36 && b <= 36) darkCnt++;
+          const isAppColor = (r > 195 && g >= 65 && g <= 165 && (r - b) > 85)
+            || (b > 130 && (b - r) >= 35)
+            || (r >= 230 && g >= 230 && b >= 230);
+          if (isAppColor) appCnt++;
         }
-        if ((darkCnt / W) >= 0.68 && (sumL / W) < 48 && (sumC / W) < 32) {
-          androidTopRows = y + 1;
+        return {
+          darkRatio: darkCnt / rowSampleSpan,
+          appRatio: appCnt / rowSampleSpan,
+        };
+      };
+
+      const maxAndroidTopRows = Math.max(3, Math.ceil(H * 0.10));
+      let androidTopRows = 0;
+      let appRun = 0;
+      for (let y = 0; y < maxAndroidTopRows; y++) {
+        const st = isRowBlackBar(y);
+        if (st.darkRatio < 0.25 && st.appRatio >= 0.50) {
+          appRun++;
+          if (appRun >= 3) break;
         } else {
-          break;
+          appRun = 0;
+          if (st.darkRatio >= 0.55) {
+            androidTopRows = y + 1;
+          }
         }
       }
       if (androidTopRows >= 2) {
-        const topBarPx = Math.min(Math.round(vh * 0.055), Math.round((androidTopRows / H) * vh));
+        const topBarPx = Math.min(Math.round(vh * 0.10), Math.round((androidTopRows / H) * vh));
         vy += topBarPx;
         vh = Math.max(40, vy2 - vy);
         statusBarTrimmed = true;
       }
 
-      const minNavStartRow = Math.floor(H * 0.935);
+      const maxAndroidBotRows = Math.max(3, Math.ceil(H * 0.10));
       let androidBotRows = 0;
-      for (let y = H - 1; y >= minNavStartRow; y--) {
-        let sumL = 0, sumC = 0, darkCnt = 0;
-        for (let x = 0; x < W; x++) {
-          const idx = (y * W + x) * 4;
-          const r = sbData[idx], g = sbData[idx + 1], b = sbData[idx + 2];
-          const luma = 0.299 * r + 0.587 * g + 0.114 * b;
-          const chroma = Math.max(r, g, b) - Math.min(r, g, b);
-          sumL += luma;
-          sumC += chroma;
-          if (luma < 55) darkCnt++;
-        }
-        if ((darkCnt / W) >= 0.68 && (sumL / W) < 48 && (sumC / W) < 32) {
-          androidBotRows++;
+      appRun = 0;
+      for (let off = 0; off < maxAndroidBotRows; off++) {
+        const y = H - 1 - off;
+        const st = isRowBlackBar(y);
+        if (st.darkRatio < 0.25 && st.appRatio >= 0.50) {
+          appRun++;
+          if (appRun >= 3) break;
         } else {
-          break;
+          appRun = 0;
+          if (st.darkRatio >= 0.55) {
+            androidBotRows = off + 1;
+          }
         }
       }
-      if (androidBotRows >= 3) {
-        const botBarPx = Math.min(Math.round(vh * 0.065), Math.round((androidBotRows / H) * vh));
+      if (androidBotRows >= 2) {
+        const botBarPx = Math.min(Math.round(vh * 0.10), Math.round((androidBotRows / H) * vh));
         vy2 = Math.max(vy + 40, vy2 - botBarPx);
         vh = vy2 - vy;
         statusBarTrimmed = true;
       }
 
       const trimmed = titleBarTrimmed || statusBarTrimmed || (vx > rawW * 0.015) || (vy > rawH * 0.015) || (vw < rawW * 0.985) || (vh < rawH * 0.985);
-      activeViewport = { x: vx, y: vy, w: vw, h: vh, trimmed, titleBarTrimmed, statusBarTrimmed };
+      activeViewport = { x: vx, y: vy, w: vw, h: vh, trimmed, titleBarTrimmed, statusBarTrimmed, phoneFrame };
       if (scrcpyViewportInfo) {
         scrcpyViewportInfo.textContent = `${Math.round(vw)}×${Math.round(vh)}${statusBarTrimmed ? ' · Pure-App' : ''}`;
       }
@@ -2744,8 +2767,8 @@
       const data = scCtx.getImageData(0, 0, W, H).data;
       const isPractice = detectPracticeOuterBackground(data, W, H);
 
-      const yMin = Math.ceil(H * 0.175);
-      const yMax = Math.floor(H * 0.840);
+      const yMin = Math.ceil(H * 0.210);
+      const yMax = Math.floor(H * 0.850);
       const rowFlags = new Uint8Array(H);
       const marginFlags = new Uint8Array(H);
       const rowLeft = new Uint8Array(H);
@@ -2766,17 +2789,18 @@
 
           const isOrangeBg = (!isPractice) && (r > 205 && g >= 75 && g <= 155 && (g - b) >= 25 && (r - b) > 100);
           const isBlueBg = (b > 155 && (b - r) > 45 && (b - g) > 15);
-          const isWhiteSurface = (luma >= 198 && chroma < 42);
+          const isPureWhite = (r >= 238 && g >= 238 && b >= 238 && chroma <= 18);
+          const isWhiteSurface = isPureWhite || (luma >= 216 && chroma <= 28);
           const isRedOrGreenFill = (g > 85 && (g - r) >= 12 && (g - b) >= 8)
             || (r > 155 && (r - g) >= 14 && (r - b) >= 14 && Math.abs(g - b) < 55);
           const isCardInterior = (!isOrangeBg && !isBlueBg) && (
             isWhiteSurface ||
-            (luma < 198 && chroma < 45) ||
+            (luma < 216 && chroma < 45) ||
             isRedOrGreenFill
           );
 
           if (isBlueBg && x >= 15 && x <= 84) blueBtnPx++;
-          if (isWhiteSurface) {
+          if (isPureWhite) {
             if (x <= 18) leftWhite++;
             if (x >= 81) rightWhite++;
             if (firstCardX === -1) firstCardX = x;
@@ -2786,7 +2810,7 @@
         }
 
         const spanX = (firstCardX !== -1 && lastCardX > firstCardX) ? (lastCardX - firstCardX + 1) : 0;
-        const hasMargins = (leftWhite >= 2 && rightWhite >= 2 && spanX >= 78);
+        const hasMargins = (leftWhite >= 2 && rightWhite >= 2 && spanX >= 68);
         if (hasMargins) {
           marginFlags[y] = 1;
           rowLeft[y] = firstCardX;
@@ -2847,8 +2871,10 @@
           return { found: false };
         }
 
+        const midY0 = bestStart + Math.floor(bestLen * 0.20);
+        const midY1 = bestStart + Math.floor(bestLen * 0.80);
         const leftVals = [], rightVals = [];
-        for (let y = bestStart; y < bestStart + bestLen; y++) {
+        for (let y = midY0; y < midY1; y++) {
           if (marginFlags[y] === 1) {
             leftVals.push(rowLeft[y]);
             rightVals.push(rowRight[y]);
@@ -2856,16 +2882,16 @@
         }
         leftVals.sort((a, b) => a - b);
         rightVals.sort((a, b) => a - b);
-        const snapL = leftVals.length ? leftVals[Math.floor(leftVals.length * 0.25)] : 4;
-        const snapR = rightVals.length ? rightVals[Math.floor(rightVals.length * 0.75)] : 96;
-        const leftPct = Math.max(2, Math.min(18, snapL - 1));
-        const rightPct = Math.min(98, Math.max(82, snapR + 1));
+        const snapL = leftVals.length ? leftVals[Math.floor(leftVals.length * 0.5)] : 4;
+        const snapR = rightVals.length ? rightVals[Math.floor(rightVals.length * 0.5)] : 96;
+        const leftPct = Math.max(2, Math.min(18, Math.round(snapL * 10) / 10));
+        const rightPct = Math.min(98, Math.max(82, Math.round((snapR + 1) * 10) / 10));
 
         const x0 = Math.max(leftPct + 3, 8);
         const x1 = Math.min(rightPct - 3, 92);
         const innerW = Math.max(1, x1 - x0 + 1);
-        const topPct = Math.max(18, Math.floor((bestStart / H) * 100));
-        const botPct = Math.min(82, Math.ceil(((bestStart + bestLen) / H) * 100));
+        const topPct = Math.max(21, Math.round(((bestStart / H) * 100) * 10) / 10);
+        const botPct = Math.min(85, Math.round((((bestStart + bestLen) / H) * 100) * 10) / 10);
 
         // Stage-0B Active blue stats card in y = 8.0%..19.5% vs Spectator stacked white cards
         let upperStackedCards = 0, inUCard = false, blueStatsPx = 0, totalStatsPx = 0;
@@ -3130,7 +3156,7 @@
           specPillTopPct = 0;
           specPillBotPct = 0;
         }
-        const minOptTopCap = (isPractice && !hasBlueTimerBar) ? 17.5 : (isSpectator ? 35.0 : 31.5);
+        const minOptTopCap = (isPractice && !hasBlueTimerBar) ? 8.0 : (isSpectator ? 35.0 : 31.5);
         const maxOptTopCap = hasSpectatorPill ? Math.max(46.5, specPillBotPct + 3.0) : (isSpectator ? 44.5 : 40.0);
 
         let pitchP = optPitches.length > 0
@@ -3160,14 +3186,12 @@
         const fixedMaskPct = isSpectator ? 14.5 : 17.6;
         let maskEndPct = fixedMaskPct;
         if (isPractice && !hasBlueTimerBar) {
-          maskEndPct = (questionFirstInkRel > 0)
-            ? Math.max(2.0, Math.min(5.0, Math.round((questionFirstInkRel - 0.012) * 1000) / 10))
-            : 4.0;
+          maskEndPct = 0;
         } else if (questionFirstInkRel > 0 && (questionFirstInkRel - 0.012) < (fixedMaskPct / 100)) {
           maskEndPct = Math.min(fixedMaskPct, Math.max(8.5, Math.round((questionFirstInkRel - 0.012) * 1000) / 10));
         }
 
-        const candLowerCap = (isPractice && !hasBlueTimerBar) ? 18.0 : 33.0;
+        const candLowerCap = (isPractice && !hasBlueTimerBar) ? 8.0 : 33.0;
         let candOptAPct = firstOptContainerRel > 0 ? Math.round(firstOptContainerRel * 1000) / 10 : -1;
         if (brightOptionRuns.length > 0) {
           const brightTopPct = Math.round(brightOptionRuns[0].y1 * 1000) / 10;
@@ -3450,11 +3474,12 @@
 
       const ix = cx + Math.round(cwBox * 0.04);
       const iw = Math.round(cwBox * 0.92);
-      const maskFrac = (cardLayout.found ? cardLayout.maskEndPct : 17.6) / 100;
+      const hasTimerMask = !cardLayout.found || (cardLayout.maskEndPct > 1.5);
+      const maskFrac = hasTimerMask ? ((cardLayout.found ? cardLayout.maskEndPct : 17.6) / 100) : 0;
       const yMaskTop = cy;
-      const yMaskEnd = cy + Math.round(chBox * maskFrac);
+      const yMaskEnd = hasTimerMask ? (cy + Math.round(chBox * maskFrac)) : (cy + 2);
       let nextRightBadgeY = cy + 2;
-      if (!cardLayout.found || maskFrac > 0.055) {
+      if (hasTimerMask) {
         nextRightBadgeY = _drawZoneBox(ix, yMaskTop, iw, Math.max(6, yMaskEnd - yMaskTop), "#94a3b8", "MASK TIMER/INFO", true, nextRightBadgeY, 'right-edge');
       }
 
@@ -4419,8 +4444,11 @@
           optStartPct: cardLayout.optStartPct,
           optEndPct: cardLayout.optEndPct
         } : null;
-        const directVpNorm = (vp && vw > 0 && vh > 0 && video.videoWidth > 0 && video.videoHeight > 0)
-          ? { x: vp.x / video.videoWidth, y: vp.y / video.videoHeight, w: vw / video.videoWidth, h: vh / video.videoHeight }
+        const pf = (vp && vp.phoneFrame && vp.phoneFrame.w > 0 && vp.phoneFrame.h > 0)
+          ? vp.phoneFrame
+          : { x: 0, y: 0, w: video.videoWidth || 1, h: video.videoHeight || 1 };
+        const directVpNorm = (vp && vw > 0 && vh > 0 && pf.w > 0 && pf.h > 0)
+          ? { x: (vp.x - pf.x) / pf.w, y: (vp.y - pf.y) / pf.h, w: vw / pf.w, h: vh / pf.h }
           : { x: 0, y: 0, w: 1, h: 1 };
         const optionsNeutral = Boolean(!preCheck.isAnswerReveal && (preCheck.optBlueRatio || 0) < 0.025);
 

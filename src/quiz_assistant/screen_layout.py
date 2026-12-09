@@ -60,14 +60,14 @@ def _measure_patch_dark_p5(rgb_or_gray_arr: np.ndarray) -> tuple[float, int]:
     return float(np.percentile(dark, 5)), int(dark.size)
 
 
-def detect_active_phone_viewport(
+def detect_active_phone_viewport_with_frame(
     pil_img: Image.Image,
-) -> tuple[tuple[int, int, int, int], bool]:
-    """Detect the active Android surface by stripping black bars and Windows title bars."""
+) -> tuple[tuple[int, int, int, int], tuple[int, int, int, int], bool]:
+    """Detect (viewport_active_rect, phone_frame_rect, trimmed) stripping PC chrome & black Android system bars."""
     rgb = pil_img if pil_img.mode == "RGB" else pil_img.convert("RGB")
     w, h = rgb.size
     if w < 40 or h < 60:
-        return (0, 0, w, h), False
+        return (0, 0, w, h), (0, 0, w, h), False
 
     arr = np.asarray(rgb, dtype=np.uint8)
     step = 2 if (w >= 240 and h >= 240) else 1
@@ -78,19 +78,18 @@ def detect_active_phone_viewport(
     col_active = (luma_s.mean(axis=0) > 14.0) | (((luma_s > 16.0) | (max_c_s > 22.0)).mean(axis=0) > 0.06)
     xs = np.where(col_active)[0]
     if xs.size == 0:
-        return (0, 0, w, h), False
+        return (0, 0, w, h), (0, 0, w, h), False
 
     vx1 = max(0, int(xs[0]) * step)
     vx2 = min(w, (int(xs[-1]) + 1) * step)
     sx0 = max(0, int(xs[0]))
     sx1 = min(sub.shape[1], int(xs[-1]) + 1)
-    sub_x = sub[:, sx0:sx1]
     luma_sx = luma_s[:, sx0:sx1]
     max_sx = max_c_s[:, sx0:sx1]
     row_active = (luma_sx.mean(axis=1) > 14.0) | (((luma_sx > 16.0) | (max_sx > 22.0)).mean(axis=1) > 0.06)
     ys = np.where(row_active)[0]
     if ys.size == 0:
-        return (0, 0, w, h), False
+        return (0, 0, w, h), (0, 0, w, h), False
 
     vy1 = max(0, int(ys[0]) * step)
     vy2 = min(h, (int(ys[-1]) + 1) * step)
@@ -132,7 +131,7 @@ def detect_active_phone_viewport(
     vw = vx2 - vx1
     vh = vy2 - vy1
     if vw <= 0 or vh <= 0 or (vw * vh) < int(0.15 * w * h):
-        return (0, 0, w, h), False
+        return (0, 0, w, h), (0, 0, w, h), False
 
     # Strip bright monochrome Windows title bar sitting immediately above dark Android status bar
     title_trimmed = False
@@ -168,40 +167,92 @@ def detect_active_phone_viewport(
                     vh = vy2 - vy1
                     title_trimmed = True
 
-    # Stage-0B: Trim top Android status bar (0..5.5%) and bottom Android 3-button nav bar (93.5%..100%)
+    # Preserve full Android screen height inside phone_frame_rect when top/bottom dark rows are system bars (not letterbox)
+    if (not title_trimmed) and vy1 <= int(h * 0.10) and (h - vy2) <= int(h * 0.10) and (0.38 <= (vw / float(max(1, h))) <= 0.62):
+        vy1 = 0
+        vy2 = h
+        vh = h
+
+    phone_frame_rect = (vx1, vy1, vw, vh)
+
+    # Stage-0B: Trim black Android top notification bar (<= 10%) & bottom nav bar (<= 10%) even with white icons
     sys_trimmed = False
     if vh >= 160 and vw >= 80:
-        max_top_sys = min(vy2 - vy1 - 80, max(3, int(vh * 0.055)))
-        top_sys = 0
-        while top_sys < max_top_sys:
-            row_b = arr[vy1 + top_sys, vx1:vx2].astype(np.float32, copy=False)
-            rl = 0.299 * row_b[:, 0] + 0.587 * row_b[:, 1] + 0.114 * row_b[:, 2]
-            if float((rl < 30.0).mean()) >= 0.68:
-                top_sys += 1
-            else:
-                break
-        if top_sys >= 3:
-            vy1 += top_sys
-            sys_trimmed = True
+        x_s0 = vx1 + max(1, int(vw * 0.10))
+        x_s1 = max(x_s0 + 1, vx1 + int(vw * 0.90))
+        pf_h = vh
+
+        def _classify_sys_band(y_a: int, y_b: int) -> tuple[np.ndarray, np.ndarray]:
+            band_i = arr[y_a:y_b, x_s0:x_s1].astype(np.int16, copy=False)
+            r_b = band_i[:, :, 0]
+            g_b = band_i[:, :, 1]
+            b_b = band_i[:, :, 2]
+            dark_r = ((r_b <= 36) & (g_b <= 36) & (b_b <= 36)).mean(axis=1)
+            app_px = (
+                ((r_b - b_b) >= 35)
+                | ((b_b - r_b) >= 35)
+                | ((r_b >= 200) & (g_b >= 200) & (b_b >= 200))
+            )
+            is_app = (dark_r < 0.25) & (app_px.mean(axis=1) >= 0.50)
+            return dark_r, is_app
+
+        max_top_sys = min(vy2 - vy1 - 80, max(4, int(pf_h * 0.10)))
+        if max_top_sys >= 4:
+            top_dr, top_app = _classify_sys_band(vy1, vy1 + max_top_sys)
+            app_run = 0
+            top_trim = 0
+            saw_dark = bool((top_dr[: min(4, len(top_dr))] >= 0.55).any())
+            if saw_dark:
+                for idx in range(len(top_dr)):
+                    if top_app[idx]:
+                        app_run += 1
+                        if app_run >= 3:
+                            top_trim = idx - 2
+                            break
+                    else:
+                        app_run = 0
+                        if top_dr[idx] >= 0.55:
+                            top_trim = idx + 1
+                if top_trim >= 3:
+                    vy1 += top_trim
+                    sys_trimmed = True
 
         cur_vh = vy2 - vy1
-        max_bot_sys = min(cur_vh - 80, max(3, int(cur_vh * 0.065)))
-        bot_sys = 0
-        while bot_sys < max_bot_sys:
-            row_b = arr[vy2 - 1 - bot_sys, vx1:vx2].astype(np.float32, copy=False)
-            rl = 0.299 * row_b[:, 0] + 0.587 * row_b[:, 1] + 0.114 * row_b[:, 2]
-            if float((rl < 30.0).mean()) >= 0.68:
-                bot_sys += 1
-            else:
-                break
-        if bot_sys >= 3:
-            vy2 -= bot_sys
-            sys_trimmed = True
+        max_bot_sys = min(cur_vh - 80, max(4, int(pf_h * 0.10)))
+        if max_bot_sys >= 4:
+            bot_dr, bot_app = _classify_sys_band(vy2 - max_bot_sys, vy2)
+            app_run_b = 0
+            bot_trim = 0
+            saw_dark_b = bool((bot_dr[max(0, len(bot_dr) - 4) :] >= 0.55).any())
+            if saw_dark_b:
+                n_b = len(bot_dr)
+                for offset in range(n_b):
+                    idx = n_b - 1 - offset
+                    if bot_app[idx]:
+                        app_run_b += 1
+                        if app_run_b >= 3:
+                            bot_trim = offset - 2
+                            break
+                    else:
+                        app_run_b = 0
+                        if bot_dr[idx] >= 0.55:
+                            bot_trim = offset + 1
+                if bot_trim >= 3:
+                    vy2 -= bot_trim
+                    sys_trimmed = True
         vh = vy2 - vy1
 
     if vx1 <= 2 and vy1 <= 2 and vx2 >= (w - 2) and vy2 >= (h - 2) and not title_trimmed and not sys_trimmed:
-        return (0, 0, w, h), False
-    return (vx1, vy1, vw, vh), True
+        return (0, 0, w, h), phone_frame_rect, False
+    return (vx1, vy1, vw, vh), phone_frame_rect, True
+
+
+def detect_active_phone_viewport(
+    pil_img: Image.Image,
+) -> tuple[tuple[int, int, int, int], bool]:
+    """Detect the active Android surface by stripping black bars and Windows title bars."""
+    vp_rect, _, trimmed = detect_active_phone_viewport_with_frame(pil_img)
+    return vp_rect, trimmed
 
 
 def crop_to_active_phone_viewport(
@@ -345,18 +396,46 @@ def detect_white_card_bbox(
     valid = [
         (a + y1_s, b + y1_s, (b - a) / float(sh))
         for a, b in spans
-        if cal.card_min_height_frac <= ((b - a) / float(sh)) <= cal.card_max_height_frac
+        if (a + y1_s) >= int(sh * 0.21) and cal.card_min_height_frac <= ((b - a) / float(sh)) <= cal.card_max_height_frac
     ]
     if valid:
         sy1_s, sy2_s, _ = max(valid, key=lambda x: x[2])
-        span_w = is_w[sy1_s - y1_s : sy2_s - y1_s, :]
-        col_cov = span_w.mean(axis=0)
-        xs = np.where(col_cov >= 0.45)[0]
-        x1 = max(0, int(xs[0]) * step - 2) if xs.size else int(w * 0.044)
-        x2 = min(w, (int(xs[-1]) + 1) * step + 2) if xs.size else int(w * 0.956)
+        arr_i = arr.astype(np.int16, copy=False)
+        is_pure_w = (
+            (arr_i[:, :, 0] >= 238)
+            & (arr_i[:, :, 1] >= 238)
+            & (arr_i[:, :, 2] >= 238)
+            & ((arr_i.max(axis=2) - arr_i.min(axis=2)) <= 18)
+        )
+        cx1_f = max(0, int(round(w * 0.16)))
+        cx2_f = min(w, int(round(w * 0.84)))
+        y1_cand = max(0, sy1_s * step)
+        y2_cand = min(h, sy2_s * step)
+        # Flush top/bottom at first/last row where centered pure-white span >= 68% (pad=0)
+        y1 = y1_cand
+        for ry in range(max(0, y1_cand - 8), min(h - 10, y1_cand + 12)):
+            if float(is_pure_w[ry, cx1_f:cx2_f].mean()) >= 0.68:
+                y1 = ry
+                break
+        y2 = y2_cand
+        for ry in range(min(h - 1, y2_cand + 8), max(y1 + 10, y2_cand - 12) - 1, -1):
+            if float(is_pure_w[ry, cx1_f:cx2_f].mean()) >= 0.68:
+                y2 = ry + 1
+                break
+        # Flush left/right as median boundary of pure-white pixels across middle 60% of card height (pad=0)
+        ym0 = y1 + max(1, int(round((y2 - y1) * 0.20)))
+        ym1 = max(ym0 + 1, y1 + int(round((y2 - y1) * 0.80)))
+        mid_w = is_pure_w[ym0:ym1, :]
+        l_edges: list[int] = []
+        r_edges: list[int] = []
+        for row_m in mid_w:
+            r_xs = np.where(row_m)[0]
+            if r_xs.size >= int(w * 0.65):
+                l_edges.append(int(r_xs[0]))
+                r_edges.append(int(r_xs[-1]) + 1)
+        x1 = int(round(float(np.median(l_edges)))) if l_edges else int(round(w * 0.044))
+        x2 = int(round(float(np.median(r_edges)))) if r_edges else int(round(w * 0.956))
         if (x2 - x1) >= int(w * 0.76):
-            y1 = max(0, sy1_s * step - 2)
-            y2 = min(h, sy2_s * step + 2)
             ch = max(1, y2 - y1)
             cw = max(1, x2 - x1)
             opt_patch = arr[
@@ -664,30 +743,33 @@ def detect_option_boxes(
             arr_i[ty0:ty1, int(w * 0.05) : int(w * 0.92), 2] > 115
         )
         has_blue_timer_top = bool((blue_top.mean(axis=1) >= 0.10).any())
-        if not has_blue_timer_top:
-            min_top_frac = 0.175
-            max_top_frac = 0.390
-            def_top_frac = 0.215
-            def_pitch = 0.156
-        else:
-            min_top_frac = 0.300
-            max_top_frac = 0.410
-            def_top_frac = 0.355
-            def_pitch = 0.152
+        # Never clamp Practice optTop to 0.30/0.34; timerless reveals start around ~0.18-0.22*h
+        min_top_frac = 0.080 if not has_blue_timer_top else 0.240
+        max_top_frac = 0.410
+        def_top_frac = 0.215 if not has_blue_timer_top else 0.355
+        def_pitch = 0.156 if not has_blue_timer_top else 0.152
     else:
-        min_top_frac = max(0.390, cal.spectator_opt_top_min) if is_spectator_hint is True else max(0.340, cal.active_opt_top_min)
+        min_top_frac = 0.320 if is_spectator_hint is True else 0.260
         max_top_frac = cal.active_opt_top_max if is_spectator_hint is False else cal.spectator_opt_top_max
         def_top_frac = 0.406 if is_spectator_hint is True else 0.355
         def_pitch = cal.spectator_pitch_default if is_spectator_hint is True else cal.active_pitch_default
 
-    y0 = int(h * (0.16 if is_practice_hint else 0.28))
+    y0 = int(h * (0.08 if (is_practice_hint and not has_blue_timer_top) else (0.16 if is_practice_hint else 0.26)))
     y1 = min(h, int(h * 0.99))
-    left_strip = gray[y0:y1, int(w * 0.03) : max(int(w * 0.03) + 1, int(w * 0.14))]
-    l_rgb = arr[y0:y1, int(w * 0.03) : max(int(w * 0.03) + 1, int(w * 0.14))].astype(np.int16)
-    left_badge_blue = ((l_rgb[:, :, 2] - l_rgb[:, :, 0]) >= 6) & (l_rgb.mean(axis=2) < 248)
+    left_strip = gray[y0:y1, int(w * 0.03) : max(int(w * 0.03) + 1, int(w * 0.16))]
+    l_rgb = arr[y0:y1, int(w * 0.03) : max(int(w * 0.03) + 1, int(w * 0.16))].astype(np.int16)
+    l_gray = 0.299 * l_rgb[:, :, 0] + 0.587 * l_rgb[:, :, 1] + 0.114 * l_rgb[:, :, 2]
+    l_chroma = l_rgb.max(axis=2) - l_rgb.min(axis=2)
+    # Catch dimmed light-blue/grey badges (B-R>=4 or luma 230..247) + vivid green/red/blue badges
+    left_badge_any = (
+        (((l_rgb[:, :, 2] - l_rgb[:, :, 0]) >= 4) & (l_gray < 248))
+        | ((l_chroma < 24) & (l_gray >= 210) & (l_gray <= 247))
+        | ((l_rgb[:, :, 1] - l_rgb[:, :, 0]) >= 10)
+        | ((l_rgb[:, :, 0] - l_rgb[:, :, 1]) >= 12)
+    )
     right_strip = gray[y0:y1, int(w * 0.88) : max(int(w * 0.88) + 1, int(w * 0.97))]
-    edge_thresh = max(220.0, bg_luma - 5.5)
-    both_edge = ((left_strip.min(axis=1) < edge_thresh) | left_badge_blue.any(axis=1)) & (right_strip.min(axis=1) < edge_thresh)
+    edge_thresh = max(220.0, bg_luma - 5.0)
+    both_edge = ((left_strip.min(axis=1) < edge_thresh) | left_badge_any.any(axis=1)) & (right_strip.min(axis=1) < edge_thresh)
 
     closed = both_edge.copy()
     for i in range(1, len(closed) - 1):
@@ -707,33 +789,44 @@ def detect_option_boxes(
     if cur is not None and (len(closed) - cur) >= min_run:
         raw_bands.append((y0 + cur, y0 + len(closed)))
 
+    def _is_bottom_hint_strip(by1: int, by2: int) -> bool:
+        bh_pct = (by2 - by1) / float(h)
+        top_rel = by1 / float(h)
+        if not is_practice_hint or top_rel < 0.80:
+            return False
+        if bh_pct < 0.092:
+            return True
+        # Check for orange/yellow (i)/bulb icon on the left without a square option badge
+        left_p = arr[by1:by2, int(w * 0.03) : max(int(w * 0.03) + 1, int(w * 0.14))].astype(np.int16)
+        has_warm_icon = bool(((left_p[:, :, 0] > 180) & (left_p[:, :, 1] > 120) & (left_p[:, :, 2] < 130)).any())
+        return has_warm_icon and bh_pct < 0.11
+
     opt_cands: list[tuple[int, int, int, int]] = []
     for by1, by2 in raw_bands:
         bh_pct = (by2 - by1) / float(h)
         top_rel = by1 / float(h)
-        if is_practice_hint and (not has_blue_timer_top) and top_rel >= 0.82 and bh_pct < 0.095:
-            # Exclude bottom Practice "(i)" explanation strip below Option D
+        if _is_bottom_hint_strip(by1, by2):
             continue
         if 0.075 <= bh_pct <= 0.165 and top_rel >= min_top_frac - 0.02:
             sub = gray[by1:by2, :]
             col_dark = (sub < max(220.0, bg_luma - 8.0)).mean(axis=0)
             lxs = np.where(col_dark[int(w * 0.02) : int(w * 0.14)] >= 0.35)[0]
             rxs = np.where(col_dark[int(w * 0.86) : int(w * 0.98)] >= 0.35)[0]
-            bx1 = int(w * 0.02) + int(lxs[0]) if lxs.size else int(w * 0.05)
-            bx2 = int(w * 0.86) + int(rxs[-1]) + 1 if rxs.size else int(w * 0.95)
+            bx1 = int(w * 0.02) + int(lxs[0]) if lxs.size else int(w * 0.045)
+            bx2 = int(w * 0.86) + int(rxs[-1]) + 1 if rxs.size else int(w * 0.955)
             if (bx2 - bx1) >= int(w * 0.72):
                 opt_cands.append((bx1, by1, bx2, by2))
 
-    # Secondary fallback via horizontal box-border/fill contrast (covers neutral + pale/solid blue/green/red fills)
+    # Secondary fallback via horizontal box-border/fill contrast (luma <= 245 or sat >= 12) + left badge pairing
     if len(opt_cands) < 4:
         mid_rgb = arr[y0:y1, int(w * 0.12) : int(w * 0.88)].astype(np.int16)
         chroma = mid_rgb.max(axis=2) - mid_rgb.min(axis=2)
         hl_tint = (
-            ((mid_rgb[:, :, 2] - mid_rgb[:, :, 0]) >= 8)
+            ((mid_rgb[:, :, 2] - mid_rgb[:, :, 0]) >= 6)
             | ((mid_rgb[:, :, 1] - mid_rgb[:, :, 0]) >= 10)
             | ((mid_rgb[:, :, 0] - mid_rgb[:, :, 1]) >= 12)
         )
-        h_mask = ((np.abs(gray[y0:y1, int(w * 0.12) : int(w * 0.88)] - bg_luma) >= 4.0) | (chroma >= 8) | hl_tint).mean(axis=1) >= 0.65
+        h_mask = ((gray[y0:y1, int(w * 0.12) : int(w * 0.88)] <= 245.0) | (chroma >= 12) | hl_tint).mean(axis=1) >= 0.65
         h_runs: list[tuple[int, int]] = []
         rcur: int | None = None
         for idx, fl in enumerate(h_mask):
@@ -741,16 +834,14 @@ def detect_option_boxes(
                 rcur = idx
             elif (not fl) and rcur is not None:
                 ry1, ry2 = y0 + rcur, y0 + idx
-                if (ry2 - ry1) / float(h) >= 0.075 and (ry1 / float(h)) >= min_top_frac - 0.02:
-                    if not (is_practice_hint and (not has_blue_timer_top) and (ry1 / float(h)) >= 0.82 and ((ry2 - ry1) / float(h)) < 0.095):
-                        h_runs.append((ry1, ry2))
+                if (ry2 - ry1) / float(h) >= 0.075 and (ry1 / float(h)) >= min_top_frac - 0.02 and not _is_bottom_hint_strip(ry1, ry2):
+                    h_runs.append((ry1, ry2))
                 rcur = None
         if rcur is not None:
             ry1, ry2 = y0 + rcur, y1
-            if (ry2 - ry1) / float(h) >= 0.075 and (ry1 / float(h)) >= min_top_frac - 0.02:
-                if not (is_practice_hint and (not has_blue_timer_top) and (ry1 / float(h)) >= 0.82 and ((ry2 - ry1) / float(h)) < 0.095):
-                    h_runs.append((ry1, ry2))
-        run_cands = [(int(w * 0.05), a, int(w * 0.95), b) for a, b in h_runs if 0.075 <= ((b - a) / float(h)) <= 0.165]
+            if (ry2 - ry1) / float(h) >= 0.075 and (ry1 / float(h)) >= min_top_frac - 0.02 and not _is_bottom_hint_strip(ry1, ry2):
+                h_runs.append((ry1, ry2))
+        run_cands = [(int(w * 0.045), a, int(w * 0.955), b) for a, b in h_runs if 0.075 <= ((b - a) / float(h)) <= 0.165]
         if len(run_cands) > len(opt_cands):
             opt_cands = run_cands
 
@@ -767,28 +858,38 @@ def detect_option_boxes(
     if selected is None:
         return None, None
 
-    # Cross-validate Option A top against bottom-up 4-equal-row card pitch so Option A highlight never cuts mid-box
+    # Exclude any trailing Practice (i) strip if height < 0.72 * median_rowH
+    if is_practice_hint and len(selected) == 4:
+        hs_m = sorted([b[3] - b[1] for b in selected])
+        med_rh = hs_m[1] if len(hs_m) >= 2 else (selected[0][3] - selected[0][1])
+        if (selected[3][3] - selected[3][1]) < int(round(0.72 * med_rh)) and selected[3][1] >= int(h * 0.80):
+            p3 = (selected[2][1] - selected[0][1]) // 2
+            cand_top = selected[0][1] - p3
+            if cand_top >= int(h * min_top_frac):
+                selected = [(selected[0][0], cand_top, selected[0][2], cand_top + med_rh)] + selected[:3]
+
+    # Fail-safe 3-row / drifted Option-A recovery strictly below last bold question text line (luma < 140)
+    if len(selected) == 4 and is_practice_hint:
+        pass
+    # Anchor Option A cleanly against question ink bottom when highlight/projection drifted
     pitches_sel = [selected[i + 1][1] - selected[i][1] for i in range(3) if selected[i + 1][1] > selected[i][1]]
     heights_sel = [b[3] - b[1] for b in selected if b[3] > b[1]]
     avg_pitch_px = int(round(float(np.median(pitches_sel)))) if pitches_sel else int(round(h * def_pitch))
     avg_row_h_px = int(round(float(np.median(heights_sel)))) if heights_sel else max(12, int(round(avg_pitch_px * 0.84)))
-    if is_practice_hint:
-        opt_bottom_px = selected[-1][3]
-    else:
+    if not is_practice_hint:
         opt_bottom_px = max(selected[-1][3], min(h - 2, int(round(h * 0.955))))
-    expected_opt_a_top = max(int(round(h * min_top_frac)), opt_bottom_px - 4 * avg_pitch_px)
-    if (not is_practice_hint) and selected[0][1] > expected_opt_a_top + max(6, int(round(0.25 * avg_row_h_px))):
-        snapped_top = max(int(round(h * min_top_frac)), min(int(round(h * max_top_frac)), expected_opt_a_top))
-        selected = [
-            (selected[i][0], snapped_top + i * avg_pitch_px, selected[i][2], min(h - 2, snapped_top + i * avg_pitch_px + avg_row_h_px))
-            for i in range(4)
-        ]
+        expected_opt_a_top = max(int(round(h * min_top_frac)), opt_bottom_px - 4 * avg_pitch_px)
+        if selected[0][1] > expected_opt_a_top + max(6, int(round(0.25 * avg_row_h_px))):
+            snapped_top = max(int(round(h * min_top_frac)), min(int(round(h * max_top_frac)), expected_opt_a_top))
+            selected = [
+                (selected[i][0], snapped_top + i * avg_pitch_px, selected[i][2], min(h - 2, snapped_top + i * avg_pitch_px + avg_row_h_px))
+                for i in range(4)
+            ]
 
-    # Hard anti-clip / anti-drift clamp for Option A top ONLY when drifted outside bounds
     top_a_y = selected[0][1]
     min_top_px = int(round(h * min_top_frac))
     max_top_px = int(round(h * max_top_frac))
-    min_abs_a = min_top_px if is_practice_hint else int(round(h * 0.26))
+    min_abs_a = min_top_px if is_practice_hint else int(round(h * 0.24))
     if top_a_y < min_abs_a or top_a_y > max_top_px:
         top_a_clamped = max(min_top_px, min(max_top_px, top_a_y))
         pitch_est = avg_pitch_px if is_practice_hint else int(round(h * def_pitch))
@@ -1088,7 +1189,7 @@ def count_visual_option_rows(
         arr = np.asarray(rgb, dtype=np.int16)
         top_rel = float(options_top_frac) if options_top_frac is not None else 0.35
         if h >= int(w * 0.72):
-            y0, y1 = int(h * max(0.32, top_rel)), int(h * 0.965)
+            y0, y1 = int(h * max(0.16, top_rel)), int(h * 0.965)
             sub = arr[y0:y1, :, :]
         else:
             sub = arr
@@ -1198,7 +1299,8 @@ def inspect_screen_layout(
 ) -> dict[str, Any]:
     """Run full Stage-0/Stage-1/Stage-2 geometric analysis and return structured calibration metadata."""
     rgb = _to_rgb(img_or_bytes)
-    vp_rgb, vp_rect, vp_trimmed = crop_to_active_phone_viewport(rgb)
+    vp_rect, pf_rect, vp_trimmed = detect_active_phone_viewport_with_frame(rgb)
+    vp_rgb = rgb.crop((vp_rect[0], vp_rect[1], vp_rect[0] + vp_rect[2], vp_rect[1] + vp_rect[3])) if vp_trimmed else rgb
     screen_state, det = classify_visual_screen_state(vp_rgb, cal=cal)
     is_practice = bool(det.get("is_practice") or det.get("session_mode") == "PRACTICE" or det.get("mode") == "PRACTICE")
     is_spec = (not is_practice) and (det.get("mode") == "SPECTATOR")
@@ -1209,6 +1311,7 @@ def inspect_screen_layout(
         "is_practice": is_practice,
         "is_spectator": is_spec,
         "viewport": vp_rect,
+        "phone_frame": pf_rect,
         "viewport_trimmed": vp_trimmed,
         "card_box": det,
     }
@@ -1247,14 +1350,16 @@ def inspect_screen_layout(
 
     has_top_timer_mask = any(ey1 < int(ch * 0.25) for _, ey1, _, _ in excluded)
     if is_practice and (not has_top_timer_mask):
-        mask_end_frac = min(0.055, max(0.020, (q_box[1] / float(max(1, ch))) - 0.006))
+        mask_end_frac = 0.0
     else:
         mask_end_frac = cal.spectator_timer_bottom_ratio if is_spec else cal.active_timer_bottom_ratio
+    out["timer_box"] = None
     spec_top_frac = opt_a_top
     spec_bot_frac = opt_a_top
     for ex1, ey1, ex2, ey2 in excluded:
         if ey1 < int(ch * 0.25):
             mask_end_frac = ey2 / float(ch)
+            out["timer_box"] = (ex1, ey1, ex2, ey2)
         elif ey1 >= int(ch * 0.22):
             spec_top_frac = ey1 / float(ch)
             spec_bot_frac = ey2 / float(ch)

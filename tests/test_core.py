@@ -13624,6 +13624,108 @@ def test_fast_adb_monkey_reason_first_acrostic_practice_cv_and_stacked_ui(monkey
     assert "\u2014" not in html_src
 
 
+def test_viewport_bar_trim_flush_card_and_adb_invariant():
+    """Verify black Android bar trimming with white icons, flush card, and ADB phone_frame invariant."""
+    from PIL import Image, ImageDraw
+    import quiz_assistant.screen_layout as sl
+    import quiz_assistant.adb_clicker as adb_clicker
+
+    w, h = 540, 1200
+    # 1. Synthetic Practice timerless key-reveal with black status/nav bars + white icons
+    img = Image.new("RGB", (w, h), (40, 158, 235))
+    dr = ImageDraw.Draw(img)
+    # Black top status bar with white clock/wifi/battery icons
+    dr.rectangle((0, 0, w, 44), fill=(0, 0, 0))
+    dr.rectangle((32, 16, 86, 28), fill=(250, 250, 250))
+    dr.rectangle((420, 16, 495, 28), fill=(250, 250, 250))
+    # Black bottom nav bar with white icons
+    dr.rectangle((0, 1134, w, h), fill=(0, 0, 0))
+    dr.rectangle((140, 1160, 160, 1176), fill=(250, 250, 250))
+    dr.rectangle((262, 1160, 278, 1176), fill=(250, 250, 250))
+    dr.rectangle((380, 1160, 400, 1176), fill=(250, 250, 250))
+
+    # Flush white card
+    cx1, cy1, cx2, cy2 = 24, 282, 516, 736
+    dr.rectangle((cx1, cy1, cx2, cy2), fill=(255, 255, 255))
+    dr.rectangle((48, 306, 430, 336), fill=(35, 35, 35))
+    for idx in range(4):
+        oy1 = 376 + idx * 72
+        oy2 = oy1 + 60
+        is_key = (idx == 3)
+        fill_c = (205, 244, 220) if is_key else (255, 255, 255)
+        out_c = (46, 180, 108) if is_key else (216, 222, 230)
+        badge_c = (46, 180, 108) if is_key else (232, 238, 246)
+        dr.rectangle((46, oy1, 494, oy2), outline=out_c, fill=fill_c, width=2)
+        dr.rectangle((56, oy1 + 14, 86, oy1 + 46), fill=badge_c)
+        dr.rectangle((100, oy1 + 22, 300, oy1 + 38), fill=(42, 42, 42))
+
+    vp, pf, trimmed = sl.detect_active_phone_viewport_with_frame(img)
+    assert trimmed is True
+    assert pf == (0, 0, w, h)
+    assert vp[1] >= 34 and vp[3] <= 1144
+
+    lay = sl.inspect_screen_layout(img)
+    assert lay["phone_frame"] == (0, 0, w, h)
+    assert lay["timer_box"] is None
+    assert lay["sub_blocks"].mask_timer_bottom_frac == 0.0
+    cx1_vp, cy1_vp, cx2_vp, cy2_vp = lay["card_box"]["bbox"]
+    assert abs(cx1_vp - cx1) <= 6
+    assert abs(cx2_vp - cx2) <= 6
+    assert lay["sub_blocks"].options_top_frac < lay["sub_blocks"].option_a_top_frac
+    assert lay["sub_blocks"].blok_soal_bot_frac <= lay["sub_blocks"].options_top_frac
+
+    # ADB coordinate invariant: mapping through viewport_norm relative to phone_frame lands on physical row A center
+    vpx, vpy, vpw, vph = lay["viewport"]
+    pfx, pfy, pfw, pfh = lay["phone_frame"]
+    vp_norm = {
+        "x": (vpx - pfx) / pfw,
+        "y": (vpy - pfy) / pfh,
+        "w": vpw / pfw,
+        "h": vph / pfh,
+    }
+    sb = lay["sub_blocks"]
+    opt_boxes = {
+        "leftPct": round((cx1_vp / vpw) * 100.0, 1),
+        "rightPct": round((cx2_vp / vpw) * 100.0, 1),
+        "topPct": round((cy1_vp / vph) * 100.0, 1),
+        "botPct": round((cy2_vp / vph) * 100.0, 1),
+        "optStartPct": round(sb.options_top_frac * 100.0, 1),
+        "optEndPct": round(sb.bottom_d_frac * 100.0, 1),
+    }
+    tap_a = adb_clicker.get_default_adb_clicker().compute_option_pixel_coords(
+        "A",
+        opt_boxes,
+        width=1080,
+        height=2400,
+        viewport_norm=vp_norm,
+        jitter_px=0,
+    )
+    assert tap_a is not None
+    # On 540x1200 -> 1080x2400 scale=2x, Option A spans y=[376..436] -> [752..872]
+    assert 750 <= tap_a[1] <= 875
+
+    # 2. Practice active selected state (Option A dimmed, Option B blue) keeps optTop above Option A
+    sel_img = Image.new("RGB", (w, h), (40, 158, 235))
+    dr2 = ImageDraw.Draw(sel_img)
+    dr2.rectangle((cx1, 334, cx2, 800), fill=(255, 255, 255))
+    dr2.rectangle((60, 355, 480, 385), fill=(25, 118, 230))
+    dr2.rectangle((48, 415, 430, 445), fill=(35, 35, 35))
+    for idx in range(4):
+        oy1 = 480 + idx * 72
+        oy2 = oy1 + 60
+        is_sel = (idx == 1)
+        fill_c = (214, 236, 255) if is_sel else (255, 255, 255)
+        out_c = (30, 128, 242) if is_sel else (216, 222, 230)
+        badge_c = (30, 128, 242) if is_sel else (232, 238, 246)
+        dr2.rectangle((46, oy1, 494, oy2), outline=out_c, fill=fill_c, width=2)
+        dr2.rectangle((56, oy1 + 14, 86, oy1 + 46), fill=badge_c)
+        dr2.rectangle((100, oy1 + 22, 300, oy1 + 38), fill=(42, 42, 42))
+    lay_sel = sl.inspect_screen_layout(sel_img)
+    assert lay_sel["sub_blocks"].options_top_frac < lay_sel["sub_blocks"].option_a_top_frac
+    assert lay_sel["sub_blocks"].blok_soal_bot_frac <= lay_sel["sub_blocks"].options_top_frac
+
+
+
 
 
 
