@@ -302,16 +302,13 @@ def _append_archetype_addenda(
 
 _SEARCH_POLICY_RULES: dict[str, str] = {
     "auto": (
-        "6. CONDITIONAL WEB SEARCH (TURN-1 IMMEDIATE TRIGGER): Keep internal thinking brief (target under ~250 tokens), "
-        "avoid long self-debates or guessing from uncertain memory. Whenever pop-culture, song lyrics, artist/quote "
-        "attribution, recent events, or obscure trivia is uncertain, IMMEDIATELY invoke `web_search` on Turn 1 rather than "
-        "deliberating. SKIP `web_search` completely for math, numerical discounts, logic riddles, wordplay/ciphers, and "
-        "standard textbook facts."
+        "6. GROUNDED EVIDENCE USE: Keep internal thinking brief (target under ~250 tokens) and avoid long self-debates. "
+        "Whenever [WEB_CONTEXT] or [EXTERNAL VERIFICATION EVIDENCE] is supplied, verify facts strictly from those snippets "
+        "(and always write your 'reasoning'/'alasan' in natural Bahasa Indonesia for Indonesian questions, even when snippets are English)."
     ),
     "always": (
-        "6. WEB VERIFICATION: Keep internal thinking brief (under ~250 tokens) and immediately call the `web_search` "
-        "function tool with a concise query on Turn 1 to verify factual trivia, lyrics, names, or dates before returning "
-        "the final JSON answer."
+        "6. GROUNDED VERIFICATION: Keep internal thinking brief (under ~250 tokens). Verify factual trivia, lyrics, names, or dates "
+        "strictly from supplied [WEB_CONTEXT] / [EXTERNAL VERIFICATION EVIDENCE], and write 'reasoning' in natural Bahasa Indonesia."
     ),
     "off": (
         "6. NO EXTERNAL SEARCH: Keep internal thinking brief (under ~250 tokens) and solve directly from visual/text "
@@ -488,10 +485,10 @@ def build_riddle_lateral_system_prompt(
         '"punchline_type":"SYLLABLE_SYNONYM_PUN|LITERALIZED_COMPONENT|DOUBLE_MEANING|PHONETIC_PUN|LITERAL_OR_METAPHOR",'
         '"question_type":"PUN_JOKE_AMBIGUOUS","confidence_tier":"HIGH_LOGIC|MODERATE_UNCERTAIN|LOW_GUESS",'
         '"letter":"A|B|C|D","answer":"<exact option text>",'
-        '"alasan":"<1 crisp Indonesian sentence <=18 words>",'
+        '"alasan":"<1 natural Bahasa Indonesia sentence <=18 words>",'
         '"has_alt_interpretation":true,"alt_letter":"<competing letter or empty>",'
         '"backup_letter":"<second strongest option A-D != letter>",'
-        '"backup_reason":"<1 crisp Indonesian sentence <=14 words>"}'
+        '"backup_reason":"<1 natural Indonesian sentence <=14 words>"}'
     )
 
 
@@ -551,7 +548,8 @@ def build_system_prompt(
     )
 
     output_rule = (
-        "5. REASON-FIRST JSON (NO QUESTION/OPTIONS COPY): Write 'reasoning' first (single plain-text sentence <=18 words in the question's language), "
+        "5. REASON-FIRST JSON (NO QUESTION/OPTIONS COPY): Write 'reasoning' first (single plain-text sentence <=18 words; "
+        "MUST be natural Bahasa Indonesia for Indonesian questions even if [WEB_CONTEXT] contains English snippets), "
         "then match 'letter' and 'text' to it. Keys in exact order: "
         '{"reasoning": "<1 crisp sentence <=18 words>", "letter": "A|B|C|D", "text": "<exact option text>", '
         f'"confidence_tier": "{"|".join(CONFIDENCE_TIERS)}", "domain": "{"|".join(DOMAIN_ENUM)}", '

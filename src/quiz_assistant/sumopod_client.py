@@ -254,6 +254,8 @@ class CallProgress:
         self.model_id = model_id
         self.content_buf = ""
         self.reasoning_buf = ""
+        self.content_bytes = 0
+        self.reasoning_bytes = 0
         self.bytes_received = 0
         self.finish_reason = ""
         self._stream: Any = None
@@ -304,16 +306,20 @@ class CallProgress:
     def append_content(self, text: str) -> None:
         if not text:
             return
+        n_b = len(text.encode("utf-8", errors="ignore"))
         with self._lock:
             self.content_buf += text
-            self.bytes_received += len(text.encode("utf-8", errors="ignore"))
+            self.content_bytes += n_b
+            self.bytes_received += n_b
 
     def append_reasoning(self, text: str) -> None:
         if not text:
             return
+        n_b = len(text.encode("utf-8", errors="ignore"))
         with self._lock:
             self.reasoning_buf += text
-            self.bytes_received += len(text.encode("utf-8", errors="ignore"))
+            self.reasoning_bytes += n_b
+            self.bytes_received += n_b
 
     def set_finish_reason(self, reason: str) -> None:
         if not reason:
@@ -328,6 +334,8 @@ class CallProgress:
                 "model_id": self.model_id,
                 "content_buf": self.content_buf,
                 "reasoning_buf": self.reasoning_buf,
+                "content_bytes": self.content_bytes,
+                "reasoning_bytes": self.reasoning_bytes,
                 "bytes_received": self.bytes_received,
                 "finish_reason": self.finish_reason,
             }
@@ -1626,7 +1634,7 @@ class SumoPodClient:
                     search_mode=("off" if ev_text else search_mode),
                 )
 
-            if r_kind == "joke":
+            if r_kind in ("joke", "pun"):
                 sys_prompt = build_riddle_lateral_system_prompt(
                     json_mode=json_mode,
                     ocr_text_mode=ocr_fallback,
@@ -1797,31 +1805,20 @@ class SumoPodClient:
             and str(kwargs.get("reasoning_effort") or "").strip().lower() == "low"
         )
         if is_g38_low_effort:
-            g38_cap = 360 if r_kind in ("joke", "pun", "state") else 280
+            g38_cap = 420 if r_kind in ("joke", "pun", "state") else 280
             kwargs["max_tokens"] = min(int(kwargs["max_tokens"]), g38_cap)
         elif (active_thinking_budget > 0) or (use_vision and provider == "google"):
             floor_min = 512 if ((use_vision and provider == "google") or r_kind in ("joke", "pun") or active_thinking_budget >= 160) else 0
             kwargs["max_tokens"] = max(int(kwargs["max_tokens"]), active_thinking_budget + 320, floor_min)
-            if "haiku" in str(model_id or "").lower() and active_thinking_budget > 0:
-                kwargs["max_tokens"] = min(int(kwargs["max_tokens"]), 420)
+        if "haiku" in str(model_id or "").lower():
+            arch_low = str(archetype_tag or "").strip().lower()
+            is_complex_haiku = r_kind in ("joke", "pun", "state") or ("math" in arch_low) or ("riddle" in arch_low)
+            kwargs["max_tokens"] = max(int(kwargs["max_tokens"]), 768 if is_complex_haiku else 640)
 
         if extra_body:
             kwargs["extra_body"] = extra_body
-
-        if effective_allow_tools and caps.search and search_mode in ("auto", "always"):
-            if search_mode == "always":
-                if remaining >= TOOL_LOOP_MIN_REMAINING_SEC:
-                    kwargs["tools"] = [WEB_SEARCH_TOOL]
-                    used_features["search"] = True
-                    if caps.tool_choice_forced:
-                        kwargs["tool_choice"] = {"type": "function", "function": {"name": "web_search"}}
-                        used_features["tool_choice_forced"] = True
-                    else:
-                        kwargs["tool_choice"] = "auto"
-            else:
-                kwargs["tools"] = [WEB_SEARCH_TOOL]
-                kwargs["tool_choice"] = "auto"
-                used_features["search"] = True
+        # Never attach native LLM `tools`, `tool_choice`, or `web_search_options` (handled locally via [WEB_CONTEXT] prompt injection)
+        del effective_allow_tools
 
         if stream:
             kwargs["stream"] = True

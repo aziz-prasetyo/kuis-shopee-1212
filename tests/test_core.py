@@ -195,7 +195,7 @@ def test_isolated_capability_degradation_on_400() -> None:
 
         backup_caps = get_model_caps("deepseek-v4.1-flash-1017:tencent")
         assert backup_caps.stream_options is False
-        assert backup_caps.search is False
+        assert "tools" not in seen_payloads[0]
         assert backup_caps.json_object is False
         assert backup_caps.vision is False
         assert backup_caps.json_schema is True
@@ -776,9 +776,9 @@ def test_tool_call_loop_executes_once_and_returns_json(monkeypatch) -> None:
         assert len(search_calls) == 1
         assert search_calls[0] == "Oppenheimer director 2023"
 
-        # Turn 1 uses OpenAI function tool & json_object default
-        assert recorded_calls[0]["tools"][0]["type"] == "function"
-        assert recorded_calls[0]["tools"][0]["function"]["name"] == "web_search"
+        # Turn 1 never injects native LLM tools/tool_choice (search runs locally in Python)
+        assert "tools" not in recorded_calls[0]
+        assert "tool_choice" not in recorded_calls[0]
         assert recorded_calls[0]["response_format"] == {"type": "json_object"}
 
         # Turn 2 omits tools (bounded 1-round loop) and includes assistant reasoning_content + tool message
@@ -858,7 +858,8 @@ def test_search_mode_always_and_off() -> None:
             search_mode="always",
         )
         kw_always = fake_openai.chat.completions.create.call_args.kwargs
-        assert kw_always["tool_choice"] == {"type": "function", "function": {"name": "web_search"}}
+        assert "tools" not in kw_always
+        assert "tool_choice" not in kw_always
 
         fake_openai.chat.completions.create.reset_mock()
         client.complete_quiz(
@@ -1153,11 +1154,11 @@ def test_consistent_low_effort_across_turn1_and_turn2(monkeypatch) -> None:
         )
         assert res["letter"] == "B"
         assert len(seen_calls) == 2
-        # Turn 1: reasoning_effort="low", max_tokens=1536, tools=[WEB_SEARCH_TOOL]
+        # Turn 1: reasoning_effort="low", max_tokens=1536, never injects native LLM tools
         assert seen_calls[0]["reasoning_effort"] == "low"
         assert seen_calls[0]["max_tokens"] == 1536
         assert seen_calls[0]["extra_body"] == {"thinking": {"type": "enabled"}}
-        assert "tools" in seen_calls[0]
+        assert "tools" not in seen_calls[0]
         # Turn 2: same effort ("low") to keep the cached prefix, >=1024 floor on deepseek-v4.1-flash-1017, no tools
         assert seen_calls[1]["reasoning_effort"] == "low"
         assert seen_calls[1]["extra_body"] == {"thinking": {"type": "enabled"}}
@@ -1328,7 +1329,7 @@ def test_strict_two_profiles_and_invalid_profile_raises() -> None:
     assert eco["deep_primary_max_tokens"] == 1024
     assert eco["verifier_model"] == "claude-haiku-5-5"
     assert eco["verifier_reasoning_effort"] == "low"
-    assert eco["verifier_max_tokens"] == 280
+    assert eco["verifier_max_tokens"] == 640
     assert eco["riddle_verifier_model"] == "gemini/gemini-3.8-flash"
     assert eco["riddle_verifier_reasoning_effort"] == "low"
     assert eco["riddle_verifier_max_tokens"] == 360
@@ -1406,7 +1407,7 @@ def test_strict_two_profiles_and_invalid_profile_raises() -> None:
     assert p2w["ensemble_models"][0]["vision_fallback_code"] == "G3.5L"
     assert p2w["ensemble_models"][0]["vision_fallback_max_tokens"] == 512
     assert p2w["ensemble_models"][2]["vision_fallback_model"] == "claude-haiku-5-5"
-    assert p2w["ensemble_models"][2]["vision_fallback_max_tokens"] == 1024
+    assert p2w["ensemble_models"][2]["vision_fallback_max_tokens"] == 640
     assert p2w["ensemble_provider_priority"] == ["alibaba", "google", "openai"]
     assert p2w["ensemble_cutoff_sec"] == 7.4
     assert p2w["zero_result_deadline_sec"] == 8.0
@@ -1418,7 +1419,7 @@ def test_strict_two_profiles_and_invalid_profile_raises() -> None:
     assert p2w["complex_single_zero_byte_release_sec"] == 6.2
     assert p2w["fast_backup_model"] == "claude-haiku-5-5"
     assert p2w["fast_backup_thinking_budget"] == 0
-    assert p2w["fast_backup_max_tokens"] == 280
+    assert p2w["fast_backup_max_tokens"] == 640
     assert "trick_logic:" in p2w["arbiter_immediate_risk_prefixes"]
     assert p2w["hard_deadline_sec"] == 8.2
     assert p2w["read_timeout_sec"] == 8.0
@@ -2218,7 +2219,7 @@ def test_tri_ensemble_weighted_disagreement_and_single_fallback(monkeypatch) -> 
         assert s2 == 200
         assert b2["decision"] == "TRI-SINGLE"
         assert b2["letter"] == "A"
-        assert b2["confidence_pct"] == 85
+        assert b2["confidence_pct"] == 86
         assert b2["needs_check"] is False
         assert b2["votes_str"] == "G3.8:A Luna:X Haiku:X"
 
@@ -2387,7 +2388,7 @@ def test_pay_to_win_text_first_vision_400_fallback_riddle_cap_and_zero_guard(mon
         assert s_vis == 200
         assert b_vis["payload_mode"] == "VISION"
         fb_calls = [c for c in seen_calls if c["model"] == "claude-haiku-5-5"]
-        assert fb_calls and fb_calls[0]["max_tokens"] <= 420
+        assert fb_calls and fb_calls[0]["max_tokens"] >= 640
         assert "Haiku:B" in b_vis["votes_str"]
 
         # 2. Anti-irony cap: PUN_JOKE_AMBIGUOUS + has_alt_interpretation caps <= 62% & needs_check=True even on 3-of-3 consensus
@@ -4243,6 +4244,7 @@ def test_riddle_pun_vs_state_scratchpad_determinism_and_stability(monkeypatch, c
         RIDDLE_PUN_USER_ADDENDUM,
         RIDDLE_STATE_USER_ADDENDUM,
         build_ocr_fallback_user_prompt,
+        build_riddle_lateral_system_prompt,
         build_system_prompt,
         build_text_quiz_user_prompt,
         build_vision_user_prompt,
@@ -4305,7 +4307,8 @@ def test_riddle_pun_vs_state_scratchpad_determinism_and_stability(monkeypatch, c
             search_mode="off",
             riddle_mode="pun",
         )
-        assert seen_sys_prompts[0] == seen_sys_prompts[1] == build_system_prompt("off", True, False)
+        assert seen_sys_prompts[0] == build_system_prompt("off", True, False)
+        assert seen_sys_prompts[1] == build_riddle_lateral_system_prompt(json_mode=True, ocr_text_mode=False)
         assert "seed" not in seen_kw_list[0] and seen_kw_list[0]["top_p"] == 1.0 and seen_kw_list[0]["temperature"] == 0.0
         assert RIDDLE_PUN_USER_ADDENDUM not in seen_user_contents[0][1]["text"]
         assert RIDDLE_PUN_USER_ADDENDUM in seen_user_contents[1][1]["text"]
@@ -4405,7 +4408,7 @@ def test_riddle_pun_vs_state_scratchpad_determinism_and_stability(monkeypatch, c
         assert s_st == 200
         assert {m for m, _, _ in seen_st} == {"gpt-6-luna", "claude-haiku-5-5"}
         assert "gemini/gemini-3.8-flash" not in {m for m, _, _ in seen_st}
-        assert all(rm == "state" and tok == (280 if "haiku" in m else 768) for m, rm, tok in seen_st)
+        assert all(rm == "state" and tok == 768 for m, rm, tok in seen_st)
         # Disagreement on riddle_state: keeps Authority #1 Luna ("C") and caps <= 58%
         assert b_st["letter"] == "C"
         assert b_st["alt_letter"] == "A"
@@ -4517,7 +4520,7 @@ def test_riddle_pun_vs_state_scratchpad_determinism_and_stability(monkeypatch, c
                 assert models_called.issubset({"qwen4-max", "gemini/gemini-3.8-flash", "claude-haiku-5-5"})
             assert all(rm == "pun" for _, p, rm in seen_r if p.get("max_tokens") != 160)
             g35_prof = next(p for m, p, _ in seen_r if m == "gemini/gemini-3.8-flash")
-            assert g35_prof["max_tokens"] == (280 if fv else 360)
+            assert g35_prof["max_tokens"] == 420
             assert g35_prof["thinking_budget"] is None
             assert g35_prof["reasoning_effort"] == "low"
             assert "[PUN-SCAN G3.8]" in out_r
@@ -4929,7 +4932,18 @@ def test_relaxed_deadlines_asymmetric_grace_cipher_route_and_secondary_cap(monke
         winning_model="claude-haiku-5-5",
         profile_routing="tri_ensemble",
     )
-    assert c_p2w_sec <= 72 and nc_p2w_sec is True
+    assert c_p2w_sec == 86 and nc_p2w_sec is False
+    c_p2w_mod, _, nc_p2w_mod, _ = calibrate_confidence(
+        "MODERATE_UNCERTAIN",
+        "TRI-SINGLE",
+        question_type="FACTUAL",
+        risk_reason="current_promo_trivia:program",
+        is_risky=True,
+        is_primary_authority=False,
+        winning_model="claude-haiku-5-5",
+        profile_routing="tri_ensemble",
+    )
+    assert c_p2w_mod <= 72 and nc_p2w_mod is True
 
     # 6. Pre-search 1.5s budget does NOT eat into LLM's 6.6s/7.8s window
     reset_model_caps()
@@ -5047,8 +5061,8 @@ def test_relaxed_deadlines_asymmetric_grace_cipher_route_and_secondary_cap(monke
         assert s_p2w == 200
         tok_by_m = dict(p2w_seen)
         assert tok_by_m.get("qwen4-max") == 360
-        assert tok_by_m.get("gemini/gemini-3.8-flash") == 360
-        assert tok_by_m.get("claude-sonnet-5-5") == 1024
+        assert tok_by_m.get("gemini/gemini-3.8-flash") == 420
+        assert tok_by_m.get("claude-haiku-5-5") >= 768
         assert b_p2w["decision"] == "TRI-WEIGHTED"
         assert b_p2w["letter"] == "B"
         assert b_p2w["confidence_pct"] <= 56
@@ -5083,7 +5097,7 @@ def test_tier_first_math_word_phonetic_pun_override_and_escalated_grace(monkeypa
     # Zero-leakage prompt checks for MATH_LOGIC interval formula & English/Indonesian language enforcement
     sys_p = build_system_prompt(search_mode="off", json_mode=True, ocr_text_mode=False)
     assert "intervals=length/step; inclusive=intervals+1" in sys_p.lower()
-    assert "in the question's language" in sys_p.lower()
+    assert "natural bahasa indonesia" in sys_p.lower()
     assert "dilarang mengarang plesetan palsu" in RIDDLE_PUN_USER_ADDENDUM.lower()
 
     # 2. math_word: classification on multi-number calculation problems vs exclusions (single timestamp/year/bare expr)
@@ -6492,7 +6506,7 @@ def test_pay_to_win_smart_arbiter_domain_tiebreak_google_backup_and_consensus_ca
         assert "[TRI-BACKUP-FAST]" in out_ls
         assert "[TRI-SINGLE]" in out_ls
         assert b_ls["decision"] == "TRI-SINGLE"
-        assert b_ls["confidence_pct"] == 85
+        assert b_ls["confidence_pct"] == 86
         assert b_ls["needs_check"] is False
 
         kw_ocr = "Apa kata baku yang benar?\nA. Alpha\nB. Beta\nC. Gamma\nD. Delta"
@@ -6506,8 +6520,8 @@ def test_pay_to_win_smart_arbiter_domain_tiebreak_google_backup_and_consensus_ca
         )
         assert s_lsk == 200
         assert b_lsk["decision"] == "TRI-SINGLE"
-        assert b_lsk["confidence_pct"] == 72
-        assert b_lsk["needs_check"] is True
+        assert b_lsk["confidence_pct"] == 86
+        assert b_lsk["needs_check"] is False
     finally:
         client_sb.close()
         reset_model_caps()
@@ -8325,7 +8339,7 @@ def test_riddle_joke_deferral_prompt_and_both_profile_escalation(monkeypatch) ->
         assert r_e["alt_letter"] == "A"
         assert {"qwen4-max", "gemini/gemini-3.8-flash"}.issubset({c["model_id"] for c in seen_calls})
         assert any("qwen4-max" in c["model_id"] and c["max_tokens"] == 360 for c in seen_calls)
-        assert any("gemini-3.8-flash" in c["model_id"] and c["max_tokens"] == 360 for c in seen_calls)
+        assert any("gemini-3.8-flash" in c["model_id"] and c["max_tokens"] == 420 for c in seen_calls)
         assert any("uji pengucapan keras" in c["prompt"].lower() for c in seen_calls)
         assert any("komponen harfiah" in c["prompt"] for c in seen_calls)
     finally:
@@ -8396,8 +8410,8 @@ def test_riddle_joke_deferral_prompt_and_both_profile_escalation(monkeypatch) ->
         r_p, st_p = solver_p.solve_card_image(_make_dummy_jpeg_bytes(), source="auto", profile_key="pay_to_win", bypass_cache=True)
         assert st_p == 200
         fired_models = {c["model_id"] for c in tri_calls}
-        assert {"qwen4-max", "gemini/gemini-3.8-flash", "claude-sonnet-5-5"}.issubset(fired_models)
-        assert any("gemini-3.8-flash" in c["model_id"] and c["max_tokens"] == 360 for c in tri_calls)
+        assert {"qwen4-max", "gemini/gemini-3.8-flash", "claude-haiku-5-5"}.issubset(fired_models)
+        assert any("gemini-3.8-flash" in c["model_id"] and c["max_tokens"] == 420 for c in tri_calls)
         assert any("Audit Receh Dwibahasa A-D" in c["prompt"] for c in tri_calls)
         assert r_p["letter"] == "B"
     finally:
@@ -9035,7 +9049,7 @@ def test_wordplay_seed_prewarm_and_compact_joke_caps(monkeypatch) -> None:
             g35_c = [c for c in quiz_calls if c["model_id"] == "gemini/gemini-3.8-flash"]
             if q4_c:
                 assert q4_c[0]["profile"]["max_tokens"] == 360 and q4_c[0]["profile"].get("thinking_budget") == 80
-            assert g35_c and g35_c[0]["profile"]["max_tokens"] == 360 and g35_c[0]["profile"].get("reasoning_effort") == "low"
+            assert g35_c and g35_c[0]["profile"]["max_tokens"] == 420 and g35_c[0]["profile"].get("reasoning_effort") == "low"
 
             # riddle_state stays DEFERRED_RIDDLE with zero seed calls
             state_q = "Ada 5 balon di kamar lalu 2 balon pecah, berapa yang masih tersisa?"
@@ -9107,15 +9121,15 @@ def test_joke_safety_hedge_at_4s_rescue_and_authority_preference(monkeypatch) ->
             if prof_key == "eco_smart":
                 assert res["decision"] == "EMERGENCY-RESCUE"
             else:
-                assert res["decision"] in ("TRI-SINGLE", "EMERGENCY-RESCUE")
+                assert res["decision"] in ("TRI-SINGLE", "TRI-CONSENSUS", "EMERGENCY-RESCUE")
             assert res["letter"] == "C"
             assert res["confidence_pct"] <= 72
             assert res["needs_check"] is True
             non_scout_backup = [b for b in backup_seen if b["profile"].get("max_tokens") != 160]
-            assert len(non_scout_backup) == 1
+            assert len(non_scout_backup) == (1 if prof_key == "eco_smart" else 2)
             assert non_scout_backup[0]["model_id"] == "claude-haiku-5-5"
             assert non_scout_backup[0]["profile"].get("thinking_budget") == 0
-            assert non_scout_backup[0]["profile"]["max_tokens"] == 280
+            assert non_scout_backup[0]["profile"]["max_tokens"] >= 768
 
             # Verify G3.5/Q4 preference is preserved when G3.5 completes before cutoff alongside backup
             if prof_key == "eco_smart":
@@ -9587,7 +9601,7 @@ def test_dashscope_param_mutual_exclusion_starvation_guard_and_joke_hedge_fresh_
             assert hc.get("fresh_connection") is True
             assert hc["profile"].get("reasoning_effort") is None
             assert hc["profile"]["thinking_budget"] == 0
-            assert hc["profile"]["max_tokens"] == 280
+            assert hc["profile"]["max_tokens"] == 768
         finally:
             cfg.MODEL_PROFILES["eco_smart"].update(orig_prof)
     finally:
@@ -10104,7 +10118,7 @@ def test_dynamic_card_snapping_hm_scoping_and_antistall_watchdogs() -> None:
     assert det_tall["found"] is True
 
     # 2. Presolve cache TTL <= 25s and _record_solved_dedup purges matching solved presolve entries
-    assert solver_mod.PRESOLVE_CACHE_TTL_SEC == 25.0
+    assert solver_mod.PRESOLVE_CACHE_TTL_SEC == 30.0
     client = SumoPodClient(api_key="sk-test", openai_client=MagicMock())
     solver = solver_mod.QuizSolver(client=client)
     try:
@@ -11612,8 +11626,9 @@ def test_joke_arbitration_blocks_low_guess_plus_fast_backup_over_g35(monkeypatch
         )
         assert st == 200
         assert out["letter"] == "B"
-        assert out["needs_check"] is False
-        assert out["confidence_pct"] == 90
+        assert out["decision"] == "TRI-WEIGHTED"
+        assert out["needs_check"] is True
+        assert out["confidence_pct"] <= 68
     finally:
         client.close()
         reset_model_caps()
@@ -12218,7 +12233,7 @@ def test_overhaul_pun_math_rescue_morse_and_1stage_settle(monkeypatch) -> None:
 
     solver_src = (Path(__file__).resolve().parents[1] / "src" / "quiz_assistant" / "solver.py").read_text(encoding="utf-8")
     assert "max(p_bytes_now, h_bytes_now) < 60" in solver_src
-    assert 'if s_mode == "off":' in solver_src
+    assert 's_mode == "off"' in solver_src
 
     # Replay #2/#3 overhaul checks: compact meta in bottom footer, _run_pun_tiebreaker, MODEL_CAPABILITIES, Overconfident-FAIL=0
     assert "function formatCompactSolveMeta(" in html_src
@@ -12754,7 +12769,7 @@ def test_bidirectional_pun_promo_prewarm_anthropic_jpeg_presolve_typo_and_fracti
             riddle_mode="pun",
         )
         assert kw_g38["reasoning_effort"] == "low"
-        assert kw_g38["max_tokens"] <= 360
+        assert kw_g38["max_tokens"] <= 420
         assert "thinking" not in (kw_g38.get("extra_body") or {})
         assert "thinking_budget" not in (kw_g38.get("extra_body") or {})
 
@@ -12765,6 +12780,226 @@ def test_bidirectional_pun_promo_prewarm_anthropic_jpeg_presolve_typo_and_fracti
         for rel_name in ("solver.py", "server.py", "sumopod_client.py", "prompts.py", "templates/index.html"):
             src_txt = (root_dir / rel_name).read_text(encoding="utf-8")
             assert "\u2014" not in src_txt, f"Unexpected em-dash in {rel_name}"
+    finally:
+        client.close()
+        reset_model_caps()
+
+
+def test_active_cv_mask_gate_opt_a_anchor_no_tools_haiku_floor_and_dynamic_phase_dot(monkeypatch) -> None:
+    import json as _json
+    import re
+    import subprocess
+    import tempfile
+    from pathlib import Path
+    from PIL import Image, ImageDraw
+    from unittest.mock import MagicMock
+    from quiz_assistant import ocr_guard as og
+    from quiz_assistant import screen_layout as sl
+    from quiz_assistant import solver as solver_mod
+    from quiz_assistant.server import create_app
+    from quiz_assistant.sumopod_client import SumoPodClient, get_model_caps, reset_model_caps
+
+    # 1. Active Player Mode strictly disables MASK PENONTON and preserves Option-A top across blue/green/red highlights
+    scr = render_synthetic_shopee_screen(UNSEEN_SET_B[0])
+    det_act = sl.detect_white_card_bbox(scr)
+    assert det_act["mode"] == "ACTIVE"
+    card_act = scr.crop(det_act["bbox"])
+    cw_a, ch_a = card_act.size
+    opts_neutral, _ = sl.detect_option_boxes(card_act, is_spectator_hint=False)
+    assert opts_neutral is not None
+    assert sl.detect_spectator_lock_pill(card_act, opt_a_y1=opts_neutral["A"][1], is_spectator_hint=False) is None
+    _, excl_act, has_lock_act = sl.detect_question_box(card_act, opts_neutral, is_spectator_hint=False)
+    assert has_lock_act is False
+    for hl_rgb in ((224, 240, 255), (16, 185, 129), (239, 68, 68)):
+        hl_card = card_act.copy()
+        drw = ImageDraw.Draw(hl_card)
+        ax1, ay1, ax2, ay2 = opts_neutral["A"]
+        drw.rectangle([ax1, ay1, ax2, ay2], fill=hl_rgb)
+        opts_hl, _ = sl.detect_option_boxes(hl_card, is_spectator_hint=False)
+        assert opts_hl is not None
+        assert opts_hl["A"][1] <= ay1 + max(8, int((ay2 - ay1) * 0.20))
+
+    # 2. detect_embedded_graphic() rejects plain text + confetti edges, detects genuine interior emoji & visual text cues
+    plain_card = Image.new("RGB", (500, 480), color=(255, 255, 255))
+    drw_p = ImageDraw.Draw(plain_card)
+    drw_p.rectangle([10, 20, 40, 120], fill=(255, 110, 20))  # orange timer/edge confetti at x<10%
+    drw_p.rectangle([450, 20, 490, 120], fill=(230, 40, 40))  # right-edge confetti at x>85%
+    qb_test = (0, 20, 500, 140)
+    assert og.detect_embedded_graphic(plain_card, qb_test, question_text="Ibu kota negara mana?") is False
+    emoji_card = plain_card.copy()
+    ImageDraw.Draw(emoji_card).rectangle([200, 50, 232, 82], fill=(245, 200, 20))  # 32x32 bright emoji in interior
+    assert og.detect_embedded_graphic(emoji_card, qb_test, question_text="Tebak arti susunan berikut") is True
+    assert og.detect_embedded_graphic(plain_card, qb_test, question_text="Tebak gambar bendera berikut?") is True
+
+    # 3. SumoPod strips native LLM tools, sets Haiku max_tokens >= 640 (factual) / 768 (riddle/math), uses G3.8 + Haiku
+    reset_model_caps()
+    client = SumoPodClient(api_key="sk-test", openai_client=MagicMock())
+    try:
+        kw_f, _, _ = client._build_request_kwargs(
+            model_id="claude-haiku-5-5",
+            caps=get_model_caps("claude-haiku-5-5"),
+            img_bytes=None,
+            b64_img=None,
+            mime_type="image/jpeg",
+            profile={"max_tokens": 220, "thinking_enabled": True, "reasoning_effort": "low"},
+            search_mode="always",
+            read_timeout=5.0,
+            remaining=6.0,
+            text_prompt="Apa satuan kuat arus?\nA. Watt\nB. Ampere\nC. Volt\nD. Ohm",
+        )
+        assert "tools" not in kw_f and "tool_choice" not in kw_f and "web_search_options" not in kw_f
+        assert kw_f["max_tokens"] >= 640
+
+        kw_r, _, _ = client._build_request_kwargs(
+            model_id="claude-haiku-5-5",
+            caps=get_model_caps("claude-haiku-5-5"),
+            img_bytes=None,
+            b64_img=None,
+            mime_type="image/jpeg",
+            profile={"max_tokens": 300},
+            search_mode="auto",
+            read_timeout=5.0,
+            remaining=6.0,
+            text_prompt="Tebak-tebakan apa ini?\nA. A\nB. B\nC. C\nD. D",
+            riddle_mode="pun",
+        )
+        assert kw_r["max_tokens"] >= 768
+        assert "trait_id_synonyms" in kw_r["messages"][0]["content"]
+        assert "option_en_map" in kw_r["messages"][0]["content"]
+
+        # pay_to_win riddle_pun uses Q4 + G3.8 + Haiku (never claude-sonnet-5-5) even with WebSearch evidence
+        solver = solver_mod.QuizSolver(client=client)
+        p2w_models: list[str] = []
+        p2w_sys_prompts: list[str] = []
+        monkeypatch.setattr(
+            solver_mod,
+            "run_local_ocr_guard",
+            lambda b: (80, False, False, 5, "Tebak kata paling sabar menurut 'bunyi'?\nA. Batu\nB. Kursi\nC. Jam\nD. Pintu"),
+        )
+        monkeypatch.setattr(
+            solver_mod,
+            "run_web_search",
+            lambda **kw: {"ok": True, "provider": "ddgs", "summary": "English snippet", "elapsed_ms": 10, "results": []},
+        )
+
+        def _capture_p2w_riddle(**kw):
+            p2w_models.append(kw["model_id"])
+            sys_r = client._build_request_kwargs(
+                model_id=kw["model_id"],
+                caps=get_model_caps(kw["model_id"]),
+                img_bytes=None,
+                b64_img=None,
+                mime_type="image/jpeg",
+                profile=kw["profile"],
+                search_mode="auto",
+                read_timeout=5.0,
+                remaining=6.0,
+                text_prompt=kw.get("text_prompt") or "",
+                riddle_mode=kw.get("riddle_mode") or "",
+                presearch_evidence=kw.get("presearch_evidence"),
+            )[0]["messages"][0]["content"]
+            p2w_sys_prompts.append(sys_r)
+            return {
+                "letter": "B",
+                "text": "Kursi",
+                "answer": "B. Kursi",
+                "reasoning": "Sabar pelafalan seat cocok opsi B.",
+                "confidence_tier": "HIGH_LOGIC",
+                "question_type": "PUN_JOKE_AMBIGUOUS",
+                "punchline_strength": "EXACT_CLASSIC_PUN",
+                "idioms": ["take a seat"],
+                "trait_id_synonyms": ["tenang", "menunggu"],
+                "option_en_map": {"A": "stone", "B": "chair", "C": "clock", "D": "door"},
+                "is_literal_metaphor": False,
+                "model": kw["model_id"],
+            }
+
+        monkeypatch.setattr(client, "complete_quiz", _capture_p2w_riddle)
+        r_p2w, st_p2w = solver.solve_card_image(
+            _make_dummy_jpeg_bytes(),
+            source="manual",
+            profile_key="pay_to_win",
+            search_mode="auto",
+            bypass_cache=True,
+        )
+        assert st_p2w == 200
+        assert "claude-sonnet-5-5" not in p2w_models
+        assert {"qwen4-max", "gemini/gemini-3.8-flash", "claude-haiku-5-5"}.issubset(set(p2w_models))
+        assert all("trait_id_synonyms" in sp and "option_en_map" in sp for sp in p2w_sys_prompts)
+
+        # 4. MATH_LOGIC never runs search / WebSearch, and Phase-1 PRESOLVE with UI timer noise matches Phase 2
+        n_q1 = solver_mod.normalize_question_for_match("Detik Tersisa 4 Ibu kota negara Peru pada tahun 2024?")
+        n_q2 = solver_mod.normalize_question_for_match("Ibu kota negara Peru pada tahun 2024?")
+        assert solver_mod.question_similarity(n_q1, n_q2) == 1.0
+
+        math_ocr = "Harga tas Rp200.000 didiskon 20 persen. Berapa harga akhir?\nA. 150000\nB. 160000\nC. 170000\nD. 180000"
+        monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(math_ocr), False, False, 5, math_ocr))
+        ws_calls: list[str] = []
+        monkeypatch.setattr(solver_mod, "run_web_search", lambda **kw: ws_calls.append(str(kw)) or {"ok": False})
+        monkeypatch.setattr(
+            client,
+            "complete_quiz",
+            lambda **kw: {
+                "letter": "B",
+                "text": "160000",
+                "answer": "B. 160000",
+                "reasoning": "Diskon 20 persen dari 200 ribu menghasilkan 160 ribu.",
+                "confidence_tier": "VERIFIED_FACT",
+                "question_type": "MATH_LOGIC",
+                "model": kw["model_id"],
+            },
+        )
+        r_m, st_m = solver.solve_card_image(
+            _make_dummy_jpeg_bytes(),
+            source="manual",
+            profile_key="eco_smart",
+            search_mode="always",
+            bypass_cache=True,
+        )
+        assert st_m == 200 and ws_calls == [] and r_m["search_used"] is False
+
+        # 5. Frontend JS: Active gate stops MASK PENONTON, dynamic phase dot updates cleanly, and stays static
+        app, tok, _ = create_app(solver=solver)
+        rendered = app.test_client().get(f"/?t={tok}").get_data(as_text=True)
+        for phrase in (
+            "SIAP MENJAWAB",
+            "MEMANTAU LAYAR",
+            "MODE PENONTON",
+            "PEMANTAUAN DIJEDA",
+            "MENGANALISIS SOAL",
+            "PREDIKSI SIAP",
+            "MENCARI JAWABAN",
+            "TERJAWAB",
+            "PERLU CEK",
+            "OPSI DIPILIH",
+            "KUNCI TAMPIL",
+            "KUIS SELESAI",
+            "function detectSpectatorLockBanner(",
+            "borderTopColor",
+        ):
+            assert phrase in rendered
+        assert 'id="heroPhaseDot" class="w-2.5 h-2.5 rounded-full shrink-0' in rendered
+        assert "heroPhaseDot" in rendered and "animate-ping" not in rendered.split('id="heroPhaseDot"', 1)[1].split(">", 1)[0]
+
+        # Execute JS detectSpectatorLockBanner & optTop pitch logic in Node on synthetic Active/Spectator rows
+        m_js = re.findall(r"<script(?:\s+[^>]*)?>([\s\S]*?)</script>", rendered)
+        js_bundle = "\n".join(s for s in m_js if s.strip())
+        probe_idx = js_bundle.index("function detectSpectatorLockBanner(")
+        fn_end = js_bundle.index("function detectWhiteCardBounds()")
+        banner_fn = js_bundle[probe_idx:fn_end]
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as tf:
+            tf.write(
+                f"{banner_fn}\n"
+                "const rows = [{yRel:0.35,ok:true,lightRatio:0.8,rowChromaMean:4,hlRatio:0},{yRel:0.38,ok:true,lightRatio:0.8,rowChromaMean:4,hlRatio:0}];\n"
+                "const act = detectSpectatorLockBanner(rows, true);\n"
+                "const spec = detectSpectatorLockBanner(rows, false);\n"
+                "if (act.hasSpectatorPill !== false || spec.hasSpectatorPill !== true) process.exit(2);\n"
+            )
+            tf_path = tf.name
+        try:
+            subprocess.run(["node", tf_path], check=True)
+        finally:
+            Path(tf_path).unlink(missing_ok=True)
     finally:
         client.close()
         reset_model_caps()

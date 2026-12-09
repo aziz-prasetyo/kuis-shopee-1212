@@ -346,7 +346,7 @@ def detect_white_card_bbox(
             )
             mode: CardMode = (
                 "ACTIVE"
-                if upper_blue_ratio >= cal.active_stats_blue_min
+                if (upper_blue_ratio >= cal.active_stats_blue_min or (upper_blue_ratio >= 0.22 and upper_white_cnt < 2))
                 else ("SPECTATOR" if (is_spec_upper or (dark_cnt >= 30 and p5 > 65.0)) else "ACTIVE")
             )
             top_pct = max(0, int(round((y1 / float(h)) * 100.0)))
@@ -533,11 +533,11 @@ def _project_option_slots_from_highlight(
     r = arr[:, :, 0].astype(np.int16)
     g = arr[:, :, 1].astype(np.int16)
     b = arr[:, :, 2].astype(np.int16)
-    is_blue = ((b > r + 45) & (b > 130)) | ((b - r >= 8) & (b >= 225) & (r < 246))
-    is_green = (g > r + 20) & (g > 85)
-    is_red = (r > g + 35) & (r > 165) & (np.abs(g - b) < 40)
+    is_blue = ((b > r + 45) & (b > 130)) | ((b - r >= 8) & (b >= 220) & (r < 248))
+    is_green = (g - r >= 12) & (g >= 85)
+    is_red = ((r - g >= 14) & (r >= 165) & (np.abs(g - b) < 55))
     hl = is_blue | is_green | is_red
-    y_scan0 = int(h * 0.34)
+    y_scan0 = int(h * 0.32)
     y_scan1 = min(h, int(h * 0.975))
     row_cov = hl[y_scan0:y_scan1, int(w * 0.12) : int(w * 0.88)].mean(axis=1) >= 0.35
     runs: list[tuple[int, int]] = []
@@ -561,10 +561,13 @@ def _project_option_slots_from_highlight(
     bx1, bx2 = int(w * 0.05), int(w * 0.95)
     slots_below = max(0, min(3, int(round((int(h * 0.960) - by2) / float(max(12, pitch))))))
     bottom_d = min(int(round(h * 0.975)), max(int(round(h * 0.945)), by2 + slots_below * pitch))
-    top_a = max(
-        int(round(h * min_top_frac)),
-        min(int(round(h * max_top_frac)), bottom_d - 4 * pitch + int(round(h * 0.012))),
-    )
+    if slots_below == 3 and int(round(h * min_top_frac)) <= by1 <= int(round(h * 0.46)):
+        top_a = by1
+    else:
+        top_a = max(
+            int(round(h * min_top_frac)),
+            min(int(round(h * max_top_frac)), bottom_d - 4 * pitch + int(round(h * 0.012))),
+        )
     return [(bx1, top_a + i * pitch, bx2, min(h - 2, top_a + i * pitch + row_h)) for i in range(4)]
 
 
@@ -628,10 +631,16 @@ def detect_option_boxes(
             if (bx2 - bx1) >= int(w * 0.72):
                 opt_cands.append((bx1, by1, bx2, by2))
 
-    # Secondary fallback via horizontal box-border density (using bg_luma - 5 contrast for subtle Spectator borders)
+    # Secondary fallback via horizontal box-border/fill contrast (covers neutral + pale/solid blue/green/red fills)
     if len(opt_cands) < 4:
-        chroma = arr[y0:y1, int(w * 0.12) : int(w * 0.88)].max(axis=2) - arr[y0:y1, int(w * 0.12) : int(w * 0.88)].min(axis=2)
-        h_mask = ((np.abs(gray[y0:y1, int(w * 0.12) : int(w * 0.88)] - bg_luma) >= 4.0) | (chroma >= 10)).mean(axis=1) >= 0.65
+        mid_rgb = arr[y0:y1, int(w * 0.12) : int(w * 0.88)].astype(np.int16)
+        chroma = mid_rgb.max(axis=2) - mid_rgb.min(axis=2)
+        hl_tint = (
+            ((mid_rgb[:, :, 2] - mid_rgb[:, :, 0]) >= 8)
+            | ((mid_rgb[:, :, 1] - mid_rgb[:, :, 0]) >= 10)
+            | ((mid_rgb[:, :, 0] - mid_rgb[:, :, 1]) >= 12)
+        )
+        h_mask = ((np.abs(gray[y0:y1, int(w * 0.12) : int(w * 0.88)] - bg_luma) >= 4.0) | (chroma >= 8) | hl_tint).mean(axis=1) >= 0.65
         h_runs: list[tuple[int, int]] = []
         rcur: int | None = None
         for idx, fl in enumerate(h_mask):
@@ -655,6 +664,20 @@ def detect_option_boxes(
         selected = _project_option_slots_from_highlight(arr, h, w, max_top_frac=max_top_frac, min_top_frac=min_top_frac)
     if selected is None:
         return None, None
+
+    # Cross-validate Option A top against bottom-up 4-equal-row card pitch so Option A highlight never cuts mid-box
+    pitches_sel = [selected[i + 1][1] - selected[i][1] for i in range(3) if selected[i + 1][1] > selected[i][1]]
+    heights_sel = [b[3] - b[1] for b in selected if b[3] > b[1]]
+    avg_pitch_px = int(round(float(np.median(pitches_sel)))) if pitches_sel else int(round(h * def_pitch))
+    avg_row_h_px = int(round(float(np.median(heights_sel)))) if heights_sel else max(12, int(round(avg_pitch_px * 0.84)))
+    opt_bottom_px = max(selected[-1][3], min(h - 2, int(round(h * 0.955))))
+    expected_opt_a_top = max(int(round(h * min_top_frac)), opt_bottom_px - 4 * avg_pitch_px)
+    if selected[0][1] > expected_opt_a_top + max(6, int(round(0.25 * avg_row_h_px))):
+        snapped_top = max(int(round(h * min_top_frac)), min(int(round(h * max_top_frac)), expected_opt_a_top))
+        selected = [
+            (selected[i][0], snapped_top + i * avg_pitch_px, selected[i][2], min(h - 2, snapped_top + i * avg_pitch_px + avg_row_h_px))
+            for i in range(4)
+        ]
 
     # Hard anti-clip / anti-drift clamp for Option A top ONLY when projected from highlight/missing boxes or drifted below max_top_px / above 0.26*h
     top_a_y = selected[0][1]
@@ -725,8 +748,11 @@ def detect_spectator_lock_pill(
     card_rgb: Image.Image,
     opt_a_y1: int | None = None,
     cal: LayoutCalibration = LAYOUT_CALIBRATION,
+    is_spectator_hint: bool | None = None,
 ) -> tuple[int, int] | None:
-    """Detect exact [pill_top_y, pill_bot_y] of Spectator horizontal neutral-grey lock banner."""
+    """Detect exact [pill_top_y, pill_bot_y] of Spectator horizontal uniform light-grey lock banner."""
+    if is_spectator_hint is False:
+        return None
     rgb = card_rgb if card_rgb.mode == "RGB" else card_rgb.convert("RGB")
     arr = np.asarray(rgb, dtype=np.uint8)
     h, w = arr.shape[:2]
@@ -747,7 +773,18 @@ def detect_spectator_lock_pill(
     band_g = gray[scan_top:scan_bot, x0:x1]
     band_rgb = arr[scan_top:scan_bot, x0:x1].astype(np.int16)
     band_chr = band_rgb.max(axis=2) - band_rgb.min(axis=2)
-    is_banner_row = ((band_g <= min(244.0, bg_luma - 4.0)) & (band_chr <= 24)).mean(axis=1) >= 0.70
+    is_light_grey = (
+        (band_chr < 15)
+        & (band_rgb[:, :, 0] >= 218)
+        & (band_rgb[:, :, 1] >= 218)
+        & (band_rgb[:, :, 2] >= 218)
+        & (band_g <= 246.0)
+    )
+    is_banner_row = (
+        (((band_g <= min(245.0, bg_luma - 4.0)) & (band_chr < 15)).mean(axis=1) >= 0.70)
+        & (is_light_grey.mean(axis=1) >= 0.35)
+        & (band_chr.mean(axis=1) < 15.0)
+    )
 
     runs: list[tuple[int, int]] = []
     cur: int | None = None
@@ -763,9 +800,15 @@ def detect_spectator_lock_pill(
     for by1, by2 in reversed(runs):
         bh_pct = (by2 - by1) / float(h)
         patch_g = gray[by1:by2, x0:x1]
+        patch_chr = band_chr[by1 - scan_top : by2 - scan_top]
         p75_luma = float(np.percentile(patch_g, 75))
         med_luma = float(np.median(patch_g))
-        if 0.030 <= bh_pct <= 0.11 and 202.0 <= p75_luma <= 244.0 and 160.0 <= med_luma <= 244.0:
+        if (
+            0.025 <= bh_pct <= 0.080
+            and 218.0 <= p75_luma <= 245.0
+            and 200.0 <= med_luma <= 245.0
+            and float(patch_chr.mean()) < 15.0
+        ):
             return by1, by2
     return None
 
@@ -788,7 +831,7 @@ def detect_question_box(
 
     # Bottom boundary q_y2: exact [pill_top, pill_bot] of Spectator neutral-grey lock pill strictly above Option A
     q_y2 = max(12, opt_a_y1 - 2)
-    pill_span = detect_spectator_lock_pill(rgb, opt_a_y1=opt_a_y1, cal=cal)
+    pill_span = detect_spectator_lock_pill(rgb, opt_a_y1=opt_a_y1, cal=cal, is_spectator_hint=is_spectator_hint)
     if pill_span is not None:
         spec_top, spec_bot = pill_span
         if spec_bot > spec_top + 3:
@@ -1086,7 +1129,7 @@ def inspect_screen_layout(
         spectator_mask_bot_frac=round(spec_bot_frac, 4),
         options_top_frac=round(options_stack_top_frac, 4),
         bottom_d_frac=round(bottom_d, 4),
-        has_spectator_pill=bool(has_lock or is_spec),
+        has_spectator_pill=bool(is_spec and (has_lock or is_spec)),
         has_blue_timer_bar=bool(not is_spec and not is_reveal),
         has_visible_options=bool(has_opts_boxes and max(badge_q, vis_text_q) >= 3),
         is_answer_reveal=is_reveal,

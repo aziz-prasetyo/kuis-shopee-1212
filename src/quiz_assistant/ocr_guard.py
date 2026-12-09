@@ -1247,69 +1247,132 @@ def _detect_math_word_risk(question_text: str) -> str | None:
     return f"math_word:{cue}"
 
 
+_VISUAL_MEDIA_TEXT_RE = re.compile(
+    r"\b(?:emoji|emotikon|gambar\s+(?:berikut|ini|di\s+atas|di\s+bawah)|logo\s+(?:berikut|ini)|bendera\s+(?:berikut|ini)|ikon\s+(?:berikut|ini)|tebak\s+gambar)\b",
+    re.I,
+)
+
+
+def _find_interior_emoji_component(
+    raw_card_rgb: Image.Image | None,
+    question_box: tuple[int, int, int, int] | None,
+) -> bool:
+    """Detect dense chromatic emoji/icon connected components strictly inside safe BLOK SOAL interior."""
+    if question_box is None or raw_card_rgb is None:
+        return False
+    x1, y1, x2, y2 = question_box
+    w, h = raw_card_rgb.size
+    bx1, by1 = max(0, int(x1)), max(0, int(y1))
+    bx2, by2 = min(w, int(x2)), min(h, int(y2))
+    bw_box = bx2 - bx1
+    bh_box = by2 - by1
+    if bw_box < 24 or bh_box < 14:
+        return False
+
+    # Safe inward margin (>= 10px at normal card width) AND x restricted to 10%..85% of BLOK SOAL width (rejects confetti & timer chrome)
+    pad_y = min(max(10, int(round(bh_box * 0.08))), max(2, bh_box // 5))
+    pad_left = max(min(10, bw_box // 8), int(round(bw_box * 0.10)))
+    pad_right = max(min(10, bw_box // 8), int(round(bw_box * 0.15)))
+    cx1 = min(bx2 - 8, bx1 + pad_left)
+    cx2 = max(cx1 + 8, bx2 - pad_right)
+    cy1 = min(by2 - 6, by1 + pad_y)
+    cy2 = max(cy1 + 6, by2 - pad_y)
+    if cx2 <= cx1 + 10 or cy2 <= cy1 + 8:
+        return False
+
+    rgb = raw_card_rgb if raw_card_rgb.mode == "RGB" else raw_card_rgb.convert("RGB")
+    arr = np.asarray(rgb.crop((cx1, cy1, cx2, cy2)), dtype=np.float32)
+    if arr.size == 0:
+        return False
+    mx = arr.max(axis=2)
+    mn = arr.min(axis=2)
+    sat = np.where(mx > 0.0, ((mx - mn) / np.maximum(1.0, mx)) * 255.0, 0.0)
+    mask = (sat >= 100.0) & (mx >= 65.0)
+    scale = max(0.45, min(2.4, w / 520.0))
+    min_total_px = 120 if w >= 360 else max(48, int(round(120 * scale)))
+    if int(mask.sum()) < min_total_px:
+        return False
+
+    min_dim = max(6, int(round(12.0 * scale)))
+    max_dim = max(min_dim + 12, int(round(72.0 * scale)))
+    mh, mw = mask.shape
+    max_w = max(max_dim, int(round(mw * 0.55)))
+    max_h = max(max_dim, mh)
+    visited = np.zeros((mh, mw), dtype=bool)
+    ys_all, xs_all = np.where(mask)
+    for sy, sx in zip(ys_all.tolist(), xs_all.tolist()):
+        if visited[sy, sx]:
+            continue
+        stack = [(sy, sx)]
+        visited[sy, sx] = True
+        c_min_y = c_max_y = sy
+        c_min_x = c_max_x = sx
+        area = 0
+        while stack:
+            cy, cx = stack.pop()
+            area += 1
+            if cy < c_min_y:
+                c_min_y = cy
+            if cy > c_max_y:
+                c_max_y = cy
+            if cx < c_min_x:
+                c_min_x = cx
+            if cx > c_max_x:
+                c_max_x = cx
+            for dy in (-1, 0, 1):
+                ny = cy + dy
+                if ny < 0 or ny >= mh:
+                    continue
+                for dx in (-1, 0, 1):
+                    nx = cx + dx
+                    if 0 <= nx < mw and (not visited[ny, nx]) and mask[ny, nx]:
+                        visited[ny, nx] = True
+                        stack.append((ny, nx))
+        comp_w = c_max_x - c_min_x + 1
+        comp_h = c_max_y - c_min_y + 1
+        if (
+            min_dim <= comp_w <= max_w
+            and min_dim <= comp_h <= max_h
+            and (area / float(max(1, comp_w * comp_h))) >= 0.22
+        ):
+            return True
+    return False
+
+
 def question_has_emoji_clusters(
     raw_card_rgb: Image.Image | None,
     question_box: tuple[int, int, int, int] | None,
 ) -> bool:
-    """Detect compact multi-hue high-saturation emoji clusters inside BLOK SOAL (ignoring amber bulbs)."""
-    if question_box is None or raw_card_rgb is None:
-        return False
-    x1, y1, x2, y2 = question_box
-    w, h = raw_card_rgb.size
-    cx1, cy1 = max(0, int(x1)), max(0, int(y1))
-    cx2, cy2 = min(w, int(x2)), min(h, int(y2))
-    if cx2 <= cx1 + 8 or cy2 <= cy1 + 8:
-        return False
-    rgb = raw_card_rgb if raw_card_rgb.mode == "RGB" else raw_card_rgb.convert("RGB")
-    arr = np.asarray(rgb.crop((cx1, cy1, cx2, cy2)), dtype=np.int16)
-    if arr.size == 0:
-        return False
-    r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
-    chroma = arr.max(axis=2) - arr.min(axis=2)
-    sat_mask = chroma > 70
-    if float(sat_mask.mean()) < 0.006:
-        return False
-    pure_red_px = int((sat_mask & (r >= g + 45) & (r >= b + 45)).sum())
-    green_px = int((sat_mask & (g >= r + 15) & (g >= b + 15)).sum())
-    blue_px = int((sat_mask & (b >= r + 20) & (b >= g + 15)).sum())
-    yellow_px = int((sat_mask & (r > 180) & (g > 155) & (b < 120) & ((r - g) < 45)).sum())
-    hue_buckets = sum(1 for c in (pure_red_px, green_px, blue_px, yellow_px) if c >= 10)
-    return hue_buckets >= 2
+    """Detect genuine interior high-saturation emoji/icon components inside BLOK SOAL."""
+    return _find_interior_emoji_component(raw_card_rgb, question_box)
 
 
 def question_has_embedded_graphic(
-    raw_card_rgb: Image.Image,
+    raw_card_rgb: Image.Image | None,
     question_box: tuple[int, int, int, int] | None,
+    question_text: str = "",
 ) -> bool:
-    """Return True if question_box contains saturated artwork/flags/logos OR compact emoji clusters."""
-    if question_box is None or raw_card_rgb is None:
-        return False
-    x1, y1, x2, y2 = question_box
-    w, h = raw_card_rgb.size
-    cx1, cy1 = max(0, int(x1)), max(0, int(y1))
-    cx2, cy2 = min(w, int(x2)), min(h, int(y2))
-    if cx2 <= cx1 or cy2 <= cy1:
-        return False
-    rgb = raw_card_rgb if raw_card_rgb.mode == "RGB" else raw_card_rgb.convert("RGB")
-    arr = np.asarray(rgb.crop((cx1, cy1, cx2, cy2)), dtype=np.int16)
-    if arr.size == 0:
-        return False
-    chroma = arr.max(axis=2) - arr.min(axis=2)
-    return float((chroma > 45).mean()) > 0.025 or question_has_emoji_clusters(rgb, question_box)
+    """Return True only for visual-media question cues OR dense interior emoji/icon components."""
+    if question_text and _VISUAL_MEDIA_TEXT_RE.search(question_text):
+        return True
+    return _find_interior_emoji_component(raw_card_rgb, question_box)
 
 
 def detect_embedded_graphic(
     raw_card_rgb: Image.Image | None,
     question_box: tuple[int, int, int, int] | None = None,
+    question_text: str = "",
 ) -> bool:
-    """Public wrapper checking BLOK SOAL (or estimated header region) for emojis or artwork."""
+    """Public wrapper checking explicit visual media cues or interior emoji/icon clusters in BLOK SOAL."""
+    if question_text and _VISUAL_MEDIA_TEXT_RE.search(question_text):
+        return True
     if raw_card_rgb is None:
         return False
     box = question_box
     if box is None:
         w, h = raw_card_rgb.size
-        box = (int(w * 0.06), int(h * 0.14), int(w * 0.94), int(h * 0.56))
-    return question_has_embedded_graphic(raw_card_rgb, box)
+        box = (int(w * 0.06), int(h * 0.14), int(w * 0.94), int(h * 0.36))
+    return _find_interior_emoji_component(raw_card_rgb, box)
 
 
 @dataclass
@@ -1331,6 +1394,7 @@ class StructuredCardOCR:
     card_bbox: tuple[int, int, int, int] | None = None
     raw_text: str = ""
     session_phase: str = ""
+    embedded_graphic: bool = False
 
 
 def classify_card_risk(
@@ -1858,7 +1922,7 @@ def extract_structured_card_ocr(
             q_box, excluded, has_lock = detect_question_box(
                 card_rgb,
                 opt_boxes,
-                is_spectator_hint=(True if card_mode == "SPECTATOR" else None),
+                is_spectator_hint=(True if card_mode == "SPECTATOR" else False if card_mode == "ACTIVE" else None),
             )
             q_crop = card_rgb.crop(q_box)
             opt_crops = {k: card_rgb.crop(text_boxes[k]) for k in ("A", "B", "C", "D")}
@@ -1981,6 +2045,7 @@ def extract_structured_card_ocr(
                 lines = [f"Q: {q_txt}"] + [f"{k}. {opts[k]}" for k in ("A", "B", "C", "D") if opts.get(k)]
                 clean_text = "\n".join(lines).strip()
 
+            emb_graphic = detect_embedded_graphic(card_rgb, q_box, question_text=q_txt)
             return StructuredCardOCR(
                 question=q_txt,
                 options=opts,
@@ -1997,6 +2062,7 @@ def extract_structured_card_ocr(
                 card_bbox=card_bbox,
                 raw_text=clean_text,
                 session_phase=session_phase,
+                embedded_graphic=emb_graphic,
             )
 
         # Graceful fallback for lobby/countdown/non-Shopee/question-only images without 4 option boxes
@@ -2029,7 +2095,8 @@ def extract_structured_card_ocr(
         if (not fb_phase) and detect_post_quiz_summary_visual(src_rgb):
             fb_phase = "POST_QUIZ_ENDED"
             is_non_quiz = True
-        q_box_fb = (int(cw * 0.06), int(ch * 0.14), int(cw * 0.94), int(ch * 0.56))
+        q_box_fb = (int(cw * 0.06), int(ch * 0.14), int(cw * 0.94), int(ch * 0.40))
+        emb_graphic_fb = detect_embedded_graphic(card_rgb, q_box_fb, question_text=q_fb)
         return StructuredCardOCR(
             question=q_fb,
             options=opts_fb,
@@ -2043,6 +2110,7 @@ def extract_structured_card_ocr(
             card_bbox=card_bbox,
             raw_text=raw_text,
             session_phase=fb_phase,
+            embedded_graphic=emb_graphic_fb,
         )
     except Exception:
         return StructuredCardOCR(

@@ -1491,12 +1491,23 @@
         cobalt:  'bg-[#1677FF]',
         purple:  'bg-purple-600'
       };
+      const accentBorderMap = {
+        orange:  '#EE4D2D',
+        emerald: '#10b981',
+        amber:   '#f59e0b',
+        rose:    '#f43f5e',
+        cobalt:  '#1677FF',
+        purple:  '#9333ea'
+      };
       const coreCls = toneMap[tone] || toneMap.orange;
       if (heroPhaseDot) {
         heroPhaseDot.className = `w-2.5 h-2.5 rounded-full shrink-0 ${coreCls}`;
       }
       if (heroPhaseTitle) {
         heroPhaseTitle.textContent = label;
+      }
+      if (resultCard) {
+        resultCard.style.borderTopColor = accentBorderMap[tone] || accentBorderMap.orange;
       }
     }
 
@@ -1594,6 +1605,12 @@
       resetOptionsWindow();
       const hmLabel = hmPct !== null ? ` | H/M:${hmPct}%` : "";
       const stripMsg = bannerText || "Kunci jawaban tampil. Menunggu soal berikutnya...";
+      const isRevealBanner = Boolean(
+        (info && info.isAnswerReveal) || (bannerText && String(bannerText).toLowerCase().includes('kunci'))
+      );
+      if (isRevealBanner) {
+        setPhaseIndicator('KUNCI TAMPIL', 'emerald');
+      }
       setLiveStateBanner("WAITING_NEXT_QUESTION", `${stripMsg}${hmLabel}`);
       autoStatusEl.textContent = `[#${solvedCount}/10 ${lockTag}] ${stripMsg}${hmLabel}`;
     }
@@ -1632,8 +1649,8 @@
 
     function renderSpectatorPausedState() {
       setLiveStateBanner("SPECTATOR_PAUSED", "Mode Penonton dihentikan. Tekan Start untuk lanjut (0 Kuota).");
+      setPhaseIndicator('PEMANTAUAN DIJEDA', 'rose');
       if (!lastRenderedAnswer) {
-        setPhaseIndicator('PEMANTAUAN DIJEDA', 'rose', false);
         resultCard.className = "result-card opt-WARN";
         letterBox.style.display = "inline-flex";
         letterBox.className = "bg-rose-50 border border-rose-200 flex items-center justify-center";
@@ -1643,7 +1660,6 @@
         confRow.style.display = "none";
         reasoningBox.style.display = "none";
         setFooterTelemetry("");
-      if (cardFooterSpinner) cardFooterSpinner.classList.add('hidden');
       }
       if (cardFooterSpinner) cardFooterSpinner.classList.add('hidden');
       autoStatusEl.textContent = "Mode Penonton dihentikan. Tekan Start untuk lanjut (0 Kuota).";
@@ -2303,6 +2319,63 @@
     }
 
     // Stage 1 & 2: Dynamic Card BBox + Calibrated Mode-Aware Sub-Blocks (matches screen_layout.py)
+    function detectSpectatorLockBanner(specRowFlags, isActiveUpper, maxSpecTopLimit = 0.44) {
+      if (isActiveUpper || !Array.isArray(specRowFlags) || !specRowFlags.length) {
+        return { hasSpectatorPill: false, specPillTopPct: 0, specPillBotPct: 0 };
+      }
+      for (let i = 1; i < specRowFlags.length - 1; i++) {
+        if (!specRowFlags[i].ok && specRowFlags[i - 1].ok && specRowFlags[i + 1].ok && specRowFlags[i].hlRatio < 0.08) {
+          specRowFlags[i].ok = true;
+        }
+      }
+      let spRun = null;
+      const specCands = [];
+      for (const sr of specRowFlags) {
+        if (sr.ok) {
+          if (!spRun) {
+            spRun = {
+              y1: sr.yRel,
+              y2: sr.yRel,
+              lightMax: sr.lightRatio,
+              chromaSum: sr.rowChromaMean || 0,
+              hlMax: sr.hlRatio || 0,
+              rows: 1
+            };
+          } else {
+            spRun.y2 = sr.yRel;
+            if (sr.lightRatio > spRun.lightMax) spRun.lightMax = sr.lightRatio;
+            spRun.chromaSum += (sr.rowChromaMean || 0);
+            if ((sr.hlRatio || 0) > spRun.hlMax) spRun.hlMax = (sr.hlRatio || 0);
+            spRun.rows++;
+          }
+        } else if (spRun) {
+          specCands.push(spRun);
+          spRun = null;
+        }
+      }
+      if (spRun) specCands.push(spRun);
+      const validSpecBand = specCands.find((b) => {
+        const bh = b.y2 - b.y1;
+        const meanChroma = b.chromaSum / Math.max(1, b.rows);
+        return (
+          bh >= 0.025 &&
+          bh <= 0.080 &&
+          b.y2 <= maxSpecTopLimit &&
+          b.lightMax >= 0.58 &&
+          meanChroma < 15 &&
+          b.hlMax < 0.08
+        );
+      });
+      if (!validSpecBand) {
+        return { hasSpectatorPill: false, specPillTopPct: 0, specPillBotPct: 0 };
+      }
+      return {
+        hasSpectatorPill: true,
+        specPillTopPct: Math.round(validSpecBand.y1 * 1000) / 10,
+        specPillBotPct: Math.round(validSpecBand.y2 * 1000) / 10
+      };
+    }
+
     function detectWhiteCardBounds() {
       const vp = detectActivePhoneViewport();
       if (!vp || vp.w <= 0 || vp.h <= 0) {
@@ -2435,10 +2508,10 @@
         const topPct = Math.max(18, Math.floor((bestStart / H) * 100));
         const botPct = Math.min(82, Math.ceil(((bestStart + bestLen) / H) * 100));
 
-        // Stage-0B Active blue stats card in y = 9.2%..18.5% vs Spectator stacked white cards
+        // Stage-0B Active blue stats card in y = 8.0%..19.5% vs Spectator stacked white cards
         let upperStackedCards = 0, inUCard = false, blueStatsPx = 0, totalStatsPx = 0;
-        const statsMinY = Math.floor(H * 0.092);
-        const statsMaxY = Math.min(bestStart - 1, Math.floor(H * 0.185));
+        const statsMinY = Math.floor(H * 0.080);
+        const statsMaxY = Math.min(bestStart - 1, Math.floor(H * 0.195));
         const uMinY = Math.floor(H * 0.08);
         for (let y = uMinY; y < bestStart - 2; y++) {
           let uw = 0;
@@ -2448,7 +2521,7 @@
             if (x >= 15 && x <= 85 && r >= 220 && g >= 220 && b >= 220) uw++;
             if (y >= statsMinY && y <= statsMaxY) {
               totalStatsPx++;
-              if (b > (r + 45) && b > 120) blueStatsPx++;
+              if (b > (r + 38) && b > 120) blueStatsPx++;
             }
           }
           if ((uw / 71) >= 0.65) {
@@ -2543,18 +2616,18 @@
         let curBright = null;
         let bottomOptRowRel = -1;
         const specRowFlags = [];
-        const specLightPxCnt = [];
+        const isActiveUpper = (upperBlueStatsRatio >= 0.22) && (upperStackedCards < 2 || upperBlueStatsRatio >= 0.35);
 
         for (let y = bestStart + Math.floor(bestLen * 0.22); y < bestStart + bestLen; y++) {
           const yRel = (y - bestStart) / Math.max(1, bestLen);
-          let pillNeutral = 0, pillLight = 0, borderContrast = 0, badgeTinted = 0, hlRowPx = 0;
+          let pillNeutral = 0, pillLight = 0, borderContrast = 0, badgeTinted = 0, hlRowPx = 0, chromaSum = 0;
           for (let x = bX0; x <= bX1; x++) {
             const idx = (y * W + x) * 4;
             const r = data[idx], g = data[idx + 1], b = data[idx + 2];
             const chroma = Math.max(r, g, b) - Math.min(r, g, b);
             const luma = 0.299 * r + 0.587 * g + 0.114 * b;
             const isOrangeWait = (r > 180 && g > 75 && (r - b) > 55);
-            if (!isOrangeWait && (((b - r) >= 6 && luma < 248) || (chroma < 24 && luma >= 195 && luma <= 246))) {
+            if (!isOrangeWait && (((b - r) >= 6 && luma < 248) || (chroma < 24 && luma >= 195 && luma <= 246) || (g - r >= 12 && g >= 85) || (r - g >= 14 && r >= 165))) {
               badgeTinted++;
             }
           }
@@ -2564,29 +2637,37 @@
             const chroma = Math.max(r, g, b) - Math.min(r, g, b);
             const luma = 0.299 * r + 0.587 * g + 0.114 * b;
             const diffWhite = Math.max(255 - r, 255 - g, 255 - b);
-            // Neutral-grey pill fill OR dark text inside the pill banner
-            if (chroma <= 24 && luma <= 244 && luma >= 35) pillNeutral++;
-            if (chroma <= 24 && luma >= 202 && luma <= 244) pillLight++;
-            if (diffWhite >= 10) borderContrast++;
-            const isSelBlue = (b > (r + 45) && b > 130);
-            const isRevGreen = (g > (r + 20) && g > 85);
-            const isRevRed = (r > (g + 35) && r > 165 && Math.abs(g - b) < 40);
+            chromaSum += chroma;
+            if (chroma < 15 && luma >= 55 && luma <= 245) pillNeutral++;
+            if (chroma < 15 && r >= 218 && g >= 218 && b >= 218 && luma <= 245) pillLight++;
+            const isSelBlue = (b > (r + 45) && b > 130) || ((b - r) >= 8 && b >= 220 && r < 248);
+            const isRevGreen = (g - r) >= 12 && g >= 85;
+            const isRevRed = (r - g) >= 14 && r >= 165 && Math.abs(g - b) < 55;
+            if (diffWhite >= 8 || chroma >= 8 || isSelBlue || isRevGreen || isRevRed) borderContrast++;
             if (isSelBlue || isRevGreen || isRevRed) hlRowPx++;
           }
           const spanRatio = borderContrast / innerW;
           const badgeRatio = badgeTinted / badgeColW;
           const hlRatio = hlRowPx / innerW;
           const pillNeutralRatio = pillNeutral / innerW;
+          const pillLightRatio = pillLight / innerW;
+          const rowChromaMean = chromaSum / innerW;
 
-          if (yRel >= 0.25 && yRel <= 0.44) {
-            specRowFlags.push({ yRel, ok: pillNeutralRatio >= 0.45, lightRatio: pillLight / innerW });
+          if (!isActiveUpper && yRel >= 0.25 && yRel <= 0.44) {
+            specRowFlags.push({
+              yRel,
+              ok: (pillNeutralRatio >= 0.65) && (pillLightRatio >= 0.35) && (hlRatio < 0.08) && (rowChromaMean < 15),
+              lightRatio: pillLightRatio,
+              rowChromaMean,
+              hlRatio
+            });
           }
 
-          if (yRel >= 0.88 && yRel <= 0.975 && (spanRatio >= 0.40 || badgeRatio >= 0.25 || hlRatio >= 0.30)) {
+          if (yRel >= 0.88 && yRel <= 0.975 && (spanRatio >= 0.38 || badgeRatio >= 0.25 || hlRatio >= 0.30)) {
             bottomOptRowRel = yRel;
           }
-          if (yRel >= 0.34 && yRel <= 0.82) {
-            if (spanRatio >= 0.38 || (badgeRatio >= 0.32 && spanRatio >= 0.28)) {
+          if (yRel >= 0.32 && yRel <= 0.82) {
+            if (spanRatio >= 0.36 || (badgeRatio >= 0.30 && spanRatio >= 0.26) || hlRatio >= 0.32) {
               if (!curBand) curBand = { y1: yRel, y2: yRel, badgeSum: badgeRatio, rows: 1 };
               else {
                 curBand.y2 = yRel;
@@ -2598,8 +2679,8 @@
               curBand = null;
             }
           }
-          if (yRel >= 0.34 && yRel <= 0.97) {
-            if (hlRatio >= 0.35) {
+          if (yRel >= 0.32 && yRel <= 0.97) {
+            if (hlRatio >= 0.32) {
               if (!curBright) curBright = { y1: yRel, y2: yRel };
               else curBright.y2 = yRel;
             } else if (curBright) {
@@ -2611,52 +2692,32 @@
         if (curBand) pillBands.push(curBand);
         if (curBright && (curBright.y2 - curBright.y1) >= 0.055) brightOptionRuns.push(curBright);
 
-        // Exact Spectator grey lock pill scan [pillTop, pillBot] (tolerant of dark interior text rows)
-        for (let i = 1; i < specRowFlags.length - 1; i++) {
-          if (!specRowFlags[i].ok && specRowFlags[i - 1].ok && specRowFlags[i + 1].ok) {
-            specRowFlags[i].ok = true;
-          }
-        }
-        let hasSpectatorPill = false, specPillTopPct = 0, specPillBotPct = 0;
-        let spRun = null;
-        const specCands = [];
-        for (const sr of specRowFlags) {
-          if (sr.ok) {
-            if (!spRun) spRun = { y1: sr.yRel, y2: sr.yRel, lightMax: sr.lightRatio, rows: 1 };
-            else {
-              spRun.y2 = sr.yRel;
-              if (sr.lightRatio > spRun.lightMax) spRun.lightMax = sr.lightRatio;
-              spRun.rows++;
-            }
-          } else if (spRun) {
-            specCands.push(spRun);
-            spRun = null;
-          }
-        }
-        if (spRun) specCands.push(spRun);
-        const validSpecBand = specCands.find((b) => {
-          const bh = b.y2 - b.y1;
-          return bh >= 0.032 && bh <= 0.115 && b.lightMax >= 0.55;
-        });
-        if (validSpecBand) {
-          hasSpectatorPill = true;
-          specPillTopPct = Math.round(validSpecBand.y1 * 1000) / 10;
-          specPillBotPct = Math.round(validSpecBand.y2 * 1000) / 10;
-        }
+        const qEndLimit = questionFirstInkRel > 0 ? Math.max(0.28, questionFirstInkRel + 0.03) : 0.28;
+        const specRes = detectSpectatorLockBanner(
+          specRowFlags.filter((sr) => sr.yRel >= qEndLimit),
+          isActiveUpper
+        );
+        let hasSpectatorPill = specRes.hasSpectatorPill;
+        let specPillTopPct = specRes.specPillTopPct;
+        let specPillBotPct = specRes.specPillBotPct;
 
         const optBands = pillBands.filter((b) => {
           const bh = b.y2 - b.y1;
           if (bh < 0.075 || bh > 0.165) return false;
           if (hasSpectatorPill && b.y1 < (specPillBotPct / 100) + 0.004) return false;
-          return b.y1 >= 0.34 && b.y1 <= 0.85;
+          return b.y1 >= 0.32 && b.y1 <= 0.85;
         });
         const firstOptContainerRel = optBands.length > 0 ? optBands[0].y1 : -1;
         let optGapPct = 2.2;
+        const optPitches = [];
+        const optHeights = optBands.map((b) => b.y2 - b.y1).filter((bh) => bh >= 0.075 && bh <= 0.155);
         if (optBands.length >= 2) {
           const gaps = [];
           for (let gi = 0; gi < optBands.length - 1; gi++) {
             const gPct = (optBands[gi + 1].y1 - optBands[gi].y2) * 100;
             if (gPct >= 0.8 && gPct <= 5.5) gaps.push(gPct);
+            const p = optBands[gi + 1].y1 - optBands[gi].y1;
+            if (p >= 0.115 && p <= 0.175) optPitches.push(p);
           }
           if (gaps.length > 0) {
             gaps.sort((a, b) => a - b);
@@ -2664,21 +2725,32 @@
           }
         }
 
-        const isActiveUpper = upperBlueStatsRatio >= 0.38;
         const isSpectatorUpper = (upperBlueStatsRatio < 0.12) && (upperStackedCards >= 2) && (topPct >= 24.0);
         const isSpectator = isActiveUpper
           ? false
           : Boolean(hasSpectatorPill || isSpectatorUpper || (sessionSpectatorMode && !hasBlueTimerBar));
+        if (!isSpectator || isActiveUpper) {
+          hasSpectatorPill = false;
+          specPillTopPct = 0;
+          specPillBotPct = 0;
+        }
         const minOptTopCap = isSpectator ? 35.0 : 31.5;
         const maxOptTopCap = isSpectator ? 44.5 : 40.0;
 
-        let pitchP = isSpectator ? 0.140 : 0.148;
+        let pitchP = optPitches.length > 0
+          ? optPitches.slice().sort((a, b) => a - b)[Math.floor(optPitches.length / 2)]
+          : (isSpectator ? 0.140 : 0.148);
+        const avgRowH = optHeights.length > 0
+          ? optHeights.slice().sort((a, b) => a - b)[Math.floor(optHeights.length / 2)]
+          : Math.max(0.095, pitchP * 0.84);
         let bottomD = bottomOptRowRel >= 0.88 ? Math.min(0.975, Math.max(0.945, bottomOptRowRel + 0.01)) : 0.960;
         if (brightOptionRuns.length > 0) {
           const hit = brightOptionRuns[0];
-          pitchP = Math.max(0.132, Math.min(0.155, (hit.y2 - hit.y1) * 1.15));
+          if (!optPitches.length) {
+            pitchP = Math.max(0.132, Math.min(0.155, (hit.y2 - hit.y1) * 1.15));
+          }
           const slotsBelow = Math.max(0, Math.min(3, Math.round((0.960 - hit.y2) / Math.max(0.12, pitchP))));
-          bottomD = Math.min(0.975, Math.max(0.945, hit.y2 + slotsBelow * pitchP));
+          bottomD = Math.min(0.975, Math.max(0.945, Math.max(bottomD, hit.y2 + slotsBelow * pitchP)));
         }
         const projOptAPct = Math.round((bottomD - 4 * pitchP) * 1000) / 10;
 
@@ -2689,13 +2761,22 @@
           maskEndPct = Math.min(fixedMaskPct, Math.max(8.5, Math.round((questionFirstInkRel - 0.012) * 1000) / 10));
         }
 
-        const candOptAPct = firstOptContainerRel > 0 ? Math.round(firstOptContainerRel * 1000) / 10 : -1;
-        const optATopPct = (candOptAPct >= 34.0 && candOptAPct <= 44.5 && Math.abs(candOptAPct - projOptAPct) <= 4.5)
+        let candOptAPct = firstOptContainerRel > 0 ? Math.round(firstOptContainerRel * 1000) / 10 : -1;
+        if (brightOptionRuns.length > 0) {
+          const brightTopPct = Math.round(brightOptionRuns[0].y1 * 1000) / 10;
+          if (brightTopPct >= 33.0 && brightTopPct <= 45.5 && Math.abs(brightTopPct - projOptAPct) <= 4.5) {
+            candOptAPct = candOptAPct > 0 ? Math.min(candOptAPct, brightTopPct) : brightTopPct;
+          }
+        }
+        let optATopPct = (candOptAPct >= 33.5 && candOptAPct <= 44.5 && Math.abs(candOptAPct - projOptAPct) <= 4.5)
           ? candOptAPct
-          : Math.max(34.0, Math.min(44.5, projOptAPct));
+          : Math.max(33.5, Math.min(44.5, projOptAPct));
+        if (optATopPct > projOptAPct + (0.25 * avgRowH * 100)) {
+          optATopPct = Math.max(33.5, Math.min(44.5, projOptAPct));
+        }
 
         let optStartPct;
-        if (isSpectator || sessionSpectatorMode) {
+        if (isSpectator) {
           if (!hasSpectatorPill) {
             specPillBotPct = Math.round(Math.max(maskEndPct + 4.0, optATopPct - 2.1) * 10) / 10;
             specPillTopPct = Math.round(Math.max(maskEndPct + 1.0, specPillBotPct - 7.5) * 10) / 10;
@@ -2709,7 +2790,7 @@
 
         if ((cardState === "SOLVED" || cardState === "WAITING_NEXT_QUESTION") && lockedOptionsTopPct !== null) {
           optStartPct = lockedOptionsTopPct;
-          if (lockedSpectatorBand && lockedSpectatorBand.hasSpectatorPill) {
+          if (isSpectator && !isActiveUpper && lockedSpectatorBand && lockedSpectatorBand.hasSpectatorPill) {
             hasSpectatorPill = true;
             specPillTopPct = lockedSpectatorBand.specPillTopPct;
             specPillBotPct = lockedSpectatorBand.specPillBotPct;
@@ -2942,8 +3023,8 @@
       nextRightBadgeY = _drawZoneBox(ix, yMaskEnd, iw, Math.max(8, yQEnd - yMaskEnd), "#3b82f6", "BLOK SOAL", false, Math.max(yMaskEnd + 1, nextRightBadgeY), 'right-edge');
 
       let yOptStart = yQEnd;
-      if (cardLayout.found && (cardLayout.hasSpectatorPill || sessionSpectatorMode || detectedSpectatorMode)) {
-        const pBot = cardLayout.hasSpectatorPill ? cardLayout.specPillBotPct : cardLayout.optStartPct;
+      if (cardLayout.found && cardLayout.isSpectator && !cardLayout.isActiveUpper && cardLayout.hasSpectatorPill) {
+        const pBot = cardLayout.specPillBotPct;
         const ySpecBot = cy + Math.round(chBox * (pBot / 100));
         nextRightBadgeY = _drawZoneBox(ix, yQEnd, iw, Math.max(6, ySpecBot - yQEnd), "#a855f7", "MASK PENONTON", true, Math.max(yQEnd + 1, nextRightBadgeY), 'right-edge');
         yOptStart = ySpecBot;
@@ -3351,7 +3432,7 @@
         if (detectedCardBox.isActiveUpper) {
           activeStatsBlueTicks++;
           specUpperTicks = 0;
-          if (activeStatsBlueTicks >= 4 && sessionSpectatorMode) sessionSpectatorMode = false;
+          if (activeStatsBlueTicks >= 1 && sessionSpectatorMode) sessionSpectatorMode = false;
         } else if (detectedCardBox.isSpectator) {
           specUpperTicks++;
           activeStatsBlueTicks = 0;
@@ -3393,6 +3474,7 @@
           detectedSpectatorMode = false;
           syncSpectatorControlUI();
           resetCardToIdle(false);
+          setPhaseIndicator('KUIS SELESAI', 'purple');
           renderPreviewOverlay(info, true);
           setLiveStateBanner("POST_QUIZ_ENDED", "Sesi kuis selesai!");
           autoStatusEl.textContent = "SESI KUIS SELESAI | 0 request";
@@ -3408,6 +3490,7 @@
             detectedSpectatorMode = false;
             syncSpectatorControlUI();
             resetCardToIdle(false);
+            setPhaseIndicator('KUIS SELESAI', 'purple');
             renderPreviewOverlay(info, true);
             setLiveStateBanner("POST_QUIZ_ENDED", "Sesi kuis selesai (10/10). Siap untuk ronde berikutnya.");
             autoStatusEl.textContent = "KUIS SELESAI (10/10) | 0 request";
@@ -3451,6 +3534,7 @@
         } else {
           resetQuestionWindow();
           resetOptionsWindow();
+          setPhaseIndicator('KUIS SELESAI', 'purple');
           setLiveStateBanner("POST_QUIZ_ENDED", "Sesi kuis selesai. Siap untuk ronde berikutnya.");
           autoStatusEl.textContent = "SESI KUIS SELESAI | 0 request";
           return;
@@ -3461,6 +3545,7 @@
           if ((Date.now() - quizCardGoneSince) >= 1500) {
             sessionState = "POST_QUIZ_ENDED";
             resetCardToIdle(false);
+            setPhaseIndicator('KUIS SELESAI', 'purple');
             renderPreviewOverlay(info, true);
             setLiveStateBanner("POST_QUIZ_ENDED", "Sesi kuis 10/10 selesai!");
             autoStatusEl.textContent = "SESI KUIS SELESAI (10/10) | 0 request";
@@ -3514,6 +3599,7 @@
           if ((nowW - waitingCardGoneSince) >= 220) {
             cardGoneDuringWait = true;
             resetCardToIdle(false);
+            setPhaseIndicator(sessionSpectatorMode || detectedSpectatorMode ? 'MODE PENONTON' : 'MEMANTAU LAYAR', sessionSpectatorMode || detectedSpectatorMode ? 'purple' : 'emerald');
             setLiveStateBanner("IDLE", "Kartu selesai. Menunggu soal berikutnya...");
             autoStatusEl.textContent = `[#${solvedCount}/10 ${lockTag}] Kartu selesai. Menunggu soal baru...`;
             return;
@@ -3537,6 +3623,7 @@
           const qDiverged = !refQ || minShiftedGridDiff(info.qInkGrid, refQ, 2) >= 0.20;
           if (cardGoneDuringWait || qDiverged || softRevealCleared || tallNonRevealWatchdog) {
             resetCardToIdle(false);
+            setPhaseIndicator('MEMANTAU LAYAR', 'emerald');
             setLiveStateBanner("IDLE", "Soal baru terdeteksi, menstabilkan...");
           } else {
             resetQuestionWindow();
@@ -3569,6 +3656,7 @@
         if (blueLockActive) {
           resultTicks = 0;
           resetQuestionWindow();
+          setPhaseIndicator('OPSI DIPILIH', 'cobalt');
           setLiveStateBanner("SOLVED", "Opsi sudah dipilih, menunggu kunci jawaban...");
           autoStatusEl.textContent = `[#${solvedCount}/10 ${lockTag}] Opsi sudah dipilih, menunggu kunci jawaban...`;
           return;
@@ -3578,6 +3666,7 @@
             resultTicks++;
             if (resultTicks >= 2) {
               resetCardToIdle(false);
+              setPhaseIndicator('MEMANTAU LAYAR', 'emerald');
               setLiveStateBanner("IDLE", "Menunggu soal berikutnya...");
             }
           } else {
@@ -3766,15 +3855,22 @@
       }
       btnSolve.disabled = true;
       btnSolve.textContent = triggerPhase === "OPTIONS_REVEAL" ? "Mencocokkan Opsi..." : "Menalar...";
+      const isPhase1Analyze = triggerPhase === "INITIAL";
+      if (isPhase1Analyze) {
+        setPhaseIndicator('MENGANALISIS SOAL', 'cobalt');
+      } else {
+        setPhaseIndicator('MENCARI JAWABAN', 'cobalt');
+      }
+      if (cardFooterSpinner) cardFooterSpinner.classList.remove('hidden');
+
       const keepSolvedDisplayVisible = Boolean(
         lastRenderedAnswer && (source === "auto" || cardState === "SOLVED" || cardState === "WAITING_NEXT_QUESTION")
       );
       if (triggerPhase === "OPTIONS_REVEAL") {
-        setLiveStateBanner("SOLVING_PHASE2", "Opsi A-D terungkap, menyelaraskan jawaban...");
+        setLiveStateBanner("SOLVING_PHASE2", "Menganalisis opsi A-D...");
       } else if (keepSolvedDisplayVisible) {
-        setLiveStateBanner("SOLVING_PHASE2", "Memeriksa layar soal baru... (jawaban sebelumnya tetap aktif)");
+        setLiveStateBanner("SOLVING_PHASE2", isPhase1Analyze ? "Menyiapkan prediksi awal..." : "Menganalisis opsi A-D...");
       } else {
-        setLiveStateBanner("SOLVING_PHASE2", `Menalar via ${profileSelect.options[profileSelect.selectedIndex].text}...`);
         resultCard.className = "result-card";
         letterBox.textContent = "";
         answerText.textContent = "...";
@@ -3783,9 +3879,7 @@
         reasoningBox.style.display = "none";
         reasoningBox.textContent = "";
         setFooterTelemetry("");
-        if (cardFooterSpinner) cardFooterSpinner.classList.remove('hidden');
-        setPhaseIndicator('MEMPROSES SOAL', 'cobalt');
-        setLiveStateBanner("SOLVING_PHASE2", "Memproses soal...");
+        setLiveStateBanner("SOLVING_PHASE2", isPhase1Analyze ? "Menyiapkan prediksi awal..." : "Menganalisis opsi A-D...");
       }
 
       if (source === "manual") {
@@ -3886,6 +3980,11 @@
         if (data.phase === "PRE_QUIZ_LOBBY" || data.phase === "POST_QUIZ_ENDED") {
           sessionState = data.phase;
           resetCardToIdle(false);
+          if (data.phase === "POST_QUIZ_ENDED") {
+            setPhaseIndicator('KUIS SELESAI', 'purple');
+          } else {
+            setPhaseIndicator(streamActive ? 'MEMANTAU LAYAR' : 'SIAP MENJAWAB', streamActive ? 'emerald' : 'orange');
+          }
           renderPreviewOverlay(preCheck, true);
           setLiveStateBanner(data.phase, data.reason || (data.phase === "PRE_QUIZ_LOBBY" ? "Kuis belum dimulai (Lobi)." : "SESI KUIS SELESAI"));
           autoStatusEl.textContent = `${data.phase} | 0 kuota`;
@@ -3983,7 +4082,8 @@
           const decTag = data.decision ? ` [${data.decision}]` : "";
           setFooterTelemetry(`${elapsed.replace('.', ',')} d · Presolve · Siap`);
           if (cardFooterSpinner) cardFooterSpinner.classList.add('hidden');
-          setLiveStateBanner("AWAITING_OPTIONS", `Fase-1 siap (${psStatus}), menunggu opsi A-D...`);
+          setPhaseIndicator('PREDIKSI SIAP', 'emerald');
+          setLiveStateBanner("AWAITING_OPTIONS", "Prediksi awal siap. Menunggu opsi A-D tampil.");
           autoStatusEl.textContent = `[#${solvedCount}/10] SIAP-SIAP: tunggu opsi A-D (${psStatus})`;
           setTimeout(() => {
             if (typeof recheckOptionsAndDispatch === 'function') recheckOptionsAndDispatch();
@@ -4080,6 +4180,7 @@
       } finally {
         clearTimeout(tid);
         if (reqSeq === activeReqSeq) {
+          if (cardFooterSpinner && cardState !== "AWAITING_OPTIONS") cardFooterSpinner.classList.add('hidden');
           isSolving = false;
           inFlightSolve = false;
           inFlightPhase = "";

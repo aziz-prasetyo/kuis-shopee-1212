@@ -40,6 +40,7 @@ from .config import (
     resolve_profile_key,
 )
 from .ocr_guard import (
+    _detect_math_word_risk,
     classify_card_risk,
     classify_non_quiz_screen,
     compute_visual_cache_key,
@@ -75,7 +76,7 @@ from .phonetics import find_bilingual_phonetic_pun_scored
 from .prompts import TIER_SCORE_MAP, build_phonetic_scout_prompt, build_text_quiz_user_prompt
 from .pun_matcher import scan_phonetic_puns
 
-PRESOLVE_CACHE_TTL_SEC = 25.0
+PRESOLVE_CACHE_TTL_SEC = 30.0
 PRESOLVE_INFLIGHT_GRACE_SEC = 0.85
 PRESOLVE_WAIT_TIMEOUT_SEC = 3.2
 PRESOLVE_FUZZY_THRESHOLD = 0.80
@@ -563,8 +564,11 @@ def normalize_question_for_match(question_text: str) -> str:
     """Aggressively normalize OCR question text (strip timer digits, ready/spectator banners, numbering, punct)."""
     cleaned = strip_card_boilerplate(question_text or "") or strip_ready_phase_lines(question_text or "")
     cleaned = strip_spectator_banner_text(cleaned)
+    cleaned = re.sub(r"\bdetik\s+tersisa\b(?:\s*\d{1,2})?", " ", cleaned, flags=re.I)
+    cleaned = re.sub(r"\bsoal\s*\d+\s*/\s*\d+\b", " ", cleaned, flags=re.I)
+    cleaned = re.sub(r"\bhanya\s+pemain\s+aktif[^.\n]*", " ", cleaned, flags=re.I)
     cleaned = re.sub(
-        r"\s*(?:siap[\s-]*siap|bersiap[\s-]*siap|get\s*ready|menunggu\s+pilihan)[!.\s]*$",
+        r"\s*(?:siap[\s-]*siap|bersiap[\s-]*siap|get\s*ready|menunggu\s+pilihan)[!.\u2026\s]*$",
         "",
         cleaned,
         flags=re.I,
@@ -1566,6 +1570,11 @@ def calibrate_confidence(
             cap = 94 if math_verified else (92 if tier == "VERIFIED_FACT" else 90)
             conf_pct = max(35, min(cap, cap - penalty))
             return conf_pct, " | ".join(tags), bool(truncated_recovery or conf_pct < 70), final_alt
+    risk_low = str(risk_reason or "").strip().lower()
+    is_clean_factual_type = qtype in ("", "FACTUAL", "MATH_LOGIC", "DEDUCTIVE_LOGIC")
+    is_hard_uncertain_tag = risk_low.startswith(
+        ("riddle_", "cipher_", "lyric_", "pop_culture_", "current_promo_trivia:", "niche_local_trivia:")
+    )
     if is_tri_single:
         tags.append("Tri-Single")
         if is_cipher_card:
@@ -1575,6 +1584,15 @@ def calibrate_confidence(
             conf_pct = max(35, min(cap, cap - penalty))
             return conf_pct, " | ".join(tags), True, final_alt
         if is_risky:
+            if (
+                is_clean_factual_type
+                and not is_hard_uncertain_tag
+                and tier == "VERIFIED_FACT"
+                and not has_alt_interpretation
+                and not truncated_recovery
+            ):
+                conf_pct = max(35, min(88, 86 - penalty))
+                return conf_pct, " | ".join(tags), conf_pct < 70, ""
             if not is_primary_authority:
                 tags.append("Secondary-Single")
                 base_cap = 76 if (is_flash35_survivor and qtype in ("", "FACTUAL")) else 72
@@ -1585,7 +1603,7 @@ def calibrate_confidence(
             conf_pct = max(35, min(cap, cap - penalty))
             return conf_pct, " | ".join(tags), True, final_alt
         if tier == "VERIFIED_FACT":
-            cap = 85
+            cap = 86
         elif tier == "HIGH_LOGIC":
             cap = 76
         elif tier == "MODERATE_UNCERTAIN":
@@ -1594,7 +1612,7 @@ def calibrate_confidence(
             cap = 48
         conf_pct = max(35, min(cap, cap - penalty))
         needs_check = tier != "VERIFIED_FACT" or truncated_recovery or conf_pct < 70
-        return conf_pct, " | ".join(tags), needs_check, final_alt
+        return conf_pct, " | ".join(tags), needs_check, ("" if not needs_check else final_alt)
 
     if is_early_fast:
         tags.append("Eco-Solo-Fast")
@@ -1658,9 +1676,14 @@ def calibrate_confidence(
             conf_pct = max(35, min(cap, cap - penalty))
             return conf_pct, " | ".join(tags), True, final_alt
         if not is_primary_authority:
-            if (not is_risky) and tier == "VERIFIED_FACT" and (not truncated_recovery):
+            if (
+                (not is_risky or (is_clean_factual_type and not is_hard_uncertain_tag))
+                and tier == "VERIFIED_FACT"
+                and (not has_alt_interpretation)
+                and (not truncated_recovery)
+            ):
                 conf_pct = max(35, min(86, 86 - penalty))
-                return conf_pct, " | ".join(tags), conf_pct < 70, final_alt
+                return conf_pct, " | ".join(tags), conf_pct < 70, ("" if conf_pct >= 70 else final_alt)
             tags.append("Secondary-Single")
             base_cap = 76 if (is_flash35_survivor and qtype in ("", "FACTUAL")) else 72
             cap = 62 if tier == "MODERATE_UNCERTAIN" else (48 if tier == "LOW_GUESS" else base_cap)
@@ -2017,7 +2040,7 @@ class QuizSolver:
         return cancelled_count
 
     def _cancel_other_active_presolves(self, profile_key: str, *, max_age_sec: float = 8.0) -> int:
-        """Cancel all active or recent Phase-1 pre-solve futures for profile_key upon Phase-2 fallback."""
+        """Cancel all active or recent non-predicted Phase-1 pre-solve futures for profile_key."""
         now = time.time()
         cancelled_count = 0
         with self._presolve_lock:
@@ -2025,10 +2048,12 @@ class QuizSolver:
                 entry = self._presolve_cache[k]
                 if entry.profile_key != profile_key:
                     continue
-                is_unfinished = entry.result is None or (entry.future is not None and not entry.future.done())
                 is_predicted = entry.result is not None and getattr(entry.result, "status", "") == "PREDICTED"
+                if is_predicted:
+                    continue
+                is_unfinished = entry.result is None or (entry.future is not None and not entry.future.done())
                 is_recent = (now - entry.created_at) <= max_age_sec
-                if is_unfinished or (is_recent and not is_predicted):
+                if is_unfinished or is_recent:
                     entry.cancel_all()
                     cancelled_count += 1
                     if is_unfinished:
@@ -2063,7 +2088,7 @@ class QuizSolver:
 
     def _find_presolve_entry(self, profile_key: str, question_text: str) -> tuple[_PreSolveCacheEntry | None, float]:
         """Find matching Phase-1 cache entry by exact key or fuzzy similarity/containment (>= 0.80)."""
-        clean_lookup = strip_spectator_banner_text(strip_ready_phase_lines(question_text or "")) or (question_text or "")
+        clean_lookup = strip_card_boilerplate(strip_spectator_banner_text(strip_ready_phase_lines(question_text or ""))) or (question_text or "")
         norm_q = normalize_question_for_match(clean_lookup)
         q_key = normalize_question_key(clean_lookup)
         if not q_key or not norm_q:
@@ -2072,12 +2097,18 @@ class QuizSolver:
         with self._presolve_lock:
             self._prune_presolve_cache_locked()
             exact = self._presolve_cache.get(cache_id)
-            if exact is not None and not exact.cancel_event.is_set():
+            if exact is not None and (
+                not exact.cancel_event.is_set()
+                or (exact.result is not None and exact.result.status == "PREDICTED")
+            ):
                 return exact, 1.0
             best_entry: _PreSolveCacheEntry | None = None
             highest_sim = 0.0
             for entry in self._presolve_cache.values():
-                if entry.profile_key != profile_key or entry.cancel_event.is_set():
+                if entry.profile_key != profile_key:
+                    continue
+                is_pred = entry.result is not None and entry.result.status == "PREDICTED"
+                if entry.cancel_event.is_set() and not is_pred:
                     continue
                 if entry.result is not None and entry.result.status in ("CANCELLED", "FAILED"):
                     continue
@@ -2384,7 +2415,7 @@ class QuizSolver:
                 and (is_riddle_pun or is_riddle_joke or risk_lower.startswith("lyric_translation:"))
                 and "luna" in mid.lower()
             ):
-                mid = "claude-sonnet-5-5" if not get_model_caps("claude-sonnet-5-5").disabled else "claude-haiku-5-5"
+                mid = "claude-haiku-5-5"
                 swapped_to_claude = True
             thinking_budget: int | None = None
             vis_fb_mid = str(member.get("vision_fallback_model") or "")
@@ -2396,14 +2427,14 @@ class QuizSolver:
                 label = str(member.get("vision_fallback_label") or spec.get("short") or mid)
                 code = str(member.get("vision_fallback_code") or spec.get("provider_code") or mid[0].upper())
                 effort = None if "haiku" in mid.lower() else member.get("vision_fallback_reasoning_effort", spec.get("default_reasoning_effort"))
-                default_mtok = int(spec.get("default_max_tokens", 320))
-                max_tok = min(420, int(member.get("vision_fallback_max_tokens", 420))) if "haiku" in mid.lower() else int(member.get("vision_fallback_max_tokens", default_mtok))
+                default_mtok = int(spec.get("default_max_tokens", 640 if "haiku" in mid.lower() else 320))
+                max_tok = max(640, int(member.get("vision_fallback_max_tokens", 640))) if "haiku" in mid.lower() else int(member.get("vision_fallback_max_tokens", default_mtok))
                 if "haiku" in mid.lower():
-                    thinking_budget = 128
+                    thinking_budget = 0
                 vis_fb_mid = ""
             else:
                 label = str(spec.get("short") or mid) if swapped_to_claude else str(member.get("label") or spec.get("vote_label") or spec.get("short") or mid)
-                code = str(spec.get("provider_code") or "Sonnet") if swapped_to_claude else str(member.get("code") or spec.get("provider_code") or mid[0].upper())
+                code = str(spec.get("vote_label") or spec.get("provider_code") or "Haiku") if swapped_to_claude else str(member.get("code") or spec.get("provider_code") or mid[0].upper())
                 effort = None if swapped_to_claude else member.get("reasoning_effort", spec.get("default_reasoning_effort"))
                 if swapped_to_claude:
                     thinking_budget = 0
@@ -2418,16 +2449,16 @@ class QuizSolver:
                 if _is_gemini_pro_flash(mid):
                     effort = "low"
                     thinking_budget = None
-                    max_tok = 360 if (is_riddle_joke or is_riddle_pun or is_riddle_state) else 280
+                    max_tok = 420 if (is_riddle_joke or is_riddle_pun or is_riddle_state) else (360 if payload_mode == "VISION" else 280)
                 if "haiku" in mid.lower() and payload_mode == "VISION":
                     thinking_budget = 0
                     effort = None
-                    max_tok = min(max_tok, 300)
+                    max_tok = max(max_tok, 640)
 
-            provider = str(member.get("provider") or spec.get("provider") or "openai").lower()
+            provider = str(spec.get("provider") or "anthropic").lower() if swapped_to_claude else str(member.get("provider") or spec.get("provider") or "openai").lower()
             if "haiku" in mid.lower() and payload_mode != "VISION":
-                haiku_cap = 340 if (is_deep_risk or is_riddle_risk) else 240
-                max_tok = min(max_tok, haiku_cap)
+                haiku_floor = 768 if (is_deep_risk or is_riddle_risk or risk_lower.startswith("math_word:")) else 640
+                max_tok = max(max_tok, haiku_floor)
                 thinking_budget = 0
                 effort = None
             slots.append(
@@ -2549,12 +2580,12 @@ class QuizSolver:
                 "provider_rank": 1,
                 "priority": 2,
                 "effort": "low" if _is_gemini_pro_flash(p1_mid) else None,
-                "max_tokens": 280 if _is_gemini_pro_flash(p1_mid) else 240,
+                "max_tokens": 280 if _is_gemini_pro_flash(p1_mid) else (640 if "haiku" in p1_mid.lower() else 280),
                 "thinking_budget": None if _is_gemini_pro_flash(p1_mid) else 0,
                 "vision_fallback_model": "claude-haiku-5-5",
                 "vision_fallback_label": "Haiku-5.5",
                 "vision_fallback_code": "Haiku",
-                "vision_fallback_max_tokens": 300,
+                "vision_fallback_max_tokens": 640,
                 "vision_fallback_reasoning_effort": None,
                 "vis_fb_attempted": False,
                 "prog": CallProgress(model_id=p1_mid),
@@ -2570,7 +2601,7 @@ class QuizSolver:
                 "provider_rank": 2,
                 "priority": 3,
                 "effort": None,
-                "max_tokens": 240,
+                "max_tokens": 768 if risk_lower.startswith("math_word:") else 640,
                 "thinking_budget": 0,
                 "vision_fallback_model": "qwen4-max",
                 "vision_fallback_label": "Qwen4-Max",
@@ -2697,7 +2728,7 @@ class QuizSolver:
             b_provider = str(b_spec.get("provider") or "google").lower()
             b_effort = prof.get("fast_backup_reasoning_effort", None)
             b_tb = int(prof.get("fast_backup_thinking_budget", 0))
-            b_max_tok = int(prof.get("fast_backup_max_tokens", 280))
+            b_max_tok = 640 if "haiku" in b_mid.lower() else 280
             b_idx = max(slots_by_idx.keys(), default=-1) + 1
             b_slot: dict[str, Any] = {
                 "idx": b_idx,
@@ -2789,8 +2820,10 @@ class QuizSolver:
                         flush=True,
                     )
                 else:
+                    rb_c = int(snap_c.get("reasoning_bytes", 0) or 0)
+                    rb_tag = f", rbytes={rb_c}" if rb_c > 0 else ""
                     print(
-                        f"[CONCURRENT-DROP {sl['code']}] {reason_label} (bytes={snap_c['bytes_received']}, t={now_c - t_start:.2f}s)",
+                        f"[CONCURRENT-DROP {sl['code']}] {reason_label} (bytes={snap_c['bytes_received']}{rb_tag}, t={now_c - t_start:.2f}s)",
                         flush=True,
                     )
                 sl["cancel_event"].set()
@@ -3472,7 +3505,7 @@ class QuizSolver:
                 thinking_enabled=False,
                 thinking_budget=0,
                 reasoning_effort=None,
-                max_tokens=220,
+                max_tokens=768 if (r_kind or is_deep_risk or is_math_word_risk) else 640,
                 bypass_thinking_floor=True,
             )
 
@@ -3492,7 +3525,7 @@ class QuizSolver:
                     thinking_enabled=True,
                     reasoning_effort="low",
                     thinking_budget=None,
-                    max_tokens=360,
+                    max_tokens=420,
                     bypass_thinking_floor=True,
                 )
 
@@ -3504,11 +3537,11 @@ class QuizSolver:
 
         if payload_mode == "VISION":
             primary_m = "gemini/gemini-3.8-flash" if _usable("gemini/gemini-3.8-flash") else vision_fb_m
-            primary_prof = _role_profile(primary_m, None, "vision_fallback_max_tokens", 280)
-            primary_prof.update(thinking_enabled=True, thinking_budget=None, reasoning_effort="low", max_tokens=280, bypass_thinking_floor=True)
+            primary_prof = _role_profile(primary_m, None, "vision_fallback_max_tokens", 360)
+            primary_prof.update(thinking_enabled=True, thinking_budget=None, reasoning_effort="low", max_tokens=360, bypass_thinking_floor=True)
             verifier_m = "claude-haiku-5-5"
-            verifier_prof = _role_profile(verifier_m, None, "verifier_max_tokens", 300)
-            verifier_prof.update(thinking_enabled=False, thinking_budget=0, reasoning_effort=None, max_tokens=300, bypass_thinking_floor=True)
+            verifier_prof = _role_profile(verifier_m, None, "verifier_max_tokens", 640)
+            verifier_prof.update(thinking_enabled=False, thinking_budget=0, reasoning_effort=None, max_tokens=640, bypass_thinking_floor=True)
             hedge_m = "claude-haiku-5-5"
             hedge_prof = dict(verifier_prof)
             vision_sec_fb_m = "qwen4-max" if _usable("qwen4-max") else vision_sec_fb_m
@@ -3525,10 +3558,10 @@ class QuizSolver:
             cancel_ev: threading.Event | None = None,
             fail_on_vision_400: bool = False,
         ) -> Future[dict[str, Any]]:
-            if "haiku" in str(model_id).lower() and payload_mode != "VISION":
-                haiku_cap = 340 if (r_kind or is_deep_risk or is_math_word_risk) else 240
+            if "haiku" in str(model_id).lower():
+                haiku_floor = 768 if (r_kind or is_deep_risk or is_math_word_risk) else 640
                 r_prof = dict(r_prof)
-                r_prof["max_tokens"] = min(int(r_prof.get("max_tokens", haiku_cap)), haiku_cap)
+                r_prof["max_tokens"] = max(int(r_prof.get("max_tokens", haiku_floor)), haiku_floor)
                 r_prof["thinking_enabled"] = False
                 r_prof["thinking_budget"] = 0
                 r_prof["reasoning_effort"] = None
@@ -3536,7 +3569,7 @@ class QuizSolver:
                 r_prof = dict(r_prof)
                 r_prof["reasoning_effort"] = "low"
                 r_prof["thinking_budget"] = None
-                r_prof["max_tokens"] = min(int(r_prof.get("max_tokens", 360)), 360)
+                r_prof["max_tokens"] = 420
             if external_handle is not None and cancel_ev is not None:
                 external_handle.register_seat(cancel_ev, prog)
             submit_kw: dict[str, Any] = {
@@ -3898,9 +3931,11 @@ class QuizSolver:
                             flush=True,
                         )
                     else:
+                        rb_d = int(snap_d.get("reasoning_bytes", 0) or 0)
+                        rb_d_tag = f", rbytes={rb_d}" if rb_d > 0 else ""
                         print(
                             f"[CONCURRENT-DROP {_seat_alias(mid_d)}] {reason_msg} "
-                            f"(bytes={snap_d['bytes_received']}, t={now_d - t_start:.2f}s)",
+                            f"(bytes={snap_d['bytes_received']}{rb_d_tag}, t={now_d - t_start:.2f}s)",
                             flush=True,
                         )
                     cancel_d.set()
@@ -4330,9 +4365,12 @@ class QuizSolver:
                 self.client.mark_sibling_aborted()
 
         def _branch_b_diag(role_name: str, prog_obj: CallProgress) -> str:
-            b_cnt = prog_obj.snapshot()["bytes_received"]
+            snap_b = prog_obj.snapshot()
+            b_cnt = snap_b["bytes_received"]
+            rb_cnt = int(snap_b.get("reasoning_bytes", 0) or 0)
             err_s = seat_errors.get(role_name)
-            return f"bytes={b_cnt}/{err_s}" if err_s else f"bytes={b_cnt}"
+            b_txt = f"bytes={b_cnt}/rbytes={rb_cnt}" if rb_cnt > 0 else f"bytes={b_cnt}"
+            return f"{b_txt}/{err_s}" if err_s else b_txt
 
         while True:
             if external_handle is not None and external_handle.cancel_event.is_set():
@@ -4617,9 +4655,11 @@ class QuizSolver:
             mid_rem = primary_m if role_rem == "primary" else (hedge_m if role_rem == "hedge" else emerg_m)
             prog_rem = primary_prog if role_rem == "primary" else (hedge_prog if role_rem == "hedge" else emerg_prog)
             snap_rem = prog_rem.snapshot()
+            rb_rem = int(snap_rem.get("reasoning_bytes", 0) or 0)
+            rb_rem_tag = f", rbytes={rb_rem}" if rb_rem > 0 else ""
             print(
                 f"[HEDGE-DROP {_seat_alias(mid_rem)}] Timeout: exceeded deadline "
-                f"(bytes={snap_rem['bytes_received']}, t={now_end - t_start:.2f}s)",
+                f"(bytes={snap_rem['bytes_received']}{rb_rem_tag}, t={now_end - t_start:.2f}s)",
                 flush=True,
             )
 
@@ -5016,9 +5056,8 @@ class QuizSolver:
             elif "luna" in mid.lower():
                 read_to = 2.4
             provider = str(member.get("provider") or spec.get("provider") or "openai").lower()
-            if "haiku" in mid.lower() and payload_mode != "VISION":
-                haiku_cap = 340 if (is_deep_risk or is_riddle_risk) else 240
-                max_tok = min(max_tok, haiku_cap)
+            if "haiku" in mid.lower():
+                max_tok = max(max_tok, 768 if r_kind in ("joke", "pun", "state") else 640)
                 thinking_budget = 0
                 effort = None
             slots.append(
@@ -5867,12 +5906,20 @@ class QuizSolver:
                 ocr_question = struct.question or ""
                 ocr_options = dict(struct.options or {})
                 struct_q_box = struct.question_box
-                raw_rgb_for_graphic = (
-                    ocr_src.crop(struct.card_bbox)
-                    if (struct.card_bbox is not None and ocr_src.size[1] > int(ocr_src.size[0] * 1.45))
-                    else ocr_src
-                )
-                has_graphic = question_has_embedded_graphic(raw_rgb_for_graphic, struct_q_box)
+                if ocr_src.size[0] <= 560 or ocr_src.size[1] <= int(ocr_src.size[0] * 1.45):
+                    raw_rgb_for_graphic = (
+                        ocr_src.crop(struct.card_bbox)
+                        if (struct.card_bbox is not None and ocr_src.size[1] > int(ocr_src.size[0] * 1.45))
+                        else ocr_src
+                    )
+                    has_graphic = bool(struct.embedded_graphic) or question_has_embedded_graphic(
+                        raw_rgb_for_graphic,
+                        struct_q_box,
+                        ocr_question,
+                    )
+                else:
+                    raw_rgb_for_graphic = ocr_src
+                    has_graphic = bool(struct.embedded_graphic)
             else:
                 guard_len, is_spectator, is_non_quiz, ocr_ms, ocr_text = 0, False, False, 0, ""
                 is_risky, risk_reason = False, "standard"
@@ -5900,9 +5947,7 @@ class QuizSolver:
         if ocr_meta is not None and not isinstance(ocr_meta, dict) and getattr(ocr_meta, "raw_text", ""):
             raw_text_for_reveal = str(ocr_meta.raw_text)
         question_no = extract_question_number(f"{raw_text_for_reveal}\n{ocr_question or ''}")
-        if str(risk_reason or "").lower().startswith("emoji_visual_puzzle:") or (
-            raw_rgb_for_graphic is not None and question_has_emoji_clusters(raw_rgb_for_graphic, struct_q_box)
-        ):
+        if str(risk_reason or "").lower().startswith("emoji_visual_puzzle:") or has_graphic:
             force_vision = True
         session_phase = classify_non_quiz_screen(raw_text_for_reveal) or (
             str(getattr(ocr_meta, "session_phase", "") or "")
@@ -6308,7 +6353,7 @@ class QuizSolver:
                     "thinking_enabled": False,
                     "thinking_budget": 0,
                     "reasoning_effort": None,
-                    "max_tokens": 160,
+                    "max_tokens": 640,
                     "bypass_thinking_floor": True,
                     "temperature": 0.0,
                 },
@@ -6577,7 +6622,13 @@ class QuizSolver:
                 f"[PRE-SEARCH-HIT] q='{str((bg_ps_meta or {}).get('query') or '')[:60]}' (0ms Phase-2 wait)",
                 flush=True,
             )
-        elif s_mode != "off" and (should_presearch(ocr_text) or str(risk_reason or "").lower().startswith(("current_promo_trivia:", "niche_local_trivia:"))):
+        elif (
+            s_mode != "off"
+            and math_res is None
+            and not str(risk_reason or "").lower().startswith("math_word:")
+            and not _detect_math_word_risk(ocr_question or ocr_text or "")
+            and (should_presearch(ocr_text) or str(risk_reason or "").lower().startswith(("current_promo_trivia:", "niche_local_trivia:")))
+        ):
             gen_q, lrc_q = extract_presearch_queries(ocr_text)
             cand_opts = extract_ocr_options(ocr_text)
             if gen_q or lrc_q:
@@ -6859,7 +6910,12 @@ class QuizSolver:
         options = result.get("options") or ocr_options or {}
         domain = result.get("domain") or "-"
         qtype = str(result.get("question_type") or "").strip().upper()
-        if s_mode == "off":
+        if (
+            s_mode == "off"
+            or qtype == "MATH_LOGIC"
+            or str(risk_reason or "").lower().startswith("math_word:")
+            or (math_res is not None)
+        ):
             result["search_used"] = False
             result["search_query"] = ""
         has_alt = bool(result.get("has_alt_interpretation", False))
