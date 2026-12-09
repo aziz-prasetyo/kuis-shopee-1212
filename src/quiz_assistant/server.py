@@ -448,6 +448,29 @@ def create_app(
         )
         return Response(html, mimetype="text/html")
 
+    @app.route("/reset", methods=["POST"])
+    def reset_session_endpoint() -> tuple[Any, int]:
+        if not _is_authorized():
+            return jsonify({"error": "unauthorized"}), 403
+        solver.clear_cache()
+        with _auto_click_lock:
+            _auto_clicked_keys.clear()
+        payload = request.get_json(silent=True) or {}
+        reason = str(payload.get("reason") or "session_reset").strip() or "session_reset"
+        event_bus.emit(
+            "state",
+            {
+                "phase": "IDLE",
+                "question_no": 0,
+                "spectator": False,
+                "night_turbo": _get_night_turbo(),
+            },
+        )
+        msg = f"[RESET] Sesi direset ({reason}): cache & auto-click history dibersihkan."
+        print(msg, flush=True)
+        _emit_route_log(msg, "info")
+        return jsonify({"ok": True, "reason": reason}), 200
+
     @app.route("/adb/status", methods=["GET"])
     def adb_status() -> tuple[Any, int]:
         if not _is_authorized():
@@ -463,7 +486,10 @@ def create_app(
         payload = request.get_json(silent=True) or {}
         if not _get_auto_click():
             return jsonify({"ok": False, "skipped": True, "reason": "auto_click_off"}), 200
-        if bool(payload.get("is_spectator")):
+        session_mode = str(payload.get("session_mode") or "").strip().upper()
+        if session_mode and session_mode not in ("ACTIVE", "PRACTICE", "SPECTATOR"):
+            session_mode = "ACTIVE"
+        if session_mode == "SPECTATOR" or bool(payload.get("is_spectator")):
             return jsonify({"ok": False, "skipped": True, "reason": "spectator_mode_blocked"}), 200
         if bool(payload.get("is_answer_reveal")) or bool(payload.get("is_selected")):
             return jsonify({"ok": False, "skipped": True, "reason": "non_selectable_state"}), 200

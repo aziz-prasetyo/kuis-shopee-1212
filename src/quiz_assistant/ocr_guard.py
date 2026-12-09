@@ -1436,6 +1436,8 @@ class StructuredCardOCR:
     embedded_graphic: bool = False
     q_reused: bool = False
     q_mad: float | None = None
+    session_mode: str = "ACTIVE"
+    is_practice: bool = False
 
 
 _BLOK_SOAL_CACHE_TTL_SEC = 12.0
@@ -2027,6 +2029,8 @@ def extract_structured_card_ocr(
         card_bbox: tuple[int, int, int, int] = (0, 0, w, h)
         card_mode = str(mode_hint or "").strip().upper()
         hint_spec = bool(isinstance(card_box_hint, dict) and card_box_hint.get("is_spectator"))
+        hint_practice = bool(isinstance(card_box_hint, dict) and card_box_hint.get("is_practice"))
+        is_practice_mode = bool(card_mode == "PRACTICE" or hint_practice)
         if h > int(w * 1.45):
             det = detect_white_card_bbox(src_rgb)
             if (not det.get("found")) and isinstance(card_box_hint, dict):
@@ -2049,38 +2053,50 @@ def extract_structured_card_ocr(
             else:
                 card_bbox = det["bbox"]
             card_rgb = src_rgb.crop(card_bbox)
-            if not card_mode:
+            if det.get("is_practice"):
+                is_practice_mode = True
+                card_mode = "PRACTICE"
+            elif not card_mode:
                 card_mode = "SPECTATOR" if (hint_spec or str(det["mode"]) == "SPECTATOR") else str(det["mode"])
+            if is_practice_mode:
+                card_mode = "PRACTICE"
             p5 = float(det["p5_luma"])
             _, dark_cnt = measure_card_dark_p5(card_rgb)
         else:
             card_rgb = src_rgb
             p5, dark_cnt = measure_card_dark_p5(card_rgb)
             if not card_mode:
-                card_mode = "SPECTATOR" if (hint_spec or (dark_cnt >= 30 and 65.0 < p5 < 210.0)) else "ACTIVE"
+                if is_practice_mode:
+                    card_mode = "PRACTICE"
+                else:
+                    card_mode = "SPECTATOR" if (hint_spec or (dark_cnt >= 30 and 65.0 < p5 < 210.0)) else "ACTIVE"
 
         if not engine.available:
             return StructuredCardOCR(
-                is_spectator=(card_mode == "SPECTATOR"),
+                is_spectator=(False if is_practice_mode else (card_mode == "SPECTATOR")),
                 ocr_ms=int((time.time() - t0) * 1000),
                 mode=card_mode,
                 card_bbox=card_bbox,
+                session_mode=card_mode,
+                is_practice=is_practice_mode,
             )
 
         cw, ch = card_rgb.size
         opt_boxes, text_boxes = detect_option_boxes(
             card_rgb,
-            is_spectator_hint=(True if card_mode == "SPECTATOR" else False if card_mode == "ACTIVE" else None),
+            is_spectator_hint=(True if (not is_practice_mode and card_mode == "SPECTATOR") else False if card_mode in ("ACTIVE", "PRACTICE") else None),
+            is_practice_hint=is_practice_mode,
         )
         if opt_boxes is not None and text_boxes is not None:
             q_box, excluded, has_lock = detect_question_box(
                 card_rgb,
                 opt_boxes,
-                is_spectator_hint=(True if card_mode == "SPECTATOR" else False if card_mode == "ACTIVE" else None),
+                is_spectator_hint=(True if (not is_practice_mode and card_mode == "SPECTATOR") else False if card_mode in ("ACTIVE", "PRACTICE") else None),
+                is_practice_hint=is_practice_mode,
             )
             q_crop = card_rgb.crop(q_box)
             opt_crops = {k: card_rgb.crop(text_boxes[k]) for k in ("A", "B", "C", "D")}
-            is_spec_visual = bool(has_lock or card_mode == "SPECTATOR" or (dark_cnt >= 30 and 65.0 < p5 < 210.0))
+            is_spec_visual = bool((not is_practice_mode) and (has_lock or card_mode == "SPECTATOR" or (dark_cnt >= 30 and 65.0 < p5 < 210.0)))
 
             b2_x1 = min(b[0] for b in opt_boxes.values())
             b2_y1 = opt_boxes["A"][1]
@@ -2195,12 +2211,12 @@ def extract_structured_card_ocr(
             )
             q_txt = strip_spectator_banner_text(raw_q_txt) or normalize_ocr_whitespace(raw_q_txt)
             q_txt = re.sub(r"^\s*(?:[©®@\(\[]+[)\]]*\s*(?:[a-z]{2,3}\s+)?|\d{1,2}\s+(?=[A-Za-z]))", "", q_txt).strip()
-            is_spec = bool(is_spec_visual or has_banner_text or hint_spec)
+            is_spec = bool((not is_practice_mode) and (is_spec_visual or has_banner_text or hint_spec))
             lines = [f"Q: {q_txt}"] + [f"{k}. {opts[k]}" for k in ("A", "B", "C", "D") if opts.get(k)]
             clean_text = "\n".join(lines).strip()
             _, _, is_non_quiz = classify_ocr_text(clean_text)
             session_phase = classify_non_quiz_screen(f"{raw_q_txt}\n{raw_b2_txt}\n{clean_text}")
-            if (not session_phase) and detect_post_quiz_summary_visual(src_rgb):
+            if (not session_phase) and (not is_practice_mode) and detect_post_quiz_summary_visual(src_rgb):
                 session_phase = "POST_QUIZ_ENDED"
                 is_non_quiz = True
             if has_lock or has_banner_text or re.search(r"detik tersisa|hanya .*pemain aktif", q_txt, re.I):
@@ -2230,21 +2246,25 @@ def extract_structured_card_ocr(
                 embedded_graphic=emb_graphic,
                 q_reused=q_reused,
                 q_mad=reused_q_mad,
+                session_mode=card_mode,
+                is_practice=is_practice_mode,
             )
 
         # Graceful fallback for lobby/countdown/non-Shopee/question-only images without 4 option boxes
         if not is_valid_ocr_crop(card_rgb):
             return StructuredCardOCR(
-                is_spectator=(card_mode == "SPECTATOR"),
+                is_spectator=(False if is_practice_mode else (card_mode == "SPECTATOR")),
                 is_non_quiz=True,
                 ocr_ms=int((time.time() - t0) * 1000),
                 mode=card_mode,
                 card_bbox=card_bbox,
+                session_mode=card_mode,
+                is_practice=is_practice_mode,
             )
         pre_im, p5_f, dark_f = _prepare_ocr_grayscale(card_rgb)
         raw_text = engine.recognize_image(pre_im)
         _, text_spec, is_non_quiz = classify_ocr_text(raw_text)
-        is_spec = bool(text_spec or card_mode == "SPECTATOR" or (dark_f >= 30 and 65.0 < p5_f < 210.0))
+        is_spec = bool((not is_practice_mode) and (text_spec or card_mode == "SPECTATOR" or (dark_f >= 30 and 65.0 < p5_f < 210.0)))
         cleaned = strip_ocr_ui_chrome(raw_text)
         if not cleaned and is_non_quiz:
             cleaned = _clean_ocr_lines(raw_text)
@@ -2259,7 +2279,7 @@ def extract_structured_card_ocr(
             if is_non_quiz and len(q_fb) >= 12 and not any(h in raw_text.lower() for h in _STRONG_NON_QUIZ_HINTS):
                 is_non_quiz = False
         fb_phase = classify_non_quiz_screen(raw_text)
-        if (not fb_phase) and detect_post_quiz_summary_visual(src_rgb):
+        if (not fb_phase) and (not is_practice_mode) and detect_post_quiz_summary_visual(src_rgb):
             fb_phase = "POST_QUIZ_ENDED"
             is_non_quiz = True
         q_box_fb = (int(cw * 0.06), int(ch * 0.14), int(cw * 0.94), int(ch * 0.40))
@@ -2280,6 +2300,8 @@ def extract_structured_card_ocr(
             raw_text=raw_text,
             session_phase=fb_phase,
             embedded_graphic=emb_graphic_fb,
+            session_mode=card_mode,
+            is_practice=is_practice_mode,
         )
     except Exception:
         return StructuredCardOCR(
@@ -2327,10 +2349,12 @@ def is_answer_reveal_visual(card_img: Image.Image | bytes | None = None) -> bool
         w, h = rgb.size
         if w < MIN_OCR_CROP_W or h < MIN_OCR_CROP_H:
             return False
+        is_practice = False
         if h > int(w * 1.45):
             det = detect_white_card_bbox(rgb)
             if not det.get("found"):
                 return False
+            is_practice = bool(det.get("is_practice"))
             if det.get("bbox"):
                 rgb = rgb.crop(det["bbox"])
         small = np.asarray(rgb.resize((96, 96), Image.BILINEAR), dtype=np.int16)
@@ -2339,10 +2363,22 @@ def is_answer_reveal_visual(card_img: Image.Image | bytes | None = None) -> bool
         b = small[:, :, 2]
         ys = np.arange(96)[:, None]
         xs = np.arange(96)[None, :]
-        opt_band = (xs >= 4) & (xs < 92) & (ys >= 42) & (ys < 92)
+        has_blue_timer_top = bool(((b[3:18, 5:88] > r[3:18, 5:88] + 35) & (b[3:18, 5:88] > 115)).mean(axis=1).max() >= 0.10)
+        if is_practice and (not has_blue_timer_top):
+            opt_band = (xs >= 4) & (xs < 92) & (ys >= 18) & (ys < 84)
+        elif is_practice:
+            opt_band = (xs >= 4) & (xs < 92) & (ys >= 30) & (ys < 92)
+        else:
+            opt_band = (xs >= 4) & (xs < 92) & (ys >= 42) & (ys < 92)
         is_strong_green = (g > 85) & ((g - r) >= 20) & ((g - b) >= 10)
         is_strong_red = (r > 165) & ((r - g) >= 35) & ((r - b) >= 30) & (np.abs(g - b) < 35)
-        ratio = float(((is_strong_green | is_strong_red) & opt_band).sum()) / float(max(1, int(opt_band.sum())))
+        if is_practice:
+            is_soft_green = (g >= 145) & ((g - r) >= 10) & ((g - b) >= 8)
+            is_soft_red = (r >= 185) & ((r - g) >= 16) & ((r - b) >= 14) & (np.abs(g - b) < 40)
+            hit_mask = is_strong_green | is_strong_red | is_soft_green | is_soft_red
+        else:
+            hit_mask = is_strong_green | is_strong_red
+        ratio = float((hit_mask & opt_band).sum()) / float(max(1, int(opt_band.sum())))
         return ratio >= 0.035
     except Exception:
         return False

@@ -13307,6 +13307,120 @@ def test_adb_clicker_spectator_pill_precision_vendor_pools_and_dynamic_phase_dot
     assert 'animate-pulse' not in html_src.split('id="heroPhaseDot"')[1].split(">")[0]
 
 
+def test_practice_mode_detection_geometry_and_ui(monkeypatch):
+    """Verify synthetic Practice Mode detection, reveal/strip geometry, ADB tap, /reset, and 5-Q UI."""
+    from PIL import Image, ImageDraw
+    import quiz_assistant.screen_layout as sl
+    import quiz_assistant.ocr_guard as og
+    import quiz_assistant.server as server_mod
+    from quiz_assistant.server import create_app
+    from quiz_assistant.solver import QuizSolver
+    from quiz_assistant.sumopod_client import SumoPodClient
+
+    # 1. Blue outer background -> session_mode == PRACTICE, is_spectator == False, has_spectator_pill == False
+    w, h = 540, 1200
+    prac_active = Image.new("RGB", (w, h), (42, 160, 236))
+    da = ImageDraw.Draw(prac_active)
+    da.rectangle((24, 330, 516, 800), fill=(255, 255, 255))
+    # Top blue progress/timer strip inside active Practice card
+    da.rectangle((48, 355, 492, 405), fill=(36, 152, 235))
+    # Monochrome question lines
+    da.rectangle((48, 435, 440, 462), fill=(35, 35, 35))
+    # 4 option rows A-D inside card
+    for idx in range(4):
+        oy1 = 496 + idx * 72
+        oy2 = oy1 + 58
+        da.rectangle((46, oy1, 494, oy2), outline=(210, 214, 220), fill=(252, 253, 255), width=2)
+        da.rectangle((66, oy1 + 20, 320, oy1 + 36), fill=(45, 45, 45))
+
+    lay_act = sl.inspect_screen_layout(prac_active)
+    assert lay_act["screen_state"] == "QUIZ_ACTIVE"
+    assert lay_act["session_mode"] == "PRACTICE"
+    assert lay_act["is_practice"] is True
+    assert lay_act["is_spectator"] is False
+    assert lay_act["sub_blocks"].has_spectator_pill is False
+    assert lay_act["sub_blocks"].is_answer_reveal is False
+
+    # 2. Practice Key Reveal (no top timer, Option A green, Option C coral-red, bottom (i) explanation strip)
+    prac_rev = Image.new("RGB", (w, h), (40, 158, 235))
+    dr = ImageDraw.Draw(prac_rev)
+    dr.rectangle((24, 280, 516, 740), fill=(255, 255, 255))
+    # Question near card top (no timer)
+    dr.rectangle((48, 315, 430, 345), fill=(35, 35, 35))
+    for idx in range(4):
+        oy1 = 376 + idx * 72
+        oy2 = oy1 + 60
+        fill_c = (205, 244, 220) if idx == 0 else ((254, 214, 214) if idx == 2 else (255, 255, 255))
+        out_c = (46, 180, 108) if idx == 0 else ((220, 72, 72) if idx == 2 else (210, 214, 220))
+        dr.rectangle((46, oy1, 494, oy2), outline=out_c, fill=fill_c, width=2)
+        dr.rectangle((66, oy1 + 22, 300, oy1 + 38), fill=(38, 38, 38))
+    # Bottom (i) explanation strip below Option D
+    dr.rectangle((46, 688, 494, 720), outline=(228, 230, 235), fill=(242, 244, 247), width=1)
+    dr.rectangle((70, 699, 440, 709), fill=(95, 100, 110))
+
+    lay_rev = sl.inspect_screen_layout(prac_rev)
+    assert lay_rev["session_mode"] == "PRACTICE"
+    assert lay_rev["is_spectator"] is False
+    assert lay_rev["sub_blocks"].has_spectator_pill is False
+    assert lay_rev["sub_blocks"].is_answer_reveal is True
+    assert og.is_answer_reveal_visual(prac_rev) is True
+    assert lay_rev["sub_blocks"].bottom_d_frac < 0.86
+
+    # 3. /adb/tap allows PRACTICE mode + /reset clears cache and auto-click history
+    mock_clicker = MagicMock()
+    mock_clicker.get_adb_status.return_value = {"available": True, "connected": True, "serial": "emu-p", "width": 1080, "height": 2400, "error": ""}
+    mock_clicker.tap_option.return_value = {"ok": True, "letter": "A", "x": 490, "y": 1100, "ms": 18}
+    monkeypatch.setattr(server_mod, "AdbClicker", lambda **kw: mock_clicker)
+    monkeypatch.setattr(server_mod, "DEFAULT_AUTO_CLICK", True)
+    client = SumoPodClient(api_key="sk-test", openai_client=MagicMock())
+    solver = QuizSolver(client=client)
+    app, tok, _ = create_app(solver=solver, session_token="tok_prac")
+    tc = app.test_client()
+    try:
+        r_tap = tc.post(
+            f"/adb/tap?t={tok}",
+            json={
+                "letter": "A",
+                "session_mode": "PRACTICE",
+                "is_spectator": False,
+                "is_answer_reveal": False,
+                "is_selected": False,
+                "question_key": "prac_q1",
+            },
+        )
+        assert r_tap.status_code == 200 and r_tap.get_json()["ok"] is True
+        r_spec = tc.post(
+            f"/adb/tap?t={tok}",
+            json={"letter": "A", "session_mode": "SPECTATOR", "is_spectator": False, "question_key": "prac_q2"},
+        )
+        assert r_spec.get_json()["reason"] == "spectator_mode_blocked"
+        # Reset clears _auto_clicked_keys so prac_q1 can be tapped again in next round
+        r_rst = tc.post(f"/reset?t={tok}", json={"reason": "practice_lobby_return"})
+        assert r_rst.status_code == 200 and r_rst.get_json()["ok"] is True
+        r_tap2 = tc.post(
+            f"/adb/tap?t={tok}",
+            json={
+                "letter": "A",
+                "session_mode": "PRACTICE",
+                "is_spectator": False,
+                "is_answer_reveal": False,
+                "is_selected": False,
+                "question_key": "prac_q1",
+            },
+        )
+        assert r_tap2.get_json()["ok"] is True and mock_clicker.tap_option.call_count == 2
+    finally:
+        client.close()
+
+    # 4. Header 5-question progress + Mode Latihan badge + lobby auto-reset UI hooks + zero em-dash
+    html_src = tc.get(f"/?t={tok}").get_data(as_text=True)
+    assert "getTotalQuestions" in html_src
+    assert "Mode Latihan" in html_src
+    assert "Latihan selesai, kembali ke lobi. Siap mulai sesi baru." in html_src
+    assert "\u2014" not in html_src
+
+
+
 
 
 

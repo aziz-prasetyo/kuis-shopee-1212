@@ -12,7 +12,7 @@ from PIL import Image
 from .config import LAYOUT_CALIBRATION, LayoutCalibration
 
 ScreenState = Literal["PRE_QUIZ_LOBBY", "POST_QUIZ_ENDED", "QUIZ_ACTIVE", "UNKNOWN"]
-CardMode = Literal["ACTIVE", "SPECTATOR"]
+CardMode = Literal["ACTIVE", "SPECTATOR", "PRACTICE"]
 
 
 @dataclass(frozen=True)
@@ -33,6 +33,9 @@ class SubBlockBounds:
     blok_soal_top_frac: float = 0.0
     blok_soal_bot_frac: float = 0.0
     option_a_top_frac: float = 0.0
+    session_mode: str = "ACTIVE"
+    is_practice: bool = False
+    is_spectator: bool = False
 
 
 def _to_rgb(img_or_bytes: Image.Image | bytes) -> Image.Image:
@@ -212,6 +215,37 @@ def crop_to_active_phone_viewport(
     return rgb.crop((vx, vy, vx + vw, vy + vh)), (vx, vy, vw, vh), True
 
 
+def detect_practice_background(
+    vp_rgb: Image.Image,
+) -> tuple[bool, float, float]:
+    """Detect Shopee Practice Mode via outer blue gradient background (B - R >= 35 and B >= 135)."""
+    rgb = vp_rgb if vp_rgb.mode == "RGB" else vp_rgb.convert("RGB")
+    w, h = rgb.size
+    if w < 80 or h < int(w * 1.40):
+        return False, 0.0, 0.0
+    arr = np.asarray(rgb, dtype=np.int16)
+    y0, y1 = int(h * 0.24), max(int(h * 0.24) + 1, int(h * 0.72))
+    lx1 = max(2, int(w * 0.036))
+    rx0 = min(w - 2, int(w * 0.964))
+    left_strip = arr[y0:y1, 1:lx1]
+    right_strip = arr[y0:y1, rx0 : max(rx0 + 1, w - 1)]
+    bot_strip = arr[int(h * 0.86) : max(int(h * 0.86) + 1, int(h * 0.95)), int(w * 0.10) : int(w * 0.90)]
+    diffs: list[np.ndarray] = []
+    blues: list[np.ndarray] = []
+    for st in (left_strip, right_strip, bot_strip):
+        if st.size >= 12:
+            diffs.append((st[:, :, 2] - st[:, :, 0]).reshape(-1))
+            blues.append(st[:, :, 2].reshape(-1))
+    if not diffs:
+        return False, 0.0, 0.0
+    all_diff = np.concatenate(diffs)
+    all_blue = np.concatenate(blues)
+    mean_diff = float(all_diff.mean())
+    mean_b = float(all_blue.mean())
+    is_practice = (mean_diff >= 35.0) and (mean_b >= 135.0)
+    return is_practice, mean_diff, mean_b
+
+
 def detect_white_card_bbox(
     pil_img: Image.Image,
     cal: LayoutCalibration = LAYOUT_CALIBRATION,
@@ -228,6 +262,9 @@ def detect_white_card_bbox(
             "top_pct": 0,
             "bot_pct": 100,
             "mode": "ACTIVE",
+            "session_mode": "ACTIVE",
+            "is_practice": False,
+            "is_spectator": False,
             "upper_stacked_cards": 0,
             "upper_blue_ratio": 0.0,
             "p5_luma": 0.0,
@@ -251,12 +288,17 @@ def detect_white_card_bbox(
             "top_pct": 25,
             "bot_pct": 65,
             "mode": "ACTIVE",
+            "session_mode": "ACTIVE",
+            "is_practice": False,
+            "is_spectator": False,
             "upper_stacked_cards": 0,
             "upper_blue_ratio": 0.0,
             "p5_luma": 0.0,
             "tag": "FALLBACK(25-65%)",
             "viewport_trimmed": vp_trimmed,
         }
+
+    is_practice_bg, _, _ = detect_practice_background(rgb)
 
     mn = band.min(axis=2)
     mx = band.max(axis=2)
@@ -268,15 +310,19 @@ def detect_white_card_bbox(
     core = cov >= 0.68
 
     # Side-margin continuity holds through dark text, blue timer bars, grey pills & blue/green/red fills
-    lm_x0, lm_x1 = int(sw * 0.048), max(int(sw * 0.048) + 1, int(sw * 0.082))
-    rm_x0, rm_x1 = int(sw * 0.918), max(int(sw * 0.918) + 1, int(sw * 0.952))
-    lm = is_w[:, lm_x0:lm_x1].mean(axis=1) >= 0.50
-    rm = is_w[:, rm_x0:rm_x1].mean(axis=1) >= 0.50
+    lm_x0, lm_x1 = int(sw * 0.044), max(int(sw * 0.044) + 1, int(sw * 0.078))
+    rm_x0, rm_x1 = int(sw * 0.922), max(int(sw * 0.922) + 1, int(sw * 0.956))
+    lm = is_w[:, lm_x0:lm_x1].mean(axis=1) >= 0.38
+    rm = is_w[:, rm_x0:rm_x1].mean(axis=1) >= 0.38
     r_c = band[:, cx1_s:cx2_s, 0].astype(np.int16)
     g_c = band[:, cx1_s:cx2_s, 1].astype(np.int16)
     b_c = band[:, cx1_s:cx2_s, 2].astype(np.int16)
-    is_orange = (r_c > 180) & (g_c > 80) & ((r_c - b_c) > 55)
-    not_orange = is_orange.mean(axis=1) < 0.25
+    if is_practice_bg:
+        not_orange = np.ones(band.shape[0], dtype=bool)
+    else:
+        # True Shopee orange always has G - B >= 25 and R - B > 100; coral/pink red fills have G ~ B
+        is_orange = (r_c > 205) & (g_c >= 75) & (g_c <= 155) & ((g_c - b_c) >= 25) & ((r_c - b_c) > 100)
+        not_orange = is_orange.mean(axis=1) < 0.25
     in_card = core | (lm & rm & not_orange)
 
     closed = in_card.copy()
@@ -344,11 +390,14 @@ def detect_white_card_bbox(
                 and (upper_white_cnt >= 2)
                 and (sy1_s >= int(sh * cal.spectator_card_top_min))
             )
-            mode: CardMode = (
-                "ACTIVE"
-                if (upper_blue_ratio >= cal.active_stats_blue_min or (upper_blue_ratio >= 0.22 and upper_white_cnt < 2))
-                else ("SPECTATOR" if (is_spec_upper or (dark_cnt >= 30 and p5 > 65.0)) else "ACTIVE")
-            )
+            if is_practice_bg:
+                mode: CardMode = "PRACTICE"
+            else:
+                mode = (
+                    "ACTIVE"
+                    if (upper_blue_ratio >= cal.active_stats_blue_min or (upper_blue_ratio >= 0.22 and upper_white_cnt < 2))
+                    else ("SPECTATOR" if (is_spec_upper or (dark_cnt >= 30 and p5 > 65.0)) else "ACTIVE")
+                )
             top_pct = max(0, int(round((y1 / float(h)) * 100.0)))
             bot_pct = min(100, int(round((y2 / float(h)) * 100.0)))
             return {
@@ -357,6 +406,9 @@ def detect_white_card_bbox(
                 "top_pct": top_pct,
                 "bot_pct": bot_pct,
                 "mode": mode,
+                "session_mode": mode,
+                "is_practice": bool(is_practice_bg),
+                "is_spectator": bool(mode == "SPECTATOR"),
                 "upper_stacked_cards": upper_white_cnt,
                 "upper_blue_ratio": round(upper_blue_ratio, 3),
                 "p5_luma": round(p5, 1),
@@ -370,13 +422,16 @@ def detect_white_card_bbox(
         bx1 + int((bx2 - bx1) * 0.06) : max(bx1 + 1, bx2 - int((bx2 - bx1) * 0.06)),
     ]
     p5, dark_cnt = _measure_patch_dark_p5(opt_patch)
-    mode = "SPECTATOR" if (dark_cnt >= 30 and p5 > 65.0) else "ACTIVE"
+    mode = "PRACTICE" if is_practice_bg else ("SPECTATOR" if (dark_cnt >= 30 and p5 > 65.0) else "ACTIVE")
     return {
         "found": False,
         "bbox": (bx1 + vp_x, by1 + vp_y, bx2 + vp_x, by2 + vp_y),
         "top_pct": 25,
         "bot_pct": 65,
         "mode": mode,
+        "session_mode": mode,
+        "is_practice": bool(is_practice_bg),
+        "is_spectator": bool(mode == "SPECTATOR"),
         "upper_stacked_cards": 0,
         "upper_blue_ratio": 0.0,
         "p5_luma": round(p5, 1),
@@ -397,7 +452,7 @@ def detect_post_quiz_summary_visual(
         if w < 100 or h < int(w * 1.25):
             return False
         det = detect_white_card_bbox(vp_rgb, cal=cal)
-        if det.get("found"):
+        if det.get("found") or det.get("is_practice"):
             return False
         arr = np.asarray(vp_rgb, dtype=np.int16)
         r = arr[:, :, 0]
@@ -465,6 +520,9 @@ def classify_visual_screen_state(
 def _select_four_consistent_boxes(
     cands: list[tuple[int, int, int, int]],
     card_h: int,
+    *,
+    is_practice: bool = False,
+    min_top_frac: float = 0.28,
 ) -> list[tuple[int, int, int, int]] | None:
     """Choose 4 evenly pitched stacked option boxes or interpolate from 3 uniform boxes."""
     if len(cands) == 3:
@@ -474,19 +532,24 @@ def _select_four_consistent_boxes(
         p_min = max(med_h + 2, min(pitches))
         bx1 = int(np.median([b[0] for b in cand3]))
         bx2 = int(np.median([b[2] for b in cand3]))
+        min_a_y = int(card_h * min_top_frac)
         if pitches[0] > p_min * 1.55:
             ny1 = cand3[0][1] + p_min
             return [cand3[0], (bx1, ny1, bx2, ny1 + med_h), cand3[1], cand3[2]]
         if pitches[1] > p_min * 1.55:
             ny1 = cand3[1][1] + p_min
             return [cand3[0], cand3[1], (bx1, ny1, bx2, ny1 + med_h), cand3[2]]
-        if cand3[0][1] >= int(card_h * 0.36) and (cand3[2][3] >= int(card_h * 0.84) or (cand3[0][1] - p_min) >= int(card_h * 0.28)):
-            ny1 = max(int(card_h * 0.28), cand3[0][1] - p_min)
+        if cand3[0][1] >= int(card_h * (0.28 if is_practice else 0.36)) and (
+            cand3[2][3] >= int(card_h * (0.78 if is_practice else 0.84))
+            or ((cand3[0][1] - p_min) >= min_a_y and cand3[2][1] + p_min > int(card_h * 0.90))
+        ):
+            ny1 = max(min_a_y, cand3[0][1] - p_min)
             return [(bx1, ny1, bx2, ny1 + med_h)] + cand3
-        if cand3[2][3] + p_min <= int(card_h * 0.985):
+        max_d_bot = int(card_h * (0.86 if is_practice and min_top_frac < 0.25 else 0.985))
+        if cand3[2][1] + p_min + med_h <= max_d_bot:
             ny1 = cand3[2][1] + p_min
             return cand3 + [(bx1, ny1, bx2, min(card_h - 2, ny1 + med_h))]
-        ny1 = max(int(card_h * 0.28), cand3[0][1] - p_min)
+        ny1 = max(min_a_y, cand3[0][1] - p_min)
         return [(bx1, ny1, bx2, ny1 + med_h)] + cand3
     if len(cands) < 4:
         return None
@@ -508,11 +571,11 @@ def _select_four_consistent_boxes(
                     avg_p = sum(pitches) / 3.0
                     if avg_h < card_h * 0.065 or avg_h > card_h * 0.165:
                         continue
-                    if avg_p < card_h * 0.115 or avg_p > card_h * 0.180:
+                    if avg_p < card_h * 0.115 or avg_p > card_h * 0.185:
                         continue
                     var_h = sum(abs(hh - avg_h) for hh in heights)
                     var_p = sum(abs(pp - avg_p) for pp in pitches)
-                    bottom_anchor_penalty = max(0.0, (card_h * 0.90) - grp[-1][3]) * 0.5
+                    bottom_anchor_penalty = 0.0 if is_practice else max(0.0, (card_h * 0.90) - grp[-1][3]) * 0.5
                     cost = var_h + 1.5 * var_p + bottom_anchor_penalty
                     if cost < best_cost:
                         best_cost = cost
@@ -528,17 +591,18 @@ def _project_option_slots_from_highlight(
     w: int,
     max_top_frac: float = LAYOUT_CALIBRATION.spectator_opt_top_max,
     min_top_frac: float = LAYOUT_CALIBRATION.active_opt_top_min,
+    is_practice: bool = False,
 ) -> list[tuple[int, int, int, int]] | None:
     """Reconstruct all 4 A-D slots when a blue/green/red selected/revealed option stands out."""
     r = arr[:, :, 0].astype(np.int16)
     g = arr[:, :, 1].astype(np.int16)
     b = arr[:, :, 2].astype(np.int16)
     is_blue = ((b > r + 45) & (b > 130)) | ((b - r >= 8) & (b >= 220) & (r < 248))
-    is_green = (g - r >= 12) & (g >= 85)
+    is_green = ((g - r >= 10) & (g - b >= 8) & (g >= 145)) if is_practice else ((g - r >= 12) & (g >= 85))
     is_red = ((r - g >= 14) & (r >= 165) & (np.abs(g - b) < 55))
     hl = is_blue | is_green | is_red
-    y_scan0 = int(h * 0.32)
-    y_scan1 = min(h, int(h * 0.975))
+    y_scan0 = int(h * (0.16 if is_practice else 0.32))
+    y_scan1 = min(h, int(h * (0.87 if is_practice else 0.975)))
     row_cov = hl[y_scan0:y_scan1, int(w * 0.12) : int(w * 0.88)].mean(axis=1) >= 0.35
     runs: list[tuple[int, int]] = []
     cur: int | None = None
@@ -554,13 +618,14 @@ def _project_option_slots_from_highlight(
     if not runs:
         return None
     by1, by2 = runs[0]
-    row_h = max(int(h * 0.105), min(int(h * 0.135), by2 - by1))
+    row_h = max(int(h * 0.105), min(int(h * 0.142), by2 - by1))
     pitch_min = int(round(h * (LAYOUT_CALIBRATION.spectator_pitch_min if min_top_frac >= 0.38 else LAYOUT_CALIBRATION.active_pitch_min)))
-    pitch_max = int(round(h * (LAYOUT_CALIBRATION.spectator_pitch_max if min_top_frac >= 0.38 else LAYOUT_CALIBRATION.active_pitch_max)))
+    pitch_max = int(round(h * (LAYOUT_CALIBRATION.spectator_pitch_max if min_top_frac >= 0.38 else 0.172 if is_practice else LAYOUT_CALIBRATION.active_pitch_max)))
     pitch = max(pitch_min, min(pitch_max, int(round(row_h * 1.15))))
     bx1, bx2 = int(w * 0.05), int(w * 0.95)
-    slots_below = max(0, min(3, int(round((int(h * 0.960) - by2) / float(max(12, pitch))))))
-    bottom_d = min(int(round(h * 0.975)), max(int(round(h * 0.945)), by2 + slots_below * pitch))
+    target_bot = int(h * (0.835 if is_practice and by1 < int(h * 0.28) else 0.960))
+    slots_below = max(0, min(3, int(round((target_bot - by2) / float(max(12, pitch))))))
+    bottom_d = min(int(round(h * (0.86 if is_practice and by1 < int(h * 0.28) else 0.975))), by2 + slots_below * pitch)
     if slots_below == 3 and int(round(h * min_top_frac)) <= by1 <= int(round(h * 0.46)):
         top_a = by1
     else:
@@ -575,6 +640,7 @@ def detect_option_boxes(
     card_rgb: Image.Image,
     is_spectator_hint: bool | None = None,
     cal: LayoutCalibration = LAYOUT_CALIBRATION,
+    is_practice_hint: bool = False,
 ) -> tuple[dict[str, tuple[int, int, int, int]], dict[str, tuple[int, int, int, int]]] | tuple[None, None]:
     """Locate 4 stacked option boxes A-D color-agnostically and isolate borderless text crops."""
     rgb = card_rgb if card_rgb.mode == "RGB" else card_rgb.convert("RGB")
@@ -585,12 +651,32 @@ def detect_option_boxes(
     gray = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
     bg_luma = float(np.median(gray[:, int(w * 0.02) : max(int(w * 0.02) + 1, int(w * 0.04))]))
 
-    min_top_frac = max(0.390, cal.spectator_opt_top_min) if is_spectator_hint is True else max(0.340, cal.active_opt_top_min)
-    max_top_frac = cal.active_opt_top_max if is_spectator_hint is False else cal.spectator_opt_top_max
-    def_top_frac = 0.406 if is_spectator_hint is True else 0.355
-    def_pitch = cal.spectator_pitch_default if is_spectator_hint is True else cal.active_pitch_default
+    has_blue_timer_top = False
+    if is_practice_hint:
+        arr_i = arr.astype(np.int16)
+        ty0 = max(2, int(h * 0.03))
+        ty1 = max(ty0 + 1, int(h * 0.20))
+        blue_top = (arr_i[ty0:ty1, int(w * 0.05) : int(w * 0.92), 2] > arr_i[ty0:ty1, int(w * 0.05) : int(w * 0.92), 0] + 35) & (
+            arr_i[ty0:ty1, int(w * 0.05) : int(w * 0.92), 2] > 115
+        )
+        has_blue_timer_top = bool((blue_top.mean(axis=1) >= 0.10).any())
+        if not has_blue_timer_top:
+            min_top_frac = 0.175
+            max_top_frac = 0.390
+            def_top_frac = 0.215
+            def_pitch = 0.156
+        else:
+            min_top_frac = 0.300
+            max_top_frac = 0.410
+            def_top_frac = 0.355
+            def_pitch = 0.152
+    else:
+        min_top_frac = max(0.390, cal.spectator_opt_top_min) if is_spectator_hint is True else max(0.340, cal.active_opt_top_min)
+        max_top_frac = cal.active_opt_top_max if is_spectator_hint is False else cal.spectator_opt_top_max
+        def_top_frac = 0.406 if is_spectator_hint is True else 0.355
+        def_pitch = cal.spectator_pitch_default if is_spectator_hint is True else cal.active_pitch_default
 
-    y0 = int(h * 0.28)
+    y0 = int(h * (0.16 if is_practice_hint else 0.28))
     y1 = min(h, int(h * 0.99))
     left_strip = gray[y0:y1, int(w * 0.03) : max(int(w * 0.03) + 1, int(w * 0.14))]
     l_rgb = arr[y0:y1, int(w * 0.03) : max(int(w * 0.03) + 1, int(w * 0.14))].astype(np.int16)
@@ -621,7 +707,10 @@ def detect_option_boxes(
     for by1, by2 in raw_bands:
         bh_pct = (by2 - by1) / float(h)
         top_rel = by1 / float(h)
-        if 0.075 <= bh_pct <= 0.155 and top_rel >= min_top_frac - 0.02:
+        if is_practice_hint and (not has_blue_timer_top) and top_rel >= 0.82 and bh_pct < 0.095:
+            # Exclude bottom Practice "(i)" explanation strip below Option D
+            continue
+        if 0.075 <= bh_pct <= 0.165 and top_rel >= min_top_frac - 0.02:
             sub = gray[by1:by2, :]
             col_dark = (sub < max(220.0, bg_luma - 8.0)).mean(axis=0)
             lxs = np.where(col_dark[int(w * 0.02) : int(w * 0.14)] >= 0.35)[0]
@@ -649,19 +738,28 @@ def detect_option_boxes(
             elif (not fl) and rcur is not None:
                 ry1, ry2 = y0 + rcur, y0 + idx
                 if (ry2 - ry1) / float(h) >= 0.075 and (ry1 / float(h)) >= min_top_frac - 0.02:
-                    h_runs.append((ry1, ry2))
+                    if not (is_practice_hint and (not has_blue_timer_top) and (ry1 / float(h)) >= 0.82 and ((ry2 - ry1) / float(h)) < 0.095):
+                        h_runs.append((ry1, ry2))
                 rcur = None
         if rcur is not None:
             ry1, ry2 = y0 + rcur, y1
             if (ry2 - ry1) / float(h) >= 0.075 and (ry1 / float(h)) >= min_top_frac - 0.02:
-                h_runs.append((ry1, ry2))
-        run_cands = [(int(w * 0.05), a, int(w * 0.95), b) for a, b in h_runs if 0.075 <= ((b - a) / float(h)) <= 0.155]
+                if not (is_practice_hint and (not has_blue_timer_top) and (ry1 / float(h)) >= 0.82 and ((ry2 - ry1) / float(h)) < 0.095):
+                    h_runs.append((ry1, ry2))
+        run_cands = [(int(w * 0.05), a, int(w * 0.95), b) for a, b in h_runs if 0.075 <= ((b - a) / float(h)) <= 0.165]
         if len(run_cands) > len(opt_cands):
             opt_cands = run_cands
 
-    selected = _select_four_consistent_boxes(opt_cands, h)
+    selected = _select_four_consistent_boxes(opt_cands, h, is_practice=bool(is_practice_hint), min_top_frac=min_top_frac)
     if selected is None:
-        selected = _project_option_slots_from_highlight(arr, h, w, max_top_frac=max_top_frac, min_top_frac=min_top_frac)
+        selected = _project_option_slots_from_highlight(
+            arr,
+            h,
+            w,
+            max_top_frac=max_top_frac,
+            min_top_frac=min_top_frac,
+            is_practice=bool(is_practice_hint),
+        )
     if selected is None:
         return None, None
 
@@ -670,23 +768,27 @@ def detect_option_boxes(
     heights_sel = [b[3] - b[1] for b in selected if b[3] > b[1]]
     avg_pitch_px = int(round(float(np.median(pitches_sel)))) if pitches_sel else int(round(h * def_pitch))
     avg_row_h_px = int(round(float(np.median(heights_sel)))) if heights_sel else max(12, int(round(avg_pitch_px * 0.84)))
-    opt_bottom_px = max(selected[-1][3], min(h - 2, int(round(h * 0.955))))
+    if is_practice_hint:
+        opt_bottom_px = selected[-1][3]
+    else:
+        opt_bottom_px = max(selected[-1][3], min(h - 2, int(round(h * 0.955))))
     expected_opt_a_top = max(int(round(h * min_top_frac)), opt_bottom_px - 4 * avg_pitch_px)
-    if selected[0][1] > expected_opt_a_top + max(6, int(round(0.25 * avg_row_h_px))):
+    if (not is_practice_hint) and selected[0][1] > expected_opt_a_top + max(6, int(round(0.25 * avg_row_h_px))):
         snapped_top = max(int(round(h * min_top_frac)), min(int(round(h * max_top_frac)), expected_opt_a_top))
         selected = [
             (selected[i][0], snapped_top + i * avg_pitch_px, selected[i][2], min(h - 2, snapped_top + i * avg_pitch_px + avg_row_h_px))
             for i in range(4)
         ]
 
-    # Hard anti-clip / anti-drift clamp for Option A top ONLY when projected from highlight/missing boxes or drifted below max_top_px / above 0.26*h
+    # Hard anti-clip / anti-drift clamp for Option A top ONLY when drifted outside bounds
     top_a_y = selected[0][1]
     min_top_px = int(round(h * min_top_frac))
     max_top_px = int(round(h * max_top_frac))
-    if top_a_y < int(round(h * 0.26)) or top_a_y > max_top_px:
+    min_abs_a = min_top_px if is_practice_hint else int(round(h * 0.26))
+    if top_a_y < min_abs_a or top_a_y > max_top_px:
         top_a_clamped = max(min_top_px, min(max_top_px, top_a_y))
-        pitch_est = int(round(h * def_pitch))
-        row_h_est = int(round(pitch_est * 0.82))
+        pitch_est = avg_pitch_px if is_practice_hint else int(round(h * def_pitch))
+        row_h_est = avg_row_h_px if is_practice_hint else int(round(pitch_est * 0.82))
         selected = [
             (selected[i][0], top_a_clamped + i * pitch_est, selected[i][2], min(h - 2, top_a_clamped + i * pitch_est + row_h_est))
             for i in range(4)
@@ -832,8 +934,11 @@ def detect_question_box(
     option_boxes: dict[str, tuple[int, int, int, int]],
     is_spectator_hint: bool | None = None,
     cal: LayoutCalibration = LAYOUT_CALIBRATION,
+    is_practice_hint: bool = False,
 ) -> tuple[tuple[int, int, int, int], list[tuple[int, int, int, int]], bool]:
     """Detect chrome-free QUESTION_BOX with fixed-height MASK TIMER/INFO & exact MASK PENONTON bounds."""
+    if is_practice_hint:
+        is_spectator_hint = False
     rgb = card_rgb if card_rgb.mode == "RGB" else card_rgb.convert("RGB")
     arr = np.asarray(rgb, dtype=np.uint8)
     h, w = arr.shape[:2]
@@ -861,20 +966,21 @@ def detect_question_box(
     r_c = arr[:, :, 0].astype(np.int16)
     b_c = arr[:, :, 2].astype(np.int16)
     is_blue_bar_px = (b_c > (r_c + 35)) & (b_c > 115)
-    blue_bar_ratio = is_blue_bar_px[: max(1, top_scan_limit), int(w * 0.18) : int(w * 0.92)].mean(axis=1)
-    blue_ring_ratio = is_blue_bar_px[: max(1, top_scan_limit), int(w * 0.04) : int(w * 0.20)].mean(axis=1)
-    blue_rows = np.where((blue_bar_ratio >= 0.12) | (blue_ring_ratio >= 0.14))[0]
+    blue_scan_y1 = max(start_y + 1, top_scan_limit)
+    blue_bar_ratio = is_blue_bar_px[start_y:blue_scan_y1, int(w * 0.18) : int(w * 0.92)].mean(axis=1)
+    blue_ring_ratio = is_blue_bar_px[start_y:blue_scan_y1, int(w * 0.04) : int(w * 0.20)].mean(axis=1)
+    blue_rows = np.where((blue_bar_ratio >= 0.12) | (blue_ring_ratio >= 0.14))[0] + start_y
     spec_mode = bool(is_spectator_hint) if is_spectator_hint is not None else has_lock_banner
 
     # Scan bold monochrome Question Line 1 ink (luma < question_ink_luma_max, chroma <= 48, excluding ring x<22% & y<17%)
-    ink_y_min = int(round(h * (0.155 if blue_rows.size > 0 else 0.080)))
+    ink_y_min = int(round(h * (0.155 if blue_rows.size > 0 else (0.045 if is_practice_hint else 0.080))))
     ink_y_max = min(q_y2 - 2, int(round(h * 0.36)))
     question_first_ink_y: int | None = None
     if ink_y_max > ink_y_min + 4:
         sub_q_rgb = arr[ink_y_min:ink_y_max, int(w * 0.05) : int(w * 0.92)].astype(np.int16)
         sub_q_chroma = sub_q_rgb.max(axis=2) - sub_q_rgb.min(axis=2)
         q_ink_band = (gray[ink_y_min:ink_y_max, int(w * 0.05) : int(w * 0.92)] < cal.question_ink_luma_max) & (sub_q_chroma <= 48)
-        excl_cut = max(0, min(q_ink_band.shape[0], int(round(h * 0.165)) - ink_y_min))
+        excl_cut = 0 if (is_practice_hint and blue_rows.size == 0) else max(0, min(q_ink_band.shape[0], int(round(h * 0.165)) - ink_y_min))
         excl_cols = max(0, int(round(w * 0.22)) - int(w * 0.05))
         if excl_cut > 0 and excl_cols > 0:
             q_ink_band[:excl_cut, :excl_cols] = False
@@ -886,9 +992,8 @@ def detect_question_box(
                 q_cur = idx
             elif (not flg) and q_cur is not None:
                 if (idx - q_cur) >= min_band_h:
-                    # Skip thin reveal/info strip banner above 0.140 if there is real question ink below
                     cand_y = ink_y_min + q_cur
-                    if cand_y < int(round(h * 0.135)) and (gray[cand_y + (idx - q_cur) + 2 : ink_y_max, int(w * 0.05) : int(w * 0.92)] < cal.question_ink_luma_max).any():
+                    if (not is_practice_hint) and cand_y < int(round(h * 0.135)) and (gray[cand_y + (idx - q_cur) + 2 : ink_y_max, int(w * 0.05) : int(w * 0.92)] < cal.question_ink_luma_max).any():
                         q_cur = None
                         continue
                     question_first_ink_y = cand_y
@@ -900,7 +1005,7 @@ def detect_question_box(
     chrome_bottom_y: int | None = None
     if blue_rows.size > 0:
         chrome_bottom_y = int(blue_rows[-1])
-    else:
+    elif not is_practice_hint:
         pill_limit = min(int(h * 0.18), q_y2 - 10)
         found_gutter = False
         chrome_end = start_y
@@ -934,6 +1039,9 @@ def detect_question_box(
         if mask_bot > start_y + 3:
             excluded.append((int(w * 0.04), start_y, int(w * 0.96), mask_bot))
             q_y1 = max(start_y, mask_bot + 1)
+    elif is_practice_hint:
+        # Practice Key Reveal without top timer: collapse MASK TIMER/INFO cleanly above question text
+        q_y1 = max(start_y, (question_first_ink_y - 4) if question_first_ink_y is not None else start_y)
     elif spec_mode:
         if question_first_ink_y is not None and question_first_ink_y < int(round(h * 0.155)):
             q_y1 = max(start_y, min(q_y2 - 8, int(h * 0.05)))
@@ -1024,24 +1132,44 @@ def count_visual_option_rows(
         return 0, 0
 
 
-def is_answer_reveal_visual(img_or_bytes: Image.Image | bytes) -> bool:
+def is_answer_reveal_visual(
+    img_or_bytes: Image.Image | bytes,
+    is_practice_hint: bool | None = None,
+) -> bool:
     """Detect green/red answer-key reveal purely inside Block-2 A-D region."""
     try:
         rgb = _to_rgb(img_or_bytes)
         rw, rh = rgb.size
+        is_practice = bool(is_practice_hint) if is_practice_hint is not None else False
         if rh > int(rw * 1.45):
             vp_rgb, _, _ = crop_to_active_phone_viewport(rgb)
             det = detect_white_card_bbox(vp_rgb)
+            if det.get("is_practice"):
+                is_practice = True
             card = vp_rgb.crop(det["bbox"]) if det.get("found") else vp_rgb
         else:
             card = rgb
         w, h = card.size
         if w < 60 or h < 60:
             return False
-        y0 = int(h * 0.36) if h >= int(w * 0.72) else int(h * 0.15)
-        y1 = int(h * 0.97)
+        arr_i = np.asarray(card, dtype=np.int16)
+        ty0 = max(2, int(h * 0.03))
+        ty1 = max(ty0 + 1, int(h * 0.18))
+        has_blue_timer_top = bool(
+            (
+                (arr_i[ty0:ty1, int(w * 0.05) : int(w * 0.92), 2] > arr_i[ty0:ty1, int(w * 0.05) : int(w * 0.92), 0] + 35)
+                & (arr_i[ty0:ty1, int(w * 0.05) : int(w * 0.92), 2] > 115)
+            ).mean(axis=1).max() >= 0.10
+        ) if h >= int(w * 0.72) else False
+        if is_practice and (not has_blue_timer_top):
+            y0, y1 = int(h * 0.18), int(h * 0.87)
+        elif is_practice:
+            y0, y1 = int(h * 0.30), int(h * 0.96)
+        else:
+            y0 = int(h * 0.36) if h >= int(w * 0.72) else int(h * 0.15)
+            y1 = int(h * 0.97)
         x0, x1 = int(w * 0.04), int(w * 0.96)
-        sub = np.asarray(card, dtype=np.int16)[y0:y1, x0:x1]
+        sub = arr_i[y0:y1, x0:x1]
         if sub.size == 0:
             return False
         r = sub[:, :, 0]
@@ -1049,7 +1177,12 @@ def is_answer_reveal_visual(img_or_bytes: Image.Image | bytes) -> bool:
         b = sub[:, :, 2]
         strong_green = (g > 85) & ((g - r) >= 20) & ((g - b) >= 10)
         strong_red = (r > 165) & ((r - g) >= 35) & ((r - b) >= 30) & (np.abs(g - b) < 35)
-        ratio = float((strong_green | strong_red).mean())
+        if is_practice:
+            soft_green = (g >= 145) & ((g - r) >= 10) & ((g - b) >= 8)
+            soft_red = (r >= 185) & ((r - g) >= 16) & ((r - b) >= 14) & (np.abs(g - b) < 40)
+            ratio = float((strong_green | strong_red | soft_green | soft_red).mean())
+        else:
+            ratio = float((strong_green | strong_red).mean())
         return ratio >= 0.032
     except Exception:
         return False
@@ -1063,8 +1196,14 @@ def inspect_screen_layout(
     rgb = _to_rgb(img_or_bytes)
     vp_rgb, vp_rect, vp_trimmed = crop_to_active_phone_viewport(rgb)
     screen_state, det = classify_visual_screen_state(vp_rgb, cal=cal)
+    is_practice = bool(det.get("is_practice") or det.get("session_mode") == "PRACTICE" or det.get("mode") == "PRACTICE")
+    is_spec = (not is_practice) and (det.get("mode") == "SPECTATOR")
+    session_mode = "PRACTICE" if is_practice else ("SPECTATOR" if is_spec else "ACTIVE")
     out: dict[str, Any] = {
         "screen_state": screen_state,
+        "session_mode": session_mode,
+        "is_practice": is_practice,
+        "is_spectator": is_spec,
         "viewport": vp_rect,
         "viewport_trimmed": vp_trimmed,
         "card_box": det,
@@ -1074,12 +1213,11 @@ def inspect_screen_layout(
 
     card = vp_rgb.crop(det["bbox"])
     cw, ch = card.size
-    is_spec = det.get("mode") == "SPECTATOR"
-    opt_boxes, text_boxes = detect_option_boxes(card, is_spectator_hint=is_spec, cal=cal)
+    opt_boxes, text_boxes = detect_option_boxes(card, is_spectator_hint=is_spec, cal=cal, is_practice_hint=is_practice)
     has_opts_boxes = opt_boxes is not None
     if opt_boxes is None:
-        def_top = 0.405 if is_spec else 0.355
-        def_pitch = cal.spectator_pitch_default if is_spec else cal.active_pitch_default
+        def_top = 0.405 if is_spec else (0.215 if is_practice else 0.355)
+        def_pitch = cal.spectator_pitch_default if is_spec else (0.156 if is_practice else cal.active_pitch_default)
         def_row_h = int(round(ch * def_pitch * 0.82))
         opt_boxes = {
             ltr: (
@@ -1091,11 +1229,11 @@ def inspect_screen_layout(
             for i, ltr in enumerate(("A", "B", "C", "D"))
         }
         text_boxes = dict(opt_boxes)
-    q_box, excluded, has_lock = detect_question_box(card, opt_boxes, is_spectator_hint=is_spec, cal=cal)
+    q_box, excluded, has_lock = detect_question_box(card, opt_boxes, is_spectator_hint=is_spec, cal=cal, is_practice_hint=is_practice)
     opt_a_top = opt_boxes["A"][1] / float(max(1, ch))
     bottom_d = opt_boxes["D"][3] / float(max(1, ch))
     badge_q, vis_text_q = count_visual_option_rows(card, options_top_frac=opt_a_top)
-    is_reveal = is_answer_reveal_visual(card)
+    is_reveal = is_answer_reveal_visual(card, is_practice_hint=is_practice)
 
     arr_c = np.asarray(card, dtype=np.int16)
     opt_band = arr_c[opt_boxes["A"][1] : opt_boxes["D"][3], int(cw * 0.05) : int(cw * 0.95)]
@@ -1103,7 +1241,11 @@ def inspect_screen_layout(
     if opt_band.size > 0:
         opt_blue_ratio = float(((opt_band[:, :, 2] > opt_band[:, :, 0] + 45) & (opt_band[:, :, 2] > 120)).mean())
 
-    mask_end_frac = cal.spectator_timer_bottom_ratio if is_spec else cal.active_timer_bottom_ratio
+    has_top_timer_mask = any(ey1 < int(ch * 0.25) for _, ey1, _, _ in excluded)
+    if is_practice and (not has_top_timer_mask):
+        mask_end_frac = min(0.055, max(0.020, (q_box[1] / float(max(1, ch))) - 0.006))
+    else:
+        mask_end_frac = cal.spectator_timer_bottom_ratio if is_spec else cal.active_timer_bottom_ratio
     spec_top_frac = opt_a_top
     spec_bot_frac = opt_a_top
     for ex1, ey1, ex2, ey2 in excluded:
@@ -1125,7 +1267,7 @@ def inspect_screen_layout(
         blok_soal_bot_frac = spec_top_frac
         options_stack_top_frac = spec_bot_frac
     else:
-        # Mode Aktif: BLOK OPSI A-D top padded by inter-option gap above Option A top border
+        # Mode Aktif & Mode Latihan: BLOK OPSI A-D top padded by inter-option gap above Option A top border
         if has_opts_boxes:
             gaps = [opt_boxes[nxt][1] - opt_boxes[prv][3] for prv, nxt in (("A", "B"), ("B", "C"), ("C", "D"))]
             valid_gaps = [g for g in gaps if 0 < g <= int(round(ch * 0.06))]
@@ -1144,14 +1286,17 @@ def inspect_screen_layout(
         spectator_mask_bot_frac=round(spec_bot_frac, 4),
         options_top_frac=round(options_stack_top_frac, 4),
         bottom_d_frac=round(bottom_d, 4),
-        has_spectator_pill=bool(is_spec and (has_lock or is_spec)),
-        has_blue_timer_bar=bool(not is_spec and not is_reveal),
+        has_spectator_pill=bool((not is_practice) and is_spec and (has_lock or is_spec)),
+        has_blue_timer_bar=bool((not is_spec) and (has_top_timer_mask or not is_reveal)),
         has_visible_options=bool(has_opts_boxes and max(badge_q, vis_text_q) >= 3),
         is_answer_reveal=is_reveal,
         opt_blue_ratio=round(opt_blue_ratio, 4),
         blok_soal_top_frac=round(blok_soal_top_frac, 4),
         blok_soal_bot_frac=round(blok_soal_bot_frac, 4),
         option_a_top_frac=round(opt_a_top, 4),
+        session_mode=session_mode,
+        is_practice=is_practice,
+        is_spectator=is_spec,
     )
     out["option_boxes"] = opt_boxes
     out["text_boxes"] = text_boxes
@@ -1170,6 +1315,7 @@ __all__ = [
     "detect_active_phone_viewport",
     "detect_option_boxes",
     "detect_post_quiz_summary_visual",
+    "detect_practice_background",
     "detect_question_box",
     "detect_spectator_lock_pill",
     "detect_white_card_bbox",

@@ -6217,6 +6217,7 @@ class QuizSolver:
         raw_rgb_for_graphic: Image.Image | None = raw_card_img
         struct_q_box: tuple[int, int, int, int] | None = None
         has_graphic = False
+        is_practice = bool(isinstance(card_box_hint, dict) and card_box_hint.get("is_practice"))
         ocr_meta: Any = None
         phase_img: Any = raw_card_img if raw_card_img is not None else img_bytes
 
@@ -6254,6 +6255,9 @@ class QuizSolver:
                 phase_img = ocr_src
                 ocr_text = struct.clean_text
                 is_spectator = struct.is_spectator
+                is_practice = bool(getattr(struct, "is_practice", False) or is_practice)
+                if is_practice:
+                    is_spectator = False
                 is_non_quiz = struct.is_non_quiz
                 ocr_ms = struct.ocr_ms
                 guard_len = len(re.sub(r"\s+", " ", ocr_text).strip())
@@ -6674,6 +6678,7 @@ class QuizSolver:
                 t_start=t_start,
                 lock_opt_ms=lock_opt_ms,
                 question_no=question_no,
+                is_practice=is_practice,
             )
         finally:
             self._release_phase2_inflight(p2_slot_key)
@@ -6755,6 +6760,7 @@ class QuizSolver:
         t_start: float,
         lock_opt_ms: int | None = None,
         question_no: int | None = None,
+        is_practice: bool = False,
     ) -> tuple[dict[str, Any], int]:
         complete_ocr = bool((ocr_question or "").strip()) and has_valid_four_options(ocr_options)
         presolve_en_idioms: list[str] | None = None
@@ -7549,6 +7555,8 @@ class QuizSolver:
             "search_query": result.get("search_query") or "",
             "search_provider": result.get("search_provider") or "",
             "spectator": is_spectator,
+            "is_practice": is_practice,
+            "session_mode": ("PRACTICE" if is_practice else ("SPECTATOR" if is_spectator else "ACTIVE")),
             "payload_mode": payload_mode,
             "ocr_ms": ocr_ms,
             "llm_ms": llm_ms,
