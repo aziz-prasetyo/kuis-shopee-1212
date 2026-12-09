@@ -656,11 +656,26 @@ def model_supports_thinking(model_id: str) -> bool:
     entry = MODEL_CAPABILITIES.get(str(model_id or "").strip())
     return True if entry is None else bool(entry["thinking"])
 
+def _resolve_hard_deadline_sec(env_key: str, default_val: float = 5.2) -> float:
+    """Resolve and clamp hard deadline (seconds) into [4.0, 7.8] (default 5.2)."""
+    raw = os.getenv(env_key)
+    val = default_val
+    if raw is not None and raw.strip():
+        try:
+            val = float(raw.strip())
+        except ValueError:
+            val = default_val
+    return max(4.0, min(7.8, val))
+
+
 CONNECT_TIMEOUT_SEC = 2.2
-HARD_DEADLINE_SEC = float(os.getenv("QUIZ_HARD_DEADLINE_SEC", "7.8"))
-PAY_TO_WIN_HARD_DEADLINE_SEC = float(os.getenv("QUIZ_PAY_TO_WIN_HARD_DEADLINE_SEC", "8.2"))
-ENSEMBLE_CUTOFF_SEC = float(os.getenv("QUIZ_ENSEMBLE_CUTOFF_SEC", "7.4"))
-PRIMARY_HOLD_BUFFER_SEC = 0.35
+HARD_DEADLINE_SEC = _resolve_hard_deadline_sec("QUIZ_HARD_DEADLINE_SEC", 5.2)
+PAY_TO_WIN_HARD_DEADLINE_SEC = _resolve_hard_deadline_sec("QUIZ_PAY_TO_WIN_HARD_DEADLINE_SEC", HARD_DEADLINE_SEC)
+ENSEMBLE_CUTOFF_SEC = min(
+    max(3.5, float(os.getenv("QUIZ_ENSEMBLE_CUTOFF_SEC", "4.7"))),
+    PAY_TO_WIN_HARD_DEADLINE_SEC - 0.25,
+)
+PRIMARY_HOLD_BUFFER_SEC = 0.25
 TOOL_LOOP_MIN_REMAINING_SEC = 2.2
 TRUNCATION_RETRY_MIN_REMAINING_SEC = 2.0
 WEB_SEARCH_TIMEOUT_SEC = 1.5
@@ -676,7 +691,7 @@ USE_JSON_SCHEMA = os.getenv("QUIZ_USE_JSON_SCHEMA", "false").strip().lower() in 
 TRANSITION_SETTLE_MIN_MS = 150
 TRANSITION_SETTLE_MAX_MS = 500
 DEFAULT_TRANSITION_SETTLE_MS = 220
-CAPTURE_POLL_MS = 110
+CAPTURE_POLL_MS = 90
 STABLE_CONSECUTIVE_FRAMES = 2
 
 
@@ -771,7 +786,8 @@ MODEL_PROFILES: dict[str, dict[str, Any]] = {
         "riddle_primary_reasoning_effort": None,
         "riddle_primary_thinking_budget": 80,
         "riddle_primary_max_tokens": 360,
-        "riddle_dual_cutoff_sec": 7.2,
+        "riddle_dual_cutoff_sec": 4.9,
+        "risky_dual_cutoff_sec": 4.8,
         "riddle_verifier_model": "gemini/gemini-3.8-flash",
         "cipher_verifier_model": "gemini/gemini-3.8-flash",
         "lyric_verifier_model": "gemini/gemini-3.8-flash",
@@ -781,13 +797,13 @@ MODEL_PROFILES: dict[str, dict[str, Any]] = {
         "wordplay_seeds_model": "claude-haiku-5-5",
         "wordplay_seeds_max_tokens": 140,
         "wordplay_seeds_timeout_sec": 2.4,
-        "fast_backup_model": "claude-haiku-5-5",
-        "fast_backup_trigger_sec": 3.6,
-        "fast_backup_max_tokens": 640,
-        "joke_hedge_trigger_sec": 3.8,
+        "fast_backup_model": "gemini/gemini-3.5-flash-lite",
+        "fast_backup_trigger_sec": 3.0,
+        "fast_backup_max_tokens": 200,
+        "joke_hedge_trigger_sec": 3.0,
         "joke_hedge_model": "gpt-6-luna",
         "joke_hedge_reasoning_effort": "low",
-        "joke_hedge_max_tokens": 320,
+        "joke_hedge_max_tokens": 280,
         "vision_fallback_model": "claude-haiku-5-5",
         "vision_secondary_fallback_model": "gemini/gemini-3.8-flash",
         "verifier_vision_fallback": "claude-haiku-5-5",
@@ -813,31 +829,32 @@ MODEL_PROFILES: dict[str, dict[str, Any]] = {
         "hedge_max_tokens": 768,
         "vision_fallback_reasoning_effort": "low",
         "vision_fallback_max_tokens": 640,
-        "hedge_trigger_sec": 2.6,
-        "presolve_hedge_trigger_sec": 1.9,
+        "hedge_trigger_sec": 2.1,
+        "presolve_hedge_trigger_sec": 0.9,
+        "presolve_timeout_sec": 2.6,
         "hedge_grace_sec": 0.35,
-        "emergency_rescue_model": "gemini/gemini-3.8-flash",
-        "emergency_rescue_reasoning_effort": "low",
-        "emergency_rescue_max_tokens": 280,
-        "emergency_rescue_trigger_sec": 5.0,
-        "emergency_rescue_timeout_sec": 2.4,
-        "risky_emergency_rescue_sec": 5.4,
-        "partner_grace_sec": 2.6,
-        "escalated_partner_grace_sec": 3.4,
-        "risky_partner_cap_sec": 5.6,
-        "deep_partner_cap_sec": 6.2,
-        "riddle_pun_partner_cap_sec": 6.2,
-        "primary_protect_cap_sec": 5.8,
-        "deep_primary_protect_cap_sec": 6.5,
-        "non_riddle_primary_fast_sec": 2.2,
-        "non_riddle_early_release_sec": 3.6,
-        "lyric_primary_fast_sec": 3.0,
-        "lyric_verifier_cap_sec": 6.2,
-        "verify_min_remaining_sec": 3.0,
-        "dual_cutoff_sec": 6.6,
-        "zero_result_deadline_sec": 7.6,
+        "emergency_rescue_model": "gemini/gemini-3.5-flash-lite",
+        "emergency_rescue_reasoning_effort": None,
+        "emergency_rescue_max_tokens": 200,
+        "emergency_rescue_trigger_sec": 3.0,
+        "emergency_rescue_timeout_sec": 1.8,
+        "risky_emergency_rescue_sec": 3.0,
+        "partner_grace_sec": 0.4,
+        "escalated_partner_grace_sec": 0.75,
+        "risky_partner_cap_sec": 4.8,
+        "deep_partner_cap_sec": 4.9,
+        "riddle_pun_partner_cap_sec": 4.9,
+        "primary_protect_cap_sec": 4.8,
+        "deep_primary_protect_cap_sec": 4.9,
+        "non_riddle_primary_fast_sec": 2.0,
+        "non_riddle_early_release_sec": 3.0,
+        "lyric_primary_fast_sec": 2.6,
+        "lyric_verifier_cap_sec": 4.8,
+        "verify_min_remaining_sec": 2.4,
+        "dual_cutoff_sec": 4.7,
+        "zero_result_deadline_sec": 5.05,
         "hard_deadline_sec": HARD_DEADLINE_SEC,
-        "read_timeout_sec": 7.4,
+        "read_timeout_sec": 5.0,
         "temperature": 0.0,
         "top_p": 1.0,
         "seed": 42,
@@ -892,16 +909,18 @@ MODEL_PROFILES: dict[str, dict[str, Any]] = {
         ],
         "ensemble_provider_priority": ["alibaba", "google", "openai"],
         "ensemble_cutoff_sec": ENSEMBLE_CUTOFF_SEC,
-        "riddle_dual_cutoff_sec": 7.2,
-        "zero_result_deadline_sec": 8.0,
+        "riddle_dual_cutoff_sec": 4.9,
+        "risky_dual_cutoff_sec": 4.8,
+        "zero_result_deadline_sec": 5.05,
+        "presolve_timeout_sec": 2.6,
         "wordplay_seeds_model": "claude-haiku-5-5",
         "wordplay_seeds_max_tokens": 140,
-        "wordplay_seeds_timeout_sec": 2.4,
+        "wordplay_seeds_timeout_sec": 2.2,
         "factual_2vendor_mode": True,
-        "joke_hedge_trigger_sec": 3.8,
+        "joke_hedge_trigger_sec": 3.0,
         "joke_hedge_model": "gpt-6-luna",
         "joke_hedge_reasoning_effort": "low",
-        "joke_hedge_max_tokens": 320,
+        "joke_hedge_max_tokens": 280,
         "arbiter_immediate_risk_prefixes": (
             "emoji_visual_puzzle:",
             "lyric_translation:",
@@ -915,19 +934,19 @@ MODEL_PROFILES: dict[str, dict[str, Any]] = {
             "riddle_joke:",
             "trick_logic:",
         ),
-        "arbiter_stall_trigger_sec": 2.6,
-        "symmetric_stall_backup_sec": 3.6,
-        "split_zero_byte_grace_sec": 2.2,
-        "split_zero_byte_cap_sec": 5.8,
-        "single_zero_byte_release_sec": 5.4,
-        "complex_single_zero_byte_release_sec": 6.2,
-        "fast_backup_model": "claude-haiku-5-5",
-        "fast_backup_label": "Haiku-5.5",
-        "fast_backup_code": "Haiku",
+        "arbiter_stall_trigger_sec": 2.0,
+        "symmetric_stall_backup_sec": 3.0,
+        "split_zero_byte_grace_sec": 0.75,
+        "split_zero_byte_cap_sec": 4.7,
+        "single_zero_byte_release_sec": 4.4,
+        "complex_single_zero_byte_release_sec": 4.8,
+        "fast_backup_model": "gemini/gemini-3.5-flash-lite",
+        "fast_backup_label": "G3.5-Lite",
+        "fast_backup_code": "G3.5L",
         "fast_backup_reasoning_effort": None,
         "fast_backup_thinking_budget": 0,
-        "fast_backup_max_tokens": 640,
-        "fast_backup_trigger_sec": 3.6,
+        "fast_backup_max_tokens": 200,
+        "fast_backup_trigger_sec": 3.0,
         "thinking_enabled": True,
         "reasoning_effort": "low",
         "max_tokens": 1024,
@@ -938,7 +957,7 @@ MODEL_PROFILES: dict[str, dict[str, Any]] = {
         "image_detail": "high",
         "use_json_schema": USE_JSON_SCHEMA,
         "hard_deadline_sec": PAY_TO_WIN_HARD_DEADLINE_SEC,
-        "read_timeout_sec": 8.0,
+        "read_timeout_sec": 5.0,
     },
 }
 PROFILES = MODEL_PROFILES

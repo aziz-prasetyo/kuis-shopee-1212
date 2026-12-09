@@ -3263,7 +3263,7 @@
         const optAgeMs = (isOneStageOpts && optionFirstSeenAt > 0) ? Math.max(0, Math.round(now - optionFirstSeenAt)) : lockQMs;
         const oneStageBandsReady = (!isOneStageOpts) || (bCnt === 4) || (optThreeBandSince > 0 && (now - optThreeBandSince) >= 440);
         const fourElapsed = optFourBandSince > 0 ? Math.max(0, Math.round(now - optFourBandSince)) : 0;
-        const oneStageMaxCap = isOneStageOpts && bCnt === 4 && fourElapsed >= 550;
+        const oneStageMaxCap = isOneStageOpts && bCnt === 4 && fourElapsed >= 400;
         const oneStageMotionOk = (!isOneStageOpts) || (optMad1Stage <= 2.5) || oneStageMaxCap;
 
         if (
@@ -3383,7 +3383,7 @@
       optPrevLumaGrid = info.optLumaGrid;
 
       const fourBandElapsed = optFourBandSince > 0 ? Math.max(0, Math.round(now - optFourBandSince)) : 0;
-      const maxWaitReached = (bandCount === 4 && fourBandElapsed >= 550);
+      const maxWaitReached = (bandCount === 4 && fourBandElapsed >= 400);
       const motionSettled = (dPrevOptInk < 0.10 && optMad <= 2.5);
 
       if (motionSettled || maxWaitReached) {
@@ -4108,24 +4108,6 @@
           return;
         }
 
-        sessionState = "QUIZ_ACTIVE";
-        quizCardGoneSince = 0;
-        if (typeof data.question_no === 'number' && data.question_no >= 1 && data.question_no <= 10) {
-          solvedCount = Math.max(solvedCount, data.question_no);
-        } else {
-          solvedCount++;
-        }
-        updateQuestionCounterBadge();
-        lastSolvedQuestionGrid = preCheck.qInkGrid || activeQuestionGrid;
-        lastSolvedOptGrid = preCheck.optInkGrid || null;
-        lastSolvedGrid = preCheck.inkGrid || activeFullGridSnapshot;
-        lastSolvedOptBlueRatio = preCheck.optBlueRatio || 0;
-        lastSolvedAt = Date.now();
-        cardState = "SOLVED";
-        optionsPlaceholderSnapshot = null;
-        lastPhase1Snapshot = null;
-        updateQuotaUI(data.stats, data.balance);
-
         const letter = data.letter || "";
         const text = data.text || data.answer;
         const lang = data.lang || "id";
@@ -4156,12 +4138,32 @@
           return `${elapsedId} · ${modelLabel} · ${sourceLabel}`;
         }
 
+        // Paint hero letter tile + trigger TTS immediately BEFORE secondary UI/log updates
+        sessionState = "QUIZ_ACTIVE";
+        quizCardGoneSince = 0;
+        lastSolvedQuestionGrid = preCheck.qInkGrid || activeQuestionGrid;
+        lastSolvedOptGrid = preCheck.optInkGrid || null;
+        lastSolvedGrid = preCheck.inkGrid || activeFullGridSnapshot;
+        lastSolvedOptBlueRatio = preCheck.optBlueRatio || 0;
+        lastSolvedAt = Date.now();
+        cardState = "SOLVED";
+        optionsPlaceholderSnapshot = null;
+        lastPhase1Snapshot = null;
+
         const metaSummary = formatCompactSolveMeta(elapsed, data);
         renderSolvedAnswerCard(data, metaSummary);
-        setLiveStateBanner("SOLVED", "Selesai dijawab, menunggu kunci jawaban...");
         if (data.speak_tts !== false) {
           speakAnswer(letter, text, ttsLang, confPct, needsCheck);
         }
+
+        if (typeof data.question_no === 'number' && data.question_no >= 1 && data.question_no <= 10) {
+          solvedCount = Math.max(solvedCount, data.question_no);
+        } else {
+          solvedCount++;
+        }
+        updateQuestionCounterBadge();
+        updateQuotaUI(data.stats, data.balance);
+        setLiveStateBanner("SOLVED", "Selesai dijawab, menunggu kunci jawaban...");
         refreshBalance();
       } catch (err) {
         if (reqSeq !== activeReqSeq || (err.name === 'AbortError' && (lastRenderedAnswer || triggerPhase === "INITIAL" || spectatorStopped || cardState === "WAITING_NEXT_QUESTION" || cardState === "SOLVED"))) {

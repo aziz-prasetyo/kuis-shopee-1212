@@ -762,6 +762,64 @@ def salvage_stream_buffer_vote(
     return None
 
 
+def salvage_early_buffer_commit(
+    content_buf: str,
+    reasoning_buf: str = "",
+    *,
+    model_id: str = "",
+    options: dict[str, str] | None = None,
+) -> dict[str, Any] | None:
+    """Late-stream (>=3.60s) commit when partial JSON already has closed 'letter' + high 'tier' or matching 'answer'."""
+    c_raw = _strip_markdown_fences(content_buf or "").strip()
+    if not c_raw:
+        return None
+    m_ltr = re.search(r'"letter"\s*:\s*"([A-Da-d])"', c_raw)
+    if not m_ltr:
+        return None
+    ltr = m_ltr.group(1).upper()
+    m_tier = re.search(r'"(?:confidence_tier|tier)"\s*:\s*"([A-Z_]+)"', c_raw)
+    tier_val = m_tier.group(1).strip().upper() if m_tier else ""
+    tier_ok = tier_val in ("VERIFIED_FACT", "HIGH_LOGIC")
+    m_ans = re.search(r'"(?:answer|text)"\s*:\s*"((?:[^"\\]|\\.)*)"', c_raw)
+    ans_val = m_ans.group(1).strip() if m_ans else ""
+    opt_text = str((options or {}).get(ltr) or "").strip()
+    ans_matches_opt = False
+    if ans_val and opt_text:
+        n_ans = re.sub(r"[^a-z0-9]+", "", ans_val.lower())
+        n_opt = re.sub(r"[^a-z0-9]+", "", opt_text.lower())
+        ans_matches_opt = bool(n_ans and n_opt and (n_ans == n_opt or n_ans in n_opt or n_opt in n_ans))
+    if not (tier_ok or ans_matches_opt):
+        return None
+    parsed = parse_quiz_response(c_raw)
+    parsed["letter"] = ltr
+    if opt_text:
+        parsed["text"] = opt_text
+        parsed["answer"] = f"{ltr}. {opt_text}"
+    elif ans_val:
+        parsed["text"] = ans_val
+        parsed["answer"] = f"{ltr}. {ans_val}"
+    if tier_val in TIER_SCORE_MAP:
+        parsed["confidence_tier"] = tier_val
+        parsed["self_confidence"] = TIER_SCORE_MAP[tier_val]
+    else:
+        parsed["confidence_tier"] = "HIGH_LOGIC" if ans_matches_opt else "MODERATE_UNCERTAIN"
+        parsed["self_confidence"] = TIER_SCORE_MAP[parsed["confidence_tier"]]
+    parsed.update(
+        {
+            "model": model_id or "",
+            "thoughts": max(0, len(reasoning_buf or "") // 4),
+            "reasoning_content": reasoning_buf or "",
+            "ocr_fallback": False,
+            "json_fallback": False,
+            "truncated_recovery": False,
+            "search_used": False,
+            "salvaged_buffer": True,
+            "early_buffer_salvage": True,
+        }
+    )
+    return parsed
+
+
 def _parse_web_search_query(raw_args: str) -> str:
     txt = (raw_args or "").strip()
     if not txt:
@@ -999,7 +1057,10 @@ def parse_quiz_response(raw_text: str) -> dict[str, Any]:
         if raw_rsn in (None, ""):
             raw_rsn = parsed_obj.get("alasan", "")
         reasoning = _flatten_reasoning_text(raw_rsn)
-        tier_name, self_conf = _tier_to_score(parsed_obj.get("confidence_tier"), default="HIGH_LOGIC")
+        raw_tier = parsed_obj.get("confidence_tier")
+        if raw_tier in (None, ""):
+            raw_tier = parsed_obj.get("tier")
+        tier_name, self_conf = _tier_to_score(raw_tier, default="HIGH_LOGIC")
         ltr = str(parsed_obj.get("letter", "") or "").strip().upper()[:1]
         if ltr in ("A", "B", "C", "D"):
             letter = ltr
@@ -1065,7 +1126,7 @@ def parse_quiz_response(raw_text: str) -> dict[str, Any]:
             m_r = re.search(r'"(?:reasoning|alasan)"\s*:\s*"((?:[^"\\]|\\.)*)', raw)
             if m_r:
                 reasoning = _flatten_reasoning_text(m_r.group(1))
-            m_t = re.search(r'"confidence_tier"\s*:\s*"([A-Z_]+)"', raw)
+            m_t = re.search(r'"(?:confidence_tier|tier)"\s*:\s*"([A-Z_]+)"', raw)
             if m_t:
                 tier_name, self_conf = _tier_to_score(m_t.group(1), default="MODERATE_UNCERTAIN")
             m_qt = re.search(r'"question_type"\s*:\s*"([A-Z_]+)"', raw)
@@ -1172,7 +1233,10 @@ def parse_presolve_response(raw_text: str) -> dict[str, Any]:
         canonical_answer = _flatten_reasoning_text(parsed_obj.get("canonical_answer", ""))[:120]
         aliases = _normalize_aliases(parsed_obj.get("aliases"), canonical=canonical_answer)
         reasoning = _flatten_reasoning_text(parsed_obj.get("reasoning", ""))
-        tier_name, self_conf = _tier_to_score(parsed_obj.get("confidence_tier"), default="HIGH_LOGIC")
+        raw_tier = parsed_obj.get("confidence_tier")
+        if raw_tier in (None, ""):
+            raw_tier = parsed_obj.get("tier")
+        tier_name, self_conf = _tier_to_score(raw_tier, default="HIGH_LOGIC")
         q_raw = _normalize_question_type(parsed_obj.get("question_type"))
         question_type = q_raw or "FACTUAL"
         option_dependent = _parse_bool_flag(parsed_obj.get("option_dependent", False))
@@ -2314,8 +2378,8 @@ class SumoPodClient:
                 if search_res.get("ok"):
                     tool_payload = (
                         f"{tool_summary}\n\n"
-                        "Instruction: Evidence received. Do not deliberate further; emit the Reason-First JSON immediately "
-                        "(keys: reasoning, letter, text, confidence_tier, domain). Do not call any tools."
+                        "Instruction: Evidence received. Do not deliberate further; emit the Letter-First JSON immediately "
+                        "(keys: letter, answer, tier, alasan, domain). Do not call any tools."
                     )
                 else:
                     tool_payload = tool_summary
@@ -2403,8 +2467,8 @@ class SumoPodClient:
                         {
                             "role": "user",
                             "content": (
-                                "Previous response was truncated or malformed. Output ONLY the valid Reason-First quiz JSON object "
-                                "immediately with keys: reasoning, letter, text, confidence_tier, domain."
+                                "Previous response was truncated or malformed. Output ONLY the valid Letter-First quiz JSON object "
+                                "immediately with keys: letter, answer, tier, alasan, domain."
                             ),
                         }
                     ]

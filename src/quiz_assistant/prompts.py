@@ -47,10 +47,10 @@ PUNCHLINE_TYPE_ENUM = [
 QUIZ_JSON_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
-        "reasoning": {"type": "string"},
         "letter": {"type": "string", "enum": ["A", "B", "C", "D"]},
-        "text": {"type": "string"},
-        "confidence_tier": {"type": "string", "enum": CONFIDENCE_TIERS},
+        "answer": {"type": "string"},
+        "tier": {"type": "string", "enum": CONFIDENCE_TIERS},
+        "alasan": {"type": "string"},
         "domain": {"type": "string", "enum": DOMAIN_ENUM},
         "question_type": {"type": "string", "enum": QUESTION_TYPE_ENUM},
         "has_alt_interpretation": {"type": "boolean"},
@@ -59,10 +59,10 @@ QUIZ_JSON_SCHEMA: dict[str, Any] = {
         "backup_reason": {"type": "string"},
     },
     "required": [
-        "reasoning",
         "letter",
-        "text",
-        "confidence_tier",
+        "answer",
+        "tier",
+        "alasan",
         "domain",
         "question_type",
         "has_alt_interpretation",
@@ -162,9 +162,9 @@ WEB_SEARCH_TOOL: dict[str, Any] = {
 }
 
 USER_VISION_PROMPT = (
-    "Baca soal serta opsi A-D secara teliti, verifikasi hitungan/aturan di 'reasoning' lebih dulu (maks 18 kata), "
-    "lalu pastikan 'letter' dan 'text' persis sama dengan kesimpulan Anda dalam JSON Reason-First "
-    "(reasoning, letter, text, confidence_tier, domain, question_type, has_alt_interpretation, alt_letter, backup_letter, backup_reason) "
+    "Baca soal serta opsi A-D secara teliti, hitung/verifikasi secara mental, "
+    "lalu keluarkan JSON Letter-First ringkas dengan 'alasan' Bahasa Indonesia maks 12 kata "
+    "(letter, answer, tier, alasan, domain, question_type, has_alt_interpretation, alt_letter, backup_letter, backup_reason) "
     "tanpa menyalin ulang soal/opsi."
 )
 
@@ -182,7 +182,7 @@ RIDDLE_PUN_USER_ADDENDUM = (
     "ANTI-HALUSINASI: DILARANG mengarang plesetan palsu.\n"
     "3) JSON wajib (urutan): trait_id_synonyms, idioms, option_en_map, pun_direction (forward_en_idiom|reverse_en_option|id_wordplay|double_meaning|literal_metaphor), "
     "is_literal_metaphor, punchline_strength (EXACT_CLASSIC_PUN|PLAUSIBLE_PUN|STRETCHED_OR_LITERAL), "
-    "punchline_type, question_type='PUN_JOKE_AMBIGUOUS', confidence_tier, letter, answer, alasan, backup_letter (!=letter), backup_reason."
+    "punchline_type, question_type='PUN_JOKE_AMBIGUOUS', confidence_tier, letter, answer, alasan (<=12 kata Bahasa Indonesia), backup_letter (!=letter), backup_reason (<=10 kata)."
 )
 
 RIDDLE_JOKE_USER_ADDENDUM = (
@@ -192,7 +192,7 @@ RIDDLE_JOKE_USER_ADDENDUM = (
     "2) Uji pengucapan keras KEDUA arah (idiom EN ~ opsi ID, DAN 'a '/'an '+EN opsi ~ sinonim sifat ID), serta makna ganda atau komponen harfiah; DILARANG mengarang plesetan palsu.\n"
     "3) JSON wajib (urutan): trait_id_synonyms, idioms, option_en_map, pun_direction (forward_en_idiom|reverse_en_option|id_wordplay|double_meaning|literal_metaphor), "
     "is_literal_metaphor, punchline_strength (EXACT_CLASSIC_PUN|PLAUSIBLE_PUN|STRETCHED_OR_LITERAL), "
-    "punchline_type, question_type='PUN_JOKE_AMBIGUOUS', confidence_tier, letter, answer, alasan, backup_letter (!=letter), backup_reason."
+    "punchline_type, question_type='PUN_JOKE_AMBIGUOUS', confidence_tier, letter, answer, alasan (<=12 kata Bahasa Indonesia), backup_letter (!=letter), backup_reason (<=10 kata)."
 )
 
 EMOJI_VISUAL_ADDENDUM = (
@@ -362,7 +362,7 @@ def build_vision_user_prompt(
     base = (
         "Baca soal + A-D di gambar dan langsung isi JSON sesuai protokol."
         if r_kind == "joke"
-        else (USER_VISION_PROMPT.replace("maks 18 kata", "maks 28 kata", 1) if r_kind == "pun" else USER_VISION_PROMPT)
+        else USER_VISION_PROMPT
     )
     ev = (evidence_text or "").strip()
     parts = [base]
@@ -429,16 +429,16 @@ def build_ocr_fallback_user_prompt(
     r_kind = _normalize_riddle_mode(riddle_mode)
     clean_text = (ocr_text or "").strip() or "(teks OCR kosong)"
     ev = (evidence_text or "").strip()
-    word_lim = "maks 28 kata" if r_kind in ("pun", "joke") else "maks 18 kata"
+    word_lim = "maks 12 kata"
     if r_kind == "joke":
         parts = [f"Teks OCR kuis:\n```\n{clean_text}\n```"]
     else:
         parts = [
             "Teks hasil OCR dari kartu soal kuis:\n"
             f"```\n{clean_text}\n```\n\n"
-            f"Baca soal serta opsi A-D dari teks OCR tersebut, verifikasi hitungan/aturan di 'reasoning' lebih dulu ({word_lim}), "
-            "lalu pastikan 'letter' dan 'text' persis sama dengan kesimpulan tersebut dalam JSON ringkas urutan Reason-First "
-            "(reasoning, letter, text, confidence_tier, domain, question_type, has_alt_interpretation, alt_letter, backup_letter, backup_reason) "
+            f"Baca soal serta opsi A-D dari teks OCR tersebut, verifikasi hitungan/aturan secara cepat, "
+            f"lalu keluarkan JSON ringkas urutan Letter-First ('alasan' Bahasa Indonesia {word_lim}) "
+            "(letter, answer, tier, alasan, domain, question_type, has_alt_interpretation, alt_letter, backup_letter, backup_reason) "
             "tanpa menyalin ulang soal atau daftar opsi."
         ]
     if ev:
@@ -485,10 +485,10 @@ def build_riddle_lateral_system_prompt(
         '"punchline_type":"SYLLABLE_SYNONYM_PUN|LITERALIZED_COMPONENT|DOUBLE_MEANING|PHONETIC_PUN|LITERAL_OR_METAPHOR",'
         '"question_type":"PUN_JOKE_AMBIGUOUS","confidence_tier":"HIGH_LOGIC|MODERATE_UNCERTAIN|LOW_GUESS",'
         '"letter":"A|B|C|D","answer":"<exact option text>",'
-        '"alasan":"<1 natural Bahasa Indonesia sentence <=18 words>",'
+        '"alasan":"<1 natural Bahasa Indonesia sentence <=12 words>",'
         '"has_alt_interpretation":true,"alt_letter":"<competing letter or empty>",'
         '"backup_letter":"<second strongest option A-D != letter>",'
-        '"backup_reason":"<1 natural Indonesian sentence <=14 words>"}'
+        '"backup_reason":"<1 natural Indonesian sentence <=10 words>"}'
     )
 
 
@@ -548,14 +548,15 @@ def build_system_prompt(
     )
 
     output_rule = (
-        "5. REASON-FIRST JSON (NO QUESTION/OPTIONS COPY): Write 'reasoning' first (single plain-text sentence <=18 words; "
-        "MUST be natural Bahasa Indonesia for Indonesian questions even if [WEB_CONTEXT] contains English snippets), "
-        "then match 'letter' and 'text' to it. Keys in exact order: "
-        '{"reasoning": "<1 crisp sentence <=18 words>", "letter": "A|B|C|D", "text": "<exact option text>", '
-        f'"confidence_tier": "{"|".join(CONFIDENCE_TIERS)}", "domain": "{"|".join(DOMAIN_ENUM)}", '
+        "5. LETTER-FIRST COMPACT JSON (NO QUESTION/OPTIONS COPY): Emit 'letter', 'answer', 'tier', and 'alasan' FIRST "
+        "(single crisp natural Bahasa Indonesia factual clause <=12 words, even when [WEB_CONTEXT] contains English snippets). Keys in exact order: "
+        '{"letter": "A|B|C|D", "answer": "<exact option text>", '
+        f'"tier": "{"|".join(CONFIDENCE_TIERS)}", '
+        '"alasan": "<1 klausa fakta Bahasa Indonesia <=12 kata>", '
+        f'"domain": "{"|".join(DOMAIN_ENUM)}", '
         f'"question_type": "{"|".join(QUESTION_TYPE_ENUM)}", "has_alt_interpretation": false, "alt_letter": "", '
         '"backup_letter": "<strongest backup != letter if unsure, else empty>", '
-        '"backup_reason": "<1-sentence Indonesian rationale or empty>"}. '
+        '"backup_reason": "<=10 kata Indonesia or empty>"}. '
         "Return ONLY valid JSON without markdown fences."
         if json_mode
         else "5. COMPACT OUTPUT: Output STRICTLY one line: LETTER. EXACT OPTION TEXT."

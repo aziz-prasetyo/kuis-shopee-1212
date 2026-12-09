@@ -1307,9 +1307,9 @@ def test_strict_two_profiles_and_invalid_profile_raises() -> None:
     assert cfg.DEFAULT_SEARCH_MODE == "off"
     assert cfg.PRIMARY_MODEL == "gpt-6-luna"
     assert cfg.BACKUP_MODEL == "claude-haiku-5-5"
-    assert cfg.ENSEMBLE_CUTOFF_SEC == 7.4
-    assert cfg.HARD_DEADLINE_SEC == 7.8
-    assert cfg.PAY_TO_WIN_HARD_DEADLINE_SEC == 8.2
+    assert cfg.ENSEMBLE_CUTOFF_SEC == 4.7
+    assert cfg.HARD_DEADLINE_SEC == 5.2
+    assert cfg.PAY_TO_WIN_HARD_DEADLINE_SEC == 5.2
 
     assert cfg.resolve_profile_key("") == "eco_smart"
     assert cfg.resolve_profile_key(None) == "eco_smart"
@@ -1336,7 +1336,7 @@ def test_strict_two_profiles_and_invalid_profile_raises() -> None:
     assert eco["riddle_primary_reasoning_effort"] is None
     assert eco["riddle_primary_thinking_budget"] == 80
     assert eco["riddle_primary_max_tokens"] == 360
-    assert eco["joke_hedge_trigger_sec"] == 3.8
+    assert eco["joke_hedge_trigger_sec"] == 3.0
     assert eco["wordplay_seeds_model"] == "claude-haiku-5-5"
     assert eco["wordplay_seeds_max_tokens"] == 140
     assert eco["joke_hedge_model"] == "gpt-6-luna"
@@ -1349,28 +1349,28 @@ def test_strict_two_profiles_and_invalid_profile_raises() -> None:
     assert cfg.CONNECT_TIMEOUT_SEC == 2.2
     assert cfg.KEEPALIVE_EXPIRY_SEC == 12.0
     assert eco["fast_hedge_model"] == "claude-haiku-5-5"
-    assert eco["emergency_rescue_model"] == "gemini/gemini-3.8-flash"
-    assert eco["emergency_rescue_reasoning_effort"] == "low"
-    assert eco["emergency_rescue_max_tokens"] == 280
-    assert eco["emergency_rescue_trigger_sec"] == 5.0
-    assert eco["emergency_rescue_timeout_sec"] == 2.4
-    assert eco["risky_emergency_rescue_sec"] == 5.4
+    assert eco["emergency_rescue_model"] == "gemini/gemini-3.5-flash-lite"
+    assert eco["emergency_rescue_reasoning_effort"] is None
+    assert eco["emergency_rescue_max_tokens"] == 200
+    assert eco["emergency_rescue_trigger_sec"] == 3.0
+    assert eco["emergency_rescue_timeout_sec"] == 1.8
+    assert eco["risky_emergency_rescue_sec"] == 3.0
     assert eco["vision_fallback_model"] == "claude-haiku-5-5"
     assert eco["vision_secondary_fallback_model"] == "gemini/gemini-3.8-flash"
     assert eco["authority_priority"] == ["primary", "verifier"]
-    assert eco["hedge_trigger_sec"] == 2.6
+    assert eco["hedge_trigger_sec"] == 2.1
     assert eco["hedge_grace_sec"] == 0.35
-    assert eco["partner_grace_sec"] == 2.6
-    assert eco["escalated_partner_grace_sec"] == 3.4
-    assert eco["risky_partner_cap_sec"] == 5.6
-    assert eco["deep_partner_cap_sec"] == 6.2
-    assert eco["riddle_pun_partner_cap_sec"] == 6.2
-    assert eco["primary_protect_cap_sec"] == 5.8
-    assert eco["deep_primary_protect_cap_sec"] == 6.5
-    assert eco["dual_cutoff_sec"] == 6.6
-    assert eco["zero_result_deadline_sec"] == 7.6
-    assert eco["hard_deadline_sec"] == 7.8
-    assert eco["read_timeout_sec"] == 7.4
+    assert eco["partner_grace_sec"] == 0.4
+    assert eco["escalated_partner_grace_sec"] == 0.75
+    assert eco["risky_partner_cap_sec"] == 4.8
+    assert eco["deep_partner_cap_sec"] == 4.9
+    assert eco["riddle_pun_partner_cap_sec"] == 4.9
+    assert eco["primary_protect_cap_sec"] == 4.8
+    assert eco["deep_primary_protect_cap_sec"] == 4.9
+    assert eco["dual_cutoff_sec"] == 4.7
+    assert eco["zero_result_deadline_sec"] == 5.05
+    assert eco["hard_deadline_sec"] == 5.2
+    assert eco["read_timeout_sec"] == 5.0
     assert eco["top_p"] == 1.0
     assert eco["seed"] == 42
 
@@ -1409,20 +1409,20 @@ def test_strict_two_profiles_and_invalid_profile_raises() -> None:
     assert p2w["ensemble_models"][2]["vision_fallback_model"] == "claude-haiku-5-5"
     assert p2w["ensemble_models"][2]["vision_fallback_max_tokens"] == 640
     assert p2w["ensemble_provider_priority"] == ["alibaba", "google", "openai"]
-    assert p2w["ensemble_cutoff_sec"] == 7.4
-    assert p2w["zero_result_deadline_sec"] == 8.0
-    assert p2w["arbiter_stall_trigger_sec"] == 2.6
-    assert p2w["symmetric_stall_backup_sec"] == 3.6
-    assert p2w["split_zero_byte_grace_sec"] == 2.2
-    assert p2w["split_zero_byte_cap_sec"] == 5.8
-    assert p2w["single_zero_byte_release_sec"] == 5.4
-    assert p2w["complex_single_zero_byte_release_sec"] == 6.2
-    assert p2w["fast_backup_model"] == "claude-haiku-5-5"
+    assert p2w["ensemble_cutoff_sec"] == 4.7
+    assert p2w["zero_result_deadline_sec"] == 5.05
+    assert p2w["arbiter_stall_trigger_sec"] == 2.0
+    assert p2w["symmetric_stall_backup_sec"] == 3.0
+    assert p2w["split_zero_byte_grace_sec"] == 0.75
+    assert p2w["split_zero_byte_cap_sec"] == 4.7
+    assert p2w["single_zero_byte_release_sec"] == 4.4
+    assert p2w["complex_single_zero_byte_release_sec"] == 4.8
+    assert p2w["fast_backup_model"] == "gemini/gemini-3.5-flash-lite"
     assert p2w["fast_backup_thinking_budget"] == 0
-    assert p2w["fast_backup_max_tokens"] == 640
+    assert p2w["fast_backup_max_tokens"] == 200
     assert "trick_logic:" in p2w["arbiter_immediate_risk_prefixes"]
-    assert p2w["hard_deadline_sec"] == 8.2
-    assert p2w["read_timeout_sec"] == 8.0
+    assert p2w["hard_deadline_sec"] == 5.2
+    assert p2w["read_timeout_sec"] == 5.0
 
 
 def test_persistent_tesseract_close_is_idempotent() -> None:
@@ -1759,10 +1759,10 @@ def test_reason_first_schema_and_partial_extraction() -> None:
     from quiz_assistant.sumopod_client import extract_partial_stream_answer
 
     assert list(QUIZ_JSON_SCHEMA["properties"].keys()) == [
-        "reasoning",
         "letter",
-        "text",
-        "confidence_tier",
+        "answer",
+        "tier",
+        "alasan",
         "domain",
         "question_type",
         "has_alt_interpretation",
@@ -1771,10 +1771,10 @@ def test_reason_first_schema_and_partial_extraction() -> None:
         "backup_reason",
     ]
     assert QUIZ_JSON_SCHEMA["required"] == [
-        "reasoning",
         "letter",
-        "text",
-        "confidence_tier",
+        "answer",
+        "tier",
+        "alasan",
         "domain",
         "question_type",
         "has_alt_interpretation",
@@ -1785,10 +1785,10 @@ def test_reason_first_schema_and_partial_extraction() -> None:
     assert "question" not in QUIZ_JSON_SCHEMA["properties"]
     assert "options" not in QUIZ_JSON_SCHEMA["properties"]
     sys_p = build_system_prompt(search_mode="off", json_mode=True, ocr_text_mode=False)
-    assert "reason-first" in sys_p.lower()
+    assert "letter-first" in sys_p.lower()
     assert "anti-hallucination" in sys_p.lower()
     assert "tidak yakin / perlu cek layar" in sys_p.lower()
-    assert "reason-first" in USER_VISION_PROMPT.lower()
+    assert "letter-first" in USER_VISION_PROMPT.lower()
     assert "tanpa menyalin ulang" in USER_VISION_PROMPT.lower()
 
     # Partial stream 1: cut after "letter" + "text"
@@ -2653,7 +2653,7 @@ def test_tri_single_immediate_return_and_vision_400_degradation(monkeypatch) -> 
     client_s = SumoPodClient(api_key="sk-test", openai_client=fake_openai_s)
     solver = QuizSolver(client=client_s)
     try:
-        assert cfg.MODEL_PROFILES["pay_to_win"]["ensemble_cutoff_sec"] == 7.4
+        assert cfg.MODEL_PROFILES["pay_to_win"]["ensemble_cutoff_sec"] == 4.7
         t0 = time.time()
         body, status = solver.solve_card_image(
             img_bytes=_make_dummy_jpeg_bytes(),
@@ -4042,10 +4042,10 @@ def test_eco_smart_zero_result_guard_fast_hedge_grace_and_early_release(monkeypa
         assert dt_h < 0.65
     finally:
         client_h.close()
-        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hedge_trigger_sec", 2.6)
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hedge_trigger_sec", 2.1)
         monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hedge_grace_sec", 0.35)
-        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "dual_cutoff_sec", 6.6)
-        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hard_deadline_sec", 7.8)
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "dual_cutoff_sec", 4.7)
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hard_deadline_sec", 5.2)
 
     # 3. Smart Early-Release on Non-Riddle Risky vs Full Wait on Riddle
     reset_model_caps()
@@ -4108,10 +4108,10 @@ def test_eco_smart_zero_result_guard_fast_hedge_grace_and_early_release(monkeypa
         assert body_rid["needs_check"] is True
     finally:
         client_er.close()
-        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "non_riddle_primary_fast_sec", 2.2)
-        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "non_riddle_early_release_sec", 3.6)
-        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "dual_cutoff_sec", 6.6)
-        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hard_deadline_sec", 7.8)
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "non_riddle_primary_fast_sec", 2.0)
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "non_riddle_early_release_sec", 3.0)
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "dual_cutoff_sec", 4.7)
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hard_deadline_sec", 5.2)
         reset_model_caps()
 
 
@@ -4263,12 +4263,12 @@ def test_riddle_pun_vs_state_scratchpad_determinism_and_stability(monkeypatch, c
     std_vis = build_vision_user_prompt("", riddle_mode="")
     state_vis = build_vision_user_prompt("", riddle_mode="state")
     pun_vis = build_vision_user_prompt("", riddle_mode="pun")
-    assert "maks 18 kata" in std_vis
-    assert "maks 18 kata" in state_vis and RIDDLE_STATE_USER_ADDENDUM in state_vis and RIDDLE_PUN_USER_ADDENDUM not in state_vis
-    assert "maks 28 kata" in pun_vis and RIDDLE_PUN_USER_ADDENDUM in pun_vis
+    assert "maks 12 kata" in std_vis
+    assert "maks 12 kata" in state_vis and RIDDLE_STATE_USER_ADDENDUM in state_vis and RIDDLE_PUN_USER_ADDENDUM not in state_vis
+    assert "maks 12 kata" in pun_vis and RIDDLE_PUN_USER_ADDENDUM in pun_vis
 
     pun_ocr_fb = build_ocr_fallback_user_prompt("Soal: ...", riddle_mode="pun")
-    assert "maks 28 kata" in pun_ocr_fb and RIDDLE_PUN_USER_ADDENDUM in pun_ocr_fb
+    assert "maks 12 kata" in pun_ocr_fb and RIDDLE_PUN_USER_ADDENDUM in pun_ocr_fb
 
     # System prompt stays byte-identical across std / state / pun requests; gemini/* omits seed while gpt-6-luna sends seed=42
     reset_model_caps()
@@ -4312,7 +4312,7 @@ def test_riddle_pun_vs_state_scratchpad_determinism_and_stability(monkeypatch, c
         assert "seed" not in seen_kw_list[0] and seen_kw_list[0]["top_p"] == 1.0 and seen_kw_list[0]["temperature"] == 0.0
         assert RIDDLE_PUN_USER_ADDENDUM not in seen_user_contents[0][1]["text"]
         assert RIDDLE_PUN_USER_ADDENDUM in seen_user_contents[1][1]["text"]
-        assert "maks 28 kata" in seen_user_contents[1][1]["text"]
+        assert "maks 12 kata" in seen_user_contents[1][1]["text"]
 
         # seed=42 sent for gpt-6-luna and stripped cleanly on HTTP 400 while keeping top_p=1.0
         res_fb = client_kw.complete_quiz(
@@ -4443,9 +4443,9 @@ def test_riddle_pun_vs_state_scratchpad_determinism_and_stability(monkeypatch, c
         assert b_st2["question_type"] == "PUN_JOKE_AMBIGUOUS"
         assert "[CONCURRENT-DROP Luna]" in out_st
     finally:
-        cfg.MODEL_PROFILES["eco_smart"]["partner_grace_sec"] = 2.6
-        cfg.MODEL_PROFILES["eco_smart"]["risky_partner_cap_sec"] = 5.6
-        cfg.MODEL_PROFILES["eco_smart"]["primary_protect_cap_sec"] = 5.8
+        cfg.MODEL_PROFILES["eco_smart"]["partner_grace_sec"] = 0.4
+        cfg.MODEL_PROFILES["eco_smart"]["risky_partner_cap_sec"] = 4.8
+        cfg.MODEL_PROFILES["eco_smart"]["primary_protect_cap_sec"] = 4.8
         client_st.close()
         reset_model_caps()
 
@@ -4694,12 +4694,12 @@ def test_relaxed_deadlines_asymmetric_grace_cipher_route_and_secondary_cap(monke
     sec_eco = print_benchmark_table("ECO-78", dummy_rows, deadline_sec=cfg.MODEL_PROFILES["eco_smart"]["hard_deadline_sec"], profile_key="eco_smart")
     print_grand_total_scoreboard([("ECO", sec_eco)], deadline_sec=cfg.MODEL_PROFILES["eco_smart"]["hard_deadline_sec"], profile_key="eco_smart")
     out_eco = capsys.readouterr().out
-    assert "Lolos <=7.8d" in out_eco and "<= 7.8d" in out_eco
+    assert "Lolos <=5.2d" in out_eco and "<= 5.2d" in out_eco
 
     sec_p2w = print_benchmark_table("P2W-82", dummy_rows, deadline_sec=cfg.MODEL_PROFILES["pay_to_win"]["hard_deadline_sec"], profile_key="pay_to_win")
     print_grand_total_scoreboard([("P2W", sec_p2w)], deadline_sec=cfg.MODEL_PROFILES["pay_to_win"]["hard_deadline_sec"], profile_key="pay_to_win")
     out_p2w = capsys.readouterr().out
-    assert "Lolos <=8.2d" in out_p2w and "<= 8.2d" in out_p2w
+    assert "Lolos <=5.2d" in out_p2w and "<= 5.2d" in out_p2w
 
     # 3. cipher_decode: prioritized over quoted-text / keyword: in both unstructured and structured OCR
     for c_sample in (
@@ -4869,9 +4869,9 @@ def test_relaxed_deadlines_asymmetric_grace_cipher_route_and_secondary_cap(monke
         assert std_toks == [768]
     finally:
         client_asym.close()
-        cfg.MODEL_PROFILES["eco_smart"]["partner_grace_sec"] = 2.6
-        cfg.MODEL_PROFILES["eco_smart"]["deep_partner_cap_sec"] = 6.2
-        cfg.MODEL_PROFILES["eco_smart"]["deep_primary_protect_cap_sec"] = 6.5
+        cfg.MODEL_PROFILES["eco_smart"]["partner_grace_sec"] = 0.4
+        cfg.MODEL_PROFILES["eco_smart"]["deep_partner_cap_sec"] = 4.9
+        cfg.MODEL_PROFILES["eco_smart"]["deep_primary_protect_cap_sec"] = 4.9
         reset_model_caps()
 
     # 5. calibrate_confidence invariant: weak secondary survivor / unverified cipher ALWAYS capped <= 72..76% & needs_check=True
@@ -5397,9 +5397,9 @@ def test_tier_first_math_word_phonetic_pun_override_and_escalated_grace(monkeypa
         assert b_gr["confidence_pct"] == 95
     finally:
         client_gr.close()
-        cfg.MODEL_PROFILES["eco_smart"]["partner_grace_sec"] = 2.6
-        cfg.MODEL_PROFILES["eco_smart"]["escalated_partner_grace_sec"] = 3.4
-        cfg.MODEL_PROFILES["eco_smart"]["deep_partner_cap_sec"] = 6.2
+        cfg.MODEL_PROFILES["eco_smart"]["partner_grace_sec"] = 0.4
+        cfg.MODEL_PROFILES["eco_smart"]["escalated_partner_grace_sec"] = 0.75
+        cfg.MODEL_PROFILES["eco_smart"]["deep_partner_cap_sec"] = 4.9
         reset_model_caps()
 
 
@@ -5557,20 +5557,20 @@ def test_transport_hardening_branch_b_emergency_rescue_buffer_salvage_and_pool_r
         assert [c[0] for c in calls_b3] == [
             "gpt-6-luna",
             "claude-haiku-5-5",
-            "gemini/gemini-3.8-flash",
+            "gemini/gemini-3.5-flash-lite",
         ]
         assert calls_b3[0][1] is False  # Stage 1 pooled
         assert calls_b3[1][1] is True   # Stage 2 fresh socket
         assert calls_b3[2][1] is True   # Stage 3 fresh socket
-        assert calls_b3[2][2] == 280    # max_tokens=280
-        assert calls_b3[2][3] == "low"
-        assert calls_b3[2][4] == 2.4
+        assert calls_b3[2][2] == 200    # max_tokens=200 for G3.5L
+        assert calls_b3[2][3] is None
+        assert calls_b3[2][4] == 1.8
     finally:
         client_b3.close()
-        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hedge_trigger_sec", 2.6)
-        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "emergency_rescue_trigger_sec", 5.0)
-        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "dual_cutoff_sec", 6.6)
-        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hard_deadline_sec", 7.8)
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hedge_trigger_sec", 2.1)
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "emergency_rescue_trigger_sec", 3.0)
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "dual_cutoff_sec", 4.7)
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hard_deadline_sec", 5.2)
         reset_model_caps()
 
     # 5. Stream-buffer JSON salvage (bytes=308 nearly-complete payload missing closing '}') promotes vote in Branch A and pay_to_win
@@ -5642,9 +5642,9 @@ def test_transport_hardening_branch_b_emergency_rescue_buffer_salvage_and_pool_r
         assert saw_cancel_flags == [True]
     finally:
         client_sv.close()
-        cfg.MODEL_PROFILES["eco_smart"]["partner_grace_sec"] = 2.6
-        cfg.MODEL_PROFILES["eco_smart"]["escalated_partner_grace_sec"] = 3.4
-        cfg.MODEL_PROFILES["eco_smart"]["deep_partner_cap_sec"] = 6.2
+        cfg.MODEL_PROFILES["eco_smart"]["partner_grace_sec"] = 0.4
+        cfg.MODEL_PROFILES["eco_smart"]["escalated_partner_grace_sec"] = 0.75
+        cfg.MODEL_PROFILES["eco_smart"]["deep_partner_cap_sec"] = 4.9
         reset_model_caps()
 
     # 6. Risky Branch A emergency rescue when both seats hang at 0 bytes
@@ -5657,7 +5657,7 @@ def test_transport_hardening_branch_b_emergency_rescue_buffer_salvage_and_pool_r
 
     def _risky_hang_zero(**kwargs):
         mid = kwargs["model_id"]
-        if kwargs["profile"]["max_tokens"] == 280:
+        if kwargs["profile"]["max_tokens"] == 200 or "3.5-flash-lite" in mid:
             assert kwargs.get("fresh_connection") is True
             return {
                 "letter": "B",
@@ -5694,9 +5694,9 @@ def test_transport_hardening_branch_b_emergency_rescue_buffer_salvage_and_pool_r
         assert b_re["needs_check"] is True
     finally:
         client_re.close()
-        cfg.MODEL_PROFILES["eco_smart"]["risky_emergency_rescue_sec"] = 5.4
-        cfg.MODEL_PROFILES["eco_smart"]["dual_cutoff_sec"] = 6.6
-        cfg.MODEL_PROFILES["eco_smart"]["hard_deadline_sec"] = 7.8
+        cfg.MODEL_PROFILES["eco_smart"]["risky_emergency_rescue_sec"] = 3.0
+        cfg.MODEL_PROFILES["eco_smart"]["dual_cutoff_sec"] = 4.7
+        cfg.MODEL_PROFILES["eco_smart"]["hard_deadline_sec"] = 5.2
         reset_model_caps()
 
 
@@ -6382,7 +6382,7 @@ def test_pay_to_win_smart_arbiter_domain_tiebreak_google_backup_and_consensus_ca
         assert time.time() - t0_sb1 < 1.0
         assert "[TRI-BACKUP-FAST]" in out_sb1
         assert sb_backup_calls
-        assert int(sb_backup_calls[0]["profile"]["max_tokens"]) == 280
+        assert int(sb_backup_calls[0]["profile"]["max_tokens"]) == 200
         assert int(sb_backup_calls[0]["profile"]["thinking_budget"]) == 0
         assert sb_backup_calls[0].get("fresh_connection") is True
         assert b_sb1["decision"] == "TRI-CONSENSUS"
@@ -6693,7 +6693,7 @@ def test_transition_settle_ms_clamping_server_config_and_masked_frame_stability(
     # 1. Default 220ms settle window & clamping into [150, 500] ms
     monkeypatch.delenv("QUIZ_TRANSITION_SETTLE_MS", raising=False)
     assert cfg.DEFAULT_TRANSITION_SETTLE_MS == 220
-    assert cfg.CAPTURE_POLL_MS == 110
+    assert cfg.CAPTURE_POLL_MS == 90
     assert cfg.STABLE_CONSECUTIVE_FRAMES == 2
     assert cfg.resolve_transition_settle_ms() == 220
     assert cfg.resolve_transition_settle_ms("") == 220
@@ -6724,8 +6724,8 @@ def test_transition_settle_ms_clamping_server_config_and_masked_frame_stability(
         assert r_health.status_code == 200
         h_json = r_health.get_json()
         assert h_json["transition_settle_ms"] == 220
-        assert h_json["capture_poll_ms"] == 110
-        assert h_json["effective_poll_ms"] == 110
+        assert h_json["capture_poll_ms"] == 90
+        assert h_json["effective_poll_ms"] == 90
         assert h_json["stable_consecutive_frames"] == 2
 
         r_idx = tc.get(f"/?t={token}")
@@ -6734,7 +6734,7 @@ def test_transition_settle_ms_clamping_server_config_and_masked_frame_stability(
         assert "500ms" not in html_txt
         assert "AUTO PENUH (stabilisasi 220ms)" in html_txt
         assert "const TRANSITION_SETTLE_MS = 220;" in html_txt
-        assert "const EFFECTIVE_POLL_MS = 110;" in html_txt
+        assert "const EFFECTIVE_POLL_MS = 90;" in html_txt
         assert "const REQUIRED_STABLE_FRAMES = 2;" in html_txt
 
         # Verify clamping flows through create_app when QUIZ_TRANSITION_SETTLE_MS is out of bounds
@@ -9980,7 +9980,7 @@ def test_pay_to_win_stall_rescue_fires_with_partial_bytes_and_grace_cap(monkeypa
         assert backup_seen
         assert backup_seen[0].get("fresh_socket") is True
         assert int(backup_seen[0]["profile"]["thinking_budget"]) == 0
-        assert int(backup_seen[0]["profile"]["max_tokens"]) == 280
+        assert int(backup_seen[0]["profile"]["max_tokens"]) == 200
         assert res["letter"] == "B"
     finally:
         client.close()
@@ -10690,7 +10690,7 @@ def test_joke_partner_grace_5800ms_ceiling_and_2800ms_zero_byte_backup(monkeypat
     from quiz_assistant.sumopod_client import SumoPodClient
 
     s_src = (Path(__file__).resolve().parents[1] / "src" / "quiz_assistant" / "solver.py").read_text(encoding="utf-8")
-    assert "min(pg_cap, max(0.0, 5.8 - (" in s_src
+    assert "_compute_dynamic_partner_grace(" in s_src
     assert 'prof.get("joke_zero_byte_backup_sec", 2.8)' in s_src
 
     joke_ocr = "Tebak makna kata ganda berikut ini?\nA. Satu\nB. Dua\nC. Tiga\nD. Empat"
@@ -12232,7 +12232,7 @@ def test_overhaul_pun_math_rescue_morse_and_1stage_settle(monkeypatch) -> None:
     assert "targetSettleMs = isOneStageOpts ? Math.max(TRANSITION_SETTLE_MS, optionSettleMs) : TRANSITION_SETTLE_MS" in html_src
 
     solver_src = (Path(__file__).resolve().parents[1] / "src" / "quiz_assistant" / "solver.py").read_text(encoding="utf-8")
-    assert "max(p_bytes_now, h_bytes_now) < 60" in solver_src
+    assert "max(p_bytes_now, h_bytes_now) < 180" in solver_src
     assert 's_mode == "off"' in solver_src
 
     # Replay #2/#3 overhaul checks: compact meta in bottom footer, _run_pun_tiebreaker, MODEL_CAPABILITIES, Overconfident-FAIL=0
@@ -12340,7 +12340,7 @@ def test_overhaul_pun_math_rescue_morse_and_1stage_settle(monkeypatch) -> None:
     assert "optionSettleMs" in html_src
     assert "bandCount === 4" in html_src
     assert "optMad <= 2.5" in html_src
-    assert "fourBandElapsed >= 550" in html_src
+    assert "fourBandElapsed >= 400" in html_src
     assert "outline: none !important;" in html_src
     assert "focus:outline-none focus-visible:outline-none focus-ring-0" in html_src or "focus:outline-none focus-visible:outline-none focus:ring-0" in html_src
 
@@ -12567,11 +12567,11 @@ def test_deterministic_exact_pun_promotion_single_survivor_calibration_and_2150m
         )
         assert conf_single >= 84 and need_single is False
 
-        # 4. Healthy primary bytes==0 hedge threshold = 2.15s; tightens to 1.50s after 1 stall
+        # 4. Healthy primary bytes==0 hedge threshold = 1.35s; tightens to 1.15s after 1 stall
         eco_p = cfg.get_profile("eco_smart")
-        assert solver._factual_zero_byte_hedge_sec("gpt-6-luna", eco_p) == 2.15
+        assert solver._factual_zero_byte_hedge_sec("gpt-6-luna", eco_p) == 1.35
         solver._record_model_stall("gpt-6-luna", 0)
-        assert solver._factual_zero_byte_hedge_sec("gpt-6-luna", eco_p) == 1.50
+        assert solver._factual_zero_byte_hedge_sec("gpt-6-luna", eco_p) == 1.15
 
         # 5. Sibling drop marks abort timestamp cleanly and resets/refreshes on mark_sibling_aborted()
         def _two_agree_third_slow(**kw):
@@ -13003,6 +13003,141 @@ def test_active_cv_mask_gate_opt_a_anchor_no_tools_haiku_floor_and_dynamic_phase
     finally:
         client.close()
         reset_model_caps()
+
+
+def test_latency_sla_early_salvage_ocr_reuse_and_fast_frontend(monkeypatch, capsys) -> None:
+    import time
+    from pathlib import Path
+    from unittest.mock import MagicMock
+    from quiz_assistant import config as cfg
+    from quiz_assistant import ocr_guard as og
+    from quiz_assistant import solver as solver_mod
+    from quiz_assistant.prompts import build_system_prompt
+    from quiz_assistant.server import create_app
+    from quiz_assistant.sumopod_client import CallProgress, SumoPodClient, reset_model_caps, salvage_early_buffer_commit
+
+    # 1. Config hard_deadline_sec defaults & clamping [4.0, 7.8]
+    monkeypatch.delenv("QUIZ_HARD_DEADLINE_SEC", raising=False)
+    assert cfg._resolve_hard_deadline_sec("QUIZ_HARD_DEADLINE_SEC", 5.2) == 5.2
+    monkeypatch.setenv("QUIZ_HARD_DEADLINE_SEC", "2.5")
+    assert cfg._resolve_hard_deadline_sec("QUIZ_HARD_DEADLINE_SEC", 5.2) == 4.0
+    monkeypatch.setenv("QUIZ_HARD_DEADLINE_SEC", "9.9")
+    assert cfg._resolve_hard_deadline_sec("QUIZ_HARD_DEADLINE_SEC", 5.2) == 7.8
+    monkeypatch.setenv("QUIZ_HARD_DEADLINE_SEC", "6.0")
+    assert cfg._resolve_hard_deadline_sec("QUIZ_HARD_DEADLINE_SEC", 5.2) == 6.0
+    monkeypatch.delenv("QUIZ_HARD_DEADLINE_SEC", raising=False)
+
+    # Letter-First system prompt contains <=12 words instruction
+    sys_lf = build_system_prompt(search_mode="off", json_mode=True, ocr_text_mode=False)
+    assert "<=12" in sys_lf and '"letter": "A|B|C|D"' in sys_lf
+
+    # 2. Dynamic partner grace caps at <= 0.40s for 0B partners & <= 0.75s when streaming >= 60B
+    p0 = CallProgress(model_id="gemini/gemini-3.8-flash")
+    assert solver_mod._compute_dynamic_partner_grace([p0], configured_pg=2.6) == 0.40
+    p60 = CallProgress(model_id="gemini/gemini-3.8-flash")
+    p60.append_content('{"letter": "B", "answer": "Planet Sintetis", "tier": "VERIFIED_FACT", "alasan": ')
+    assert solver_mod._compute_dynamic_partner_grace([p60], configured_pg=2.6) == 0.75
+
+    # 3. Late-stream [EARLY-BUFFER-SALVAGE] commits mid-string Letter-First JSON at t >= 3.60s
+    salv = salvage_early_buffer_commit(
+        '{"letter": "C", "answer": "Kota X", "tier": "VERIFIED_FACT", "alasan": "Ibu kota negara sint',
+        model_id="gpt-6-luna",
+        options={"A": "Kota W", "B": "Kota Y", "C": "Kota X", "D": "Kota Z"},
+    )
+    assert salv is not None
+    assert salv["letter"] == "C" and salv["confidence_tier"] == "VERIFIED_FACT" and salv["early_buffer_salvage"] is True
+
+    reset_model_caps()
+    std_ocr = "Kota mana ibu kota wilayah sintetis?\nA. Kota W\nB. Kota Y\nC. Kota X\nD. Kota Z"
+    monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(std_ocr), False, False, 5, std_ocr))
+    client = SumoPodClient(api_key="sk-test", openai_client=MagicMock())
+    fake_clock = {"shift": 0.0}
+    orig_time = time.time
+
+    def _late_stream_partial(**kw):
+        prog = kw.get("progress")
+        cancel_ev = kw.get("cancel_event")
+        if prog is not None:
+            prog.append_content('{"letter": "C", "answer": "Kota X", "tier": "VERIFIED_FACT", "alasan": "Penjelasan masih berjalan')
+            fake_clock["shift"] = 3.70
+        deadline = orig_time() + 1.5
+        while orig_time() < deadline:
+            if cancel_ev is not None and cancel_ev.is_set():
+                raise TimeoutError("aborted early after salvage")
+            time.sleep(0.02)
+        raise TimeoutError("late")
+
+    monkeypatch.setattr(client, "complete_quiz", _late_stream_partial)
+    monkeypatch.setattr(solver_mod.time, "time", lambda: orig_time() + fake_clock["shift"])
+    solver = solver_mod.QuizSolver(client=client)
+    try:
+        capsys.readouterr()
+        res_es, st_es = solver.solve_card_image(
+            _make_dummy_jpeg_bytes(),
+            source="manual",
+            profile_key="eco_smart",
+            search_mode="off",
+            bypass_cache=True,
+        )
+        out_es = capsys.readouterr().out
+        assert st_es == 200
+        assert "[EARLY-BUFFER-SALVAGE" in out_es
+        assert res_es["letter"] == "C"
+    finally:
+        monkeypatch.setattr(solver_mod.time, "time", orig_time)
+        client.close()
+        reset_model_caps()
+
+    # 4. Phase-2 BLOK SOAL OCR reuse skips Q OCR (1 task B2 only) when MAD <= 2.5, falls back when changed
+    from PIL import ImageDraw
+    from quiz_assistant import screen_layout as sl
+    og.clear_blok_soal_ocr_cache()
+    p2_scr = render_synthetic_shopee_screen(UNSEEN_SET_B[0])
+    det_p1 = sl.detect_white_card_bbox(p2_scr)
+    p1_scr = p2_scr.copy()
+    bx1, by1, bx2, by2 = det_p1["bbox"]
+    ImageDraw.Draw(p1_scr).rectangle((bx1 + 16, by1 + int((by2 - by1) * 0.42), bx2 - 16, by2 - 16), fill=(255, 255, 255))
+    p2_changed = render_synthetic_shopee_screen(UNSEEN_SET_B[1])
+
+    batch_sizes: list[int] = []
+
+    class _FakeOcrEngine:
+        available = True
+
+        def recognize_image(self, im, psm=6):
+            return "Pertanyaan sintetis pertama untuk pengujian kecepatan?\nSiap-siap"
+
+        def recognize_batch(self, tasks):
+            batch_sizes.append(len(tasks))
+            if len(tasks) == 1:
+                return ["A. Alfa\nB. Beta\nC. Gamma\nD. Delta"]
+            return [
+                "Pertanyaan sintetis pertama untuk pengujian kecepatan?",
+                "A. Alfa\nB. Beta\nC. Gamma\nD. Delta",
+            ]
+
+    monkeypatch.setattr(og, "get_ocr_engine", lambda: _FakeOcrEngine())
+    s_p1 = og.extract_structured_card_ocr(p1_scr)
+    assert s_p1.structured is False
+    s_p2_reuse = og.extract_structured_card_ocr(p2_scr)
+    assert s_p2_reuse.q_reused is True
+    assert batch_sizes[-1] == 1  # OCR B2 only!
+
+    s_p2_diff = og.extract_structured_card_ocr(p2_changed)
+    assert s_p2_diff.q_reused is False
+    assert batch_sizes[-1] == 2  # Full Q + B2 OCR when changed!
+    og.clear_blok_soal_ocr_cache()
+
+    # 5. Frontend HTML uses 400ms max optMad cap and speaks TTS immediately before refreshBalance
+    app, tok, _ = create_app()
+    html_src = app.test_client().get(f"/?t={tok}").get_data(as_text=True)
+    assert "fourElapsed >= 400" in html_src
+    assert "fourBandElapsed >= 400" in html_src
+    idx_render = html_src.index("renderSolvedAnswerCard(data, metaSummary);")
+    idx_tts = html_src.index("speakAnswer(letter, text, ttsLang, confPct, needsCheck);", idx_render)
+    idx_bal = html_src.index("refreshBalance();", idx_render)
+    assert idx_render < idx_tts < idx_bal
+
 
 
 

@@ -1395,6 +1395,105 @@ class StructuredCardOCR:
     raw_text: str = ""
     session_phase: str = ""
     embedded_graphic: bool = False
+    q_reused: bool = False
+    q_mad: float | None = None
+
+
+_BLOK_SOAL_CACHE_TTL_SEC = 12.0
+_BLOK_SOAL_CACHE_MAX = 6
+_BLOK_SOAL_OCR_CACHE: list[dict[str, Any]] = []
+_BLOK_SOAL_CACHE_LOCK = threading.Lock()
+
+
+def clear_blok_soal_ocr_cache() -> None:
+    """Clear Phase-1 BLOK SOAL grayscale reuse cache (used in tests and resets)."""
+    with _BLOK_SOAL_CACHE_LOCK:
+        _BLOK_SOAL_OCR_CACHE.clear()
+
+
+def _cache_blok_soal_ocr(
+    card_rgb: Image.Image,
+    card_mode: str,
+    raw_q_txt: str,
+    clean_q_txt: str,
+) -> None:
+    """Store upper-card grayscale snapshot + clean Phase-1 question text for <=12s MAD reuse."""
+    q_clean = (clean_q_txt or "").strip()
+    q_raw = (raw_q_txt or q_clean).strip()
+    if len(q_clean) < 12:
+        return
+    cw, ch = card_rgb.size
+    if cw < 40 or ch < 40:
+        return
+    uh = min(ch, max(16, int(round(ch * 0.50))))
+    upper_gray = card_rgb.crop((0, 0, cw, uh)).convert("L")
+    now_t = time.time()
+    entry = {
+        "created_at": now_t,
+        "card_mode": str(card_mode or "ACTIVE").upper(),
+        "card_w": cw,
+        "card_h": ch,
+        "upper_gray": upper_gray,
+        "raw_q_txt": q_raw,
+        "clean_q_txt": q_clean,
+    }
+    with _BLOK_SOAL_CACHE_LOCK:
+        _BLOK_SOAL_OCR_CACHE[:] = [
+            it for it in _BLOK_SOAL_OCR_CACHE if (now_t - float(it.get("created_at", 0.0))) <= _BLOK_SOAL_CACHE_TTL_SEC
+        ]
+        _BLOK_SOAL_OCR_CACHE.append(entry)
+        if len(_BLOK_SOAL_OCR_CACHE) > _BLOK_SOAL_CACHE_MAX:
+            del _BLOK_SOAL_OCR_CACHE[: len(_BLOK_SOAL_OCR_CACHE) - _BLOK_SOAL_CACHE_MAX]
+
+
+def _lookup_reusable_blok_soal_ocr(
+    card_rgb: Image.Image,
+    card_mode: str,
+    q_box: tuple[int, int, int, int],
+) -> tuple[str | None, float | None]:
+    """Return cached Phase-1 question text when BLOK SOAL pixel MAD <= 2.5 within 12s."""
+    qx1, qy1, qx2, qy2 = q_box
+    cw, ch = card_rgb.size
+    if (qx2 - qx1) < 12 or (qy2 - qy1) < 8 or cw < 40 or ch < 40:
+        return None, None
+    now_t = time.time()
+    mode_u = str(card_mode or "ACTIVE").upper()
+    with _BLOK_SOAL_CACHE_LOCK:
+        _BLOK_SOAL_OCR_CACHE[:] = [
+            it for it in _BLOK_SOAL_OCR_CACHE if (now_t - float(it.get("created_at", 0.0))) <= _BLOK_SOAL_CACHE_TTL_SEC
+        ]
+        candidates = list(reversed(_BLOK_SOAL_OCR_CACHE))
+    if not candidates:
+        return None, None
+    cur_thumb = np.asarray(
+        card_rgb.crop(q_box).convert("L").resize((96, 32), Image.BILINEAR),
+        dtype=np.float32,
+    )
+    best_txt: str | None = None
+    best_mad: float | None = None
+    for it in candidates:
+        if str(it.get("card_mode") or "") != mode_u:
+            continue
+        pw = int(it["card_w"])
+        ph = int(it["card_h"])
+        upper_gray: Image.Image = it["upper_gray"]
+        sx1 = max(0, min(pw - 1, int(round(qx1 * pw / cw))))
+        sy1 = max(0, min(ph - 1, int(round(qy1 * ph / ch))))
+        sx2 = max(sx1 + 1, min(pw, int(round(qx2 * pw / cw))))
+        sy2 = max(sy1 + 1, min(ph, int(round(qy2 * ph / ch))))
+        if sy2 > upper_gray.height or (sx2 - sx1) < 10 or (sy2 - sy1) < 6:
+            continue
+        prev_thumb = np.asarray(
+            upper_gray.crop((sx1, sy1, sx2, sy2)).resize((96, 32), Image.BILINEAR),
+            dtype=np.float32,
+        )
+        mad = float(np.mean(np.abs(cur_thumb - prev_thumb)))
+        if best_mad is None or mad < best_mad:
+            best_mad = mad
+            best_txt = str(it.get("raw_q_txt") or "")
+    if best_mad is not None and best_mad <= 2.5 and best_txt:
+        return best_txt, best_mad
+    return None, best_mad
 
 
 def classify_card_risk(
@@ -1934,20 +2033,29 @@ def extract_structured_card_ocr(
             b2_y2 = opt_boxes["D"][3]
             b2_crop = card_rgb.crop((b2_x1, b2_y1, b2_x2, b2_y2))
 
+            reused_q_txt, reused_q_mad = _lookup_reusable_blok_soal_ocr(card_rgb, card_mode, q_box)
+            q_reused = False
             tasks: list[tuple[Image.Image, int]] = []
             task_slots: list[str] = []
-            q_valid = is_valid_ocr_crop(q_crop)
-            if q_valid:
-                q_pre = _preprocess_ocr_strip(q_crop, low_contrast_boost=is_spec_visual)
-                tasks.append((q_pre, 6))
-                task_slots.append("Q")
+            if reused_q_txt:
+                q_reused = True
+                print(
+                    f"[OCR-Q-REUSE] Phase-1 BLOK SOAL reused (q_mad={reused_q_mad:.2f} <= 2.5) -> OCR B2 only",
+                    flush=True,
+                )
+            else:
+                q_valid = is_valid_ocr_crop(q_crop)
+                if q_valid:
+                    q_pre = _preprocess_ocr_strip(q_crop, low_contrast_boost=is_spec_visual)
+                    tasks.append((q_pre, 6))
+                    task_slots.append("Q")
             if is_valid_ocr_crop(b2_crop):
                 b2_pre = _preprocess_ocr_strip(b2_crop, low_contrast_boost=is_spec_visual, is_option=True)
                 tasks.append((b2_pre, 6))
                 task_slots.append("B2")
             raw_outs = engine.recognize_batch(tasks) if tasks else []
             out_by_slot = {slot: (raw_outs[idx] or "") for idx, slot in enumerate(task_slots)}
-            raw_q_txt = out_by_slot.get("Q", "")
+            raw_q_txt = reused_q_txt if q_reused else out_by_slot.get("Q", "")
             raw_b2_txt = out_by_slot.get("B2", "")
 
             _, opts = extract_ocr_question_and_options(raw_b2_txt, options_only=True)
@@ -2046,6 +2154,8 @@ def extract_structured_card_ocr(
                 clean_text = "\n".join(lines).strip()
 
             emb_graphic = detect_embedded_graphic(card_rgb, q_box, question_text=q_txt)
+            if (not q_reused) and (not is_non_quiz) and (not session_phase) and len(q_txt) >= 12:
+                _cache_blok_soal_ocr(card_rgb, card_mode, raw_q_txt, q_txt)
             return StructuredCardOCR(
                 question=q_txt,
                 options=opts,
@@ -2063,6 +2173,8 @@ def extract_structured_card_ocr(
                 raw_text=clean_text,
                 session_phase=session_phase,
                 embedded_graphic=emb_graphic,
+                q_reused=q_reused,
+                q_mad=reused_q_mad,
             )
 
         # Graceful fallback for lobby/countdown/non-Shopee/question-only images without 4 option boxes
@@ -2097,6 +2209,8 @@ def extract_structured_card_ocr(
             is_non_quiz = True
         q_box_fb = (int(cw * 0.06), int(ch * 0.14), int(cw * 0.94), int(ch * 0.40))
         emb_graphic_fb = detect_embedded_graphic(card_rgb, q_box_fb, question_text=q_fb)
+        if (not is_non_quiz) and (not fb_phase) and len(q_fb) >= 12 and len(opts_fb) < 2:
+            _cache_blok_soal_ocr(card_rgb, card_mode, q_fb, q_fb)
         return StructuredCardOCR(
             question=q_fb,
             options=opts_fb,

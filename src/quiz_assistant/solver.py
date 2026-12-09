@@ -43,6 +43,7 @@ from .ocr_guard import (
     _detect_math_word_risk,
     classify_card_risk,
     classify_non_quiz_screen,
+    clear_blok_soal_ocr_cache,
     compute_visual_cache_key,
     detect_card_phase,
     detect_embedded_graphic,
@@ -78,7 +79,7 @@ from .pun_matcher import scan_phonetic_puns
 
 PRESOLVE_CACHE_TTL_SEC = 30.0
 PRESOLVE_INFLIGHT_GRACE_SEC = 0.85
-PRESOLVE_WAIT_TIMEOUT_SEC = 3.2
+PRESOLVE_WAIT_TIMEOUT_SEC = 2.6
 PRESOLVE_FUZZY_THRESHOLD = 0.80
 SOLVED_DEDUP_TTL_SEC = 20.0
 
@@ -94,6 +95,7 @@ from .sumopod_client import (
     is_transient_error,
     record_hedge,
     record_transient_error,
+    salvage_early_buffer_commit,
     salvage_stream_buffer_vote,
 )
 from .web_search import format_source_diag
@@ -174,6 +176,19 @@ def _seat_alias(model_id: str) -> str:
     """Return short seat alias (e.g. 'Luna', 'G3.5', 'G3.1L') for concurrent logs."""
     spec = get_model_spec(model_id)
     return str(spec.get("vote_label") or spec.get("short") or model_id)
+
+
+def _compute_dynamic_partner_grace(
+    pending_progs: list[CallProgress],
+    *,
+    configured_pg: float,
+    is_lyric_translation: bool = False,
+) -> float:
+    """Cap partner wait to 0.40s when pending seats are at 0B, or 0.75s (1.0s lyric) if streaming >=60B."""
+    max_b = max((int(p.snapshot()["bytes_received"]) for p in pending_progs), default=0)
+    streaming_cap = 1.0 if is_lyric_translation else 0.75
+    target_cap = streaming_cap if max_b >= 60 else (0.55 if max_b > 0 else 0.40)
+    return min(max(0.05, float(configured_pg)), target_cap)
 
 
 def _riddle_kind(risk_reason: str) -> str:
@@ -1973,12 +1988,12 @@ class QuizSolver:
             return int(self._model_zero_stalls.get(key, 0))
 
     def _factual_zero_byte_hedge_sec(self, primary_model: str, prof: dict[str, Any]) -> float:
-        """Return bytes=0 factual hedge threshold: 2.15s healthy, 1.50s after 1 prior stall."""
-        configured = float(prof.get("hedge_trigger_sec", 2.6))
+        """Return bytes=0 factual hedge threshold: 1.35s healthy, 1.15s after 1 prior stall."""
+        configured = float(prof.get("hedge_trigger_sec", 2.1))
         if prof.get("_primary_cooldown_fallback"):
             return configured
         stalls = self._get_model_stall_count(primary_model)
-        base_zero_sec = 1.50 if stalls >= 1 else 2.15
+        base_zero_sec = 1.15 if stalls >= 1 else 1.35
         return min(configured, base_zero_sec)
 
     def _record_night_turbo_outcome(self, model_id: str, bytes_received: int, *, succeeded: bool) -> None:
@@ -2073,6 +2088,7 @@ class QuizSolver:
             for entry in self._presolve_cache.values():
                 entry.cancel_all()
             self._presolve_cache.clear()
+        clear_blok_soal_ocr_cache()
 
     def _prune_presolve_cache_locked(self, now: float | None = None) -> None:
         ts_now = time.time() if now is None else now
@@ -2393,14 +2409,18 @@ class QuizSolver:
                 }
             ]
         provider_priority = list(prof.get("ensemble_provider_priority") or ["alibaba", "google", "openai"])
+        if is_riddle_pun or is_riddle_joke or is_riddle_state:
+            base_cutoff_sec = float(prof.get("riddle_dual_cutoff_sec", 4.9))
+        elif is_high_complexity_risk:
+            base_cutoff_sec = float(prof.get("risky_dual_cutoff_sec", 4.8))
+        else:
+            base_cutoff_sec = float(prof.get("ensemble_cutoff_sec", ENSEMBLE_CUTOFF_SEC))
         ensemble_cutoff = min(
-            t_start + float(prof.get("ensemble_cutoff_sec", ENSEMBLE_CUTOFF_SEC)),
-            hard_deadline - 0.15,
+            t_start + base_cutoff_sec,
+            hard_deadline - 0.25,
         )
-        if is_riddle_pun or is_riddle_joke:
-            ensemble_cutoff = min(ensemble_cutoff, t_start + float(prof.get("riddle_dual_cutoff_sec", 7.2)))
         zero_result_stop = min(
-            t_start + float(prof.get("zero_result_deadline_sec", 8.0)),
+            t_start + float(prof.get("zero_result_deadline_sec", 5.05)),
             hard_deadline - 0.1,
         )
 
@@ -2728,7 +2748,10 @@ class QuizSolver:
             b_provider = str(b_spec.get("provider") or "google").lower()
             b_effort = prof.get("fast_backup_reasoning_effort", None)
             b_tb = int(prof.get("fast_backup_thinking_budget", 0))
-            b_max_tok = 640 if "haiku" in b_mid.lower() else 280
+            b_max_tok = 640 if "haiku" in b_mid.lower() else int(prof.get("fast_backup_max_tokens", 200))
+            if "3.5-flash-lite" in b_mid.lower():
+                b_effort = None
+                b_tb = 0
             b_idx = max(slots_by_idx.keys(), default=-1) + 1
             b_slot: dict[str, Any] = {
                 "idx": b_idx,
@@ -3139,13 +3162,43 @@ class QuizSolver:
             return out, decision_name, False
 
         # Phase 1: Collect completions up to ensemble_cutoff, locking immediately on 2-of-3 agreement,
-        # escalating Qwen4-Max / fresh G3.1L backup symmetrically on 0B stalls, and cutting off 0B dead-waits.
+        # escalating Qwen4-Max / fresh G3.5L backup symmetrically on 0B stalls, and cutting off 0B dead-waits.
+        last_early_salvage_scan = 0.0
+
+        def _try_tri_early_salvage(now_s: float) -> tuple[dict[str, Any], str, bool] | None:
+            nonlocal last_early_salvage_scan
+            if (now_s - t_start) < 3.60 or len(completed) > 0 or (now_s - last_early_salvage_scan) < 0.15:
+                return None
+            last_early_salvage_scan = now_s
+            for f_s, si_s in list(pending.items()):
+                sl_s = slots_by_idx[si_s]
+                snap_s = sl_s["prog"].snapshot()
+                salv_s = salvage_early_buffer_commit(
+                    snap_s["content_buf"],
+                    snap_s["reasoning_buf"],
+                    model_id=sl_s["model_id"],
+                    options=ocr_options,
+                )
+                if salv_s is not None:
+                    print(
+                        f"[EARLY-BUFFER-SALVAGE {sl_s['code']}] Promoted letter={salv_s['letter']} "
+                        f"from {snap_s['bytes_received']}B at t={now_s - t_start:.2f}s",
+                        flush=True,
+                    )
+                    completed[si_s] = salv_s
+                    cancelled = _cancel_pending("Early buffer salvage", allow_salvage=False)
+                    return _finalize_result(salv_s, "TRI-SINGLE", cancelled)
+            return None
+
         while time.time() < ensemble_cutoff:
             if external_handle is not None and external_handle.cancel_event.is_set():
                 cancelled = _cancel_pending("Cancelled by user", allow_salvage=False)
                 return None, "CANCELLED", False
             now_t = time.time()
             elapsed_t = now_t - t_start
+            early_hit = _try_tri_early_salvage(now_t)
+            if early_hit is not None:
+                return early_hit
 
             distinct_letters = {
                 str(r.get("letter") or "")
@@ -3175,11 +3228,16 @@ class QuizSolver:
                 for si in pending.values()
             )
             eff_backup_trigger = min(symmetric_backup_trigger, 2.8) if is_joke_wait_0b else symmetric_backup_trigger
+            max_inflight_b = max(
+                (slots_by_idx[si]["prog"].snapshot()["bytes_received"] for si in pending.values()),
+                default=0,
+            )
             if (
                 not fast_backup_launched
                 and len(completed) <= 1
                 and pending
                 and elapsed_t >= eff_backup_trigger
+                and max_inflight_b < 180
             ):
                 skip_deep_flash = False
                 if len(completed) == 1:
@@ -3234,9 +3292,15 @@ class QuizSolver:
                 )
                 if first_vote_at is None:
                     first_vote_at = now_t
-                base_pg = 1.6 if risk_lower.startswith("lyric_translation:") else 1.0
-                capped_pg = min(base_pg, max(0.0, 5.8 - (first_vote_at - t_start)))
-                single_grace_dl = min(ensemble_cutoff, first_vote_at + capped_pg, t_start + 5.8)
+                pending_progs_t = [slots_by_idx[si]["prog"] for si in pending.values()]
+                base_pg = 1.6 if risk_lower.startswith("lyric_translation:") else 0.75
+                dyn_pg = _compute_dynamic_partner_grace(
+                    pending_progs_t,
+                    configured_pg=base_pg,
+                    is_lyric_translation=risk_lower.startswith("lyric_translation:"),
+                )
+                tri_cap = min(ensemble_cutoff, hard_deadline - 0.15)
+                single_grace_dl = min(tri_cap, first_vote_at + dyn_pg)
                 grace_expired = now_t >= single_grace_dl
                 zero_byte_expired = sole_tier == "VERIFIED_FACT" and elapsed_t >= single_release_sec and pending_all_zero
                 if zero_byte_expired or grace_expired:
@@ -3306,9 +3370,17 @@ class QuizSolver:
             if external_handle is not None and external_handle.cancel_event.is_set():
                 _cancel_pending("Cancelled by user", allow_salvage=False)
                 return None, "CANCELLED", False
-            if not fast_backup_launched and (time.time() - t_start) >= symmetric_backup_trigger:
-                _maybe_launch_fast_backup(time.time() - t_start)
-            wait_slice = max(0.01, min(0.03, zero_result_stop - time.time()))
+            now_z_t = time.time()
+            early_z_hit = _try_tri_early_salvage(now_z_t)
+            if early_z_hit is not None:
+                return early_z_hit
+            max_z_b = max(
+                (slots_by_idx[si]["prog"].snapshot()["bytes_received"] for si in pending.values()),
+                default=0,
+            )
+            if not fast_backup_launched and (now_z_t - t_start) >= symmetric_backup_trigger and max_z_b < 180:
+                _maybe_launch_fast_backup(now_z_t - t_start)
+            wait_slice = max(0.01, min(0.03, zero_result_stop - now_z_t))
             done, _ = wait(list(pending), timeout=wait_slice, return_when=FIRST_COMPLETED)
             if done:
                 _consume_done(done)
@@ -3747,50 +3819,54 @@ class QuizSolver:
             return chosen, "ECO-VERIFY", used_hedge
 
         cutoff_base_sec = float(
-            prof.get("riddle_dual_cutoff_sec", 7.0)
+            prof.get("riddle_dual_cutoff_sec", 4.9)
             if is_riddle_lateral
-            else prof.get("dual_cutoff_sec", 6.6)
+            else (prof.get("risky_dual_cutoff_sec", 4.8) if is_risky else prof.get("dual_cutoff_sec", 4.7))
         )
         dual_cutoff = min(
             t_start + cutoff_base_sec,
-            hard_deadline - float(prof.get("primary_hold_buffer_sec", PRIMARY_HOLD_BUFFER_SEC)),
+            hard_deadline - 0.25,
         )
         zero_result_stop = min(
-            t_start + float(prof.get("zero_result_deadline_sec", 7.6)),
+            t_start + float(prof.get("zero_result_deadline_sec", 5.05)),
             hard_deadline - 0.1,
         )
-        hedge_at = t_start + float(prof.get("hedge_trigger_sec", 2.6))
+        hedge_at = t_start + float(prof.get("hedge_trigger_sec", 2.1))
         early_zero_hedge_at = t_start + self._factual_zero_byte_hedge_sec(primary_m, prof)
         hedge_grace_sec = float(prof.get("hedge_grace_sec", 0.35))
         if r_kind in ("joke", "pun"):
             emerg_m = str(prof.get("fast_backup_model") or "gemini/gemini-3.5-flash-lite")
             if payload_mode == "VISION" and not get_model_caps(emerg_m).vision:
                 emerg_m = vision_sec_fb_m
-            emerg_prof = _role_profile(emerg_m, None, "fast_backup_max_tokens", 280)
+            emerg_prof = _role_profile(emerg_m, None, "fast_backup_max_tokens", 200)
             emerg_prof["thinking_enabled"] = False
             emerg_prof["thinking_budget"] = 0
             emerg_prof["reasoning_effort"] = None
-            emerg_prof["max_tokens"] = int(prof.get("fast_backup_max_tokens", 280))
+            emerg_prof["max_tokens"] = 640 if "haiku" in emerg_m.lower() else int(prof.get("fast_backup_max_tokens", 200))
             emerg_prof["bypass_thinking_floor"] = True
         elif using_riddle_lateral_duo and _usable(prof["primary_model"]):
             emerg_m = str(prof["primary_model"])  # gpt-6-luna emergency fallback when Q4+G3.8 stall/error
             emerg_prof = _role_profile(emerg_m, "primary_reasoning_effort", "deep_primary_max_tokens", 1024)
         else:
-            emerg_m = str(prof.get("emergency_rescue_model") or _preferred_gemini_flash(prof))
+            emerg_m = str(prof.get("emergency_rescue_model") or "gemini/gemini-3.5-flash-lite")
             if payload_mode == "VISION" and not get_model_caps(emerg_m).vision:
                 emerg_m = verifier_vis_fb if get_model_caps(verifier_vis_fb).vision else vision_sec_fb_m
             emerg_prof = _role_profile(
                 emerg_m,
                 "emergency_rescue_reasoning_effort",
                 "emergency_rescue_max_tokens",
-                384,
+                200 if "3.5-flash-lite" in emerg_m.lower() else 280,
             )
-            emerg_prof["read_timeout_sec"] = float(prof.get("emergency_rescue_timeout_sec", 2.4))
-        early_fast_sec = float(prof.get("non_riddle_primary_fast_sec", 2.2))
-        early_release_sec = float(prof.get("non_riddle_early_release_sec", 3.6))
-        lyric_fast_sec = float(prof.get("lyric_primary_fast_sec", 3.0))
-        lyric_cap_sec = float(prof.get("lyric_verifier_cap_sec", 6.2))
-        verify_min_rem = float(prof.get("verify_min_remaining_sec", 3.0))
+            if "3.5-flash-lite" in emerg_m.lower():
+                emerg_prof["thinking_enabled"] = False
+                emerg_prof["thinking_budget"] = 0
+                emerg_prof["reasoning_effort"] = None
+            emerg_prof["read_timeout_sec"] = float(prof.get("emergency_rescue_timeout_sec", 1.8))
+        early_fast_sec = float(prof.get("non_riddle_primary_fast_sec", 2.0))
+        early_release_sec = float(prof.get("non_riddle_early_release_sec", 3.0))
+        lyric_fast_sec = float(prof.get("lyric_primary_fast_sec", 2.6))
+        lyric_cap_sec = float(prof.get("lyric_verifier_cap_sec", 4.8))
+        verify_min_rem = float(prof.get("verify_min_remaining_sec", 2.4))
         hedge_launched = False
 
         # Branch A: Risky card -> concurrent Primary + Verifier at t = 0.0s
@@ -3862,9 +3938,9 @@ class QuizSolver:
                 flush=True,
             )
             risky_emerg_sec = (
-                float(prof.get("fast_backup_trigger_sec", 3.6))
+                float(prof.get("fast_backup_trigger_sec", 3.0))
                 if r_kind in ("joke", "pun")
-                else float(prof.get("risky_emergency_rescue_sec", 5.4))
+                else float(prof.get("risky_emergency_rescue_sec", 3.0))
             )
             risky_emerg_at = t_start + risky_emerg_sec
             risky_hard_stop = max(zero_result_stop, hard_deadline - 0.15)
@@ -3878,25 +3954,24 @@ class QuizSolver:
                 or _is_gemini_pro_flash(active_v_model)
             )
             partner_grace = float(
-                prof.get("escalated_partner_grace_sec", 3.4)
+                prof.get("escalated_partner_grace_sec", 0.75)
                 if is_escalated_verifier
-                else prof.get("partner_grace_sec", 2.6)
+                else prof.get("partner_grace_sec", 0.4)
             )
             if is_lyric_translation:
-                partner_grace = max(partner_grace, 1.6)
+                partner_grace = max(partner_grace, 1.0)
             if is_deep_risk:
-                primary_first_cap = float(prof.get("deep_partner_cap_sec", 6.2))
+                primary_first_cap = float(prof.get("deep_partner_cap_sec", 4.9))
                 if r_kind == "pun" and "riddle_pun_partner_cap_sec" in prof:
                     primary_first_cap = min(primary_first_cap, float(prof["riddle_pun_partner_cap_sec"]))
-                secondary_first_cap = float(prof.get("deep_primary_protect_cap_sec", 6.5))
+                secondary_first_cap = float(prof.get("deep_primary_protect_cap_sec", 4.9))
                 if r_kind == "joke":
-                    joke_cap = max(primary_first_cap, float(prof.get("riddle_dual_cutoff_sec", 7.0)) - 0.2)
+                    joke_cap = max(primary_first_cap, float(prof.get("riddle_dual_cutoff_sec", 4.9)) - 0.15)
                     primary_first_cap = joke_cap
                     secondary_first_cap = joke_cap
-                    partner_grace = max(partner_grace, 3.6)
             else:
-                primary_first_cap = float(prof.get("risky_partner_cap_sec", 5.6))
-                secondary_first_cap = float(prof.get("primary_protect_cap_sec", 5.8))
+                primary_first_cap = float(prof.get("risky_partner_cap_sec", 4.8))
+                secondary_first_cap = float(prof.get("primary_protect_cap_sec", 4.8))
 
             def _drop_pending_partners(reason_msg: str, allow_salvage: bool = False) -> None:
                 nonlocal p_res, v_res
@@ -4066,10 +4141,21 @@ class QuizSolver:
                                 return chosen_r, dec_r, h_flag
                         continue
                     now_done = time.time()
-                    pg_cap = 1.6 if str(risk_reason or "").strip().lower().startswith("lyric_translation:") else 1.0
-                    remaining_grace = min(pg_cap, max(0.0, 5.8 - (now_done - t_start)))
-                    eff_partner_grace = min(partner_grace, remaining_grace)
-                    partner_hard_cap = t_start + 5.8
+                    partner_hard_cap = min(dual_cutoff, hard_deadline - 0.15)
+                    def _prog_for_role_done(r_name: str) -> CallProgress:
+                        if r_name == "primary":
+                            return active_p_prog
+                        if r_name == "verifier":
+                            return v_prog
+                        if r_name == "haiku3":
+                            return h3_prog
+                        return emerg_prog
+                    pending_progs_done = [_prog_for_role_done(rn) for rn in pending.values()]
+                    eff_partner_grace = _compute_dynamic_partner_grace(
+                        pending_progs_done,
+                        configured_pg=partner_grace,
+                        is_lyric_translation=is_lyric_translation,
+                    )
                     primary_partner_dl = min(dual_cutoff, now_done + eff_partner_grace, t_start + primary_first_cap, partner_hard_cap)
                     secondary_protect_dl = min(dual_cutoff, now_done + eff_partner_grace, t_start + secondary_first_cap, partner_hard_cap)
                     if role == "primary":
@@ -4214,19 +4300,66 @@ class QuizSolver:
                 return survivor, default_decision, False
 
             q4_salvage_grace_used = False
+            last_risky_early_scan = 0.0
+            first_risky_vote_at: float | None = None
+
+            def _try_risky_early_salvage(now_s: float) -> tuple[dict[str, Any], str, bool] | None:
+                nonlocal last_risky_early_scan
+                if (now_s - t_start) < 3.60 or p_res is not None or v_res is not None or emergency_res is not None:
+                    return None
+                if (now_s - last_risky_early_scan) < 0.15:
+                    return None
+                last_risky_early_scan = now_s
+                for f_s, r_s in list(pending.items()):
+                    mid_s = active_p_model if r_s == "primary" else (active_v_model if r_s == "verifier" else ("claude-haiku-5-5" if r_s == "haiku3" else emerg_m))
+                    prog_s = active_p_prog if r_s == "primary" else (v_prog if r_s == "verifier" else (h3_prog if r_s == "haiku3" else emerg_prog))
+                    snap_s = prog_s.snapshot()
+                    salv_s = salvage_early_buffer_commit(
+                        snap_s["content_buf"],
+                        snap_s["reasoning_buf"],
+                        model_id=mid_s,
+                        options=ocr_options,
+                    )
+                    if salv_s is not None:
+                        print(
+                            f"[EARLY-BUFFER-SALVAGE {_seat_alias(mid_s)}] Promoted letter={salv_s['letter']} "
+                            f"from {snap_s['bytes_received']}B at t={now_s - t_start:.2f}s",
+                            flush=True,
+                        )
+                        _drop_pending_partners("Early buffer salvage", allow_salvage=False)
+                        return _arbitrate_risky_survivor(salv_s, "EMERGENCY-RESCUE" if r_s == "emergency" else "ECO-SINGLE")
+                return None
+
             while (pending or (not risky_emerg_launched and p_res is None and v_res is None and (risky_hard_stop - time.time()) >= 0.8)) and time.time() < dual_cutoff:
                 if external_handle is not None and external_handle.cancel_event.is_set():
                     _drop_pending_partners("Cancelled by user", allow_salvage=False)
                     return None, "CANCELLED", False
                 now = time.time()
-                if emergency_res is not None and p_res is None and v_res is None and now >= (t_start + 5.8):
-                    _drop_pending_partners("Emergency rescue @ 5.8s cap", allow_salvage=False)
+                early_r_hit = _try_risky_early_salvage(now)
+                if early_r_hit is not None:
+                    return early_r_hit
+                partner_hard_cap = min(dual_cutoff, hard_deadline - 0.15)
+                if emergency_res is not None and p_res is None and v_res is None and now >= partner_hard_cap:
+                    _drop_pending_partners("Emergency rescue @ cap", allow_salvage=False)
                     return emergency_res, "EMERGENCY-RESCUE", False
+                if (p_res is not None) ^ (v_res is not None):
+                    if first_risky_vote_at is None:
+                        first_risky_vote_at = now
+                    rem_progs = [
+                        (active_p_prog if r_n == "primary" else (v_prog if r_n == "verifier" else (h3_prog if r_n == "haiku3" else emerg_prog)))
+                        for r_n in pending.values()
+                    ]
+                    dyn_r_pg = _compute_dynamic_partner_grace(
+                        rem_progs,
+                        configured_pg=partner_grace,
+                        is_lyric_translation=is_lyric_translation,
+                    )
+                    early_release_at = min(early_release_at or dual_cutoff, first_risky_vote_at + dyn_r_pg, partner_hard_cap)
                 if (
                     early_release_at is not None
                     and (p_res is not None or v_res is not None)
                     and not (p_res is not None and v_res is not None)
-                    and now >= min(early_release_at, t_start + 5.8)
+                    and now >= min(early_release_at, partner_hard_cap)
                 ):
                     if (
                         not q4_salvage_grace_used
@@ -4245,7 +4378,7 @@ class QuizSolver:
                             _drop_pending_partners("Q4 buffer salvaged", allow_salvage=False)
                             return _resolve_authority(salv_q4, v_res, False, p_mid=active_p_model, v_mid=active_v_model)
                         q4_salvage_grace_used = True
-                        early_release_at = min(dual_cutoff, t_start + 5.6, now + 0.5)
+                        early_release_at = min(dual_cutoff, partner_hard_cap, now + 0.45)
                         continue
                     _harvest_scout_idioms()
                     _drop_pending_partners(early_release_reason, allow_salvage=True)
@@ -4266,7 +4399,7 @@ class QuizSolver:
                 _maybe_launch_risky_emergency(now)
                 if not pending:
                     break
-                cap_t = min(dual_cutoff, early_release_at, t_start + 5.8) if early_release_at is not None else dual_cutoff
+                cap_t = min(dual_cutoff, early_release_at, partner_hard_cap) if early_release_at is not None else dual_cutoff
                 if (not risky_emerg_launched) and p_res is None and v_res is None:
                     joke_zero_at = t_start + float(prof.get("joke_zero_byte_backup_sec", 2.8))
                     cap_t = min(cap_t, joke_zero_at if r_kind in ("joke", "pun") else risky_emerg_at)
@@ -4290,6 +4423,9 @@ class QuizSolver:
                         _drop_pending_partners("Cancelled by user", allow_salvage=False)
                         return None, "CANCELLED", False
                     now_z = time.time()
+                    early_rz_hit = _try_risky_early_salvage(now_z)
+                    if early_rz_hit is not None:
+                        return early_rz_hit
                     _maybe_launch_risky_emergency(now_z)
                     if not pending:
                         break
@@ -4348,9 +4484,10 @@ class QuizSolver:
         hedge_res: dict[str, Any] | None = None
         hedge_release_at: float | None = None
         emergency_launched = False
-        emergency_at = t_start + float(prof.get("emergency_rescue_trigger_sec", 5.0))
+        emergency_at = t_start + float(prof.get("emergency_rescue_trigger_sec", 3.0))
         branch_b_stop = min(hard_deadline - 0.15, max(zero_result_stop, hard_deadline - 0.15))
         seat_errors: dict[str, str] = {}
+        last_b_early_scan = 0.0
 
         def _abort_branch_b_all() -> None:
             p_cancel.set()
@@ -4385,12 +4522,39 @@ class QuizSolver:
                 )
                 return hedge_res, "HEDGE-RESCUE", hedge_launched
 
+            if (now - t_start) >= 3.60 and hedge_res is None and (now - last_b_early_scan) >= 0.15:
+                last_b_early_scan = now
+                for f_b, r_b in list(pending_s.items()):
+                    mid_b = primary_m if r_b == "primary" else (hedge_m if r_b == "hedge" else emerg_m)
+                    prog_b = primary_prog if r_b == "primary" else (hedge_prog if r_b == "hedge" else emerg_prog)
+                    snap_b = prog_b.snapshot()
+                    salv_b = salvage_early_buffer_commit(
+                        snap_b["content_buf"],
+                        snap_b["reasoning_buf"],
+                        model_id=mid_b,
+                        options=ocr_options,
+                    )
+                    if salv_b is not None:
+                        print(
+                            f"[EARLY-BUFFER-SALVAGE {_seat_alias(mid_b)}] Promoted letter={salv_b['letter']} "
+                            f"from {snap_b['bytes_received']}B at t={now - t_start:.2f}s",
+                            flush=True,
+                        )
+                        _abort_branch_b_all()
+                        dec_b = "EMERGENCY-RESCUE" if r_b == "emergency" else ("HEDGE-RESCUE" if r_b == "hedge" else "ECO-SOLO")
+                        return salv_b, dec_b, hedge_launched
+
             if now >= branch_b_stop:
                 break
 
             p_bytes_now = primary_prog.snapshot()["bytes_received"]
             h_bytes_now = hedge_prog.snapshot()["bytes_received"]
-            eff_hedge_at = early_zero_hedge_at if p_bytes_now == 0 else hedge_at
+            if p_bytes_now == 0:
+                eff_hedge_at = early_zero_hedge_at
+            elif p_bytes_now < 140:
+                eff_hedge_at = hedge_at
+            else:
+                eff_hedge_at = max(hedge_at, t_start + 2.60)
             if (
                 not hedge_launched
                 and p_fut in pending_s
@@ -4410,7 +4574,7 @@ class QuizSolver:
                 not emergency_launched
                 and hedge_res is None
                 and ((now >= emergency_at) or (not pending_s))
-                and max(p_bytes_now, h_bytes_now) < 60
+                and max(p_bytes_now, h_bytes_now) < 180
                 and _usable(emerg_m)
                 and (branch_b_stop - now) >= 0.55
             ):
@@ -4517,7 +4681,7 @@ class QuizSolver:
                 rem_for_g35 = hard_deadline - time.time()
                 g35_upgradable = (
                     tier_p in ("MODERATE_UNCERTAIN", "LOW_GUESS")
-                    and rem_for_g35 >= 2.8
+                    and rem_for_g35 >= 1.8
                     and not _is_gemini_pro_flash(primary_m)
                     and _usable(flash_esc_m)
                 )
@@ -4538,16 +4702,16 @@ class QuizSolver:
                 elapsed_b = time.time() - t_start
                 rem_raw = hard_deadline - time.time()
                 use_adaptive_g35 = (
-                    (elapsed_b <= 2.6 or (tier_p in ("MODERATE_UNCERTAIN", "LOW_GUESS") and rem_raw >= 2.8))
+                    (elapsed_b <= 2.6 or (tier_p in ("MODERATE_UNCERTAIN", "LOW_GUESS") and rem_raw >= 1.8))
                     and not _is_gemini_pro_flash(primary_m)
                     and _usable(flash_esc_m)
                 )
                 if use_adaptive_g35:
                     adapt_m = flash_esc_m
                     adapt_dl = (
-                        min(hard_deadline, max(t_start + 5.8, time.time() + 3.0))
-                        if tier_p in ("MODERATE_UNCERTAIN", "LOW_GUESS") and rem_raw >= 2.8
-                        else min(hard_deadline, t_start + 5.8)
+                        min(hard_deadline, max(t_start + 5.2, time.time() + 2.2))
+                        if tier_p in ("MODERATE_UNCERTAIN", "LOW_GUESS") and rem_raw >= 1.8
+                        else min(hard_deadline, t_start + 5.2)
                     )
                     rem_adapt = adapt_dl - time.time()
                     if rem_adapt >= min(verify_min_rem, 1.8):
@@ -4938,17 +5102,31 @@ class QuizSolver:
                 return v_res, "ECO-SINGLE"
             return None, "PRIMARY"
 
-        # Non-risky Branch B: Primary + fresh-socket Hedge + Emergency Rescue
+        # Non-risky Branch B: Primary + ultra-fast Phase-1 hedge (G3.5-Lite / Haiku) capped <= 2.60s
         p_cancel, h_cancel, e_cancel = threading.Event(), threading.Event(), threading.Event()
-        p_prog, h_prog, e_prog = CallProgress(primary_m), CallProgress(hedge_m), CallProgress(emerg_m)
+        ps_hedge_m = (
+            "gemini/gemini-3.5-flash-lite"
+            if primary_m != "gemini/gemini-3.5-flash-lite" and _usable("gemini/gemini-3.5-flash-lite")
+            else hedge_m
+        )
+        ps_hedge_prof = (
+            _role_prof(ps_hedge_m, None, "fast_backup_max_tokens", 200)
+            if "3.5-flash-lite" in ps_hedge_m.lower()
+            else h_prof
+        )
+        if "3.5-flash-lite" in ps_hedge_m.lower():
+            ps_hedge_prof["thinking_enabled"] = False
+            ps_hedge_prof["thinking_budget"] = 0
+            ps_hedge_prof["reasoning_effort"] = None
+        p_prog, h_prog, e_prog = CallProgress(primary_m), CallProgress(ps_hedge_m), CallProgress(emerg_m)
         pending_b: dict[Future[dict[str, Any]], str] = {}
         if _usable(primary_m):
             pending_b[_submit_ps(primary_m, p_prof, False, p_prog, p_cancel)] = "primary"
-        elif _usable(hedge_m):
-            pending_b[_submit_ps(hedge_m, h_prof, True, h_prog, h_cancel)] = "hedge"
-        hedge_at = t_start + float(prof.get("presolve_hedge_trigger_sec", 1.9))
+        elif _usable(ps_hedge_m):
+            pending_b[_submit_ps(ps_hedge_m, ps_hedge_prof, True, h_prog, h_cancel)] = "hedge"
+        hedge_at = t_start + float(prof.get("presolve_hedge_trigger_sec", 0.9))
         hedge_grace = float(prof.get("hedge_grace_sec", 0.35))
-        emerg_at = t_start + float(prof.get("emergency_rescue_trigger_sec", 4.8))
+        emerg_at = t_start + min(1.8, float(prof.get("emergency_rescue_trigger_sec", 3.0)))
         hedge_launched = any(r == "hedge" for r in pending_b.values())
         emerg_launched = False
         hedge_res: dict[str, Any] | None = None
@@ -4972,10 +5150,10 @@ class QuizSolver:
             if hedge_res is not None and (now_t - hedge_done_at) >= hedge_grace:
                 _abort_b()
                 return hedge_res, "HEDGE-RESCUE"
-            if (not hedge_launched) and (now_t >= hedge_at or not pending_b) and _usable(hedge_m):
+            if (not hedge_launched) and (now_t >= hedge_at or not pending_b) and _usable(ps_hedge_m):
                 hedge_launched = True
-                pending_b[_submit_ps(hedge_m, h_prof, True, h_prog, h_cancel)] = "hedge"
-            if hedge_launched and (not emerg_launched) and hedge_res is None and now_t >= emerg_at and _usable(emerg_m):
+                pending_b[_submit_ps(ps_hedge_m, ps_hedge_prof, True, h_prog, h_cancel)] = "hedge"
+            if hedge_launched and (not emerg_launched) and hedge_res is None and now_t >= emerg_at and _usable(emerg_m) and emerg_m != ps_hedge_m:
                 if p_prog.snapshot()["bytes_received"] == 0 and h_prog.snapshot()["bytes_received"] == 0:
                     emerg_launched = True
                     pending_b[_submit_ps(emerg_m, e_prof, True, e_prog, e_cancel)] = "emergency"
@@ -4983,7 +5161,7 @@ class QuizSolver:
             done, _ = wait(list(pending_b), timeout=wait_s, return_when=FIRST_COMPLETED)
             for f_d in done:
                 role = pending_b.pop(f_d)
-                ps_mid = primary_m if role == "primary" else (hedge_m if role == "hedge" else emerg_m)
+                ps_mid = primary_m if role == "primary" else (ps_hedge_m if role == "hedge" else emerg_m)
                 ps_prog = p_prog if role == "primary" else (h_prog if role == "hedge" else e_prog)
                 try:
                     r_d = f_d.result()
@@ -5029,7 +5207,7 @@ class QuizSolver:
         is_high_complex = bool(r_kind) or risk_lower.startswith(arbiter_prefixes)
         provider_priority = list(prof.get("ensemble_provider_priority") or ["alibaba", "google", "openai"])
         ensemble_cutoff = min(
-            t_start + 2.8,
+            t_start + 2.6,
             t_start + float(prof.get("ensemble_cutoff_sec", ENSEMBLE_CUTOFF_SEC)),
             hard_deadline - 0.15,
         )
@@ -5132,8 +5310,8 @@ class QuizSolver:
                 _launch(s)
             arbiter_launched = arbiter_slot is not None
 
-        stall_trig = min(float(prof.get("arbiter_stall_trigger_sec", 2.6)), max(0.05, (ensemble_cutoff - t_start) * 0.45))
-        sym_backup_trig = float(prof.get("symmetric_stall_backup_sec", 3.6))
+        stall_trig = min(float(prof.get("arbiter_stall_trigger_sec", 2.0)), max(0.05, (ensemble_cutoff - t_start) * 0.45))
+        sym_backup_trig = min(1.4, float(prof.get("symmetric_stall_backup_sec", 3.0)))
 
         def _stop_pending() -> None:
             for f_r, si in list(pending.items()):
@@ -5287,7 +5465,12 @@ class QuizSolver:
         prof = self._effective_profile(prof_key, payload_mode="TEXT-ONLY")
         is_risky, risk_reason = classify_card_risk(clean_q)
         routing = str(prof.get("routing") or "eco_smart")
-        hard_deadline = t0 + float(prof.get("hard_deadline_sec", 7.8))
+        presolve_timeout = min(
+            2.60,
+            float(prof.get("presolve_timeout_sec", 2.60)),
+            float(prof.get("hard_deadline_sec", HARD_DEADLINE_SEC)),
+        )
+        hard_deadline = t0 + presolve_timeout
 
         if routing == "tri_ensemble":
             raw_res, decision = self._presolve_tri_ensemble(
@@ -6137,7 +6320,7 @@ class QuizSolver:
                 profile_key=prof_key,
                 search_mode=s_mode,
                 wait_for_result=True,
-                wait_timeout_sec=min(PRESOLVE_WAIT_TIMEOUT_SEC, max(0.2, float(prof.get("hard_deadline_sec", 7.8)) - 0.2)),
+                wait_timeout_sec=min(PRESOLVE_WAIT_TIMEOUT_SEC, max(0.2, float(prof.get("hard_deadline_sec", HARD_DEADLINE_SEC)) - 0.2)),
                 presearch_evidence=ps_presearch_ev,
                 presearch_meta=ps_presearch_meta,
                 is_spectator=is_spectator,
