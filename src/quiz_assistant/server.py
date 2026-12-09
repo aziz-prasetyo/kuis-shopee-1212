@@ -18,9 +18,13 @@ import flask.cli
 from flask import Flask, Response, jsonify, render_template, request, stream_with_context
 from PIL import Image
 
+from .adb_clicker import AdbClicker, get_adb_status, tap_option
 from .config import (
     BACKUP_MODEL,
     CAPTURE_POLL_MS,
+    DEFAULT_ADB_PATH,
+    DEFAULT_ADB_SERIAL,
+    DEFAULT_AUTO_CLICK,
     DEFAULT_NIGHT_TURBO,
     DEFAULT_PROFILE,
     DEFAULT_SEARCH_MODE,
@@ -242,6 +246,19 @@ def create_app(
         return bool(fn()) if callable(fn) else False
 
     last_tls_ms: list[int] = [0]
+    _auto_click_lock = threading.Lock()
+    _auto_click_enabled = [bool(DEFAULT_AUTO_CLICK)]
+    _auto_clicked_keys: deque[str] = deque(maxlen=64)
+    _adb_clicker = AdbClicker(adb_path=DEFAULT_ADB_PATH, serial=DEFAULT_ADB_SERIAL)
+
+    def _get_auto_click() -> bool:
+        with _auto_click_lock:
+            return bool(_auto_click_enabled[0])
+
+    def _set_auto_click(val: bool) -> bool:
+        with _auto_click_lock:
+            _auto_click_enabled[0] = bool(val)
+            return bool(_auto_click_enabled[0])
 
     if default_night_turbo is not None:
         _set_night_turbo(bool(default_night_turbo))
@@ -288,6 +305,7 @@ def create_app(
                 "effective_poll_ms": effective_poll_ms,
                 "stable_consecutive_frames": STABLE_CONSECUTIVE_FRAMES,
                 "stop_on_spectator": _get_spectator_stopped(),
+                "auto_click": _get_auto_click(),
                 "tls_ms": last_tls_ms[0],
             }
         ), 200
@@ -322,12 +340,22 @@ def create_app(
                         "night_turbo_model": NIGHT_TURBO_MODEL,
                     },
                 )
+            if "auto_click" in payload:
+                ac_enabled = _set_auto_click(bool(payload.get("auto_click")))
+                ac_msg = f"[CONFIG] Auto-Klik ADB: {'ON' if ac_enabled else 'OFF'}"
+                print(ac_msg, flush=True)
+                _emit_route_log(ac_msg, "info")
+                event_bus.emit("state", {"auto_click": ac_enabled})
+            if payload.get("reset_auto_click_history"):
+                with _auto_click_lock:
+                    _auto_clicked_keys.clear()
         resp_body: dict[str, Any] = {
             "ok": True,
             "night_turbo": _get_night_turbo(),
             "night_turbo_allowed": allowed,
             "night_turbo_model": NIGHT_TURBO_MODEL,
             "stop_on_spectator": _get_spectator_stopped(),
+            "auto_click": _get_auto_click(),
             "default_profile": default_profile,
             "default_search_mode": default_search_mode,
             "transition_settle_ms": settle_ms,
@@ -413,11 +441,55 @@ def create_app(
             effective_poll_ms=effective_poll_ms,
             stable_consecutive_frames=STABLE_CONSECUTIVE_FRAMES,
             default_stop_on_spectator=_get_spectator_stopped(),
+            default_auto_click=_get_auto_click(),
             default_night_turbo=_get_night_turbo(),
             night_turbo_allowed=is_night_turbo_window(),
             night_turbo_model=NIGHT_TURBO_MODEL,
         )
         return Response(html, mimetype="text/html")
+
+    @app.route("/adb/status", methods=["GET"])
+    def adb_status() -> tuple[Any, int]:
+        if not _is_authorized():
+            return jsonify({"error": "unauthorized"}), 403
+        st = _adb_clicker.get_adb_status()
+        st["auto_click"] = _get_auto_click()
+        return jsonify(st), 200
+
+    @app.route("/adb/tap", methods=["POST"])
+    def adb_tap() -> tuple[Any, int]:
+        if not _is_authorized():
+            return jsonify({"error": "unauthorized"}), 403
+        payload = request.get_json(silent=True) or {}
+        if not _get_auto_click():
+            return jsonify({"ok": False, "skipped": True, "reason": "auto_click_off"}), 200
+        if bool(payload.get("is_spectator")):
+            return jsonify({"ok": False, "skipped": True, "reason": "spectator_mode_blocked"}), 200
+        if bool(payload.get("is_answer_reveal")) or bool(payload.get("is_selected")):
+            return jsonify({"ok": False, "skipped": True, "reason": "non_selectable_state"}), 200
+
+        letter = str(payload.get("letter") or "").strip().upper()[:1]
+        if letter not in ("A", "B", "C", "D"):
+            return jsonify({"ok": False, "skipped": True, "reason": "invalid_letter"}), 400
+        q_key = str(payload.get("question_key") or "").strip()
+        if q_key:
+            with _auto_click_lock:
+                if q_key in _auto_clicked_keys:
+                    return jsonify({"ok": False, "skipped": True, "reason": "already_tapped_question"}), 200
+                _auto_clicked_keys.append(q_key)
+
+        opt_boxes = payload.get("option_norm_boxes") or {}
+        vp_norm = payload.get("viewport_norm")
+        res = _adb_clicker.tap_option(letter, opt_boxes, viewport_norm=vp_norm)
+        if res.get("ok"):
+            msg = f"[AUTO-CLICK] Tap {res['letter']} ({res['x']},{res['y']}) in {res['ms']}ms"
+            print(msg, flush=True)
+            _emit_route_log(msg, "info")
+        elif res.get("error"):
+            err_msg = f"[AUTO-CLICK-ERR] {letter}: {res['error']}"
+            print(err_msg, flush=True)
+            _emit_route_log(err_msg, "warn")
+        return jsonify(res), (200 if res.get("ok") else 500)
 
     @app.route("/warmup", methods=["POST"])
     def warmup() -> tuple[Any, int]:

@@ -798,6 +798,13 @@ def salvage_early_buffer_commit(
     elif ans_val:
         parsed["text"] = ans_val
         parsed["answer"] = f"{ltr}. {ans_val}"
+    if not str(parsed.get("reasoning") or "").strip():
+        if opt_text:
+            parsed["reasoning"] = f"Pilihan {ltr} ({opt_text}) paling sesuai dengan petunjuk soal."
+        elif ans_val:
+            parsed["reasoning"] = f"Pilihan {ltr} ({ans_val}) paling sesuai dengan petunjuk soal."
+        else:
+            parsed["reasoning"] = f"Pilihan {ltr} dipilih berdasarkan logika tercepat dari pembacaan soal."
     if tier_val in TIER_SCORE_MAP:
         parsed["confidence_tier"] = tier_val
         parsed["self_confidence"] = TIER_SCORE_MAP[tier_val]
@@ -1089,14 +1096,22 @@ def parse_quiz_response(raw_text: str) -> dict[str, Any]:
                     seen_idioms.add(low)
                     merged_idioms.append(item)
         idiom_variants = merged_idioms[:8]
-        trait_id_synonyms = _normalize_idiom_variants(parsed_obj.get("trait_id_synonyms"))[:8]
+        raw_trait_syn = parsed_obj.get("trait_id_synonyms")
+        if raw_trait_syn is None:
+            raw_trait_syn = parsed_obj.get("id_syn")
+        trait_id_synonyms = _normalize_idiom_variants(raw_trait_syn)[:8]
         raw_opt_en = parsed_obj.get("option_en_map")
+        if raw_opt_en is None:
+            raw_opt_en = parsed_obj.get("en_opts")
         if isinstance(raw_opt_en, dict):
             for k in ("A", "B", "C", "D"):
                 ev_o = str(raw_opt_en.get(k) or "").strip()
                 if ev_o:
                     option_en_map[k] = ev_o[:64]
-        pun_direction = str(parsed_obj.get("pun_direction") or "").strip()[:32]
+        raw_pun_dir = parsed_obj.get("pun_direction")
+        if raw_pun_dir in (None, ""):
+            raw_pun_dir = parsed_obj.get("pun_dir", "")
+        pun_direction = str(raw_pun_dir or "").strip()[:32]
         raw_pun_hits = (
             parsed_obj.get("pun_hits")
             if parsed_obj.get("pun_hits") is not None
@@ -1410,6 +1425,10 @@ def build_sumopod_http_transport(
     return httpx.HTTPTransport(http2=False, limits=limits)
 
 
+class SoftDeadlineExceeded(TimeoutError):
+    """Raised on cooperative SLA cutoff before content; never triggers socket pool destruction."""
+
+
 class SumoPodClient:
     """Thread-safe SumoPod AI client using official OpenAI SDK + shared httpx keep-alive pool."""
 
@@ -1444,6 +1463,8 @@ class SumoPodClient:
         self._http_lock = threading.RLock()
         self._pool_recycles = 0
         self._retired_httpx: list[httpx.Client] = []
+        self._vendor_pools: dict[str, tuple[httpx.Client, OpenAI]] = {}
+        self._zero_byte_failure_models: deque[tuple[str, float]] = deque(maxlen=8)
         if http_client is not None:
             self._http = http_client
             self._client = openai_client or OpenAI(
@@ -1456,14 +1477,28 @@ class SumoPodClient:
             pooled_http, pooled_openai = self._create_pooled_clients()
             self._http = pooled_http
             self._client = openai_client or pooled_openai
+            self._vendor_pools["openai"] = (self._http, self._client)
         self._balance_lock = threading.Lock()
         self._session_start_spend: float | None = None
         self._last_balance: dict[str, Any] | None = None
 
+    @staticmethod
+    def _vendor_bucket(model_id: str) -> str:
+        low = str(model_id or "").strip().lower()
+        if "gemini" in low or "google" in low:
+            return "google"
+        if "claude" in low or "anthropic" in low:
+            return "anthropic"
+        if "qwen" in low or "alibaba" in low:
+            return "alibaba"
+        if "deepseek" in low:
+            return "deepseek"
+        return "openai"
+
     def _create_pooled_clients(self) -> tuple[httpx.Client, OpenAI]:
         limits = httpx.Limits(
-            max_connections=24,
-            max_keepalive_connections=10,
+            max_connections=16,
+            max_keepalive_connections=8,
             keepalive_expiry=KEEPALIVE_EXPIRY_SEC,
         )
         transport = build_sumopod_http_transport(limits=limits, force_ipv4=self.force_ipv4)
@@ -1471,7 +1506,7 @@ class SumoPodClient:
             transport=transport,
             timeout=httpx.Timeout(
                 connect=CONNECT_TIMEOUT_SEC,
-                read=max(HARD_DEADLINE_SEC, 8.2),
+                read=max(6.0, float(HARD_DEADLINE_SEC)),
                 write=2.0,
                 pool=1.5,
             ),
@@ -1484,28 +1519,60 @@ class SumoPodClient:
         )
         return pooled_http, pooled_openai
 
-    def recycle_pooled_client(self, expected_client: Any = None, reason: str = "") -> bool:
-        """Recreate the pooled HTTP/1.1 client after a 0-byte stall to purge zombie sockets."""
+    def _get_pooled_client_for_model(self, model_id: str) -> OpenAI:
+        if (not self._owns_http) or self._custom_openai:
+            with self._http_lock:
+                return self._client
+        bucket = self._vendor_bucket(model_id)
         with self._http_lock:
-            if expected_client is not None and self._client is not expected_client:
-                return False
-            self._pool_recycles += 1
-            recycle_num = self._pool_recycles
+            entry = self._vendor_pools.get(bucket)
+            if entry is not None:
+                return entry[1]
+            new_http, new_openai = self._create_pooled_clients()
+            self._vendor_pools[bucket] = (new_http, new_openai)
+            return new_openai
+
+    def recycle_pooled_client(
+        self,
+        expected_client: Any = None,
+        reason: str = "",
+        model_id: str = "",
+        all_vendors: bool = False,
+    ) -> bool:
+        """Recreate pooled HTTP/1.1 client strictly for the failing vendor (or all on multi-vendor breakdown)."""
+        bucket = self._vendor_bucket(model_id) if model_id else "openai"
+        with self._http_lock:
             if (not self._owns_http) or self._custom_openai:
                 return False
-            old_http = self._http
-            new_http, new_openai = self._create_pooled_clients()
-            self._http = new_http
-            self._client = new_openai
-            self._retired_httpx.append(old_http)
-            while len(self._retired_httpx) > 4:
+            if all_vendors:
+                targets = list(self._vendor_pools.keys()) or ["openai"]
+            else:
+                cur_pair = self._vendor_pools.get(bucket)
+                cur_cli = cur_pair[1] if cur_pair is not None else self._client
+                if expected_client is not None and cur_cli is not expected_client and self._client is not expected_client:
+                    return False
+                targets = [bucket]
+            self._pool_recycles += 1
+            recycle_num = self._pool_recycles
+            for tgt in targets:
+                old_pair = self._vendor_pools.get(tgt)
+                old_http = old_pair[0] if old_pair is not None else (self._http if tgt == "openai" else None)
+                new_http, new_openai = self._create_pooled_clients()
+                self._vendor_pools[tgt] = (new_http, new_openai)
+                if tgt == "openai":
+                    self._http = new_http
+                    self._client = new_openai
+                if old_http is not None and old_http is not new_http:
+                    self._retired_httpx.append(old_http)
+            while len(self._retired_httpx) > 6:
                 stale = self._retired_httpx.pop(0)
                 try:
                     stale.close()
                 except Exception:
                     pass
+        scope_lbl = "all-vendors" if all_vendors else bucket
         print(
-            f"[POOL-RECYCLE] Recreated HTTP/1.1 pool (count={recycle_num}): {reason or '0-byte stall'}",
+            f"[POOL-RECYCLE:{scope_lbl}] Recreated HTTP/1.1 pool (count={recycle_num}): {reason or 'transport error'}",
             flush=True,
         )
         return True
@@ -1558,7 +1625,9 @@ class SumoPodClient:
                 pass
         if self._owns_http:
             with self._http_lock:
-                to_close = [self._http] + list(self._retired_httpx)
+                pool_clients = [pair[0] for pair in self._vendor_pools.values()]
+                self._vendor_pools.clear()
+                to_close = list({id(hc): hc for hc in ([self._http] + pool_clients + list(self._retired_httpx))}.values())
                 self._retired_httpx.clear()
             for hc in to_close:
                 try:
@@ -1926,13 +1995,19 @@ class SumoPodClient:
             progress.set_stream(response)
 
         try:
-            iter_resp = (
-                iter(())
-                if ((cancel_event is not None and cancel_event.is_set()) or time.time() >= deadline)
-                else response
-            )
+            deadline_hit = False
+            if cancel_event is not None and cancel_event.is_set():
+                iter_resp = iter(())
+            elif time.time() >= deadline:
+                deadline_hit = True
+                iter_resp = iter(())
+            else:
+                iter_resp = response
             for chunk in iter_resp:
-                if (cancel_event is not None and cancel_event.is_set()) or time.time() >= deadline:
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                if time.time() >= deadline:
+                    deadline_hit = True
                     break
                 usage = _get_field(chunk, "usage")
                 if usage:
@@ -2019,7 +2094,10 @@ class SumoPodClient:
                             search_used = True
                             search_sources.append(val)
 
-                if (cancel_event is not None and cancel_event.is_set()) or time.time() >= deadline:
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                if time.time() >= deadline:
+                    deadline_hit = True
                     break
         finally:
             if progress is not None:
@@ -2040,6 +2118,10 @@ class SumoPodClient:
 
         content_str = "".join(content_pieces).strip()
         reasoning_str = "".join(reason_pieces).strip()
+        if deadline_hit and (not content_str) and not (cancel_event is not None and cancel_event.is_set()):
+            rb_n = len(reasoning_str)
+            print(f"[SEAT-CUTOFF] Soft deadline reached before content (rbytes={rb_n})", flush=True)
+            raise SoftDeadlineExceeded(f"Soft deadline reached before content (rbytes={rb_n})")
         if thoughts_tok == 0 and reasoning_str:
             thoughts_tok = max(1, len(reasoning_str) // 4)
         tool_calls = [
@@ -2073,21 +2155,24 @@ class SumoPodClient:
         if cancel_event is not None and cancel_event.is_set():
             raise TimeoutError(f"Cancelled before calling {model_id}")
         fresh_http: httpx.Client | None = None
+        call_kwargs = dict(kwargs)
         if fresh_connection:
             client_to_use, fresh_http = self._build_fresh_openai(read_timeout)
         else:
-            with self._http_lock:
-                client_to_use = self._client
+            client_to_use = self._get_pooled_client_for_model(model_id)
+            call_kwargs["timeout"] = max(6.0, float(call_kwargs.get("timeout", read_timeout)))
         bytes_before = progress.snapshot()["bytes_received"] if progress is not None else 0
         record_call_start(model_id)
         try:
-            resp = client_to_use.chat.completions.create(**kwargs)
+            resp = client_to_use.chat.completions.create(**call_kwargs)
             return self._collect_stream_parts(
                 resp,
                 deadline=deadline,
                 progress=progress,
                 cancel_event=cancel_event,
             )
+        except SoftDeadlineExceeded:
+            raise
         except Exception as exc:
             if cancel_event is not None and cancel_event.is_set():
                 if not fresh_connection:
@@ -2098,24 +2183,44 @@ class SumoPodClient:
                 if progress is not None
                 else 0
             )
-            if (
-                not fresh_connection
-                and bytes_delta == 0
-                and isinstance(
-                    exc,
-                    (
-                        httpx.ReadTimeout,
-                        httpx.ConnectTimeout,
-                        httpx.RemoteProtocolError,
-                        openai.APITimeoutError,
-                        openai.APIConnectionError,
-                    ),
-                )
-            ):
-                self.recycle_pooled_client(
-                    expected_client=client_to_use,
-                    reason=f"{model_id} {type(exc).__name__} bytes=0",
-                )
+            net_errs = (
+                httpx.ConnectError,
+                httpx.RemoteProtocolError,
+                httpx.ReadError,
+                getattr(httpx, "SSLError", OSError),
+                openai.APIConnectionError,
+            )
+            timeout_errs = (httpx.ReadTimeout, httpx.ConnectTimeout, openai.APITimeoutError)
+            is_net_err = isinstance(exc, net_errs)
+            is_timeout_err = isinstance(exc, timeout_errs)
+            if is_net_err:
+                print(f"[NET-ERROR] {model_id} {type(exc).__name__} bytes={bytes_delta}: {str(exc)[:100]}", flush=True)
+            elif is_timeout_err:
+                print(f"[UPSTREAM-STALL] {model_id} {type(exc).__name__} bytes={bytes_delta}", flush=True)
+            if (not fresh_connection) and bytes_delta == 0:
+                if is_net_err:
+                    self.recycle_pooled_client(
+                        expected_client=client_to_use,
+                        model_id=model_id,
+                        reason=f"{model_id} {type(exc).__name__} bytes=0",
+                        all_vendors=False,
+                    )
+                elif is_timeout_err:
+                    now_f = time.time()
+                    multi_vendor_dead = False
+                    with self._http_lock:
+                        self._zero_byte_failure_models.append((model_id, now_f))
+                        recent = [(m, t) for m, t in self._zero_byte_failure_models if (now_f - t) <= 30.0]
+                        if len(recent) >= 3 and len({m for m, _ in recent}) >= 2:
+                            multi_vendor_dead = True
+                            self._zero_byte_failure_models.clear()
+                    if multi_vendor_dead:
+                        self.recycle_pooled_client(
+                            expected_client=client_to_use,
+                            model_id=model_id,
+                            reason=f"multi-vendor 0-byte timeouts (latest={model_id})",
+                            all_vendors=True,
+                        )
             raise
         finally:
             if fresh_http is not None:

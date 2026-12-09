@@ -175,24 +175,26 @@ RIDDLE_STATE_USER_ADDENDUM = (
 )
 
 RIDDLE_PUN_USER_ADDENDUM = (
-    "[Audit Plesetan Dwibahasa A-D (pikir <=85 kata):]\n"
-    "1) Isi DULU 'trait_id_synonyms' (4-6 sinonim sifat soal), 'idioms' (3-5 idiom Inggris MURNI, DILARANG menyalin nama opsi Indonesia), "
-    "dan 'option_en_map' (terjemahan Inggris singkat A-D).\n"
-    "2) Cek KEDUA arah secara fonetik: (a) idiom Inggris ~ opsi A-D, dan (b) bare/'a '/'an ' + terjemahan Inggris opsi ~ 'trait_id_synonyms'. "
-    "ANTI-HALUSINASI: DILARANG mengarang plesetan palsu.\n"
-    "3) JSON wajib (urutan): trait_id_synonyms, idioms, option_en_map, pun_direction (forward_en_idiom|reverse_en_option|id_wordplay|double_meaning|literal_metaphor), "
+    "[Audit Plesetan Dwibahasa & Aksi A-D (pikir <=75 kata):]\n"
+    "1) Keluarkan DULU: letter, confidence_tier, alasan (<=12 kata Bahasa Indonesia) secepatnya.\n"
+    "2) Cek 3 mekanisme plesetan nyata (DILARANG menyalin opsi Indonesia ke idioms & DILARANG mengarang plesetan palsu): "
+    "(a) Forward idiom EN ~ opsi ID; (b) Reverse 'a '/'an '+EN opsi ~ sinonim sifat ID; "
+    "(c) _CHECK_ACTION_PUN: plesetan bunyi 1-hop frasa aksi/sifat sehari-hari Indonesia ~ opsi A-D.\n"
+    "3) Isi ringkas: letter, tier, alasan, id_syn (<=3 sinonim sifat), idioms (<=3 idiom EN murni), "
+    "en_opts (A-D Inggris singkat), pun_dir (forward|reverse|action_pun|double|literal), "
     "is_literal_metaphor, punchline_strength (EXACT_CLASSIC_PUN|PLAUSIBLE_PUN|STRETCHED_OR_LITERAL), "
-    "punchline_type, question_type='PUN_JOKE_AMBIGUOUS', confidence_tier, letter, answer, alasan (<=12 kata Bahasa Indonesia), backup_letter (!=letter), backup_reason (<=10 kata)."
+    "question_type='PUN_JOKE_AMBIGUOUS', backup_letter (!=letter), backup_reason (<=10 kata)."
 )
 
 RIDDLE_JOKE_USER_ADDENDUM = (
-    "[Audit Receh Dwibahasa A-D (pikir <=85 kata):]\n"
-    "1) Isi DULU 'trait_id_synonyms' (4-6 sinonim sifat soal), 'idioms' (3-5 idiom Inggris MURNI, DILARANG menyalin nama opsi Indonesia), "
-    "dan 'option_en_map' (terjemahan Inggris singkat A-D).\n"
-    "2) Uji pengucapan keras KEDUA arah (idiom EN ~ opsi ID, DAN 'a '/'an '+EN opsi ~ sinonim sifat ID), serta makna ganda atau komponen harfiah; DILARANG mengarang plesetan palsu.\n"
-    "3) JSON wajib (urutan): trait_id_synonyms, idioms, option_en_map, pun_direction (forward_en_idiom|reverse_en_option|id_wordplay|double_meaning|literal_metaphor), "
+    "[Audit Receh Dwibahasa & Aksi A-D (pikir <=75 kata):]\n"
+    "1) Keluarkan DULU: letter, confidence_tier, alasan (<=12 kata Bahasa Indonesia).\n"
+    "2) Uji pengucapan keras KEDUA arah (idiom EN ~ opsi ID, DAN 'a '/'an '+EN opsi ~ sinonim sifat ID), "
+    "_CHECK_ACTION_PUN (plesetan bunyi frasa aksi/sifat sehari-hari ID ~ opsi), serta makna ganda/komponen harfiah; DILARANG mengarang plesetan palsu.\n"
+    "3) Isi ringkas: letter, tier, alasan, id_syn (<=3 sinonim sifat), idioms (<=3 idiom EN murni), "
+    "en_opts (A-D Inggris singkat), pun_dir (forward|reverse|action_pun|double|literal), "
     "is_literal_metaphor, punchline_strength (EXACT_CLASSIC_PUN|PLAUSIBLE_PUN|STRETCHED_OR_LITERAL), "
-    "punchline_type, question_type='PUN_JOKE_AMBIGUOUS', confidence_tier, letter, answer, alasan (<=12 kata Bahasa Indonesia), backup_letter (!=letter), backup_reason (<=10 kata)."
+    "question_type='PUN_JOKE_AMBIGUOUS', backup_letter (!=letter), backup_reason (<=10 kata)."
 )
 
 EMOJI_VISUAL_ADDENDUM = (
@@ -468,24 +470,24 @@ def build_riddle_lateral_system_prompt(
         return "Indonesian lateral-joke solver. Think <=80 bullet words, output: LETTER. OPTION TEXT."
     return (
         "Indonesian Shopee-quiz bidirectional lateral-joke solver. Indonesian quiz riddles use cheesy wordplay "
-        "(plesetan bunyi / tebak-tebakan receh / bapak-bapak) in BOTH cross-lingual directions: "
-        "(1) Forward EN trait idiom -> sounds like ID option; (2) Reverse ID option -> EN translation (or 'a '/'an ' + EN) -> sounds like ID trait synonym, "
-        "plus ID wordplay, embedded syllables, or double-meaning dad-jokes, NOT serious metaphors.\n"
-        "ANTI-FABRICATION RULE: Fill 'trait_id_synonyms' (4-6 ID synonyms of the prompt trait), 'idioms' (3-5 PURE English idioms; NEVER copy raw Indonesian option words into 'idioms'), "
-        "and 'option_en_map' (literal concise English translation for A-D). Check ALL 4 options aloud in BOTH directions. "
-        "A pun is valid ONLY when the spoken sound closely matches and makes immediate humorous sense; NEVER invent or force fake puns.\n"
-        "Think <=70 bullet words. Emit ONLY valid JSON with this schema order:\n"
-        '{"trait_id_synonyms":["<4-6 ID synonyms of core trait>"],'
-        '"idioms":["<3-5 pure EN idioms/phrases, NEVER raw ID options>"],'
-        '"option_en_map":{"A":"<en>","B":"<en>","C":"<en>","D":"<en>"},'
-        '"pun_direction":"forward_en_idiom|reverse_en_option|id_wordplay|double_meaning|literal_metaphor",'
-        '"pun_hits":{"<letter>":"<detected phonetic/suffix pun>"},'
+        "(plesetan bunyi / tebak-tebakan receh / bapak-bapak): "
+        "(1) Forward EN trait idiom -> sounds like ID option; (2) Reverse ID option -> EN translation (or 'a '/'an ' + EN) -> sounds like ID trait synonym; "
+        "(3) _CHECK_ACTION_PUN: 1-hop Indonesian everyday action/attribute sound-alike wordplay -> option; "
+        "(4) ID wordplay, embedded syllables, or double-meaning dad-jokes, NOT serious metaphors.\n"
+        "ANTI-FABRICATION RULE: Check all 4 options aloud carefully; NEVER invent or force fake puns and NEVER copy raw Indonesian option words into 'idioms'.\n"
+        "Think <=65 bullet words. Emit ONLY valid Letter-First JSON in this exact compact order:\n"
+        '{"letter":"A|B|C|D","tier":"HIGH_LOGIC|MODERATE_UNCERTAIN|LOW_GUESS",'
+        '"alasan":"<1 natural Bahasa Indonesia sentence <=12 words>",'
+        '"answer":"<exact option text>",'
+        '"id_syn":["<=3 ID synonyms of core trait>"],'
+        '"idioms":["<=3 pure EN idioms/phrases, NEVER raw ID options>"],'
+        '"en_opts":{"A":"<en>","B":"<en>","C":"<en>","D":"<en>"},'
+        '"pun_dir":"forward|reverse|action_pun|double|literal",'
+        '"pun_hits":{"<letter>":"<detected phonetic/action pun>"},'
         '"is_literal_metaphor":false,'
         '"punchline_strength":"EXACT_CLASSIC_PUN|PLAUSIBLE_PUN|STRETCHED_OR_LITERAL",'
         '"punchline_type":"SYLLABLE_SYNONYM_PUN|LITERALIZED_COMPONENT|DOUBLE_MEANING|PHONETIC_PUN|LITERAL_OR_METAPHOR",'
-        '"question_type":"PUN_JOKE_AMBIGUOUS","confidence_tier":"HIGH_LOGIC|MODERATE_UNCERTAIN|LOW_GUESS",'
-        '"letter":"A|B|C|D","answer":"<exact option text>",'
-        '"alasan":"<1 natural Bahasa Indonesia sentence <=12 words>",'
+        '"question_type":"PUN_JOKE_AMBIGUOUS",'
         '"has_alt_interpretation":true,"alt_letter":"<competing letter or empty>",'
         '"backup_letter":"<second strongest option A-D != letter>",'
         '"backup_reason":"<1 natural Indonesian sentence <=10 words>"}'

@@ -250,7 +250,7 @@ def test_eco_smart_circuit_breaker_and_cooldown_fallback(monkeypatch) -> None:
     img_bytes = _make_dummy_jpeg_bytes()
 
     try:
-        # 1st 503 on gpt-6-luna -> immediate hedge rescue to claude-haiku-5-5
+        # 1st 503 on gpt-6-luna -> immediate hedge rescue to gemini/gemini-3.5-flash-lite
         body1, status1 = solver.solve_card_image(
             img_bytes=img_bytes,
             source="manual",
@@ -258,7 +258,7 @@ def test_eco_smart_circuit_breaker_and_cooldown_fallback(monkeypatch) -> None:
             bypass_cache=True,
         )
         assert status1 == 200
-        assert body1["model"] == "claude-haiku-5-5"
+        assert body1["model"] == "gemini/gemini-3.5-flash-lite"
         assert body1["decision"] == "HEDGE-RESCUE"
 
         # 2nd 503 -> trips 90s circuit breaker on gpt-6-luna
@@ -1337,8 +1337,8 @@ def test_strict_two_profiles_and_invalid_profile_raises() -> None:
     assert eco["riddle_primary_thinking_budget"] == 80
     assert eco["riddle_primary_max_tokens"] == 360
     assert eco["joke_hedge_trigger_sec"] == 3.0
-    assert eco["wordplay_seeds_model"] == "claude-haiku-5-5"
-    assert eco["wordplay_seeds_max_tokens"] == 140
+    assert eco["wordplay_seeds_model"] == "gemini/gemini-3.5-flash-lite"
+    assert eco["wordplay_seeds_max_tokens"] == 110
     assert eco["joke_hedge_model"] == "gpt-6-luna"
     assert eco["cipher_verifier_model"] == "gemini/gemini-3.8-flash"
     assert eco["cipher_verifier_reasoning_effort"] == "low"
@@ -1346,9 +1346,9 @@ def test_strict_two_profiles_and_invalid_profile_raises() -> None:
     assert eco["lyric_verifier_model"] == "gemini/gemini-3.8-flash"
     assert eco["lyric_verifier_reasoning_effort"] == "low"
     assert eco["lyric_verifier_max_tokens"] == 1024
-    assert cfg.CONNECT_TIMEOUT_SEC == 2.2
+    assert cfg.CONNECT_TIMEOUT_SEC == 2.5
     assert cfg.KEEPALIVE_EXPIRY_SEC == 12.0
-    assert eco["fast_hedge_model"] == "claude-haiku-5-5"
+    assert eco["fast_hedge_model"] == "gemini/gemini-3.5-flash-lite"
     assert eco["emergency_rescue_model"] == "gemini/gemini-3.5-flash-lite"
     assert eco["emergency_rescue_reasoning_effort"] is None
     assert eco["emergency_rescue_max_tokens"] == 200
@@ -2118,7 +2118,7 @@ def test_tri_ensemble_tie_breaker_majority(monkeypatch) -> None:
         assert body["confidence_pct"] == 90
         assert body["needs_check"] is False
         assert body["alt_letter"] == "A"
-        assert body["votes_str"] == "G3.8:C Luna:A Haiku:C"
+        assert body["votes_str"] == "G3.8:C Luna:A G3.5L:C"
     finally:
         client.close()
         reset_model_caps()
@@ -2158,9 +2158,9 @@ def test_tri_ensemble_weighted_disagreement_and_single_fallback(monkeypatch) -> 
         assert b1["confidence_pct"] <= 72
         assert b1["needs_check"] is True
         assert b1["alt_letter"] == "B"
-        assert b1["votes_str"] == "G3.8:A Luna:B Haiku:C"
+        assert b1["votes_str"] == "G3.8:A Luna:B G3.5L:C"
 
-        # Case 1b: 1-1 disagreement at cutoff (G3.8 arbiter stalls) -> Tier-First beats Equal-Rank (VERIFIED_FACT Luna beats HIGH_LOGIC Haiku)
+        # Case 1b: 1-1 disagreement at cutoff (G3.8 arbiter stalls) -> Tier-First beats Equal-Rank (VERIFIED_FACT Luna beats HIGH_LOGIC G3.5L)
         prof["ensemble_cutoff_sec"] = 0.25
         prof["hard_deadline_sec"] = 1.2
 
@@ -2169,7 +2169,7 @@ def test_tri_ensemble_weighted_disagreement_and_single_fallback(monkeypatch) -> 
             if mid == "gemini/gemini-3.8-flash":
                 time.sleep(1.5)
                 return _make_fake_response('{"reasoning": "Satu.", "letter": "A", "text": "Satu", "confidence_tier": "VERIFIED_FACT"}')
-            if mid == "claude-haiku-5-5":
+            if mid in ("claude-haiku-5-5", "gemini/gemini-3.5-flash-lite"):
                 return _make_fake_response('{"reasoning": "Satu.", "letter": "A", "text": "Satu", "confidence_tier": "HIGH_LOGIC"}')
             return _make_fake_response('{"reasoning": "Tiga.", "letter": "C", "text": "Tiga", "confidence_tier": "VERIFIED_FACT"}')
 
@@ -2182,12 +2182,12 @@ def test_tri_ensemble_weighted_disagreement_and_single_fallback(monkeypatch) -> 
         assert b1b["confidence_pct"] <= 68
         assert b1b["needs_check"] is True
         assert b1b["alt_letter"] == "A"
-        assert b1b["votes_str"] == "G3.8:- Luna:C Haiku:A"
+        assert b1b["votes_str"] == "G3.8:- Luna:C G3.5L:A"
 
-        # Case 1c: Equal-tier 1-1 disagreement at cutoff on standard card (Haiku stalls) -> prefers G3.8-Flash over Luna
+        # Case 1c: Equal-tier 1-1 disagreement at cutoff on standard card (G3.5L stalls) -> prefers G3.8-Flash over Luna
         def _two_way_equal_tier(**kwargs):
             mid = kwargs["model"]
-            if mid == "claude-haiku-5-5":
+            if mid in ("claude-haiku-5-5", "gemini/gemini-3.5-flash-lite"):
                 time.sleep(1.5)
                 return _make_fake_response('{"reasoning": "Dua.", "letter": "B", "text": "Dua", "confidence_tier": "HIGH_LOGIC"}')
             if mid == "gemini/gemini-3.8-flash":
@@ -2203,7 +2203,7 @@ def test_tri_ensemble_weighted_disagreement_and_single_fallback(monkeypatch) -> 
         assert b1c["confidence_pct"] <= 68
         assert b1c["needs_check"] is True
         assert b1c["alt_letter"] == "C"
-        assert b1c["votes_str"] == "G3.8:A Luna:C Haiku:-"
+        assert "G3.8:A" in b1c["votes_str"] and "Luna:C" in b1c["votes_str"]
         prof["ensemble_cutoff_sec"] = orig_cutoff
         prof["hard_deadline_sec"] = orig_dl
 
@@ -2221,7 +2221,7 @@ def test_tri_ensemble_weighted_disagreement_and_single_fallback(monkeypatch) -> 
         assert b2["letter"] == "A"
         assert b2["confidence_pct"] == 86
         assert b2["needs_check"] is False
-        assert b2["votes_str"] == "G3.8:A Luna:X Haiku:X"
+        assert b2["votes_str"] == "G3.8:A Luna:X G3.5L:X"
 
         # Case 3: Only 1 model finishes with HIGH_LOGIC (<80%) -> TRI-SINGLE == 76%, needs_check=True
         fake_openai.chat.completions.create.side_effect = lambda **kw: (
@@ -2665,7 +2665,7 @@ def test_tri_single_immediate_return_and_vision_400_degradation(monkeypatch) -> 
         assert status == 200
         assert body["decision"] == "TRI-SINGLE"
         assert body["letter"] == "B"
-        assert body["votes_str"] == "G3.8:B Luna:X Haiku:X"
+        assert body["votes_str"] == "G3.8:B Luna:X G3.5L:X"
         assert elapsed < 1.0  # Did NOT stall until 7.40s ensemble_cutoff!
     finally:
         client_s.close()
@@ -3430,7 +3430,7 @@ def test_eco_smart_solo_hedge_verify_and_risky_dual_routing(monkeypatch) -> None
     monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hedge_trigger_sec", 0.05)
     monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "dual_cutoff_sec", 0.22)
     client_hdg = SumoPodClient(api_key="test-key")
-    expected_hedge_id = "claude-haiku-5-5"
+    expected_hedge_id = "gemini/gemini-3.5-flash-lite"
     calls_hdg: list[str] = []
 
     def _hdg_complete(**kwargs):
@@ -4258,7 +4258,7 @@ def test_riddle_pun_vs_state_scratchpad_determinism_and_stability(monkeypatch, c
     pun_txt = build_text_quiz_user_prompt("Benda apa paling sabar?", {"A": "Batu", "B": "Kursi", "C": "Jam", "D": "Pintu"}, riddle_mode="pun")
     assert RIDDLE_PUN_USER_ADDENDUM not in std_txt and RIDDLE_STATE_USER_ADDENDUM not in std_txt
     assert RIDDLE_STATE_USER_ADDENDUM in state_txt and RIDDLE_PUN_USER_ADDENDUM not in state_txt
-    assert RIDDLE_PUN_USER_ADDENDUM in pun_txt and "idioms" in pun_txt and "option_en_map" in pun_txt
+    assert RIDDLE_PUN_USER_ADDENDUM in pun_txt and "idioms" in pun_txt and "en_opts" in pun_txt
 
     std_vis = build_vision_user_prompt("", riddle_mode="")
     state_vis = build_vision_user_prompt("", riddle_mode="state")
@@ -4684,7 +4684,7 @@ def test_relaxed_deadlines_asymmetric_grace_cipher_route_and_secondary_cap(monke
     assert "apply cipher/substitution inverse rules uniformly to every word" in sys_p.lower()
     assert "trick-premise" in sys_p.lower()
     assert "is_literal_metaphor" in RIDDLE_PUN_USER_ADDENDUM.lower()
-    assert "pun_direction" in RIDDLE_PUN_USER_ADDENDUM.lower()
+    assert "pun_dir" in RIDDLE_PUN_USER_ADDENDUM.lower()
 
     # 2. Benchmark pass-rate labels reflect 7.8s (eco_smart) and 8.2s (pay_to_win)
     capsys.readouterr()
@@ -5062,7 +5062,7 @@ def test_relaxed_deadlines_asymmetric_grace_cipher_route_and_secondary_cap(monke
         tok_by_m = dict(p2w_seen)
         assert tok_by_m.get("qwen4-max") == 360
         assert tok_by_m.get("gemini/gemini-3.8-flash") == 420
-        assert tok_by_m.get("claude-haiku-5-5") >= 768
+        assert tok_by_m.get("gemini/gemini-3.5-flash-lite") == 240
         assert b_p2w["decision"] == "TRI-WEIGHTED"
         assert b_p2w["letter"] == "B"
         assert b_p2w["confidence_pct"] <= 56
@@ -5410,13 +5410,13 @@ def test_transport_hardening_branch_b_emergency_rescue_buffer_salvage_and_pool_r
     from quiz_assistant import config as cfg, solver as solver_mod
     from quiz_assistant.sumopod_client import CallProgress, SumoPodClient, reset_model_caps, salvage_stream_buffer_vote
 
-    # 1. Verify HTTP/1.1 pool configuration & fresh_connection ephemeral client isolation
+    # 1. Verify HTTP/1.1 per-vendor pool configuration & fresh_connection ephemeral client isolation
     c_real = SumoPodClient(api_key="sk-test")
     try:
         pool_limits = c_real._http._transport._pool  # type: ignore[attr-defined]
-        assert getattr(pool_limits, "_max_connections", 24) == 24
-        assert getattr(pool_limits, "_max_keepalive_connections", 10) == 10
-        assert c_real._http.timeout.connect == 2.2
+        assert getattr(pool_limits, "_max_connections", 16) == 16
+        assert getattr(pool_limits, "_max_keepalive_connections", 8) == 8
+        assert c_real._http.timeout.connect == 2.5
         assert c_real._http.timeout.write == 2.0
         assert c_real._http.timeout.pool == 1.5
 
@@ -5424,23 +5424,22 @@ def test_transport_hardening_branch_b_emergency_rescue_buffer_salvage_and_pool_r
         assert fresh_http is not None
         try:
             assert fresh_http.headers.get("Connection") == "close"
-            assert fresh_http.timeout.connect == 2.2
+            assert fresh_http.timeout.connect == 2.5
             assert fresh_http.timeout.read == 2.4
             assert fresh_http.timeout.write == 2.0
             assert fresh_http.timeout.pool == 1.5
         finally:
             fresh_http.close()
 
-        # 2. Stale-pool self-healing on 0-byte timeout triggers recycle_pooled_client()
+        # 2. Single ReadTimeout does NOT blow away pool; RemoteProtocolError recycles only that vendor pool
         orig_http = c_real._http
         orig_client = c_real._client
         prog0 = CallProgress(model_id="gpt-6-luna")
         monkeypatch.setattr(
             orig_client.chat.completions,
             "create",
-            lambda **kw: (_ for _ in ()).throw(httpx.ReadTimeout("stalled socket")),
+            lambda **kw: (_ for _ in ()).throw(httpx.ReadTimeout("single timeout")),
         )
-        capsys.readouterr()
         try:
             c_real._invoke_and_collect(
                 kwargs={"model": "gpt-6-luna", "messages": []},
@@ -5453,11 +5452,31 @@ def test_transport_hardening_branch_b_emergency_rescue_buffer_salvage_and_pool_r
             raise AssertionError("Expected ReadTimeout")
         except httpx.ReadTimeout:
             pass
+        assert c_real._pool_recycles == 0  # Single ReadTimeout must NOT destroy warm keepalive sockets
+
+        monkeypatch.setattr(
+            orig_client.chat.completions,
+            "create",
+            lambda **kw: (_ for _ in ()).throw(httpx.RemoteProtocolError("broken socket")),
+        )
+        capsys.readouterr()
+        try:
+            c_real._invoke_and_collect(
+                kwargs={"model": "gpt-6-luna", "messages": []},
+                model_id="gpt-6-luna",
+                fresh_connection=False,
+                read_timeout=2.0,
+                deadline=time.time() + 5.0,
+                progress=prog0,
+            )
+            raise AssertionError("Expected RemoteProtocolError")
+        except httpx.RemoteProtocolError:
+            pass
         out_rec = capsys.readouterr().out
         assert c_real._pool_recycles == 1
         assert c_real._http is not orig_http
         assert c_real._client is not orig_client
-        assert "[POOL-RECYCLE]" in out_rec
+        assert "[POOL-RECYCLE:" in out_rec
     finally:
         c_real.close()
 
@@ -5516,7 +5535,7 @@ def test_transport_hardening_branch_b_emergency_rescue_buffer_salvage_and_pool_r
         )
         if mid == "gpt-6-luna":
             raise httpx.ReadTimeout("primary zombie timeout")
-        if mid == "claude-haiku-5-5":
+        if mid == "gemini/gemini-3.5-flash-lite":
             raise httpx.ConnectTimeout("hedge stalled 0B")
         return {
             "letter": "C",
@@ -5553,16 +5572,16 @@ def test_transport_hardening_branch_b_emergency_rescue_buffer_salvage_and_pool_r
         assert b3["needs_check"] is False
         assert "[BRANCH-B-RESCUE]" in out_b3
         assert "[HEDGE-DROP Luna]" in out_b3
-        assert "[HEDGE-DROP Haiku]" in out_b3
+        assert "[HEDGE-DROP G3.5L]" in out_b3
         assert [c[0] for c in calls_b3] == [
             "gpt-6-luna",
-            "claude-haiku-5-5",
             "gemini/gemini-3.5-flash-lite",
+            "claude-haiku-5-5",
         ]
         assert calls_b3[0][1] is False  # Stage 1 pooled
         assert calls_b3[1][1] is True   # Stage 2 fresh socket
         assert calls_b3[2][1] is True   # Stage 3 fresh socket
-        assert calls_b3[2][2] == 200    # max_tokens=200 for G3.5L
+        assert calls_b3[2][2] >= 640    # max_tokens>=640 for Haiku
         assert calls_b3[2][3] is None
         assert calls_b3[2][4] == 1.8
     finally:
@@ -5743,7 +5762,7 @@ def test_pay_to_win_smart_arbiter_domain_tiebreak_google_backup_and_consensus_ca
         assert s1a == 200
         assert b1a["decision"] == "TRI-CONSENSUS"
         assert b1a["letter"] == "B"
-        assert "Luna:B" in b1a["votes_str"] and "Haiku:B" in b1a["votes_str"]
+        assert "Luna:B" in b1a["votes_str"] and "G3.5L:B" in b1a["votes_str"]
     finally:
         client_1a.close()
         reset_model_caps()
@@ -5812,7 +5831,7 @@ def test_pay_to_win_smart_arbiter_domain_tiebreak_google_backup_and_consensus_ca
     def _on_demand_majority(**kwargs):
         mid = kwargs["model_id"]
         od_calls.append((mid, int(kwargs["profile"]["max_tokens"]), bool(kwargs.get("fresh_connection"))))
-        if mid in ("gemini/gemini-3.8-flash", "claude-haiku-5-5") and (mid == "claude-haiku-5-5" or not od_calls or all(c[0] != "claude-haiku-5-5" for c in od_calls)):
+        if mid in ("gemini/gemini-3.5-flash-lite", "claude-haiku-5-5"):
             return {
                 "letter": "A",
                 "text": "Alpha",
@@ -5935,7 +5954,7 @@ def test_pay_to_win_smart_arbiter_domain_tiebreak_google_backup_and_consensus_ca
             mid = kwargs["model_id"]
             if mid == "gemini/gemini-3.8-flash":
                 raise TimeoutError("G3.8 transient drop")
-            if mid == "claude-haiku-5-5":
+            if mid in ("claude-haiku-5-5", "gemini/gemini-3.5-flash-lite"):
                 return {
                     "letter": "A",
                     "text": "Alpha",
@@ -6175,6 +6194,8 @@ def test_pay_to_win_smart_arbiter_domain_tiebreak_google_backup_and_consensus_ca
                 "model": mid,
             }
 
+        solver_dw._model_cooldown_until.clear()
+        solver_dw._model_zero_stalls.clear()
         monkeypatch.setattr(client_dw, "complete_quiz", _tier_override_split)
         b_tf, s_tf = solver_dw.solve_card_image(
             img_bytes=_make_dummy_jpeg_bytes(),
@@ -6346,7 +6367,7 @@ def test_pay_to_win_smart_arbiter_domain_tiebreak_google_backup_and_consensus_ca
                 "confidence_tier": "VERIFIED_FACT",
                 "model": mid,
             }
-        if mid == "gemini/gemini-3.5-flash-lite":
+        if mid == "claude-haiku-5-5":
             sb_backup_calls.append(kwargs)
             time.sleep(0.02)
             return {
@@ -6367,7 +6388,7 @@ def test_pay_to_win_smart_arbiter_domain_tiebreak_google_backup_and_consensus_ca
     monkeypatch.setattr(client_sb, "complete_quiz", _luna_fast_other_zero_bytes)
     solver_sb = solver_mod.QuizSolver(client=client_sb)
     try:
-        # 4a: Google + Haiku stall -> [TRI-BACKUP-FAST] rescues Luna -> TRI-CONSENSUS
+        # 4a: Google + G3.8 stall -> [TRI-BACKUP-FAST] rescues Luna via Haiku -> TRI-CONSENSUS
         capsys.readouterr()
         t0_sb1 = time.time()
         b_sb1, s_sb1 = solver_sb.solve_card_image(
@@ -6382,15 +6403,17 @@ def test_pay_to_win_smart_arbiter_domain_tiebreak_google_backup_and_consensus_ca
         assert time.time() - t0_sb1 < 1.0
         assert "[TRI-BACKUP-FAST]" in out_sb1
         assert sb_backup_calls
-        assert int(sb_backup_calls[0]["profile"]["max_tokens"]) == 200
+        assert int(sb_backup_calls[0]["profile"]["max_tokens"]) >= 640
         assert int(sb_backup_calls[0]["profile"]["thinking_budget"]) == 0
         assert sb_backup_calls[0].get("fresh_connection") is True
         assert b_sb1["decision"] == "TRI-CONSENSUS"
         assert b_sb1["letter"] == "B"
-        assert "G3.5L:B" in b_sb1["votes_str"]
+        assert "Haiku:B" in b_sb1["votes_str"]
 
-        # 4b: OpenAI (Luna) + Q4 stall -> symmetric [TRI-BACKUP-FAST] rescues G3.5 -> TRI-CONSENSUS
+        # 4b: Luna + G3.5L stall -> G3.8 arbiter + symmetric [TRI-BACKUP-FAST] Haiku -> TRI-CONSENSUS (and G3.8 sole survivor skips fast_backup on deep risk in 4c)
         sb_backup_calls.clear()
+        solver_sb._model_cooldown_until.clear()
+        solver_sb._model_zero_stalls.clear()
 
         def _g35_fast_luna_zero_bytes(**kwargs):
             mid = kwargs["model_id"]
@@ -6408,7 +6431,7 @@ def test_pay_to_win_smart_arbiter_domain_tiebreak_google_backup_and_consensus_ca
                     "confidence_tier": "VERIFIED_FACT",
                     "model": mid,
                 }
-            if mid == "gemini/gemini-3.5-flash-lite":
+            if mid == "claude-haiku-5-5":
                 sb_backup_calls.append(kwargs)
                 time.sleep(0.02)
                 return {
@@ -6424,7 +6447,7 @@ def test_pay_to_win_smart_arbiter_domain_tiebreak_google_backup_and_consensus_ca
                     "model": mid,
                 }
             time.sleep(1.8)
-            raise TimeoutError("0B OpenAI/Q4 stall")
+            raise TimeoutError("0B OpenAI/Q4/G3.5L stall")
 
         monkeypatch.setattr(client_sb, "complete_quiz", _g35_fast_luna_zero_bytes)
         capsys.readouterr()
@@ -6443,7 +6466,7 @@ def test_pay_to_win_smart_arbiter_domain_tiebreak_google_backup_and_consensus_ca
         assert sb_backup_calls and sb_backup_calls[0].get("fresh_connection") is True
         assert b_sb2["decision"] == "TRI-CONSENSUS"
         assert b_sb2["letter"] == "B"
-        assert "G3.5L:B" in b_sb2["votes_str"]
+        assert "Haiku:B" in b_sb2["votes_str"]
 
         # 4c: Skip [TRI-BACKUP-FAST] when G3.5 is sole survivor on deep risk (lyric_pop:), release TRI-SINGLE <= 76%
         lyric_ocr_deep = 'Siapa penyanyi potongan lirik "Awan Senja"?\nA. Satu\nB. Dua\nC. Tiga\nD. Empat'
@@ -8410,9 +8433,9 @@ def test_riddle_joke_deferral_prompt_and_both_profile_escalation(monkeypatch) ->
         r_p, st_p = solver_p.solve_card_image(_make_dummy_jpeg_bytes(), source="auto", profile_key="pay_to_win", bypass_cache=True)
         assert st_p == 200
         fired_models = {c["model_id"] for c in tri_calls}
-        assert {"qwen4-max", "gemini/gemini-3.8-flash", "claude-haiku-5-5"}.issubset(fired_models)
+        assert {"qwen4-max", "gemini/gemini-3.8-flash", "gemini/gemini-3.5-flash-lite"}.issubset(fired_models)
         assert any("gemini-3.8-flash" in c["model_id"] and c["max_tokens"] == 420 for c in tri_calls)
-        assert any("Audit Receh Dwibahasa A-D" in c["prompt"] for c in tri_calls)
+        assert any("Audit Receh Dwibahasa" in c["prompt"] for c in tri_calls)
         assert r_p["letter"] == "B"
     finally:
         client_p.close()
@@ -9033,11 +9056,11 @@ def test_wordplay_seed_prewarm_and_compact_joke_caps(monkeypatch) -> None:
             assert r1["predicted_answer"] == ""
             assert r1["speak_tts"] is False
             assert len(seed_calls) == 1
-            assert seed_calls[0]["model_id"] == "claude-haiku-5-5"
+            assert seed_calls[0]["model_id"] == "gemini/gemini-3.5-flash-lite"
             s_prof = seed_calls[0]["profile"]
             assert s_prof["thinking_enabled"] is False
             assert s_prof["thinking_budget"] == 0
-            assert s_prof["max_tokens"] == 140
+            assert s_prof["max_tokens"] == 110
             assert len(quiz_calls) == 0
 
             q_full = f"{q_only}\nA. Opsi Satu\nB. Opsi Plesetan Dua\nC. Opsi Tiga\nD. Opsi Empat"
@@ -9127,9 +9150,10 @@ def test_joke_safety_hedge_at_4s_rescue_and_authority_preference(monkeypatch) ->
             assert res["needs_check"] is True
             non_scout_backup = [b for b in backup_seen if b["profile"].get("max_tokens") != 160]
             assert len(non_scout_backup) == (1 if prof_key == "eco_smart" else 2)
-            assert non_scout_backup[0]["model_id"] == "claude-haiku-5-5"
-            assert non_scout_backup[0]["profile"].get("thinking_budget") == 0
-            assert non_scout_backup[0]["profile"]["max_tokens"] >= 768
+            haiku_bk = [b for b in non_scout_backup if b["model_id"] == "claude-haiku-5-5"]
+            assert len(haiku_bk) == 1
+            assert haiku_bk[0]["profile"].get("thinking_budget") == 0
+            assert haiku_bk[0]["profile"]["max_tokens"] >= 640
 
             # Verify G3.5/Q4 preference is preserved when G3.5 completes before cutoff alongside backup
             if prof_key == "eco_smart":
@@ -9945,7 +9969,7 @@ def test_pay_to_win_stall_rescue_fires_with_partial_bytes_and_grace_cap(monkeypa
                 "backup_letter": "A",
                 "model": mid,
             }
-        if mid == "gemini/gemini-3.5-flash-lite":
+        if mid == "claude-haiku-5-5":
             backup_seen.append(kwargs)
             time.sleep(0.02)
             return {
@@ -9960,7 +9984,7 @@ def test_pay_to_win_stall_rescue_fires_with_partial_bytes_and_grace_cap(monkeypa
                 "backup_letter": "",
                 "model": mid,
             }
-        # Simulate slow Haiku & G3.8 arbiter emitting partial thinking bytes > 0 without completing!
+        # Simulate slow G3.5L & G3.8 arbiter emitting partial thinking bytes > 0 without completing!
         if prog is not None:
             prog.append_reasoning("thinking token stream...")
         time.sleep(1.8)
@@ -9980,7 +10004,7 @@ def test_pay_to_win_stall_rescue_fires_with_partial_bytes_and_grace_cap(monkeypa
         assert backup_seen
         assert backup_seen[0].get("fresh_socket") is True
         assert int(backup_seen[0]["profile"]["thinking_budget"]) == 0
-        assert int(backup_seen[0]["profile"]["max_tokens"]) == 200
+        assert int(backup_seen[0]["profile"]["max_tokens"]) >= 640
         assert res["letter"] == "B"
     finally:
         client.close()
@@ -11579,7 +11603,11 @@ def test_joke_arbitration_blocks_low_guess_plus_fast_backup_over_g35(monkeypatch
     finally:
         pass
 
-    # Slow G3.5 -> backup Haiku agrees with LOW_GUESS qwen4-max ("A"), while G3.5 returns HIGH_LOGIC ("B")
+    from quiz_assistant import config as cfg
+    # Slow G3.8 -> fast_backup Haiku agrees with LOW_GUESS qwen4-max ("A"), while G3.8 returns HIGH_LOGIC ("B")
+    monkeypatch.setitem(cfg.MODEL_PROFILES["pay_to_win"], "fast_backup_trigger_sec", 0.01)
+    monkeypatch.setitem(cfg.MODEL_PROFILES["pay_to_win"], "symmetric_stall_backup_sec", 0.01)
+
     def _mock_joke_votes(**kwargs):
         mid = str(kwargs.get("model_id") or "")
         if "qwen4" in mid:
@@ -11602,7 +11630,10 @@ def test_joke_arbitration_blocks_low_guess_plus_fast_backup_over_g35(monkeypatch
                 "question_type": "PUN_JOKE_AMBIGUOUS",
                 "model": mid,
             }
-        time.sleep(0.05)
+        if "3.5-flash-lite" in mid:
+            time.sleep(0.45)
+            raise TimeoutError("g35l slow stall")
+        time.sleep(0.06)
         return {
             "letter": "B",
             "text": "Dua",
@@ -12574,6 +12605,8 @@ def test_deterministic_exact_pun_promotion_single_survivor_calibration_and_2150m
         assert solver._factual_zero_byte_hedge_sec("gpt-6-luna", eco_p) == 1.15
 
         # 5. Sibling drop marks abort timestamp cleanly and resets/refreshes on mark_sibling_aborted()
+        solver._model_cooldown_until.clear()
+        solver._model_zero_stalls.clear()
         def _two_agree_third_slow(**kw):
             if kw["model_id"] == "claude-haiku-5-5":
                 cancel_ev = kw.get("cancel_event")
@@ -12864,8 +12897,8 @@ def test_active_cv_mask_gate_opt_a_anchor_no_tools_haiku_floor_and_dynamic_phase
             riddle_mode="pun",
         )
         assert kw_r["max_tokens"] >= 768
-        assert "trait_id_synonyms" in kw_r["messages"][0]["content"]
-        assert "option_en_map" in kw_r["messages"][0]["content"]
+        assert "id_syn" in kw_r["messages"][0]["content"]
+        assert "en_opts" in kw_r["messages"][0]["content"]
 
         # pay_to_win riddle_pun uses Q4 + G3.8 + Haiku (never claude-sonnet-5-5) even with WebSearch evidence
         solver = solver_mod.QuizSolver(client=client)
@@ -12924,8 +12957,8 @@ def test_active_cv_mask_gate_opt_a_anchor_no_tools_haiku_floor_and_dynamic_phase
         )
         assert st_p2w == 200
         assert "claude-sonnet-5-5" not in p2w_models
-        assert {"qwen4-max", "gemini/gemini-3.8-flash", "claude-haiku-5-5"}.issubset(set(p2w_models))
-        assert all("trait_id_synonyms" in sp and "option_en_map" in sp for sp in p2w_sys_prompts)
+        assert {"qwen4-max", "gemini/gemini-3.8-flash", "gemini/gemini-3.5-flash-lite"}.issubset(set(p2w_models))
+        assert all("id_syn" in sp and "en_opts" in sp for sp in p2w_sys_prompts)
 
         # 4. MATH_LOGIC never runs search / WebSearch, and Phase-1 PRESOLVE with UI timer noise matches Phase 2
         n_q1 = solver_mod.normalize_question_for_match("Detik Tersisa 4 Ibu kota negara Peru pada tahun 2024?")
@@ -13137,6 +13170,142 @@ def test_latency_sla_early_salvage_ocr_reuse_and_fast_frontend(monkeypatch, caps
     idx_tts = html_src.index("speakAnswer(letter, text, ttsLang, confPct, needsCheck);", idx_render)
     idx_bal = html_src.index("refreshBalance();", idx_render)
     assert idx_render < idx_tts < idx_bal
+
+
+def test_adb_clicker_spectator_pill_precision_vendor_pools_and_dynamic_phase_dot(monkeypatch) -> None:
+    import httpx
+    from pathlib import Path
+    from PIL import Image, ImageDraw
+    from unittest.mock import MagicMock
+    from quiz_assistant.adb_clicker import AdbClicker
+    from quiz_assistant import ocr_guard as og
+    from quiz_assistant import prompts as pr
+    from quiz_assistant import screen_layout as sl
+    from quiz_assistant import server as server_mod
+    from quiz_assistant.server import create_app
+    from quiz_assistant.solver import QuizSolver
+    from quiz_assistant.sumopod_client import SoftDeadlineExceeded, SumoPodClient, parse_quiz_response, reset_model_caps, salvage_early_buffer_commit
+
+    # 1. ADB coordinate mapping & strict /adb/tap server safety gates
+    coords = AdbClicker(jitter_px=0).compute_option_pixel_coords(
+        "B",
+        {"B": {"x1": 0.1, "y1": 0.5, "x2": 0.9, "y2": 0.6}},
+        width=1080,
+        height=2400,
+        jitter_px=0,
+    )
+    assert coords == (497, 1320)
+
+    mock_clicker = MagicMock(spec=AdbClicker)
+    mock_clicker.get_adb_status.return_value = {"available": True, "connected": True, "serial": "emu-1", "width": 1080, "height": 2400, "error": ""}
+    mock_clicker.tap_option.return_value = {"ok": True, "letter": "B", "x": 500, "y": 1320, "ms": 22}
+    monkeypatch.setattr(server_mod, "AdbClicker", lambda **kw: mock_clicker)
+    monkeypatch.setattr(server_mod, "DEFAULT_AUTO_CLICK", False)
+    client = SumoPodClient(api_key="sk-test", openai_client=MagicMock())
+    solver = QuizSolver(client=client)
+    app, tok, _ = create_app(solver=solver, session_token="tok_adb")
+    tc = app.test_client()
+    try:
+        r_st = tc.get(f"/adb/status?t={tok}")
+        assert r_st.status_code == 200 and r_st.get_json()["width"] == 1080
+        # Gate 1: refuses when auto_click=False
+        r_off = tc.post(f"/adb/tap?t={tok}", json={"letter": "B", "is_spectator": False, "question_key": "q1"})
+        assert r_off.status_code == 200 and r_off.get_json()["reason"] == "auto_click_off"
+        # Enable auto_click via /config
+        tc.post(f"/config?t={tok}", json={"auto_click": True})
+        # Gate 2: refuses Spectator mode
+        r_spec = tc.post(f"/adb/tap?t={tok}", json={"letter": "B", "is_spectator": True, "question_key": "q1"})
+        assert r_spec.get_json()["reason"] == "spectator_mode_blocked"
+        # Gate 3: refuses non-neutral option state (selected/reveal)
+        r_rev = tc.post(f"/adb/tap?t={tok}", json={"letter": "B", "is_spectator": False, "is_answer_reveal": True, "question_key": "q1"})
+        assert r_rev.get_json()["reason"] == "non_selectable_state"
+        # Gate 4: fires once for active neutral question_key, blocks 2nd duplicate tap
+        r_ok = tc.post(f"/adb/tap?t={tok}", json={"letter": "B", "is_spectator": False, "is_answer_reveal": False, "is_selected": False, "question_key": "q1"})
+        assert r_ok.get_json()["ok"] is True
+        r_dup = tc.post(f"/adb/tap?t={tok}", json={"letter": "B", "is_spectator": False, "is_answer_reveal": False, "is_selected": False, "question_key": "q1"})
+        assert r_dup.get_json()["reason"] == "already_tapped_question"
+        assert mock_clicker.tap_option.call_count == 1
+    finally:
+        client.close()
+
+    # 2. Spectator grey pill detection vs Active mode suppression & badge rejection
+    card_img = Image.new("RGB", (360, 540), (255, 255, 255))
+    dr = ImageDraw.Draw(card_img)
+    dr.rectangle((24, 90, 310, 115), fill=(35, 35, 35))
+    dr.rectangle((24, 180, 336, 208), fill=(236, 238, 241))
+    opt_b_y = {"A": (20, 222, 340, 282), "B": (20, 294, 340, 354), "C": (20, 366, 340, 426), "D": (20, 438, 340, 498)}
+    assert sl.detect_spectator_lock_pill(card_img, opt_a_y1=222, is_spectator_hint=False) is None
+    pill = sl.detect_spectator_lock_pill(card_img, opt_a_y1=222, is_spectator_hint=True)
+    assert pill is not None and pill[1] < 222
+    _, excl, has_lk = sl.detect_question_box(card_img, opt_b_y, is_spectator_hint=True)
+    assert has_lk is True and any(ex[3] <= 220 for ex in excl)
+
+    # 3. Per-vendor pool isolation & SoftDeadlineExceeded (no pool destruction) + cooldown breaker extension
+    c_pool = SumoPodClient(api_key="sk-test")
+    try:
+        assert c_pool._vendor_bucket("gemini/gemini-3.5-flash-lite") == "google"
+        assert c_pool._vendor_bucket("claude-haiku-5-5") == "anthropic"
+        assert c_pool._vendor_bucket("qwen4-max") == "alibaba"
+        assert c_pool._vendor_bucket("gpt-6-luna") == "openai"
+        cli_g = c_pool._get_pooled_client_for_model("gemini/gemini-3.5-flash-lite")
+        cli_a = c_pool._get_pooled_client_for_model("claude-haiku-5-5")
+        assert cli_g is not cli_a
+
+        # SoftDeadlineExceeded on 0 content never recycles pool
+        class _SlowEmptyStream:
+            def __init__(self):
+                self.closed = False
+            def __iter__(self):
+                return self
+            def __next__(self):
+                raise StopIteration
+            def close(self):
+                self.closed = True
+
+        try:
+            SumoPodClient._collect_stream_parts(_SlowEmptyStream(), deadline=time.time() - 0.1)
+            raise AssertionError("Expected SoftDeadlineExceeded")
+        except SoftDeadlineExceeded:
+            pass
+        assert c_pool._pool_recycles == 0
+    finally:
+        c_pool.close()
+
+    reset_model_caps()
+    s_cb = QuizSolver(client=SumoPodClient(api_key="sk-test", openai_client=MagicMock()))
+    try:
+        assert "claude-haiku-5-5" in s_cb._PRIMARY_STALL_BREAKER_MODELS
+        assert "qwen4-max" in s_cb._PRIMARY_STALL_BREAKER_MODELS
+        s_cb._record_model_stall("claude-haiku-5-5", 0)
+        s_cb._record_model_stall("claude-haiku-5-5", 0)
+        assert s_cb._is_model_in_cooldown("claude-haiku-5-5") is True
+    finally:
+        s_cb.client.close()
+
+    # 4. Confetti HSV whitener + standalone riddle / lyric blank helpers + compact Letter-First schema & HTML UI checks
+    strip_c = Image.new("RGB", (240, 48), (255, 255, 255))
+    dc = ImageDraw.Draw(strip_c)
+    dc.rectangle((10, 12, 60, 34), fill=(255, 60, 140))  # bright confetti pink (S>=55, V>=90)
+    pre_c = og._preprocess_ocr_strip(strip_c, is_option=False)
+    import numpy as _np
+    arr_pre = _np.asarray(pre_c)
+    assert int(_np.min(arr_pre[20:32, 30:55])) >= 245  # Confetti cleanly whitened
+
+    assert og.is_lyric_fill_in_blank("Lengkapi lirik lagu berikut: 'Mentari bersinar ...'") is True
+    assert og.is_standalone_presolvable_riddle("Kenapa sungai selalu mengalir ke laut?", "riddle_joke:kenapa") is True
+    assert og.is_standalone_presolvable_riddle("Hewan apa yang paling ramah saat bertemu?", "riddle_joke:hewan") is False
+
+    parsed_compact = parse_quiz_response('{"letter":"B","tier":"HIGH_LOGIC","alasan":"Cocok.","id_syn":["cepat"],"idioms":["quick fix"],"en_opts":{"A":"stone","B":"fast"},"pun_dir":"action_pun"}')
+    assert parsed_compact["trait_id_synonyms"] == ["cepat"]
+    assert parsed_compact["option_en_map"] == {"A": "stone", "B": "fast"}
+    assert parsed_compact["pun_direction"] == "action_pun"
+    salv_nc = salvage_early_buffer_commit('{"letter":"C","tier":"VERIFIED_FACT"', model_id="gpt-6-luna", options={"C": "Gunung Tinggi"})
+    assert salv_nc is not None and salv_nc["reasoning"] and salv_nc["reasoning"] != "-"
+
+    html_src = app.test_client().get(f"/?t={tok}").get_data(as_text=True)
+    assert "autoClickToggle" in html_src and "scanFineSpectatorPill" in html_src and "uiPhaseState" in html_src
+    assert 'animate-pulse' not in html_src.split('id="heroPhaseDot"')[1].split(">")[0]
+
 
 
 

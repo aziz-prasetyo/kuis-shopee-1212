@@ -148,12 +148,12 @@ def _clean_leading_option_artifacts(text: str) -> str:
     s = (text or "").strip()
     if not s:
         return s
-    m_signed_num = re.match(r"^(?:[_\s–—|~•·]+)([+-]\d.*)$", s)
+    m_signed_num = re.match(r"^(?:[_\s\u2013\u2014|~•·]+)([+-]\d.*)$", s)
     if m_signed_num:
         return m_signed_num.group(1).strip()
     if re.match(r"^[+-]\s*\d", s):
         return s
-    stripped = re.sub(r"^[\s_\-–—|~•·]+", "", s).strip()
+    stripped = re.sub(r"^[\s_\-\u2013\u2014|~•·]+", "", s).strip()
     return stripped if stripped else s
 
 
@@ -819,7 +819,7 @@ _UI_NOISE_LINE_RE = re.compile(
     r"soal\s+\d+\s*/\s*\d+|pemain saat ini|potensi|kuis shopee|sm-a\d+|koin\s*:)",
     re.I,
 )
-_PROGRESS_BAR_NOISE_RE = re.compile(r"(?:^[\W_1lI\s]{3,}$|[-—–_=~]{4,})")
+_PROGRESS_BAR_NOISE_RE = re.compile(r"(?:^[\W_1lI\s]{3,}$|[-\u2014\u2013_=~]{4,})")
 _OPTION_LINE_RE = re.compile(r"^(?:[A-Da-d][\.\)\:\-]|(?:[A-D]{2}|[B-D]|Cc|c|A))\s+\S+")
 
 
@@ -1202,6 +1202,45 @@ def is_joke_riddle(risk_reason: str, question_text: str = "") -> bool:
     if low.startswith(("riddle_joke:", "riddle_pun:", "riddle:")):
         return True
     return bool(detect_riddle_joke(question_text))
+
+
+_LYRIC_FILL_BLANK_RE = re.compile(
+    r"(?:\b(?:sambung|lengkapi|lanjutan|teruskan|penggalan|potongan)\s+lirik\b"
+    r"|\blirik\s+lagu\b[^?\n]{0,45}(?:_{2,}|\.{3,}|…|\.\s*\.\s*\.|lengkapi|sambung|lanjutan)"
+    r"|(?:['\"“‘][^'\"”’]{6,}(?:_{2,}|\.{3,}|…)[^'\"”’]*['\"”’]))",
+    re.I,
+)
+_RIDDLE_SUPERLATIVE_OPTION_RE = re.compile(
+    r"\b(?:paling|ter\w{3,})\s+(?:berat|ringan|jauh|dekat|siap|lama|cepat|tinggi|rendah|"
+    r"rendah\s+hati|ramah|besar|kecil|manis|pahit|kuat|sabar|malas|rajin|lucu|aneh|"
+    r"setia|nakal|jujur|baper|galau|takut|berani|pintar|bahagia|sedih|mahal|murah|tajam)\b",
+    re.I,
+)
+
+
+def is_lyric_fill_in_blank(question_text: str) -> bool:
+    """Return True for lyric fill-in-the-blank prompts suitable for Phase-1 web search + presolve."""
+    flat = re.sub(r"\s+", " ", strip_spectator_banner_text(question_text or "")).strip()
+    if not flat:
+        return False
+    return bool(_LYRIC_FILL_BLANK_RE.search(flat))
+
+
+def is_standalone_presolvable_riddle(question_text: str, risk_reason: str = "") -> bool:
+    """Return True for standalone logic/paradox riddle_joke (not option-dependent or superlative-over-options)."""
+    low = str(risk_reason or "").strip().lower()
+    if low.startswith(("riddle_pun:", "riddle_state:")):
+        return False
+    if not low.startswith("riddle_joke:"):
+        return False
+    flat = re.sub(r"\s+", " ", strip_spectator_banner_text(question_text or "")).strip()
+    if not flat or is_option_dependent_question(flat):
+        return False
+    if _RIDDLE_SUPERLATIVE_OPTION_RE.search(flat):
+        return False
+    if _RIDDLE_JOKE_CATEGORY_RE.search(flat) and re.search(r"\byang\s+(?:paling|sering|selalu|suka)\b", flat, re.I):
+        return False
+    return True
 _TRIVIAL_BARE_ARITH_RE = re.compile(
     r"^(?:q\s*:\s*)?(?:berapa(?:\s+hasil(?:\s+dari)?)?|hasil(?:\s+dari)?)\s*\d+(?:[.,]\d+)?\s*[x×\*\/\+\-\:÷]\s*\d+(?:[.,]\d+)?\s*\??$",
     re.I,
@@ -1869,8 +1908,24 @@ def _preprocess_ocr_strip(
     low_contrast_boost: bool = False,
     is_option: bool = False,
 ) -> Image.Image:
-    """Upscale (2x+ bicubic >=44px on Block-2 options, 3x Lanczos otherwise), adaptive contrast boost, + 14px pad."""
-    gray = crop_rgb.convert("L")
+    """Clean confetti/chrome, upscale (2x+ bicubic >=44px on Block-2 options, 3x Lanczos otherwise), contrast boost, + 14px pad."""
+    arr_rgb = np.asarray(crop_rgb.convert("RGB"), dtype=np.uint8).copy()
+    ch_c, cw_c = arr_rgb.shape[:2]
+    cmax = arr_rgb.max(axis=2)
+    cmin = arr_rgb.min(axis=2)
+    delta = cmax - cmin
+    confetti_mask = (delta.astype(np.int32) * 255 >= 55 * np.maximum(1, cmax.astype(np.int32))) & (cmax >= 90)
+    if (not is_option) and cw_c >= 100 and ch_c >= 12:
+        # Whiten only faint light/colored edge noise at outer 2% L/R margins without ever erasing dark text ink
+        trim_x = max(1, int(round(cw_c * 0.02)))
+        edge_light = cmin >= 140
+        confetti_mask[:, :trim_x] |= edge_light[:, :trim_x]
+        confetti_mask[:, -trim_x:] |= edge_light[:, -trim_x:]
+    if is_option and cw_c >= 40:
+        badge_guard_x = max(0, min(cw_c, int(round(cw_c * 0.13))))
+        confetti_mask[:, :badge_guard_x] = False
+    arr_rgb[confetti_mask] = 255
+    gray = Image.fromarray(arr_rgb, mode="RGB").convert("L")
     w, h = gray.size
     if is_option:
         scale = max(3 if h < 64 else 2, math.ceil(44.0 / max(1, h)))

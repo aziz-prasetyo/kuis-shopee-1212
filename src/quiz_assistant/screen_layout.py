@@ -782,7 +782,7 @@ def detect_spectator_lock_pill(
     )
     is_banner_row = (
         (((band_g <= min(245.0, bg_luma - 4.0)) & (band_chr < 15)).mean(axis=1) >= 0.70)
-        & (is_light_grey.mean(axis=1) >= 0.35)
+        & (is_light_grey.mean(axis=1) >= 0.15)
         & (band_chr.mean(axis=1) < 15.0)
     )
 
@@ -803,13 +803,27 @@ def detect_spectator_lock_pill(
         patch_chr = band_chr[by1 - scan_top : by2 - scan_top]
         p75_luma = float(np.percentile(patch_g, 75))
         med_luma = float(np.median(patch_g))
+        # Reject bands that contain a left Option-A square badge (x=5%..12%)
+        bx0, bx1 = max(0, int(w * 0.05)), max(1, int(w * 0.12))
+        badge_rgb = arr[by1:by2, bx0:bx1].astype(np.int16)
+        badge_chr = float((badge_rgb.max(axis=2) - badge_rgb.min(axis=2)).mean()) if badge_rgb.size else 0.0
+        # Require clean lighter card gap above/below pill when space exists
+        gap_above = float(np.median(gray[max(0, by1 - 4) : max(1, by1 - 1), x0:x1])) if by1 >= 4 else 255.0
+        gap_below = float(np.median(gray[min(h - 1, by2 + 1) : min(h, by2 + 4), x0:x1])) if by2 + 3 < h else 255.0
         if (
-            0.025 <= bh_pct <= 0.080
-            and 218.0 <= p75_luma <= 245.0
-            and 200.0 <= med_luma <= 245.0
+            0.022 <= bh_pct <= 0.085
+            and 216.0 <= p75_luma <= 246.0
+            and 200.0 <= med_luma <= 246.0
             and float(patch_chr.mean()) < 15.0
+            and badge_chr < 18.0
+            and gap_above >= min(244.0, med_luma + 3.0)
+            and gap_below >= min(244.0, med_luma + 3.0)
         ):
-            return by1, by2
+            pad_y = max(1, int(round(h * 0.002)))
+            p_top = max(0, by1 - pad_y)
+            p_bot = min((opt_a_y1 - max(2, int(round(h * 0.004)))) if opt_a_y1 is not None else h, by2 + pad_y)
+            if p_bot > p_top + 4:
+                return p_top, p_bot
     return None
 
 
@@ -832,9 +846,10 @@ def detect_question_box(
     # Bottom boundary q_y2: exact [pill_top, pill_bot] of Spectator neutral-grey lock pill strictly above Option A
     q_y2 = max(12, opt_a_y1 - 2)
     pill_span = detect_spectator_lock_pill(rgb, opt_a_y1=opt_a_y1, cal=cal, is_spectator_hint=is_spectator_hint)
+    min_pill_opt_gap = max(2, int(round(h * 0.004)))
     if pill_span is not None:
         spec_top, spec_bot = pill_span
-        if spec_bot > spec_top + 3:
+        if spec_bot > spec_top + 3 and (spec_bot + min_pill_opt_gap) <= opt_a_y1:
             excluded.append((int(w * 0.05), spec_top, int(w * 0.95), spec_bot))
             has_lock_banner = True
             q_y2 = max(12, spec_top - 1)

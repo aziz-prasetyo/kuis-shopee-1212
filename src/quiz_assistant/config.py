@@ -668,7 +668,7 @@ def _resolve_hard_deadline_sec(env_key: str, default_val: float = 5.2) -> float:
     return max(4.0, min(7.8, val))
 
 
-CONNECT_TIMEOUT_SEC = 2.2
+CONNECT_TIMEOUT_SEC = 2.5
 HARD_DEADLINE_SEC = _resolve_hard_deadline_sec("QUIZ_HARD_DEADLINE_SEC", 5.2)
 PAY_TO_WIN_HARD_DEADLINE_SEC = _resolve_hard_deadline_sec("QUIZ_PAY_TO_WIN_HARD_DEADLINE_SEC", HARD_DEADLINE_SEC)
 ENSEMBLE_CUTOFF_SEC = min(
@@ -747,6 +747,14 @@ DEFAULT_STOP_ON_SPECTATOR = os.getenv("QUIZ_STOP_ON_SPECTATOR", "false").strip()
     "yes",
 )
 
+DEFAULT_AUTO_CLICK = os.getenv("QUIZ_AUTO_CLICK", "false").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+)
+DEFAULT_ADB_SERIAL = os.getenv("QUIZ_ADB_SERIAL", "").strip()
+DEFAULT_ADB_PATH = os.getenv("QUIZ_ADB_PATH", "").strip()
+
 
 def resolve_force_ipv4(raw_value: str | bool | None = None) -> bool:
     """Resolve QUIZ_FORCE_IPV4 (default True on Linux/WSL2; set 0/false/off to disable)."""
@@ -793,10 +801,10 @@ MODEL_PROFILES: dict[str, dict[str, Any]] = {
         "lyric_verifier_model": "gemini/gemini-3.8-flash",
         "emoji_verifier_model": "gemini/gemini-3.8-flash",
         "pop_culture_verifier_model": "gemini/gemini-3.8-flash",
-        "fast_hedge_model": "claude-haiku-5-5",
-        "wordplay_seeds_model": "claude-haiku-5-5",
-        "wordplay_seeds_max_tokens": 140,
-        "wordplay_seeds_timeout_sec": 2.4,
+        "fast_hedge_model": "gemini/gemini-3.5-flash-lite",
+        "wordplay_seeds_model": "gemini/gemini-3.5-flash-lite",
+        "wordplay_seeds_max_tokens": 110,
+        "wordplay_seeds_timeout_sec": 1.9,
         "fast_backup_model": "gemini/gemini-3.5-flash-lite",
         "fast_backup_trigger_sec": 3.0,
         "fast_backup_max_tokens": 200,
@@ -825,8 +833,8 @@ MODEL_PROFILES: dict[str, dict[str, Any]] = {
         "cipher_verifier_max_tokens": 1024,
         "lyric_verifier_reasoning_effort": "low",
         "lyric_verifier_max_tokens": 1024,
-        "hedge_reasoning_effort": "low",
-        "hedge_max_tokens": 768,
+        "hedge_reasoning_effort": None,
+        "hedge_max_tokens": 240,
         "vision_fallback_reasoning_effort": "low",
         "vision_fallback_max_tokens": 640,
         "hedge_trigger_sec": 2.1,
@@ -913,9 +921,9 @@ MODEL_PROFILES: dict[str, dict[str, Any]] = {
         "risky_dual_cutoff_sec": 4.8,
         "zero_result_deadline_sec": 5.05,
         "presolve_timeout_sec": 2.6,
-        "wordplay_seeds_model": "claude-haiku-5-5",
-        "wordplay_seeds_max_tokens": 140,
-        "wordplay_seeds_timeout_sec": 2.2,
+        "wordplay_seeds_model": "gemini/gemini-3.5-flash-lite",
+        "wordplay_seeds_max_tokens": 110,
+        "wordplay_seeds_timeout_sec": 1.9,
         "factual_2vendor_mode": True,
         "joke_hedge_trigger_sec": 3.0,
         "joke_hedge_model": "gpt-6-luna",

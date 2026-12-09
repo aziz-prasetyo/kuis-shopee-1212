@@ -62,7 +62,9 @@ from .ocr_guard import (
     is_answer_reveal_card,
     is_answer_reveal_visual,
     is_clean_phase1_question_text,
+    is_lyric_fill_in_blank,
     is_option_dependent_question,
+    is_standalone_presolvable_riddle,
     normalize_vision_jpeg,
     question_has_embedded_graphic,
     question_has_emoji_clusters,
@@ -1845,11 +1847,19 @@ class QuizSolver:
         if not effective_night_turbo:
             if str(base.get("routing")) == "eco_smart" and self._is_model_in_cooldown(str(base.get("primary_model") or "")):
                 eff_cd = dict(base)
-                eff_cd["primary_model"] = "claude-haiku-5-5"
-                eff_cd["primary_reasoning_effort"] = None
-                eff_cd["primary_thinking_budget"] = 0
-                eff_cd["primary_max_tokens"] = 220
-                eff_cd["fast_hedge_model"] = "gemini/gemini-3.8-flash"
+                haiku_ok = (not self._is_model_in_cooldown("claude-haiku-5-5")) and (not is_model_in_cooldown("claude-haiku-5-5")[0]) and (not get_model_caps("claude-haiku-5-5").disabled)
+                if haiku_ok:
+                    eff_cd["primary_model"] = "claude-haiku-5-5"
+                    eff_cd["primary_reasoning_effort"] = None
+                    eff_cd["primary_thinking_budget"] = 0
+                    eff_cd["primary_max_tokens"] = 640
+                    eff_cd["fast_hedge_model"] = "gemini/gemini-3.8-flash"
+                else:
+                    eff_cd["primary_model"] = "gemini/gemini-3.5-flash-lite"
+                    eff_cd["primary_reasoning_effort"] = None
+                    eff_cd["primary_thinking_budget"] = 0
+                    eff_cd["primary_max_tokens"] = 240
+                    eff_cd["fast_hedge_model"] = "gemini/gemini-3.8-flash"
                 eff_cd["hedge_trigger_sec"] = 2.20
                 eff_cd["_primary_cooldown_fallback"] = True
                 return eff_cd
@@ -1857,17 +1867,23 @@ class QuizSolver:
                 raw_ens = list(base.get("ensemble_models") or [])
                 if any(self._is_model_in_cooldown(str(m.get("model_id") or "")) for m in raw_ens):
                     eff_cd = dict(base)
+                    haiku_ok = (not self._is_model_in_cooldown("claude-haiku-5-5")) and (not is_model_in_cooldown("claude-haiku-5-5")[0]) and (not get_model_caps("claude-haiku-5-5").disabled)
+                    cd_sub_mid = "claude-haiku-5-5" if haiku_ok else "gemini/gemini-3.5-flash-lite"
+                    cd_sub_lbl = "Haiku 5.5" if haiku_ok else "G3.5-Lite"
+                    cd_sub_prov = "anthropic" if haiku_ok else "google"
+                    cd_sub_code = "Haiku" if haiku_ok else "G3.5L"
+                    cd_sub_tok = 640 if haiku_ok else 240
                     eff_cd["ensemble_models"] = [
                         (
                             {
                                 **dict(m),
-                                "model_id": "claude-haiku-5-5",
-                                "label": "Haiku 5.5",
-                                "provider": "anthropic",
-                                "code": "Haiku",
+                                "model_id": cd_sub_mid,
+                                "label": cd_sub_lbl,
+                                "provider": cd_sub_prov,
+                                "code": cd_sub_code,
                                 "reasoning_effort": None,
                                 "thinking_budget": 0,
-                                "max_tokens": 240,
+                                "max_tokens": cd_sub_tok,
                             }
                             if self._is_model_in_cooldown(str(m.get("model_id") or ""))
                             else dict(m)
@@ -1884,10 +1900,11 @@ class QuizSolver:
             eff_fb = dict(base)
             eff_fb["_night_turbo_fallback"] = True
             if turbo_cb_active and str(eff_fb.get("routing")) == "eco_smart":
-                eff_fb["primary_model"] = "claude-haiku-5-5"
+                haiku_ok = (not self._is_model_in_cooldown("claude-haiku-5-5")) and (not is_model_in_cooldown("claude-haiku-5-5")[0]) and (not get_model_caps("claude-haiku-5-5").disabled)
+                eff_fb["primary_model"] = "claude-haiku-5-5" if haiku_ok else "gemini/gemini-3.5-flash-lite"
                 eff_fb["primary_reasoning_effort"] = None
                 eff_fb["primary_thinking_budget"] = 0
-                eff_fb["primary_max_tokens"] = 220
+                eff_fb["primary_max_tokens"] = 640 if haiku_ok else 240
                 eff_fb["fast_hedge_model"] = "gemini/gemini-3.8-flash"
                 eff_fb["hedge_trigger_sec"] = 2.20
             return eff_fb
@@ -1915,7 +1932,13 @@ class QuizSolver:
             eff["backup_model"] = NIGHT_TURBO_MODEL
         return eff
 
-    _PRIMARY_STALL_BREAKER_MODELS: tuple[str, ...] = ("gpt-6-luna", NIGHT_TURBO_MODEL)
+    _PRIMARY_STALL_BREAKER_MODELS: tuple[str, ...] = (
+        "gpt-6-luna",
+        NIGHT_TURBO_MODEL,
+        "claude-haiku-5-5",
+        "gemini/gemini-3.8-flash",
+        "qwen4-max",
+    )
 
     def _is_model_in_cooldown(self, model_id: str) -> bool:
         key = str(model_id or "").strip().lower()
@@ -1968,15 +1991,16 @@ class QuizSolver:
                         "routing fast text primary to claude-haiku-5-5 for 90s",
                         flush=True,
                     )
+                fb_target = "gemini/gemini-3.5-flash-lite" if key == "claude-haiku-5-5" else "claude-haiku-5-5"
                 print(
                     f"[MODEL-COOLDOWN] {model_id} paused 90s after 2 consecutive stalls -> "
-                    "routing primary to claude-haiku-5-5",
+                    f"routing primary to {fb_target}",
                     flush=True,
                 )
                 self._emit_event(
                     "log",
                     {
-                        "line": f"[MODEL-COOLDOWN] {model_id} stall 2x -> fallback sementara ke claude-haiku-5-5 (90d).",
+                        "line": f"[MODEL-COOLDOWN] {model_id} stall 2x -> fallback sementara ke {fb_target} (90d).",
                         "level": "warn",
                         "ts": time.time(),
                     },
@@ -2429,14 +2453,31 @@ class QuizSolver:
             mid = str(member.get("model_id") or "")
             if not mid:
                 continue
+            swapped_to_g35l = False
             swapped_to_claude = False
             if (
                 payload_mode != "VISION"
                 and (is_riddle_pun or is_riddle_joke or risk_lower.startswith("lyric_translation:"))
                 and "luna" in mid.lower()
             ):
-                mid = "claude-haiku-5-5"
-                swapped_to_claude = True
+                g35_ok = (not get_model_caps("gemini/gemini-3.5-flash-lite").disabled) and (not is_model_in_cooldown("gemini/gemini-3.5-flash-lite")[0]) and (not self._is_model_in_cooldown("gemini/gemini-3.5-flash-lite"))
+                if g35_ok:
+                    mid = "gemini/gemini-3.5-flash-lite"
+                    swapped_to_g35l = True
+                else:
+                    mid = "claude-haiku-5-5"
+                    swapped_to_claude = True
+            elif (
+                payload_mode != "VISION"
+                and (self._is_model_in_cooldown(mid) or is_model_in_cooldown(mid)[0])
+            ):
+                haiku_cd = self._is_model_in_cooldown("claude-haiku-5-5") or is_model_in_cooldown("claude-haiku-5-5")[0] or get_model_caps("claude-haiku-5-5").disabled
+                if not haiku_cd and "haiku" not in mid.lower():
+                    mid = "claude-haiku-5-5"
+                    swapped_to_claude = True
+                elif not get_model_caps("gemini/gemini-3.5-flash-lite").disabled and "3.5-flash-lite" not in mid.lower():
+                    mid = "gemini/gemini-3.5-flash-lite"
+                    swapped_to_g35l = True
             thinking_budget: int | None = None
             vis_fb_mid = str(member.get("vision_fallback_model") or "")
             spec = get_model_spec(mid)
@@ -2453,13 +2494,20 @@ class QuizSolver:
                     thinking_budget = 0
                 vis_fb_mid = ""
             else:
-                label = str(spec.get("short") or mid) if swapped_to_claude else str(member.get("label") or spec.get("vote_label") or spec.get("short") or mid)
-                code = str(spec.get("vote_label") or spec.get("provider_code") or "Haiku") if swapped_to_claude else str(member.get("code") or spec.get("provider_code") or mid[0].upper())
-                effort = None if swapped_to_claude else member.get("reasoning_effort", spec.get("default_reasoning_effort"))
-                if swapped_to_claude:
+                if swapped_to_g35l:
+                    label = "G3.5-Lite"
+                    code = "G3.5L"
+                    effort = None
                     thinking_budget = 0
-                default_mtok = int(spec.get("default_max_tokens", 768 if (effort and str(effort).lower() != "none") else 320))
-                max_tok = int(member.get("max_tokens", default_mtok))
+                    max_tok = 240
+                else:
+                    label = str(spec.get("short") or mid) if swapped_to_claude else str(member.get("label") or spec.get("vote_label") or spec.get("short") or mid)
+                    code = str(spec.get("vote_label") or spec.get("provider_code") or "Haiku") if swapped_to_claude else str(member.get("code") or spec.get("provider_code") or mid[0].upper())
+                    effort = None if swapped_to_claude else member.get("reasoning_effort", spec.get("default_reasoning_effort"))
+                    if swapped_to_claude:
+                        thinking_budget = 0
+                    default_mtok = int(spec.get("default_max_tokens", 768 if (effort and str(effort).lower() != "none") else 320))
+                    max_tok = int(member.get("max_tokens", default_mtok))
                 if is_deep_risk and "qwen4-max" in mid.lower():
                     max_tok = max(max_tok, 1024)
                 if (is_riddle_joke or is_riddle_pun) and "qwen4-max" in mid.lower():
@@ -2475,7 +2523,11 @@ class QuizSolver:
                     effort = None
                     max_tok = max(max_tok, 640)
 
-            provider = str(spec.get("provider") or "anthropic").lower() if swapped_to_claude else str(member.get("provider") or spec.get("provider") or "openai").lower()
+            provider = (
+                "google"
+                if swapped_to_g35l
+                else (str(spec.get("provider") or "anthropic").lower() if swapped_to_claude else str(member.get("provider") or spec.get("provider") or "openai").lower())
+            )
             if "haiku" in mid.lower() and payload_mode != "VISION":
                 haiku_floor = 768 if (is_deep_risk or is_riddle_risk or risk_lower.startswith("math_word:")) else 640
                 max_tok = max(max_tok, haiku_floor)
@@ -2511,7 +2563,9 @@ class QuizSolver:
         usable_slots = [
             s
             for s in slots
-            if not get_model_caps(s["model_id"]).disabled and not is_model_in_cooldown(s["model_id"])[0]
+            if not get_model_caps(s["model_id"]).disabled
+            and not is_model_in_cooldown(s["model_id"])[0]
+            and not self._is_model_in_cooldown(s["model_id"])
         ]
         if not usable_slots:
             usable_slots = [s for s in slots if not get_model_caps(s["model_id"]).disabled]
@@ -2586,10 +2640,19 @@ class QuizSolver:
             and bool(prof.get("factual_2vendor_mode", False))
             and payload_mode != "VISION"
         ):
-            luna_in_cd = self._is_model_in_cooldown("gpt-6-luna")
-            p1_mid = NIGHT_TURBO_MODEL if prof.get("_night_turbo_applied") else ("gemini/gemini-3.8-flash" if luna_in_cd else "gpt-6-luna")
-            if p1_mid == NIGHT_TURBO_MODEL and (get_model_caps(p1_mid).disabled or is_model_in_cooldown(p1_mid)[0]):
-                p1_mid = "gemini/gemini-3.8-flash" if luna_in_cd else "gpt-6-luna"
+            def _p2w_healthy(m: str) -> bool:
+                return (
+                    bool(m)
+                    and not get_model_caps(m).disabled
+                    and not is_model_in_cooldown(m)[0]
+                    and not self._is_model_in_cooldown(m)
+                )
+
+            luna_in_cd = not _p2w_healthy("gpt-6-luna")
+            p1_fb = "claude-haiku-5-5" if _p2w_healthy("claude-haiku-5-5") else "gemini/gemini-3.8-flash"
+            p1_mid = NIGHT_TURBO_MODEL if prof.get("_night_turbo_applied") else (p1_fb if luna_in_cd else "gpt-6-luna")
+            if p1_mid == NIGHT_TURBO_MODEL and not _p2w_healthy(p1_mid):
+                p1_mid = p1_fb if luna_in_cd else "gpt-6-luna"
             p1_spec = get_model_spec(p1_mid)
             p1_slot = {
                 "idx": 0,
@@ -2611,17 +2674,18 @@ class QuizSolver:
                 "prog": CallProgress(model_id=p1_mid),
                 "cancel_event": threading.Event(),
             }
-            p2_mid = "claude-haiku-5-5"
+            p2_mid = "gemini/gemini-3.5-flash-lite" if _p2w_healthy("gemini/gemini-3.5-flash-lite") else "claude-haiku-5-5"
+            p2_is_g35 = "3.5-flash-lite" in p2_mid.lower()
             p2_slot = {
                 "idx": 1,
                 "model_id": p2_mid,
-                "label": "Haiku-5.5",
-                "provider": "anthropic",
-                "code": "Haiku",
+                "label": "G3.5-Lite" if p2_is_g35 else "Haiku-5.5",
+                "provider": "google" if p2_is_g35 else "anthropic",
+                "code": "G3.5L" if p2_is_g35 else "Haiku",
                 "provider_rank": 2,
                 "priority": 3,
                 "effort": None,
-                "max_tokens": 768 if risk_lower.startswith("math_word:") else 640,
+                "max_tokens": 220 if p2_is_g35 else (768 if risk_lower.startswith("math_word:") else 640),
                 "thinking_budget": 0,
                 "vision_fallback_model": "qwen4-max",
                 "vision_fallback_label": "Qwen4-Max",
@@ -2632,7 +2696,12 @@ class QuizSolver:
                 "prog": CallProgress(model_id=p2_mid),
                 "cancel_event": threading.Event(),
             }
-            tie_mid = "qwen4-max" if _is_gemini_pro_flash(p1_mid) else "gemini/gemini-3.8-flash"
+            if not _is_gemini_pro_flash(p1_mid) and _p2w_healthy("gemini/gemini-3.8-flash"):
+                tie_mid = "gemini/gemini-3.8-flash"
+            elif p1_mid != "claude-haiku-5-5" and p2_mid != "claude-haiku-5-5" and _p2w_healthy("claude-haiku-5-5"):
+                tie_mid = "claude-haiku-5-5"
+            else:
+                tie_mid = "qwen4-max"
             tie_spec = get_model_spec(tie_mid)
             tie_slot = {
                 "idx": 2,
@@ -2643,8 +2712,8 @@ class QuizSolver:
                 "provider_rank": 0,
                 "priority": 1,
                 "effort": "low" if _is_gemini_pro_flash(tie_mid) else None,
-                "max_tokens": 280 if _is_gemini_pro_flash(tie_mid) else 512,
-                "thinking_budget": None if _is_gemini_pro_flash(tie_mid) else 80,
+                "max_tokens": 280 if _is_gemini_pro_flash(tie_mid) else (640 if "haiku" in tie_mid.lower() else 512),
+                "thinking_budget": None if _is_gemini_pro_flash(tie_mid) else (0 if "haiku" in tie_mid.lower() else 80),
                 "vision_fallback_model": "qwen4-max",
                 "vision_fallback_label": "Qwen4-Max",
                 "vision_fallback_code": "Q4",
@@ -2721,14 +2790,21 @@ class QuizSolver:
                 return False
             b_mid = str(prof.get("fast_backup_model") or "gemini/gemini-3.5-flash-lite")
             used_fallback_b = False
-            if get_model_caps(b_mid).disabled or any(s["model_id"] == b_mid for s in slots):
-                fallback_b = "gemini/gemini-3.5-flash-lite"
-                if (
-                    fallback_b != b_mid
-                    and not get_model_caps(fallback_b).disabled
-                    and not any(s["model_id"] == fallback_b for s in slots)
-                ):
-                    b_mid = fallback_b
+            b_invalid = get_model_caps(b_mid).disabled or is_model_in_cooldown(b_mid)[0] or self._is_model_in_cooldown(b_mid) or any(s["model_id"] == b_mid for s in slots)
+            if b_invalid:
+                picked_b = ""
+                for cand_b in ("gemini/gemini-3.5-flash-lite", "claude-haiku-5-5", "gemini/gemini-3.8-flash"):
+                    if (
+                        cand_b != b_mid
+                        and not get_model_caps(cand_b).disabled
+                        and not is_model_in_cooldown(cand_b)[0]
+                        and not self._is_model_in_cooldown(cand_b)
+                        and not any(s["model_id"] == cand_b for s in slots)
+                    ):
+                        picked_b = cand_b
+                        break
+                if picked_b:
+                    b_mid = picked_b
                     used_fallback_b = True
                 else:
                     return False
@@ -3494,7 +3570,7 @@ class QuizSolver:
         )
         def _usable(mid: str) -> bool:
             in_cd, _ = is_model_in_cooldown(mid)
-            return bool(mid) and not get_model_caps(mid).disabled and not in_cd
+            return bool(mid) and not get_model_caps(mid).disabled and not in_cd and not self._is_model_in_cooldown(mid)
 
         verifier_m = _eco_verifier_for_risk(prof, risk_reason)
         is_riddle_lateral = r_kind in ("joke", "pun")
@@ -3849,18 +3925,25 @@ class QuizSolver:
             emerg_prof = _role_profile(emerg_m, "primary_reasoning_effort", "deep_primary_max_tokens", 1024)
         else:
             emerg_m = str(prof.get("emergency_rescue_model") or "gemini/gemini-3.5-flash-lite")
+            if (not is_risky) and (emerg_m == hedge_m or not _usable(emerg_m)):
+                for cand_em in ("claude-haiku-5-5", "gemini/gemini-3.8-flash", "gemini/gemini-3.5-flash-lite"):
+                    if cand_em != hedge_m and cand_em != primary_m and _usable(cand_em):
+                        emerg_m = cand_em
+                        break
             if payload_mode == "VISION" and not get_model_caps(emerg_m).vision:
                 emerg_m = verifier_vis_fb if get_model_caps(verifier_vis_fb).vision else vision_sec_fb_m
             emerg_prof = _role_profile(
                 emerg_m,
                 "emergency_rescue_reasoning_effort",
                 "emergency_rescue_max_tokens",
-                200 if "3.5-flash-lite" in emerg_m.lower() else 280,
+                640 if "haiku" in emerg_m.lower() else (200 if "3.5-flash-lite" in emerg_m.lower() else 280),
             )
-            if "3.5-flash-lite" in emerg_m.lower():
+            if "3.5-flash-lite" in emerg_m.lower() or "haiku" in emerg_m.lower():
                 emerg_prof["thinking_enabled"] = False
                 emerg_prof["thinking_budget"] = 0
                 emerg_prof["reasoning_effort"] = None
+                if "haiku" in emerg_m.lower():
+                    emerg_prof["max_tokens"] = max(640, int(emerg_prof.get("max_tokens", 640)))
             emerg_prof["read_timeout_sec"] = float(prof.get("emergency_rescue_timeout_sec", 1.8))
         early_fast_sec = float(prof.get("non_riddle_primary_fast_sec", 2.0))
         early_release_sec = float(prof.get("non_riddle_early_release_sec", 3.0))
@@ -3905,8 +3988,9 @@ class QuizSolver:
                 pending[p_fut] = "primary"
             if v_fut is not None:
                 pending[v_fut] = "verifier"
+            h3_mid = "claude-haiku-5-5" if _usable("claude-haiku-5-5") else "gemini/gemini-3.5-flash-lite"
             h3_cancel = threading.Event()
-            h3_prog = CallProgress(model_id="claude-haiku-5-5")
+            h3_prog = CallProgress(model_id=h3_mid)
             h3_res: dict[str, Any] | None = None
             p_res: dict[str, Any] | None = None
             v_res: dict[str, Any] | None = None
@@ -3916,22 +4000,23 @@ class QuizSolver:
             if (
                 r_kind in ("pun", "joke")
                 and payload_mode != "VISION"
-                and not get_model_caps("claude-haiku-5-5").disabled
-                and "haiku" not in str(active_p_model).lower()
-                and "haiku" not in str(active_v_model).lower()
+                and _usable(h3_mid)
+                and h3_mid != active_p_model
+                and h3_mid != active_v_model
             ):
-                h3_prof = _role_profile("claude-haiku-5-5", None, "fast_backup_max_tokens", 280)
+                h3_is_haiku = "haiku" in h3_mid.lower()
+                h3_prof = _role_profile(h3_mid, None, "fast_backup_max_tokens", 768 if h3_is_haiku else 240)
                 h3_prof.update(
                     thinking_enabled=False,
                     thinking_budget=0,
                     reasoning_effort=None,
-                    max_tokens=280,
+                    max_tokens=768 if h3_is_haiku else 240,
                     bypass_thinking_floor=True,
                 )
-                h3_fut = _submit("claude-haiku-5-5", h3_prof, True, h3_prog, h3_cancel)
+                h3_fut = _submit(h3_mid, h3_prof, True, h3_prog, h3_cancel)
                 pending[h3_fut] = "haiku3"
                 risky_emerg_launched = True
-                launch_seats_desc.append("claude-haiku-5-5")
+                launch_seats_desc.append(h3_mid)
             print(
                 f"[ECO-SMART RISKY | {payload_mode} | {risk_reason}] Concurrent: {' + '.join(launch_seats_desc)} "
                 f"(cutoff={max(0.1, dual_cutoff - t_start):.2f}s)",
@@ -4057,7 +4142,7 @@ class QuizSolver:
                     elif role == "verifier":
                         mid = active_v_model
                     elif role == "haiku3":
-                        mid = "claude-haiku-5-5"
+                        mid = h3_mid
                     else:
                         mid = emerg_m
                     alias = _seat_alias(mid)
@@ -4105,6 +4190,8 @@ class QuizSolver:
                             flush=True,
                         )
                         continue
+                    _ok_prog = active_p_prog if role == "primary" else (v_prog if role == "verifier" else (h3_prog if role == "haiku3" else emerg_prog))
+                    self._record_model_success(mid, max(1, _ok_prog.snapshot()["bytes_received"]))
                     if (
                         verified_match_letter
                         and res.get("letter") == verified_match_letter
@@ -4136,7 +4223,7 @@ class QuizSolver:
                             if other_r is not None and other_r.get("letter") == res.get("letter"):
                                 _drop_pending_partners("2-of-3 riddle consensus", allow_salvage=False)
                                 chosen_r, dec_r, h_flag = _resolve_authority(
-                                    other_r, res, False, p_mid=other_m, v_mid="claude-haiku-5-5"
+                                    other_r, res, False, p_mid=other_m, v_mid=mid
                                 )
                                 return chosen_r, dec_r, h_flag
                         continue
@@ -4250,7 +4337,7 @@ class QuizSolver:
                         if just_res is not None and just_res.get("letter") == h3_res.get("letter"):
                             _drop_pending_partners("2-of-3 riddle consensus", allow_salvage=False)
                             chosen_r, dec_r, h_flag = _resolve_authority(
-                                just_res, h3_res, False, p_mid=just_mid, v_mid="claude-haiku-5-5"
+                                just_res, h3_res, False, p_mid=just_mid, v_mid=h3_mid
                             )
                             return chosen_r, dec_r, h_flag
                 return None
@@ -4311,7 +4398,7 @@ class QuizSolver:
                     return None
                 last_risky_early_scan = now_s
                 for f_s, r_s in list(pending.items()):
-                    mid_s = active_p_model if r_s == "primary" else (active_v_model if r_s == "verifier" else ("claude-haiku-5-5" if r_s == "haiku3" else emerg_m))
+                    mid_s = active_p_model if r_s == "primary" else (active_v_model if r_s == "verifier" else (h3_mid if r_s == "haiku3" else emerg_m))
                     prog_s = active_p_prog if r_s == "primary" else (v_prog if r_s == "verifier" else (h3_prog if r_s == "haiku3" else emerg_prog))
                     snap_s = prog_s.snapshot()
                     salv_s = salvage_early_buffer_commit(
@@ -4919,7 +5006,7 @@ class QuizSolver:
 
         def _usable(mid: str) -> bool:
             in_cd, _ = is_model_in_cooldown(mid)
-            return bool(mid) and not get_model_caps(mid).disabled and not in_cd
+            return bool(mid) and not get_model_caps(mid).disabled and not in_cd and not self._is_model_in_cooldown(mid)
 
         def _role_prof(mid: str, eff_key: str, tok_key: str, def_tok: int) -> dict[str, Any]:
             spec = get_model_spec(mid)
@@ -4983,14 +5070,44 @@ class QuizSolver:
             return {p_lbl: pa, v_lbl: va}, f"{p_lbl}:{pa} {v_lbl}:{va}"
 
         if is_risky:
+            ps_p_mid = primary_m
+            ps_v_mid = verifier_m
+            ps_p_prof = p_prof
+            ps_v_prof = v_prof
+            if r_kind == "joke":
+                if _usable("gemini/gemini-3.8-flash"):
+                    ps_p_mid = "gemini/gemini-3.8-flash"
+                    ps_p_prof = {
+                        **prof,
+                        "thinking_enabled": True,
+                        "reasoning_effort": "low",
+                        "thinking_budget": None,
+                        "max_tokens": 360,
+                        "read_timeout_sec": 2.7,
+                        "use_json_schema": bool(prof.get("use_json_schema", False)),
+                        "stream": True,
+                    }
+                if _usable("gemini/gemini-3.5-flash-lite"):
+                    ps_v_mid = "gemini/gemini-3.5-flash-lite"
+                    ps_v_prof = {
+                        **prof,
+                        "thinking_enabled": False,
+                        "thinking_budget": 0,
+                        "reasoning_effort": None,
+                        "max_tokens": 240,
+                        "read_timeout_sec": 2.7,
+                        "bypass_thinking_floor": True,
+                        "use_json_schema": bool(prof.get("use_json_schema", False)),
+                        "stream": True,
+                    }
             p_cancel, v_cancel, e_cancel = threading.Event(), threading.Event(), threading.Event()
-            p_prog, v_prog, e_prog = CallProgress(primary_m), CallProgress(verifier_m), CallProgress(emerg_m)
-            active_v = verifier_m if (_usable(verifier_m) and verifier_m != primary_m) else hedge_m
-            v_rprof = v_prof if active_v == verifier_m else h_prof
+            p_prog, v_prog, e_prog = CallProgress(ps_p_mid), CallProgress(ps_v_mid), CallProgress(emerg_m)
+            active_v = ps_v_mid if (_usable(ps_v_mid) and ps_v_mid != ps_p_mid) else hedge_m
+            v_rprof = ps_v_prof if active_v == ps_v_mid else h_prof
             pending: dict[Future[dict[str, Any]], str] = {}
-            if _usable(primary_m):
-                pending[_submit_ps(primary_m, p_prof, False, p_prog, p_cancel)] = "primary"
-            if _usable(active_v) and active_v != primary_m:
+            if _usable(ps_p_mid):
+                pending[_submit_ps(ps_p_mid, ps_p_prof, False, p_prog, p_cancel)] = "primary"
+            if _usable(active_v) and active_v != ps_p_mid:
                 pending[_submit_ps(active_v, v_rprof, True, v_prog, v_cancel)] = "verifier"
             p_res: dict[str, Any] | None = None
             v_res: dict[str, Any] | None = None
@@ -5206,54 +5323,99 @@ class QuizSolver:
         )
         is_high_complex = bool(r_kind) or risk_lower.startswith(arbiter_prefixes)
         provider_priority = list(prof.get("ensemble_provider_priority") or ["alibaba", "google", "openai"])
+        ps_standalone_joke = r_kind == "joke"
+        ps_lyric_blank = is_lyric_fill_in_blank(question_text)
         ensemble_cutoff = min(
-            t_start + 2.6,
+            t_start + (2.7 if ps_standalone_joke else 2.6),
             t_start + float(prof.get("ensemble_cutoff_sec", ENSEMBLE_CUTOFF_SEC)),
             hard_deadline - 0.15,
         )
         raw_members = list(prof.get("ensemble_models") or [])
         slots: list[dict[str, Any]] = []
-        for idx, member in enumerate(raw_members):
-            mid = str(member.get("model_id") or "")
-            # Exclude slow qwen4-max from Phase-1 pre-solve to eliminate post-fallback lag
-            if not mid or "qwen4-max" in mid.lower() or get_model_caps(mid).disabled:
-                continue
-            in_cd, _ = is_model_in_cooldown(mid)
-            if in_cd:
-                continue
-            spec = get_model_spec(mid)
-            effort = member.get("reasoning_effort", spec.get("default_reasoning_effort"))
-            max_tok = int(member.get("max_tokens", spec.get("default_max_tokens", 768)))
-            thinking_budget: int | None = None
-            read_to = float(prof.get("read_timeout_sec", 6.5))
-            if _is_gemini_pro_flash(mid):
-                thinking_budget = 96
-                effort = None
-                max_tok = 480
-                read_to = 2.6
-            elif "luna" in mid.lower():
-                read_to = 2.4
-            provider = str(member.get("provider") or spec.get("provider") or "openai").lower()
-            if "haiku" in mid.lower():
-                max_tok = max(max_tok, 768 if r_kind in ("joke", "pun", "state") else 640)
-                thinking_budget = 0
-                effort = None
-            slots.append(
-                {
-                    "idx": idx,
-                    "model_id": mid,
-                    "code": str(member.get("code") or spec.get("provider_code") or mid[0].upper()),
-                    "provider": provider,
-                    "provider_rank": provider_priority.index(provider) if provider in provider_priority else 99,
-                    "priority": int(member.get("priority", idx + 1)),
-                    "effort": effort,
-                    "thinking_budget": thinking_budget,
-                    "max_tokens": max_tok,
-                    "read_timeout_sec": read_to,
-                    "prog": CallProgress(mid),
-                    "cancel_event": threading.Event(),
-                }
-            )
+        if ps_standalone_joke:
+            for idx_j, mid_j in enumerate(("gemini/gemini-3.8-flash", "gemini/gemini-3.5-flash-lite")):
+                if get_model_caps(mid_j).disabled or is_model_in_cooldown(mid_j)[0] or self._is_model_in_cooldown(mid_j):
+                    continue
+                is_g38 = _is_gemini_pro_flash(mid_j)
+                slots.append(
+                    {
+                        "idx": idx_j,
+                        "model_id": mid_j,
+                        "code": "G3.8" if is_g38 else "G3.5L",
+                        "provider": "google",
+                        "provider_rank": idx_j,
+                        "priority": idx_j + 1,
+                        "effort": "low" if is_g38 else None,
+                        "thinking_budget": None if is_g38 else 0,
+                        "max_tokens": 360 if is_g38 else 240,
+                        "read_timeout_sec": 2.7,
+                        "prog": CallProgress(mid_j),
+                        "cancel_event": threading.Event(),
+                    }
+                )
+        elif ps_lyric_blank:
+            for idx_l, mid_l in enumerate(("gemini/gemini-3.5-flash-lite", "gpt-6-luna")):
+                if get_model_caps(mid_l).disabled or is_model_in_cooldown(mid_l)[0] or self._is_model_in_cooldown(mid_l):
+                    continue
+                is_g35 = "3.5-flash-lite" in mid_l.lower()
+                slots.append(
+                    {
+                        "idx": idx_l,
+                        "model_id": mid_l,
+                        "code": "G3.5L" if is_g35 else "Luna",
+                        "provider": "google" if is_g35 else "openai",
+                        "provider_rank": idx_l,
+                        "priority": idx_l + 1,
+                        "effort": None,
+                        "thinking_budget": 0,
+                        "max_tokens": 240,
+                        "read_timeout_sec": 2.5 if is_g35 else 2.4,
+                        "prog": CallProgress(mid_l),
+                        "cancel_event": threading.Event(),
+                    }
+                )
+        if not slots:
+            for idx, member in enumerate(raw_members):
+                mid = str(member.get("model_id") or "")
+                # Exclude slow qwen4-max from Phase-1 pre-solve to eliminate post-fallback lag
+                if not mid or "qwen4-max" in mid.lower() or get_model_caps(mid).disabled:
+                    continue
+                in_cd, _ = is_model_in_cooldown(mid)
+                if in_cd or self._is_model_in_cooldown(mid):
+                    continue
+                spec = get_model_spec(mid)
+                effort = member.get("reasoning_effort", spec.get("default_reasoning_effort"))
+                max_tok = int(member.get("max_tokens", spec.get("default_max_tokens", 768)))
+                thinking_budget: int | None = None
+                read_to = float(prof.get("read_timeout_sec", 6.5))
+                if _is_gemini_pro_flash(mid):
+                    thinking_budget = 96
+                    effort = None
+                    max_tok = 480
+                    read_to = 2.6
+                elif "luna" in mid.lower():
+                    read_to = 2.4
+                provider = str(member.get("provider") or spec.get("provider") or "openai").lower()
+                if "haiku" in mid.lower():
+                    max_tok = max(max_tok, 768 if r_kind in ("joke", "pun", "state") else 640)
+                    thinking_budget = 0
+                    effort = None
+                slots.append(
+                    {
+                        "idx": idx,
+                        "model_id": mid,
+                        "code": str(member.get("code") or spec.get("provider_code") or mid[0].upper()),
+                        "provider": provider,
+                        "provider_rank": provider_priority.index(provider) if provider in provider_priority else 99,
+                        "priority": int(member.get("priority", idx + 1)),
+                        "effort": effort,
+                        "thinking_budget": thinking_budget,
+                        "max_tokens": max_tok,
+                        "read_timeout_sec": read_to,
+                        "prog": CallProgress(mid),
+                        "cancel_event": threading.Event(),
+                    }
+                )
         if not slots:
             return None, "PRIMARY"
 
@@ -5465,11 +5627,14 @@ class QuizSolver:
         prof = self._effective_profile(prof_key, payload_mode="TEXT-ONLY")
         is_risky, risk_reason = classify_card_risk(clean_q)
         routing = str(prof.get("routing") or "eco_smart")
-        presolve_timeout = min(
-            2.60,
-            float(prof.get("presolve_timeout_sec", 2.60)),
-            float(prof.get("hard_deadline_sec", HARD_DEADLINE_SEC)),
-        )
+        if is_standalone_presolvable_riddle(clean_q, risk_reason):
+            presolve_timeout = min(2.7, float(prof.get("hard_deadline_sec", HARD_DEADLINE_SEC)))
+        else:
+            presolve_timeout = min(
+                2.60,
+                float(prof.get("presolve_timeout_sec", 2.60)),
+                float(prof.get("hard_deadline_sec", HARD_DEADLINE_SEC)),
+            )
         hard_deadline = t0 + presolve_timeout
 
         if routing == "tri_ensemble":
@@ -5610,12 +5775,17 @@ class QuizSolver:
         """Phase-1 ultra-fast non-thinking linguistic cue extraction (never guesses an answer)."""
         t0 = time.time()
         prof = self._effective_profile(prof_key, payload_mode="TEXT-ONLY")
-        model = str(prof.get("wordplay_seeds_model") or "claude-haiku-5-5")
+        model = str(prof.get("wordplay_seeds_model") or "gemini/gemini-3.5-flash-lite")
+        if self._is_model_in_cooldown(model) or is_model_in_cooldown(model)[0] or get_model_caps(model).disabled:
+            for fb_seed_m in ("gemini/gemini-3.5-flash-lite", "claude-haiku-5-5"):
+                if fb_seed_m != model and not get_model_caps(fb_seed_m).disabled and not is_model_in_cooldown(fb_seed_m)[0] and not self._is_model_in_cooldown(fb_seed_m):
+                    model = fb_seed_m
+                    break
         seeds_spec = get_model_spec(model)
-        timeout = min(2.4, float(prof.get("wordplay_seeds_timeout_sec", 2.4)))
+        timeout = min(1.9, float(prof.get("wordplay_seeds_timeout_sec", 1.9)))
         seeds: dict[str, list[str]] = {}
         in_cd, _ = is_model_in_cooldown(model)
-        if not entry.cancel_event.is_set() and not get_model_caps(model).disabled and not in_cd:
+        if not entry.cancel_event.is_set() and not get_model_caps(model).disabled and not in_cd and not self._is_model_in_cooldown(model):
             prog = CallProgress(model_id=model)
             c_ev = threading.Event()
             entry.register_seat(c_ev, prog)
@@ -5624,7 +5794,7 @@ class QuizSolver:
                 "thinking_enabled": False,
                 "thinking_budget": 0,
                 "reasoning_effort": seeds_spec.get("default_reasoning_effort"),
-                "max_tokens": min(140, int(prof.get("wordplay_seeds_max_tokens", 140))),
+                "max_tokens": min(110, int(prof.get("wordplay_seeds_max_tokens", 110))),
                 "read_timeout_sec": timeout,
                 "stream": True,
                 "use_json_schema": False,
@@ -5842,7 +6012,8 @@ class QuizSolver:
                         flush=True,
                     )
                     return deferred_emoji
-                if is_option_dependent_question(clean_q):
+                lyric_fill_p1 = is_lyric_fill_in_blank(clean_q)
+                if (not lyric_fill_p1) and is_option_dependent_question(clean_q):
                     deferred = PreSolveResult(
                         question_key=q_key,
                         question_text=clean_q,
@@ -5867,6 +6038,7 @@ class QuizSolver:
                     print(f"[PRESOLVE-DEFER] {prof_key} key={q_key} option_dependent=True (0 kuota)", flush=True)
                     return deferred
                 r_kind_p1 = _riddle_kind(q_risk_reason)
+                standalone_riddle_p1 = is_standalone_presolvable_riddle(clean_q, q_risk_reason)
                 if r_kind_p1 == "state":
                     deferred_riddle = PreSolveResult(
                         question_key=q_key,
@@ -5897,7 +6069,7 @@ class QuizSolver:
                         flush=True,
                     )
                     return deferred_riddle
-                elif r_kind_p1 in ("joke", "pun"):
+                elif r_kind_p1 in ("joke", "pun") and not standalone_riddle_p1:
                     # Register (entry, Future, cancel_event) BEFORE releasing the lock -> 0 duplicate seed calls
                     entry = _PreSolveCacheEntry(
                         question_key=q_key,
@@ -6280,10 +6452,11 @@ class QuizSolver:
                     "decision": "SKIPPED_EMOJI",
                     "stats": self.get_stats_snapshot(prof_key),
                 }, 200
+            lyric_fill_q1 = is_lyric_fill_in_blank(clean_q)
             if (
                 s_mode in ("auto", "always")
-                and is_option_dependent_question(clean_q)
-                and str(risk_reason or "").lower().startswith(("current_promo_trivia:", "niche_local_trivia:"))
+                and (is_option_dependent_question(clean_q) or lyric_fill_q1)
+                and (lyric_fill_q1 or str(risk_reason or "").lower().startswith(("current_promo_trivia:", "niche_local_trivia:")))
             ):
                 self._launch_bg_presearch(clean_q, ocr_text)
             ps_presearch_ev: str | None = None
@@ -6291,9 +6464,9 @@ class QuizSolver:
             if (
                 s_mode != "off"
                 and (not _riddle_kind(risk_reason))
-                and (not is_option_dependent_question(clean_q))
+                and (lyric_fill_q1 or not is_option_dependent_question(clean_q))
                 and is_clean_phase1_question_text(clean_q)
-                and should_presearch(clean_q)
+                and (should_presearch(clean_q) or lyric_fill_q1)
             ):
                 gen_q, lrc_q = extract_presearch_queries(clean_q)
                 if gen_q or lrc_q:
@@ -6815,10 +6988,7 @@ class QuizSolver:
             gen_q, lrc_q = extract_presearch_queries(ocr_text)
             cand_opts = extract_ocr_options(ocr_text)
             if gen_q or lrc_q:
-                presearch_cap_sec = min(
-                    float(WEB_SEARCH_TIMEOUT_SEC),
-                    1.6 if str(risk_reason or "").lower().startswith(("current_promo_trivia:", "niche_local_trivia:")) else 1.5,
-                )
+                presearch_cap_sec = min(float(WEB_SEARCH_TIMEOUT_SEC), 0.85)
                 search_budget = max(0.35, min(presearch_cap_sec, float(prof["hard_deadline_sec"]) - 2.2))
                 t_ps0 = time.time()
                 s_res = run_web_search(
@@ -7118,6 +7288,11 @@ class QuizSolver:
                 or len(opt_body) > len(body)
             ):
                 body = opt_body
+        if not reasoning or reasoning in ("-", "\u2014", "--", "n/a", "null"):
+            if body:
+                reasoning = f"Pilihan {letter} ({body}) paling sesuai dengan petunjuk soal."
+            else:
+                reasoning = f"Pilihan {letter} dipilih berdasarkan logika tercepat dari pembacaan soal."
 
         # Bidirectional Deterministic Phonetic Rescue Against Literal Metaphor Decoys
         r_kind_cur = _riddle_kind(risk_reason)

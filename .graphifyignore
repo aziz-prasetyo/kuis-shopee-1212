@@ -1,6 +1,4 @@
-_ref_logs/
-_ref_questions/
-_ref_screens/
+_ref/
 dist/
 graphify-out/
 __pycache__/
