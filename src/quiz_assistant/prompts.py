@@ -119,6 +119,7 @@ RESPONSE_FORMAT_PRESOLVE_JSON_SCHEMA: dict[str, Any] = {
 WORDPLAY_SEEDS_JSON_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
+        "trait_id_synonyms": {"type": "array", "items": {"type": "string"}},
         "slang_roots": {"type": "array", "items": {"type": "string"}},
         "syllable_puns": {"type": "array", "items": {"type": "string"}},
         "literal_traits": {"type": "array", "items": {"type": "string"}},
@@ -174,19 +175,24 @@ RIDDLE_STATE_USER_ADDENDUM = (
 )
 
 RIDDLE_PUN_USER_ADDENDUM = (
-    "[Audit Plesetan A-D (pikir <=85 kata):]\n"
-    "1) Sebelum memilih huruf, wajib isi \"idioms\" (key PERTAMA) dengan 3-5 idiom Inggris & sinonim gaul Indonesia dari sifat/aksi soal (JANGAN kosong), lalu uji SEMUA opsi A-D terhadap [WORDPLAY_SEEDS].\n"
-    "2) Cek bunyi EN-ID (ow/ou->au, ee/ea->i, oo->u), akhiran sapaan/aksi, komponen tersembunyi, & geser vokal; tandai \"is_literal_metaphor\":true jika jawaban hanya metafora harfiah tanpa plesetan.\n"
-    "3) JSON wajib (idioms PERTAMA): idioms, letter, answer, pun_hits, is_literal_metaphor, punchline_strength (EXACT_CLASSIC_PUN|PLAUSIBLE_PUN|STRETCHED_OR_LITERAL), "
-    "punchline_type, question_type='PUN_JOKE_AMBIGUOUS', confidence_tier, alasan, backup_letter (!=letter), backup_reason."
+    "[Audit Plesetan Dwibahasa A-D (pikir <=85 kata):]\n"
+    "1) Isi DULU 'trait_id_synonyms' (4-6 sinonim sifat soal), 'idioms' (3-5 idiom Inggris MURNI, DILARANG menyalin nama opsi Indonesia), "
+    "dan 'option_en_map' (terjemahan Inggris singkat A-D).\n"
+    "2) Cek KEDUA arah secara fonetik: (a) idiom Inggris ~ opsi A-D, dan (b) bare/'a '/'an ' + terjemahan Inggris opsi ~ 'trait_id_synonyms'. "
+    "ANTI-HALUSINASI: DILARANG mengarang plesetan palsu.\n"
+    "3) JSON wajib (urutan): trait_id_synonyms, idioms, option_en_map, pun_direction (forward_en_idiom|reverse_en_option|id_wordplay|double_meaning|literal_metaphor), "
+    "is_literal_metaphor, punchline_strength (EXACT_CLASSIC_PUN|PLAUSIBLE_PUN|STRETCHED_OR_LITERAL), "
+    "punchline_type, question_type='PUN_JOKE_AMBIGUOUS', confidence_tier, letter, answer, alasan, backup_letter (!=letter), backup_reason."
 )
 
 RIDDLE_JOKE_USER_ADDENDUM = (
-    "[Audit Receh A-D (pikir <=85 kata):]\n"
-    "1) Sebelum memilih huruf, wajib isi \"idioms\" (key PERTAMA) dengan 3-5 idiom Inggris & sinonim gaul Indonesia dari sifat/aksi soal (JANGAN kosong), lalu uji SEMUA opsi A-D terhadap [WORDPLAY_SEEDS].\n"
-    "2) Cek bunyi EN-ID, akhiran sapaan/aksi, komponen harfiah, & makna ganda; tolak akronim mengada-ada; tandai \"is_literal_metaphor\":true jika hanya kiasan serius tanpa plesetan.\n"
-    "3) JSON wajib (idioms PERTAMA): idioms, letter, answer, pun_hits, is_literal_metaphor, punchline_strength (EXACT_CLASSIC_PUN|PLAUSIBLE_PUN|STRETCHED_OR_LITERAL), "
-    "punchline_type, question_type='PUN_JOKE_AMBIGUOUS', confidence_tier, alasan, backup_letter (!=letter), backup_reason."
+    "[Audit Receh Dwibahasa A-D (pikir <=85 kata):]\n"
+    "1) Isi DULU 'trait_id_synonyms' (4-6 sinonim sifat soal), 'idioms' (3-5 idiom Inggris MURNI, DILARANG menyalin nama opsi Indonesia), "
+    "dan 'option_en_map' (terjemahan Inggris singkat A-D).\n"
+    "2) Uji pengucapan keras KEDUA arah (idiom EN ~ opsi ID, DAN 'a '/'an '+EN opsi ~ sinonim sifat ID), serta makna ganda atau komponen harfiah; DILARANG mengarang plesetan palsu.\n"
+    "3) JSON wajib (urutan): trait_id_synonyms, idioms, option_en_map, pun_direction (forward_en_idiom|reverse_en_option|id_wordplay|double_meaning|literal_metaphor), "
+    "is_literal_metaphor, punchline_strength (EXACT_CLASSIC_PUN|PLAUSIBLE_PUN|STRETCHED_OR_LITERAL), "
+    "punchline_type, question_type='PUN_JOKE_AMBIGUOUS', confidence_tier, letter, answer, alasan, backup_letter (!=letter), backup_reason."
 )
 
 EMOJI_VISUAL_ADDENDUM = (
@@ -196,7 +202,7 @@ EMOJI_VISUAL_ADDENDUM = (
 
 LYRIC_TRANSLATION_ADDENDUM = (
     "[Protokol Lirik Terjemahan Anti-Halusinasi]: 1) Terjemahkan balik kutipan lirik secara mental ke teks asli Indonesia/Inggris "
-    "(uji padanan harfiah maupun puitis); 2) Cocokkan HANYA dengan lagu hits nyata milik tiap opsi A-D—DILARANG keras mengarang judul lagu fiktif; "
+    "(uji padanan harfiah maupun puitis); 2) Cocokkan HANYA dengan lagu hits nyata milik tiap opsi A-D. DILARANG keras mengarang judul lagu fiktif; "
     "3) Verifikasi pasangan tepat penyanyi dan judul lagu sebelum memilih, dan isi backup_letter + backup_reason jika masih ragu."
 )
 
@@ -212,8 +218,8 @@ TRICK_LOGIC_ADDENDUM = (
 )
 
 NICHE_TRIVIA_ADDENDUM = (
-    "[Aturan Fakta Spesifik/Lokal]: Utamakan verifikasi dari [EXTERNAL VERIFICATION EVIDENCE] bila tersedia. "
-    "Jika tidak ada bukti eksternal yang meyakinkan atau ragu, JANGAN pilih VERIFIED_FACT—set confidence_tier="
+    "[Aturan Fakta Spesifik/Lokal]: Utamakan verifikasi dari [WEB_CONTEXT] / [EXTERNAL VERIFICATION EVIDENCE] bila tersedia. "
+    "Jika tidak ada bukti eksternal yang meyakinkan atau ragu, JANGAN pilih VERIFIED_FACT; set confidence_tier="
     "'MODERATE_UNCERTAIN' atau 'LOW_GUESS', has_alt_interpretation=true, dan isi 'backup_letter' (!= letter)."
 )
 
@@ -253,7 +259,7 @@ def _normalize_archetype_kind(riddle_mode: str | bool = "", archetype_tag: str =
             return "lyric_translation"
         if raw.startswith("trick_logic:") or raw == "trick_logic":
             return "trick_logic"
-        if raw.startswith("niche_local_trivia:") or raw == "niche_local_trivia":
+        if raw.startswith(("niche_local_trivia:", "current_promo_trivia:")) or raw in ("niche_local_trivia", "current_promo_trivia"):
             return "niche_trivia"
     return ""
 
@@ -296,7 +302,7 @@ def _append_archetype_addenda(
 
 _SEARCH_POLICY_RULES: dict[str, str] = {
     "auto": (
-        "6. CONDITIONAL WEB SEARCH (TURN-1 IMMEDIATE TRIGGER): Keep internal thinking brief (target under ~250 tokens)—"
+        "6. CONDITIONAL WEB SEARCH (TURN-1 IMMEDIATE TRIGGER): Keep internal thinking brief (target under ~250 tokens), "
         "avoid long self-debates or guessing from uncertain memory. Whenever pop-culture, song lyrics, artist/quote "
         "attribution, recent events, or obscure trivia is uncertain, IMMEDIATELY invoke `web_search` on Turn 1 rather than "
         "deliberating. SKIP `web_search` completely for math, numerical discounts, logic riddles, wordplay/ciphers, and "
@@ -464,23 +470,26 @@ def build_riddle_lateral_system_prompt(
     if not json_mode:
         return "Indonesian lateral-joke solver. Think <=80 bullet words, output: LETTER. OPTION TEXT."
     return (
-        "Indonesian Shopee-quiz lateral-joke solver. Indonesian quiz riddles almost always use cheesy wordplay "
-        "(plesetan bunyi / tebak-tebakan receh / bapak-bapak), bilingual EN<->ID phonetic puns, slang/gaul splits, "
-        "embedded greetings, 2-hop hidden components, or double-meaning science dad-jokes — NOT serious or poetic metaphors.\n"
-        "DECISION RULE: First fill \"idioms\" with 3-5 English idioms/phrases AND Indonesian slang synonyms for the prompt's key trait/action. "
-        "Scan ALL 4 options A-D for sound-alike puns (EN<->ID or ID<->ID), embedded syllables, hidden components, or dad-jokes. "
-        "If ONE option has a crisp wordplay/phonetic pun or double-meaning joke, ALWAYS choose it and REJECT serious/literal metaphor decoys. "
-        "Set \"is_literal_metaphor\":true if an answer relies purely on literal/poetic symbolism without wordplay. "
-        "Think <=70 bullet words; reject invented acronyms. Emit ONLY valid JSON with \"idioms\" FIRST:\n"
-        '{"idioms":["<3-5 concrete EN idioms & ID gaul synonyms of prompt trait before picking letter, never empty>"],'
-        '"letter":"A|B|C|D","answer":"<exact option text>",'
+        "Indonesian Shopee-quiz bidirectional lateral-joke solver. Indonesian quiz riddles use cheesy wordplay "
+        "(plesetan bunyi / tebak-tebakan receh / bapak-bapak) in BOTH cross-lingual directions: "
+        "(1) Forward EN trait idiom -> sounds like ID option; (2) Reverse ID option -> EN translation (or 'a '/'an ' + EN) -> sounds like ID trait synonym, "
+        "plus ID wordplay, embedded syllables, or double-meaning dad-jokes, NOT serious metaphors.\n"
+        "ANTI-FABRICATION RULE: Fill 'trait_id_synonyms' (4-6 ID synonyms of the prompt trait), 'idioms' (3-5 PURE English idioms; NEVER copy raw Indonesian option words into 'idioms'), "
+        "and 'option_en_map' (literal concise English translation for A-D). Check ALL 4 options aloud in BOTH directions. "
+        "A pun is valid ONLY when the spoken sound closely matches and makes immediate humorous sense; NEVER invent or force fake puns.\n"
+        "Think <=70 bullet words. Emit ONLY valid JSON with this schema order:\n"
+        '{"trait_id_synonyms":["<4-6 ID synonyms of core trait>"],'
+        '"idioms":["<3-5 pure EN idioms/phrases, NEVER raw ID options>"],'
+        '"option_en_map":{"A":"<en>","B":"<en>","C":"<en>","D":"<en>"},'
+        '"pun_direction":"forward_en_idiom|reverse_en_option|id_wordplay|double_meaning|literal_metaphor",'
         '"pun_hits":{"<letter>":"<detected phonetic/suffix pun>"},'
         '"is_literal_metaphor":false,'
         '"punchline_strength":"EXACT_CLASSIC_PUN|PLAUSIBLE_PUN|STRETCHED_OR_LITERAL",'
-        '"alasan":"<1 crisp Indonesian sentence <=18 words naming exact pun/punchline>",'
-        '"confidence_tier":"HIGH_LOGIC|MODERATE_UNCERTAIN|LOW_GUESS",'
         '"punchline_type":"SYLLABLE_SYNONYM_PUN|LITERALIZED_COMPONENT|DOUBLE_MEANING|PHONETIC_PUN|LITERAL_OR_METAPHOR",'
-        '"question_type":"PUN_JOKE_AMBIGUOUS","has_alt_interpretation":true,"alt_letter":"<competing letter or empty>",'
+        '"question_type":"PUN_JOKE_AMBIGUOUS","confidence_tier":"HIGH_LOGIC|MODERATE_UNCERTAIN|LOW_GUESS",'
+        '"letter":"A|B|C|D","answer":"<exact option text>",'
+        '"alasan":"<1 crisp Indonesian sentence <=18 words>",'
+        '"has_alt_interpretation":true,"alt_letter":"<competing letter or empty>",'
         '"backup_letter":"<second strongest option A-D != letter>",'
         '"backup_reason":"<1 crisp Indonesian sentence <=14 words>"}'
     )
@@ -502,10 +511,11 @@ def build_wordplay_seeds_system_prompt() -> str:
     return (
         "Extract compact Indonesian/English wordplay cues for the question's key predicate/trait. "
         "NEVER guess any quiz answer. Output ONLY valid JSON:\n"
-        '{"slang_roots":["<4-6 everyday Indonesian colloquial/gaul synonyms, 2-syllable clipped slang roots, & -in/nge- verbs>"],'
+        '{"trait_id_synonyms":["<4-6 common Indonesian synonyms for the core trait>"],'
+        '"slang_roots":["<4-6 everyday Indonesian colloquial/gaul synonyms, 2-syllable clipped slang roots, & -in/nge- verbs>"],'
         '"syllable_puns":["<4-5 phonetic splits or 2-word everyday Indonesian action phrases from those roots>"],'
         '"literal_traits":["<2-3 literalized physical twists of the superlative/trait>"],'
-        '"en_idioms":["<2-3 English idioms if pun else []>"]}'
+        '"en_idioms":["<2-3 pure English idioms if pun else []>"]}'
     )
 
 

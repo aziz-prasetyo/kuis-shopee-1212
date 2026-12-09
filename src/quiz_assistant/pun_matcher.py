@@ -156,8 +156,40 @@ def normalize_en_to_id_phonetic(word: str) -> str:
     return w
 
 
+def generate_reverse_phonetic_forms(en_phrase: str) -> list[tuple[str, str]]:
+    """Return (spoken_form, normalized_id_phonetic) pairs for bare and article-prefixed English text."""
+    clean = re.sub(r"[^a-z\-\s]", " ", (en_phrase or "").strip().lower())
+    clean = re.sub(r"[\s\-]+", " ", clean).strip()
+    if not clean:
+        return []
+    raw_forms: list[str] = [clean]
+    if not clean.startswith(("a ", "an ", "the ")):
+        first_c = clean[0]
+        if first_c in "aeiou":
+            raw_forms.append(f"an {clean}")
+        raw_forms.append(f"a {clean}")
+    out: list[tuple[str, str]] = []
+    seen_p: set[str] = set()
+    for form in raw_forms:
+        tokens = form.split()
+        joined = "".join(tokens)
+        phon = normalize_en_to_id_phonetic(joined)
+        candidates = [phon]
+        if form.startswith("a ") and len(tokens) >= 2:
+            tail_phon = normalize_en_to_id_phonetic("".join(tokens[1:]))
+            if tail_phon:
+                candidates.append(f"a{tail_phon}")
+        if "ae" in form:
+            candidates.append(normalize_en_to_id_phonetic(joined.replace("ae", "a")))
+        for c_phon in candidates:
+            if c_phon and len(c_phon) >= 3 and c_phon not in seen_p:
+                seen_p.add(c_phon)
+                out.append((form, c_phon))
+    return out
+
+
 def _weighted_edit_distance(a: str, b: str) -> float:
-    """Compute Levenshtein distance with low cost (0.35) for vowel shifts & consonant voicing."""
+    """Compute Levenshtein distance with low cost for voicing pairs (0.25) and vowel shifts (0.30)."""
     if a == b:
         return 0.0
     la, lb = len(a), len(b)
@@ -172,8 +204,10 @@ def _weighted_edit_distance(a: str, b: str) -> float:
         for j, cb in enumerate(b, start=1):
             if ca == cb:
                 sub_cost = 0.0
-            elif (ca, cb) in _SOFT_VOWEL_PAIRS or (ca, cb) in _SOFT_CONSONANT_PAIRS:
-                sub_cost = 0.35
+            elif (ca, cb) in _SOFT_CONSONANT_PAIRS:
+                sub_cost = 0.25
+            elif (ca, cb) in _SOFT_VOWEL_PAIRS:
+                sub_cost = 0.30
             else:
                 sub_cost = 1.0
             curr[j] = min(
@@ -240,11 +274,36 @@ def scan_phonetic_puns(
     question: str = "",
     *,
     min_score: float = 0.84,
+    option_en_map: dict[str, str] | None = None,
+    trait_id_synonyms: list[str] | None = None,
 ) -> dict[str, dict[str, object]]:
-    """Scan model-supplied idioms/slang against options A-D using EN->ID phonetic equivalence."""
-    del question  # Reserved for future context weighting; keeps signature clean.
-    if not idioms or not options:
+    """Scan bidirectional EN<->ID phonetic puns (EN idiom->ID option AND EN option->ID trait)."""
+    if (not idioms and not (option_en_map and (trait_id_synonyms or question))) or not options:
         return {}
+
+    # Collect raw option words to block tautological self-echoes copied verbatim into idioms.
+    raw_opt_words_by_letter: dict[str, set[str]] = {}
+    all_raw_opt_words: set[str] = set()
+    for ltr_o in ("A", "B", "C", "D"):
+        words_o = {w.lower() for w in re.findall(r"[a-zA-Z]{3,}", str(options.get(ltr_o) or "")) if w.lower() not in _STOPWORDS}
+        raw_opt_words_by_letter[ltr_o] = words_o
+        all_raw_opt_words.update(words_o)
+
+    # Pre-build Indonesian trait synonyms + question predicate targets for reverse matching.
+    trait_targets: list[tuple[str, str]] = []
+    seen_tr: set[str] = set()
+    for raw_tr in list(trait_id_synonyms or []):
+        tr_clean = re.sub(r"[^a-z\s]", "", str(raw_tr or "").strip().lower()).strip()
+        if not tr_clean:
+            continue
+        for tr_tok in [tr_clean.replace(" ", "")] + _extract_content_tokens(tr_clean):
+            if len(tr_tok) >= 3 and tr_tok not in _STOPWORDS and tr_tok not in seen_tr:
+                seen_tr.add(tr_tok)
+                trait_targets.append((tr_clean, tr_tok))
+    for q_tok in _extract_content_tokens(question or ""):
+        if len(q_tok) >= 4 and q_tok not in seen_tr:
+            seen_tr.add(q_tok)
+            trait_targets.append((q_tok, q_tok))
 
     hits: dict[str, dict[str, object]] = {}
     for letter in ("A", "B", "C", "D"):
@@ -258,7 +317,7 @@ def scan_phonetic_puns(
         best_hit: dict[str, object] | None = None
         best_score = 0.0
 
-        for raw_idiom in idioms:
+        for raw_idiom in idioms or []:
             idiom_str = str(raw_idiom or "").strip()
             if not idiom_str:
                 continue
@@ -274,7 +333,12 @@ def scan_phonetic_puns(
                     tok_phon = normalize_en_to_id_phonetic(tv)
                     if len(tok_phon) < 3:
                         continue
+                    # Self-echo guard: ignore raw Indonesian option words echoed straight into idioms
+                    if tv in all_raw_opt_words and tok_phon == tv:
+                        continue
                     for part_raw, is_sub in opt_parts:
+                        if tv == part_raw and tok_phon == tv:
+                            continue
                         part_phon = normalize_en_to_id_phonetic(part_raw)
                         raw_sim = _phonetic_similarity(tv, part_raw)
                         phon_sim = _phonetic_similarity(tok_phon, part_phon)
@@ -299,12 +363,36 @@ def scan_phonetic_puns(
                                 "option_part": part_raw,
                                 "match_type": m_type,
                             }
+
+        # Reverse Direction: ID Option -> EN Translation (+ "a "/"an ") -> ID Trait Synonym
+        if isinstance(option_en_map, dict) and trait_targets:
+            en_val = str(option_en_map.get(letter) or "").strip()
+            if en_val and len(en_val) >= 2:
+                rev_min = max(min_score, 0.88)
+                for spoken_form, rev_phon in generate_reverse_phonetic_forms(en_val):
+                    for tr_label, tr_tok in trait_targets:
+                        tr_phon = normalize_en_to_id_phonetic(tr_tok)
+                        rev_score = max(
+                            _phonetic_similarity(rev_phon, tr_tok),
+                            _phonetic_similarity(rev_phon, tr_phon) if tr_phon else 0.0,
+                        )
+                        if rev_score >= rev_min and rev_score > best_score:
+                            best_score = rev_score
+                            best_hit = {
+                                "score": round(rev_score, 4),
+                                "idiom": f"{en_val} ~ {tr_label}",
+                                "token": spoken_form,
+                                "option_part": tr_label,
+                                "match_type": "reverse_en_option",
+                            }
+
         if best_hit is not None:
             hits[letter] = best_hit
     return hits
 
 
 __all__ = [
+    "generate_reverse_phonetic_forms",
     "normalize_en_to_id_phonetic",
     "scan_phonetic_puns",
 ]

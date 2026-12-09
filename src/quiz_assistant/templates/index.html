@@ -508,11 +508,11 @@
           <div class="text-[10px] font-semibold tracking-wider text-slate-400 uppercase leading-none">SALDO</div>
           <div id="balanceValText" class="text-sm font-bold text-[#059669] tabular-nums font-mono whitespace-nowrap leading-tight mt-1">--</div>
         </div>
-        <div class="w-[84px] px-3 shrink-0">
+        <div class="w-[88px] px-3 shrink-0">
           <div class="text-[10px] font-semibold tracking-wider text-slate-400 uppercase leading-none">TLS</div>
           <div id="healthBadge" class="text-sm font-bold text-[#1E293B] tabular-nums font-mono whitespace-nowrap leading-tight mt-1">-- ms</div>
         </div>
-        <div class="w-[92px] px-3 shrink-0">
+        <div class="w-[118px] px-3 shrink-0 overflow-hidden whitespace-nowrap">
           <div class="text-[10px] font-semibold tracking-wider text-slate-400 uppercase leading-none">WIB</div>
           <div id="clockBadge" class="text-sm font-bold text-[#1677FF] tabular-nums font-mono whitespace-nowrap leading-tight mt-1">--:--:--</div>
         </div>
@@ -1329,6 +1329,9 @@
           if (seq > lastSseSeq) lastSseSeq = seq;
           try {
             const st = JSON.parse(evt.data || '{}');
+            if (typeof st.tls_ms === 'number' && st.tls_ms > 0) {
+              updateHealthLatencyUI(st.tls_ms);
+            }
             if (typeof st.night_turbo === 'boolean') {
               nightTurboEnabled = st.night_turbo;
               syncSettingsSummaryPills();
@@ -1923,6 +1926,13 @@
       };
     }
 
+    function updateHealthLatencyUI(ms) {
+      const val = Number(ms);
+      if (!healthBadge || !Number.isFinite(val) || val <= 0) return;
+      healthBadge.textContent = `${Math.round(val)} ms`;
+      healthBadge.className = "text-sm font-bold text-[#1E293B] tabular-nums font-mono whitespace-nowrap leading-tight mt-1";
+    }
+
     function updateBalanceUI(bal) {
       if (!bal) return;
       lastBalance = bal;
@@ -1997,8 +2007,7 @@
         const d = await r.json();
         if (d.balance) updateQuotaUI(null, d.balance);
         if (d.ok) {
-          healthBadge.textContent = `${d.ms} ms`;
-          healthBadge.className = "text-sm font-bold text-[#1E293B] tabular-nums font-mono whitespace-nowrap leading-tight mt-1";
+          updateHealthLatencyUI(d.ms);
           if (!silent) showToast(`Soket TLS hangat & API Key valid (${d.ms}ms, 0 kuota)`, 'success');
         } else {
           healthBadge.textContent = "Cek Key";
@@ -3854,6 +3863,9 @@
         let data;
         try { data = JSON.parse(raw); } catch { throw new Error(`HTTP ${res.status}`); }
         if (data.stats || data.balance) updateQuotaUI(data.stats, data.balance);
+        if (res.ok && (Number(data.tls_ms) > 0 || Number(data.llm_ms) > 0)) {
+          updateHealthLatencyUI(Number(data.tls_ms) > 0 ? data.tls_ms : data.llm_ms);
+        }
         if (data.spectator === true || data.is_spectator === true) {
           sessionSpectatorMode = true;
           detectedSpectatorMode = true;

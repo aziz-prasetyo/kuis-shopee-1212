@@ -194,6 +194,63 @@ def _solve_linear_mixture(q: str) -> tuple[str, float] | None:
     return f"{n_int} items ({int(x_small)}@{int(a)}, {int(y_large)}@{int(b)})", float(y_large)
 
 
+_WORD_FRAC_MAP: dict[str, float] = {
+    "setengah": 0.5,
+    "separuh": 0.5,
+    "sepertiga": 1.0 / 3.0,
+    "seperempat": 0.25,
+    "seperlima": 0.2,
+}
+
+
+def _solve_sequential_fraction(q: str) -> tuple[str, float] | None:
+    """Solve sequential fraction-of-remainder or additive fraction word problems."""
+    ql = (q or "").lower()
+    frac_hits: list[tuple[int, float, str]] = []
+    for m_f in re.finditer(r"(\d+)\s*/\s*(\d+)", ql):
+        num = float(int(m_f.group(1)))
+        den = float(int(m_f.group(2)))
+        if den > 0 and 0.0 < num / den < 1.0:
+            frac_hits.append((m_f.start(), num / den, f"{int(num)}/{int(den)}"))
+    for m_w in re.finditer(r"\b(setengah|separuh|sepertiga|seperempat|seperlima)\b", ql):
+        w_val = _WORD_FRAC_MAP[m_w.group(1)]
+        frac_hits.append((m_w.start(), w_val, m_w.group(1)))
+    if not frac_hits:
+        return None
+    frac_hits.sort(key=lambda t: t[0])
+
+    ql_no_frac = re.sub(r"\b\d+\s*/\s*\d+\b", " ", ql)
+    totals = [
+        _parse_id_number(tok)
+        for tok in re.findall(r"\b\d+(?:[.,]\d+)*\b", ql_no_frac)
+    ]
+    totals_clean = [t for t in totals if t is not None and t >= 2.0]
+    if not totals_clean:
+        return None
+    total = totals_clean[0]
+
+    asks_remain = bool(
+        re.search(r"\b(?:sisa|sisanya|tersisa|belum|tertinggal|akhir)\b", ql)
+    )
+    if not asks_remain and len(frac_hits) < 2:
+        return None
+
+    has_dari_sisa = bool(re.search(r"\b(?:dari\s+sisa|sisanya)\b", ql))
+    if has_dari_sisa:
+        rem = total
+        factors: list[str] = [_fmt_num(total)]
+        for _, f_val, f_lbl in frac_hits:
+            rem *= (1.0 - f_val)
+            factors.append(f"(1 - {f_lbl})")
+        return " * ".join(factors), rem
+    frac_sum = sum(f_val for _, f_val, _ in frac_hits)
+    if frac_sum >= 1.0:
+        return None
+    rem = total * (1.0 - frac_sum)
+    sum_lbl = " + ".join(lbl for _, _, lbl in frac_hits)
+    return f"{_fmt_num(total)} * (1 - ({sum_lbl}))", rem
+
+
 def _solve_percentage(q: str) -> tuple[str, float] | None:
     ql = q.lower()
     m_pct = re.search(r"(\d+(?:[.,]\d+)?)\s*%", ql)
@@ -303,6 +360,7 @@ def solve_math_word_deterministically(
 
     solvers = (
         ("fencepost", _solve_fencepost),
+        ("sequential_fraction", _solve_sequential_fraction),
         ("linear_mixture", _solve_linear_mixture),
         ("percentage", _solve_percentage),
         ("rate_time_distance", _solve_rate_time_distance),

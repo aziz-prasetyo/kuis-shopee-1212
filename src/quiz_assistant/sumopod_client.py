@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 import re
 import threading
@@ -378,6 +379,8 @@ def degrade_model_caps_on_400(
 
         for feat, hints in keyword_order:
             if used_features.get(feat) and getattr(caps, feat) and any(h in low for h in hints):
+                if feat == "vision" and str(model_id or "").strip().lower().startswith("claude-"):
+                    return False, "vision"
                 setattr(caps, feat, False)
                 return True, feat
 
@@ -397,6 +400,8 @@ def degrade_model_caps_on_400(
         )
         for feat in fallback_ladder:
             if used_features.get(feat) and getattr(caps, feat):
+                if feat == "vision" and str(model_id or "").strip().lower().startswith("claude-"):
+                    return False, "vision"
                 setattr(caps, feat, False)
                 return True, feat
 
@@ -681,7 +686,7 @@ def extract_partial_stream_answer(content_buf: str, reasoning_buf: str) -> dict[
 
     candidate["confidence_tier"] = "LOW_GUESS"
     candidate["self_confidence"] = TIER_SCORE_MAP["LOW_GUESS"]
-    candidate["reasoning"] = "Waktu hampir habis — ragu, wajib cek layar!"
+    candidate["reasoning"] = "Waktu hampir habis. Ragu, wajib cek layar!"
     candidate["partial_stream"] = True
     candidate.setdefault("question_type", "")
     candidate.setdefault("has_alt_interpretation", False)
@@ -966,6 +971,9 @@ def parse_quiz_response(raw_text: str) -> dict[str, Any]:
     backup_letter_raw: Any = ""
     backup_reason_raw: Any = ""
     idiom_variants: list[str] = []
+    trait_id_synonyms: list[str] = []
+    option_en_map: dict[str, str] = {}
+    pun_direction = ""
     phonetic_scan: dict[str, str] = {}
 
     parsed_obj = _extract_balanced_json_object(raw)
@@ -1012,6 +1020,14 @@ def parse_quiz_response(raw_text: str) -> dict[str, Any]:
                     seen_idioms.add(low)
                     merged_idioms.append(item)
         idiom_variants = merged_idioms[:8]
+        trait_id_synonyms = _normalize_idiom_variants(parsed_obj.get("trait_id_synonyms"))[:8]
+        raw_opt_en = parsed_obj.get("option_en_map")
+        if isinstance(raw_opt_en, dict):
+            for k in ("A", "B", "C", "D"):
+                ev_o = str(raw_opt_en.get(k) or "").strip()
+                if ev_o:
+                    option_en_map[k] = ev_o[:64]
+        pun_direction = str(parsed_obj.get("pun_direction") or "").strip()[:32]
         raw_pun_hits = (
             parsed_obj.get("pun_hits")
             if parsed_obj.get("pun_hits") is not None
@@ -1093,6 +1109,9 @@ def parse_quiz_response(raw_text: str) -> dict[str, Any]:
         "backup_letter": backup_letter,
         "backup_reason": backup_reason,
         "idioms": idiom_variants,
+        "trait_id_synonyms": trait_id_synonyms,
+        "option_en_map": option_en_map,
+        "pun_direction": pun_direction,
         "pun_hits": phonetic_scan,
         "en_idioms": idiom_variants,
         "phonetic_hits": phonetic_scan,
@@ -1203,11 +1222,17 @@ def parse_wordplay_seeds_response(raw_text: str) -> dict[str, Any]:
     """Parse compact Phase-1 wordplay cue JSON across unified canonical and legacy keys."""
     raw = _strip_markdown_fences(raw_text)
     parsed_obj = _extract_balanced_json_object(raw)
+    trait_id_synonyms: list[str] = []
     slang_roots: list[str] = []
     syllable_puns: list[str] = []
     literal_traits: list[str] = []
     en_idioms: list[str] = []
     if parsed_obj is not None:
+        trait_id_synonyms = _normalize_seed_list(
+            parsed_obj.get("trait_id_synonyms"),
+            limit=6,
+            max_len=36,
+        )
         slang_roots = _normalize_seed_list(
             parsed_obj.get("slang_roots") or parsed_obj.get("slang_synonyms"),
             limit=6,
@@ -1235,6 +1260,7 @@ def parse_wordplay_seeds_response(raw_text: str) -> dict[str, Any]:
                     if dest:
                         break
     return {
+        "trait_id_synonyms": trait_id_synonyms,
         "slang_roots": slang_roots,
         "syllable_puns": syllable_puns,
         "literal_traits": literal_traits,
@@ -1491,6 +1517,27 @@ class SumoPodClient:
         )
         return fresh_openai, fresh_http
 
+    @staticmethod
+    def _encode_anthropic_jpeg_b64(img_bytes: bytes | None, b64_img: str | None) -> str:
+        """Convert arbitrary image bytes/b64 into RGB JPEG quality=85 base64 for Anthropic vision."""
+        raw = img_bytes
+        if not raw and b64_img:
+            try:
+                raw = base64.b64decode(b64_img)
+            except Exception:
+                return b64_img or ""
+        if not raw:
+            return b64_img or ""
+        try:
+            from PIL import Image
+            with Image.open(io.BytesIO(raw)) as im:
+                rgb = im.convert("RGB")
+                buf = io.BytesIO()
+                rgb.save(buf, format="JPEG", quality=85, optimize=True)
+                return base64.b64encode(buf.getvalue()).decode("ascii")
+        except Exception:
+            return b64_img or base64.b64encode(raw).decode("ascii")
+
     def _build_request_kwargs(
         self,
         model_id: str,
@@ -1534,13 +1581,19 @@ class SumoPodClient:
                 ocr_fallback = False
                 user_content: Any = clean_text_prompt
             elif use_vision:
+                is_anthropic_model = str(model_id or "").strip().lower().startswith("claude-")
+                if is_anthropic_model:
+                    jpeg_b64 = self._encode_anthropic_jpeg_b64(img_bytes, b64_img)
+                    img_url_obj: dict[str, Any] = {"url": f"data:image/jpeg;base64,{jpeg_b64}"}
+                else:
+                    img_url_obj = {
+                        "url": f"data:{mime_type};base64,{b64_img}",
+                        "detail": profile.get("image_detail", "high"),
+                    }
                 user_content = [
                     {
                         "type": "image_url",
-                        "image_url": {
-                            "url": f"data:{mime_type};base64,{b64_img}",
-                            "detail": profile.get("image_detail", "high"),
-                        },
+                        "image_url": img_url_obj,
                     },
                     {
                         "type": "text",
@@ -1661,6 +1714,18 @@ class SumoPodClient:
         provider = str(spec.get("provider") or "").strip().lower()
         active_thinking_budget = 0
 
+        force_g38_low_effort = (
+            "gemini-3.8-flash" in str(model_id or "").lower()
+            and str(profile.get("reasoning_effort") or "").strip().lower() == "low"
+        )
+        if force_g38_low_effort:
+            effort = "low"
+            tb_raw = None
+            extra_body.pop("thinking", None)
+            extra_body.pop("thinking_budget", None)
+            used_features["thinking"] = False
+            used_features["thinking_budget"] = False
+
         if provider == "alibaba":
             # DashScope rejects reasoning_effort when enable_thinking/thinking_budget is present.
             if tb_raw is not None and caps.thinking_budget and thinking_enabled:
@@ -1711,6 +1776,13 @@ class SumoPodClient:
                 kwargs["reasoning_effort"] = str(effort).strip()
                 used_features["reasoning_effort"] = True
 
+        if "gemini-3.8-flash" in str(model_id or "").lower() and str(effort or "").strip().lower() == "low":
+            extra_body.pop("thinking", None)
+            extra_body.pop("thinking_budget", None)
+            active_thinking_budget = 0
+            used_features["thinking"] = False
+            used_features["thinking_budget"] = False
+
         # Strict mutual-exclusion guard: NEVER send reasoning_effort and thinking_budget simultaneously
         if "thinking_budget" in extra_body:
             kwargs.pop("reasoning_effort", None)
@@ -1720,7 +1792,14 @@ class SumoPodClient:
             used_features["thinking_budget"] = False
 
         # Starvation invariant: SumoPod/LiteLLM counts thinking_tokens + output_tokens inside max_tokens
-        if (active_thinking_budget > 0) or (use_vision and provider == "google"):
+        is_g38_low_effort = (
+            "gemini-3.8-flash" in str(model_id or "").lower()
+            and str(kwargs.get("reasoning_effort") or "").strip().lower() == "low"
+        )
+        if is_g38_low_effort:
+            g38_cap = 360 if r_kind in ("joke", "pun", "state") else 280
+            kwargs["max_tokens"] = min(int(kwargs["max_tokens"]), g38_cap)
+        elif (active_thinking_budget > 0) or (use_vision and provider == "google"):
             floor_min = 512 if ((use_vision and provider == "google") or r_kind in ("joke", "pun") or active_thinking_budget >= 160) else 0
             kwargs["max_tokens"] = max(int(kwargs["max_tokens"]), active_thinking_budget + 320, floor_min)
             if "haiku" in str(model_id or "").lower() and active_thinking_budget > 0:
@@ -2698,7 +2777,7 @@ class SumoPodClient:
                 "thinking_enabled": False,
                 "thinking_budget": 0,
                 "reasoning_effort": local_effort_override,
-                "max_tokens": min(220, int(profile.get("max_tokens", 180))),
+                "max_tokens": min(140, int(profile.get("max_tokens", 140))),
                 "bypass_thinking_floor": True,
                 "use_json_schema": bool(profile.get("use_json_schema", False)),
             }

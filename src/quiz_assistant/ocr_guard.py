@@ -970,6 +970,7 @@ def should_presearch(ocr_text: str) -> bool:
         return True
     return bool(
         _PRESEARCH_KW_RE.search(txt)
+        or _CURRENT_PROMO_TRIVIA_RE.search(txt)
         or _NICHE_LOCAL_TRIVIA_RE.search(txt)
         or _LYRIC_TRANSLATION_RE.search(txt)
         or _POP_CULTURE_MEDIA_RE.search(txt)
@@ -1132,6 +1133,11 @@ _NICHE_LOCAL_TRIVIA_RE = re.compile(
     r"|\b(?:di\s+dalam\s+(?:game|gim|minigame|aplikasi|platform)|(?:game|gim|minigame|aplikasi)\s+(?:ini|tersebut))\b)",
     re.I,
 )
+_CURRENT_PROMO_TRIVIA_RE = re.compile(
+    r"(?:\b(?i:keuntungan|manfaat|benefit|fitur|promo|program|voucher|cashback|syarat|hadiah|eksklusif|ekskul|vip|member|membership|kampanye|event)\b"
+    r"[^?\n]{0,60}\b(?:[A-Z][A-Za-z0-9]{2,}(?:\s+[A-Z0-9][A-Za-z0-9]{1,})*|(?i:vip)|(?i:aplikasi|program|promo|layanan)\s+[A-Z][A-Za-z0-9]{2,})\b"
+    r"|\b(?i:aplikasi|program|promo|layanan|membership|member|kampanye)\s+(?!(?i:ini|itu|tersebut|tsb|yang|apa|mana)\b)[A-Z][A-Za-z0-9]{2,}\b)"
+)
 _SCIENTIFIC_OR_HISTORICAL_RE = re.compile(
     r"\b(?:ilmiah|fisika|kimia|biologi|gravitasi|atmosfer|fotosintesis|evolusi|"
     r"planet|tata\s+surya|matahari|bumi|orbit|sejarah|perang|kemerdekaan|"
@@ -1212,6 +1218,10 @@ _STANDALONE_YEAR_RE = re.compile(
     r"(?<!rp\s)(?<!rp)\b(?:1[5-9]\d{2}|20\d{2})\b(?!\s*(?:km|m|cm|mm|kg|gram|g|liter|l|jam|menit|detik|tahun|bulan|hari|minggu|buah|orang|butir|ekor|lembar|batang|titik|tiang|pohon|kali|%))",
     re.I,
 )
+_FRAC_OR_UNIT_CUE_RE = re.compile(
+    r"(?:\d+\s*/\s*\d+|\b(?:setengah|sepertiga|seperempat|seperlima|dari\s+sisa(?:nya)?|sisanya)\b)",
+    re.I,
+)
 _NUM_TOKEN_RE = re.compile(r"\b\d+(?:[.,]\d+)?\b")
 
 
@@ -1221,14 +1231,16 @@ def _detect_math_word_risk(question_text: str) -> str | None:
     if not flat or _TRIVIAL_BARE_ARITH_RE.match(flat):
         return None
     flat = re.sub(r"^\s*(?:q\s*:\s*)?\d{1,2}\s+(?=[A-Z\u00C0-\u00DF])", "", flat)
-    m_cue = _MATH_WORD_CUE_RE.search(flat)
+    m_frac = _FRAC_OR_UNIT_CUE_RE.search(flat)
+    m_cue = _MATH_WORD_CUE_RE.search(flat) or m_frac
     if not m_cue:
         return None
     cleaned = _CLOCK_TIME_RE.sub(" ", flat)
     cleaned = _STANDALONE_YEAR_RE.sub(" ", cleaned)
     cleaned = re.sub(r"\brp\.?\s*", " ", cleaned, flags=re.I)
     nums = _NUM_TOKEN_RE.findall(cleaned)
-    if len(set(nums)) < 2:
+    has_word_frac = bool(re.search(r"\b(?:setengah|sepertiga|seperempat|seperlima)\b", flat, re.I))
+    if len(set(nums)) < 2 and not (has_word_frac and len(nums) >= 1):
         return None
     raw_cue = re.sub(r"\s+", " ", m_cue.group(0).lower()).strip()[:24]
     cue = "persen" if raw_cue == "%" else raw_cue
@@ -1284,6 +1296,20 @@ def question_has_embedded_graphic(
         return False
     chroma = arr.max(axis=2) - arr.min(axis=2)
     return float((chroma > 45).mean()) > 0.025 or question_has_emoji_clusters(rgb, question_box)
+
+
+def detect_embedded_graphic(
+    raw_card_rgb: Image.Image | None,
+    question_box: tuple[int, int, int, int] | None = None,
+) -> bool:
+    """Public wrapper checking BLOK SOAL (or estimated header region) for emojis or artwork."""
+    if raw_card_rgb is None:
+        return False
+    box = question_box
+    if box is None:
+        w, h = raw_card_rgb.size
+        box = (int(w * 0.06), int(h * 0.14), int(w * 0.94), int(h * 0.56))
+    return question_has_embedded_graphic(raw_card_rgb, box)
 
 
 @dataclass
@@ -1364,6 +1390,13 @@ def classify_card_risk(
             return True, f"trick_logic:{cue}"
         if extract_quoted_spans(combined_clean):
             return True, "quoted-text"
+        math_tag_early = _detect_math_word_risk(q_clean)
+        if math_tag_early and _FRAC_OR_UNIT_CUE_RE.search(q_clean):
+            return True, math_tag_early
+        m_promo = _CURRENT_PROMO_TRIVIA_RE.search(q_clean)
+        if m_promo:
+            cue = re.sub(r"\s+", " ", m_promo.group(0).lower()).strip()[:24]
+            return True, f"current_promo_trivia:{cue}"
         m_niche = _NICHE_LOCAL_TRIVIA_RE.search(q_clean)
         if m_niche:
             cue = re.sub(r"\s+", " ", m_niche.group(0).lower()).strip()[:24]
@@ -1437,6 +1470,15 @@ def classify_card_risk(
 
     if extract_quoted_spans(cleaned):
         return True, "quoted-text"
+
+    math_tag_early = _detect_math_word_risk(" ".join(q_only_lines))
+    if math_tag_early and _FRAC_OR_UNIT_CUE_RE.search(q_only_flat):
+        return True, math_tag_early
+
+    m_promo = _CURRENT_PROMO_TRIVIA_RE.search(q_only_flat)
+    if m_promo:
+        cue = re.sub(r"\s+", " ", m_promo.group(0).lower()).strip()[:24]
+        return True, f"current_promo_trivia:{cue}"
 
     m_niche = _NICHE_LOCAL_TRIVIA_RE.search(q_only_flat)
     if m_niche:
@@ -1987,9 +2029,11 @@ def extract_structured_card_ocr(
         if (not fb_phase) and detect_post_quiz_summary_visual(src_rgb):
             fb_phase = "POST_QUIZ_ENDED"
             is_non_quiz = True
+        q_box_fb = (int(cw * 0.06), int(ch * 0.14), int(cw * 0.94), int(ch * 0.56))
         return StructuredCardOCR(
             question=q_fb,
             options=opts_fb,
+            question_box=q_box_fb,
             clean_text=cleaned,
             is_spectator=is_spec,
             is_non_quiz=is_non_quiz,

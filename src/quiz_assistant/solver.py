@@ -44,6 +44,7 @@ from .ocr_guard import (
     classify_non_quiz_screen,
     compute_visual_cache_key,
     detect_card_phase,
+    detect_embedded_graphic,
     detect_lang_profile,
     detect_post_quiz_summary_visual,
     detect_tts_lang,
@@ -74,7 +75,7 @@ from .phonetics import find_bilingual_phonetic_pun_scored
 from .prompts import TIER_SCORE_MAP, build_phonetic_scout_prompt, build_text_quiz_user_prompt
 from .pun_matcher import scan_phonetic_puns
 
-PRESOLVE_CACHE_TTL_SEC = 16.0
+PRESOLVE_CACHE_TTL_SEC = 25.0
 PRESOLVE_INFLIGHT_GRACE_SEC = 0.85
 PRESOLVE_WAIT_TIMEOUT_SEC = 3.2
 PRESOLVE_FUZZY_THRESHOLD = 0.80
@@ -305,6 +306,47 @@ def _extract_positive_phonetic_hits(res: dict[str, Any]) -> dict[str, str]:
     return out
 
 
+def _collect_bidirectional_pun_ctx(
+    results_list: list[dict[str, Any]],
+    wordplay_seeds: dict[str, Any] | None = None,
+) -> tuple[list[str], list[str], dict[str, str]]:
+    """Collect deduplicated (en_idioms, trait_id_synonyms, option_en_map) across seats & seeds."""
+    idioms: list[str] = []
+    traits: list[str] = []
+    opt_en: dict[str, str] = {}
+    seen_i: set[str] = set()
+    seen_t: set[str] = set()
+    for res in results_list:
+        for raw in list(res.get("idioms") or res.get("en_idioms") or res.get("idiom_variants") or []):
+            s = str(raw or "").strip()
+            if s and s.lower() not in seen_i:
+                seen_i.add(s.lower())
+                idioms.append(s)
+        for raw_t in list(res.get("trait_id_synonyms") or []):
+            st = str(raw_t or "").strip()
+            if st and st.lower() not in seen_t:
+                seen_t.add(st.lower())
+                traits.append(st)
+        raw_map = res.get("option_en_map")
+        if isinstance(raw_map, dict):
+            for k in ("A", "B", "C", "D"):
+                v = str(raw_map.get(k) or "").strip()
+                if v and k not in opt_en:
+                    opt_en[k] = v
+    if isinstance(wordplay_seeds, dict):
+        for raw in list(wordplay_seeds.get("en_idioms") or []):
+            s = str(raw or "").strip()
+            if s and s.lower() not in seen_i:
+                seen_i.add(s.lower())
+                idioms.append(s)
+        for raw_t in list(wordplay_seeds.get("trait_id_synonyms") or []) + list(wordplay_seeds.get("slang_roots") or []):
+            st = str(raw_t or "").strip()
+            if st and st.lower() not in seen_t:
+                seen_t.add(st.lower())
+                traits.append(st)
+    return idioms, traits, opt_en
+
+
 def _log_pun_scan(
     alias: str,
     res: dict[str, Any],
@@ -315,13 +357,19 @@ def _log_pun_scan(
     idioms = list(res.get("idioms") or res.get("en_idioms") or res.get("idiom_variants") or [])
     hits = _extract_positive_phonetic_hits(res)
     if card_options:
-        merged_idioms = list(idioms)
+        merged_idioms, traits, opt_en = _collect_bidirectional_pun_ctx([res])
         for ex in (extra_idioms or []):
             s_ex = str(ex or "").strip()
             if s_ex and s_ex not in merged_idioms:
                 merged_idioms.append(s_ex)
-        if merged_idioms:
-            auto_hits = scan_phonetic_puns(merged_idioms, card_options, min_score=0.84)
+        if merged_idioms or (opt_en and traits):
+            auto_hits = scan_phonetic_puns(
+                merged_idioms,
+                card_options,
+                min_score=0.84,
+                option_en_map=opt_en or None,
+                trait_id_synonyms=traits or None,
+            )
             for ltr_a, info_a in auto_hits.items():
                 if ltr_a not in hits:
                     hits[ltr_a] = f"{info_a.get('token', '')}~{info_a.get('option_part', '')} ({float(info_a.get('score') or 0):.2f})"
@@ -353,25 +401,24 @@ def _compute_auto_phonetic_pun(
     """Run bilingual English-to-Indonesian phonetic matching over model-emitted en_idioms."""
     if (not results_list and not extra_idioms) or not card_options:
         return {}
-    all_idioms: list[str] = []
-    seen: set[str] = set()
-    for res in results_list:
-        for raw_idiom in (res.get("en_idioms") or res.get("idiom_variants") or []):
-            txt = str(raw_idiom or "").strip()
-            low = txt.lower()
-            if txt and low not in seen:
-                seen.add(low)
-                all_idioms.append(txt)
+    all_idioms, trait_syns, opt_en_map = _collect_bidirectional_pun_ctx(results_list)
+    seen: set[str] = {i.lower() for i in all_idioms}
     for raw_idiom in (extra_idioms or []):
         txt = str(raw_idiom or "").strip()
         low = txt.lower()
         if txt and low not in seen:
             seen.add(low)
             all_idioms.append(txt)
-    if not all_idioms:
+    if (not all_idioms) and not (opt_en_map and trait_syns):
         return {}
     auto_scored = find_bilingual_phonetic_pun_scored(all_idioms, card_options, min_ratio=min_ratio)
-    cross_hits = scan_phonetic_puns(all_idioms, card_options, min_score=max(0.84, min_ratio - 0.01))
+    cross_hits = scan_phonetic_puns(
+        all_idioms,
+        card_options,
+        min_score=max(0.84, min_ratio - 0.01),
+        option_en_map=opt_en_map or None,
+        trait_id_synonyms=trait_syns or None,
+    )
     for ltr, info in cross_hits.items():
         sc = float(info.get("score") or 0.0)
         prev = auto_scored.get(ltr)
@@ -381,6 +428,9 @@ def _compute_auto_phonetic_pun(
                 "idiom": str(info.get("idiom") or ""),
                 "token": str(info.get("token") or ""),
                 "option_part": str(info.get("option_part") or ""),
+                "opt_word": str(info.get("option_part") or ""),
+                "en_word": str(info.get("token") or ""),
+                "phon": str(info.get("option_part") or info.get("token") or ""),
                 "match_type": str(info.get("match_type") or "near_phonetic"),
                 "desc": f"{info.get('token', '')}~{info.get('option_part', '')} ({sc:.2f}, {info.get('match_type', '')})",
             }
@@ -840,7 +890,14 @@ def _score_candidate_vs_option(cand: str, opt: str) -> float:
     if fc["nums"] and fo["nums"] and fc["nums"] != fo["nums"]:
         return min(0.45, SequenceMatcher(None, fc["no_art"], fo["no_art"]).ratio())
     sim = SequenceMatcher(None, fc["no_art"], fo["no_art"]).ratio()
-    return min(0.99, sim)
+    fold_c = fc["no_art"].replace("q", "g").replace("rn", "m")
+    fold_o = fo["no_art"].replace("q", "g").replace("rn", "m")
+    fold_c = re.sub(r"(?<=[a-z])[1|l](?=[a-z])", "i", fold_c)
+    fold_o = re.sub(r"(?<=[a-z])[1|l](?=[a-z])", "i", fold_o)
+    fold_c = re.sub(r"(?<=[a-z])0(?=[a-z])", "o", fold_c)
+    fold_o = re.sub(r"(?<=[a-z])0(?=[a-z])", "o", fold_o)
+    conf_sim = SequenceMatcher(None, fold_c, fold_o).ratio()
+    return min(0.99, max(sim, min(0.95, conf_sim)))
 
 
 def _presolve_answers_equivalent(res_a: dict[str, Any], res_b: dict[str, Any]) -> bool:
@@ -983,7 +1040,7 @@ def match_presolve_to_options(
             reason="tie_exact",
             scores=scores,
         )
-    if top_score >= 0.88 and (top_score - second_score) >= 0.25:
+    if top_score >= 0.84 and (top_score - second_score) >= 0.15:
         return MatchResult(
             matched=True,
             letter=top_ltr,
@@ -1014,7 +1071,7 @@ def match_presolve_to_options(
             scores=tok_scores,
         )
 
-    reason = "low_score" if top_score < 0.88 else "narrow_margin"
+    reason = "low_score" if top_score < 0.84 else "narrow_margin"
     return MatchResult(
         matched=False,
         top_score=top_score,
@@ -1057,9 +1114,12 @@ def _maybe_apply_phonetic_pun_override(
     out["has_alt_interpretation"] = True
     out["alt_letter"] = lit_ltr
     out["secondary_letter"] = lit_ltr
+    orig_reason_fb = str(fallback_chosen.get("reasoning") or fallback_chosen.get("alasan") or "").strip()
+    if orig_reason_fb and not out.get("backup_reason"):
+        out["backup_reason"] = orig_reason_fb
     out["reasoning"] = (
-        f"Plesetan fonetik dwibahasa: '{auto_info['opt_word']}' mirip bunyi "
-        f"'{auto_info['en_word']}' (/{auto_info['phon']}/) dalam idiom '{auto_info['idiom']}'."
+        f"Plesetan fonetik dwibahasa: '{auto_info.get('opt_word') or auto_info.get('option_part', '')}' mirip bunyi "
+        f"'{auto_info.get('en_word') or auto_info.get('token', '')}' (/{auto_info.get('phon') or auto_info.get('option_part', '')}/) dalam idiom '{auto_info.get('idiom', '')}'."
     )
     return out
 
@@ -1700,6 +1760,8 @@ class QuizSolver:
         self._active_handles: dict[int, _InFlightHandle] = {}
         self._phase2_inflight_lock = threading.Lock()
         self._phase2_inflight: dict[str, dict[str, Any]] = {}
+        self._presearch_bg_lock = threading.Lock()
+        self._presearch_bg_cache: dict[str, dict[str, Any]] = {}
         self._executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="quiz-llm")
 
     @property
@@ -2026,6 +2088,83 @@ class QuizSolver:
                         best_entry = entry
             return best_entry, highest_sim
 
+    def _launch_bg_presearch(self, clean_q: str, ocr_text: str) -> None:
+        """Pre-warm web search in background ($0 LLM cost) for Phase-1 deferred promo/local trivia."""
+        norm_q = normalize_question_for_match(clean_q)
+        if not norm_q:
+            return
+        with self._presearch_bg_lock:
+            now_p = time.time()
+            stale = [k for k, v in self._presearch_bg_cache.items() if (now_p - float(v.get("ts", 0.0))) >= 25.0]
+            for k in stale:
+                self._presearch_bg_cache.pop(k, None)
+            if norm_q in self._presearch_bg_cache:
+                return
+            gen_q, lrc_q = extract_presearch_queries(clean_q or ocr_text)
+            if not (gen_q or lrc_q):
+                return
+
+            def _run_bg() -> dict[str, Any]:
+                return run_web_search(
+                    query=gen_q or clean_q,
+                    max_results=3,
+                    timeout=2.4,
+                    max_chars=800,
+                    lrclib_query=lrc_q or None,
+                    exact_phrase=lrc_q or None,
+                )
+
+            fut = self._executor.submit(_run_bg)
+            self._presearch_bg_cache[norm_q] = {
+                "norm_q": norm_q,
+                "query": lrc_q or gen_q or clean_q,
+                "ts": now_p,
+                "future": fut,
+            }
+            print(f"[PRESEARCH-PREWARM] Started background search q='{(lrc_q or gen_q or clean_q)[:60]}' (0 kuota)", flush=True)
+
+    def _pop_bg_presearch(self, question_text: str) -> tuple[str | None, dict[str, Any] | None]:
+        """Retrieve pre-warmed Phase-1 background web search evidence at 0ms Phase-2 search latency."""
+        norm_q = normalize_question_for_match(question_text)
+        if not norm_q:
+            return None, None
+        entry: dict[str, Any] | None = None
+        with self._presearch_bg_lock:
+            now_p = time.time()
+            stale = [k for k, v in self._presearch_bg_cache.items() if (now_p - float(v.get("ts", 0.0))) >= 25.0]
+            for k in stale:
+                self._presearch_bg_cache.pop(k, None)
+            entry = self._presearch_bg_cache.pop(norm_q, None)
+            if entry is None:
+                best_k = ""
+                best_sim = 0.0
+                for k, cand in self._presearch_bg_cache.items():
+                    sim = question_similarity(norm_q, str(cand.get("norm_q") or k))
+                    if sim >= PRESOLVE_FUZZY_THRESHOLD and sim > best_sim:
+                        best_sim = sim
+                        best_k = k
+                if best_k:
+                    entry = self._presearch_bg_cache.pop(best_k, None)
+        if entry is None:
+            return None, None
+        fut = entry.get("future")
+        if fut is None:
+            return None, None
+        try:
+            s_res = fut.result(timeout=0.35)
+        except Exception:
+            return None, None
+        if not isinstance(s_res, dict) or not (s_res.get("ok") and s_res.get("summary")):
+            return None, None
+        meta = {
+            "query": str(entry.get("query") or ""),
+            "elapsed_ms": int(s_res.get("elapsed_ms", 0)),
+            "provider": str(s_res.get("provider", "") or ""),
+            "diag": format_source_diag(s_res.get("source_diag") or {}),
+            "results": s_res.get("results") or [],
+        }
+        return str(s_res["summary"]), meta
+
     def _find_solved_dedup(self, profile_key: str, question_text: str) -> tuple[dict[str, Any] | None, float]:
         """Look up recently solved full-card answer by fuzzy question similarity (>= 0.85, TTL 20s)."""
         norm_q = normalize_question_for_match(question_text)
@@ -2270,16 +2409,20 @@ class QuizSolver:
                     thinking_budget = 0
                 default_mtok = int(spec.get("default_max_tokens", 768 if (effort and str(effort).lower() != "none") else 320))
                 max_tok = int(member.get("max_tokens", default_mtok))
-                if is_deep_risk:
+                if is_deep_risk and "qwen4-max" in mid.lower():
                     max_tok = max(max_tok, 1024)
                 if (is_riddle_joke or is_riddle_pun) and "qwen4-max" in mid.lower():
                     effort = None
-                    max_tok = 340
+                    max_tok = 360
                     thinking_budget = 80
-                if (is_riddle_joke or is_riddle_pun) and _is_gemini_pro_flash(mid):
+                if _is_gemini_pro_flash(mid):
+                    effort = "low"
+                    thinking_budget = None
+                    max_tok = 360 if (is_riddle_joke or is_riddle_pun or is_riddle_state) else 280
+                if "haiku" in mid.lower() and payload_mode == "VISION":
+                    thinking_budget = 0
                     effort = None
-                    max_tok = 340
-                    thinking_budget = 80
+                    max_tok = min(max_tok, 300)
 
             provider = str(member.get("provider") or spec.get("provider") or "openai").lower()
             if "haiku" in mid.lower() and payload_mode != "VISION":
@@ -2387,6 +2530,85 @@ class QuizSolver:
             pending[_submit_slot(sl)] = sl["idx"]
             launched_idxs.add(sl["idx"])
 
+        if (
+            not is_high_complexity_risk
+            and bool(prof.get("factual_2vendor_mode", False))
+            and payload_mode != "VISION"
+        ):
+            luna_in_cd = self._is_model_in_cooldown("gpt-6-luna")
+            p1_mid = NIGHT_TURBO_MODEL if prof.get("_night_turbo_applied") else ("gemini/gemini-3.8-flash" if luna_in_cd else "gpt-6-luna")
+            if p1_mid == NIGHT_TURBO_MODEL and (get_model_caps(p1_mid).disabled or is_model_in_cooldown(p1_mid)[0]):
+                p1_mid = "gemini/gemini-3.8-flash" if luna_in_cd else "gpt-6-luna"
+            p1_spec = get_model_spec(p1_mid)
+            p1_slot = {
+                "idx": 0,
+                "model_id": p1_mid,
+                "label": str(p1_spec.get("short") or p1_mid),
+                "provider": str(p1_spec.get("provider") or "openai").lower(),
+                "code": str(p1_spec.get("vote_label") or p1_spec.get("provider_code") or "Luna"),
+                "provider_rank": 1,
+                "priority": 2,
+                "effort": "low" if _is_gemini_pro_flash(p1_mid) else None,
+                "max_tokens": 280 if _is_gemini_pro_flash(p1_mid) else 240,
+                "thinking_budget": None if _is_gemini_pro_flash(p1_mid) else 0,
+                "vision_fallback_model": "claude-haiku-5-5",
+                "vision_fallback_label": "Haiku-5.5",
+                "vision_fallback_code": "Haiku",
+                "vision_fallback_max_tokens": 300,
+                "vision_fallback_reasoning_effort": None,
+                "vis_fb_attempted": False,
+                "prog": CallProgress(model_id=p1_mid),
+                "cancel_event": threading.Event(),
+            }
+            p2_mid = "claude-haiku-5-5"
+            p2_slot = {
+                "idx": 1,
+                "model_id": p2_mid,
+                "label": "Haiku-5.5",
+                "provider": "anthropic",
+                "code": "Haiku",
+                "provider_rank": 2,
+                "priority": 3,
+                "effort": None,
+                "max_tokens": 240,
+                "thinking_budget": 0,
+                "vision_fallback_model": "qwen4-max",
+                "vision_fallback_label": "Qwen4-Max",
+                "vision_fallback_code": "Q4",
+                "vision_fallback_max_tokens": 512,
+                "vision_fallback_reasoning_effort": None,
+                "vis_fb_attempted": False,
+                "prog": CallProgress(model_id=p2_mid),
+                "cancel_event": threading.Event(),
+            }
+            tie_mid = "qwen4-max" if _is_gemini_pro_flash(p1_mid) else "gemini/gemini-3.8-flash"
+            tie_spec = get_model_spec(tie_mid)
+            tie_slot = {
+                "idx": 2,
+                "model_id": tie_mid,
+                "label": str(tie_spec.get("short") or tie_mid),
+                "provider": str(tie_spec.get("provider") or "google").lower(),
+                "code": str(tie_spec.get("vote_label") or tie_spec.get("provider_code") or "G3.8"),
+                "provider_rank": 0,
+                "priority": 1,
+                "effort": "low" if _is_gemini_pro_flash(tie_mid) else None,
+                "max_tokens": 280 if _is_gemini_pro_flash(tie_mid) else 512,
+                "thinking_budget": None if _is_gemini_pro_flash(tie_mid) else 80,
+                "vision_fallback_model": "qwen4-max",
+                "vision_fallback_label": "Qwen4-Max",
+                "vision_fallback_code": "Q4",
+                "vision_fallback_max_tokens": 512,
+                "vision_fallback_reasoning_effort": None,
+                "vis_fb_attempted": False,
+                "prog": CallProgress(model_id=tie_mid),
+                "cancel_event": threading.Event(),
+            }
+            core_slots = [p1_slot, p2_slot]
+            arbiter_slot = tie_slot
+            arbiter_idx = tie_slot["idx"]
+            usable_slots = [s for s in (tie_slot, p1_slot, p2_slot) if not get_model_caps(s["model_id"]).disabled]
+            slots = [tie_slot, p1_slot, p2_slot]
+            slots_by_idx = {s["idx"]: s for s in slots}
         if arbiter_slot is not None and not is_high_complexity_risk:
             for s in core_slots:
                 _launch_slot(s)
@@ -2447,13 +2669,32 @@ class QuizSolver:
             if fast_backup_launched:
                 return False
             b_mid = str(prof.get("fast_backup_model") or "gemini/gemini-3.5-flash-lite")
+            used_fallback_b = False
             if get_model_caps(b_mid).disabled or any(s["model_id"] == b_mid for s in slots):
-                return False
+                fallback_b = "gemini/gemini-3.5-flash-lite"
+                if (
+                    fallback_b != b_mid
+                    and not get_model_caps(fallback_b).disabled
+                    and not any(s["model_id"] == fallback_b for s in slots)
+                ):
+                    b_mid = fallback_b
+                    used_fallback_b = True
+                else:
+                    return False
             if time.time() >= ensemble_cutoff - 0.15:
                 return False
             b_spec = get_model_spec(b_mid)
-            b_code = str(prof.get("fast_backup_code") or b_spec.get("provider_code") or "G3.5L")
-            b_label = str(prof.get("fast_backup_label") or b_spec.get("short") or b_mid)
+            b_code = (
+                str(b_spec.get("vote_label") or b_spec.get("provider_code") or "G3.5L")
+                if used_fallback_b
+                else str(prof.get("fast_backup_code") or b_spec.get("vote_label") or b_spec.get("provider_code") or "G3.5L")
+            )
+            b_label = (
+                str(b_spec.get("short") or b_mid)
+                if used_fallback_b
+                else str(prof.get("fast_backup_label") or b_spec.get("short") or b_mid)
+            )
+            b_provider = str(b_spec.get("provider") or "google").lower()
             b_effort = prof.get("fast_backup_reasoning_effort", None)
             b_tb = int(prof.get("fast_backup_thinking_budget", 0))
             b_max_tok = int(prof.get("fast_backup_max_tokens", 280))
@@ -2462,9 +2703,9 @@ class QuizSolver:
                 "idx": b_idx,
                 "model_id": b_mid,
                 "label": b_label,
-                "provider": "google",
+                "provider": b_provider,
                 "code": b_code,
-                "provider_rank": provider_priority.index("google") if "google" in provider_priority else 99,
+                "provider_rank": provider_priority.index(b_provider) if b_provider in provider_priority else 99,
                 "priority": 4,
                 "effort": b_effort,
                 "thinking_budget": b_tb,
@@ -2745,17 +2986,6 @@ class QuizSolver:
                 if res.get("letter") in ("A", "B", "C", "D"):
                     self._record_model_success(mid, max(1, sl["prog"].snapshot()["bytes_received"]))
                     completed[si] = res
-                if (
-                    verified_match_letter
-                    and res.get("letter") == verified_match_letter
-                    and str(res.get("confidence_tier") or "HIGH_LOGIC").strip().upper() in ("VERIFIED_FACT", "HIGH_LOGIC")
-                ):
-                    print(
-                        f"[VERIFIED-EARLY-RELEASE {sl['code']}] {mid}={res['letter']} matches verified answer ({time.time() - t_start:.2f}s)",
-                        flush=True,
-                    )
-                    cancelled = _cancel_pending("Verified match early release", allow_salvage=False)
-                    return _finalize_result(res, "TRI-SINGLE", cancelled)
                     now_done = time.time() - t_start
                     if is_riddle_pun or is_riddle_joke:
                         _log_pun_scan(sl["code"], res, ocr_options, presolve_en_idioms)
@@ -2764,6 +2994,16 @@ class QuizSolver:
                         f"t={now_done:.2f}s)",
                         flush=True,
                     )
+                    if (
+                        verified_match_letter
+                        and res.get("letter") == verified_match_letter
+                        and str(res.get("confidence_tier") or "HIGH_LOGIC").strip().upper() in ("VERIFIED_FACT", "HIGH_LOGIC")
+                    ):
+                        print(
+                            f"[VERIFIED-EARLY-RELEASE {sl['code']}] {mid}={res['letter']} matches verified answer ({time.time() - t_start:.2f}s)",
+                            flush=True,
+                        )
+                        _cancel_pending("Verified match early release", allow_salvage=False)
                 else:
                     failed[si] = f"{mid}: invalid answer letter"
                     print(
@@ -3244,15 +3484,15 @@ class QuizSolver:
                     thinking_enabled=True,
                     reasoning_effort=None,
                     thinking_budget=80,
-                    max_tokens=340,
+                    max_tokens=360,
                     bypass_thinking_floor=True,
                 )
             elif _is_gemini_pro_flash(low_m):
                 rp.update(
                     thinking_enabled=True,
-                    reasoning_effort=None,
-                    thinking_budget=80,
-                    max_tokens=340,
+                    reasoning_effort="low",
+                    thinking_budget=None,
+                    max_tokens=360,
                     bypass_thinking_floor=True,
                 )
 
@@ -3264,13 +3504,14 @@ class QuizSolver:
 
         if payload_mode == "VISION":
             primary_m = "gemini/gemini-3.8-flash" if _usable("gemini/gemini-3.8-flash") else vision_fb_m
-            primary_prof = _role_profile(primary_m, None, "vision_fallback_max_tokens", 512)
-            primary_prof.update(thinking_enabled=True, thinking_budget=128, reasoning_effort=None, max_tokens=512, bypass_thinking_floor=True)
+            primary_prof = _role_profile(primary_m, None, "vision_fallback_max_tokens", 280)
+            primary_prof.update(thinking_enabled=True, thinking_budget=None, reasoning_effort="low", max_tokens=280, bypass_thinking_floor=True)
             verifier_m = "claude-haiku-5-5"
-            verifier_prof = _role_profile(verifier_m, None, "verifier_max_tokens", 420)
-            verifier_prof.update(thinking_enabled=True, thinking_budget=128, reasoning_effort=None, max_tokens=420, bypass_thinking_floor=True)
+            verifier_prof = _role_profile(verifier_m, None, "verifier_max_tokens", 300)
+            verifier_prof.update(thinking_enabled=False, thinking_budget=0, reasoning_effort=None, max_tokens=300, bypass_thinking_floor=True)
             hedge_m = "claude-haiku-5-5"
             hedge_prof = dict(verifier_prof)
+            vision_sec_fb_m = "qwen4-max" if _usable("qwen4-max") else vision_sec_fb_m
 
         primary_prog = CallProgress(model_id=primary_m)
         verifier_prog = CallProgress(model_id=verifier_m)
@@ -3291,6 +3532,12 @@ class QuizSolver:
                 r_prof["thinking_enabled"] = False
                 r_prof["thinking_budget"] = 0
                 r_prof["reasoning_effort"] = None
+            elif _is_gemini_pro_flash(str(model_id)) and r_kind in ("joke", "pun", "state"):
+                r_prof = dict(r_prof)
+                r_prof["reasoning_effort"] = "low"
+                r_prof["thinking_budget"] = None
+                r_prof["max_tokens"] = min(int(r_prof.get("max_tokens", 360)), 360)
+            if external_handle is not None and cancel_ev is not None:
                 external_handle.register_seat(cancel_ev, prog)
             submit_kw: dict[str, Any] = {
                 "model_id": model_id,
@@ -3672,16 +3919,20 @@ class QuizSolver:
                 if bool(cand.get("is_literal_metaphor", False)):
                     return False
                 opts_map = {**(ocr_options or {}), **(cand.get("options") or {})}
-                idioms_c = [
-                    str(x).strip()
-                    for x in list(cand.get("idioms") or cand.get("en_idioms") or [])
-                    + list(presolve_en_idioms or [])
-                    + list((wordplay_seeds or {}).get("en_idioms") or [])
-                    if str(x).strip()
-                ]
-                if not idioms_c or not opts_map:
+                idioms_c, traits_c, opt_en_c = _collect_bidirectional_pun_ctx([cand], wordplay_seeds)
+                for ex in (presolve_en_idioms or []):
+                    s_ex = str(ex or "").strip()
+                    if s_ex and s_ex not in idioms_c:
+                        idioms_c.append(s_ex)
+                if not opts_map or (not idioms_c and not (opt_en_c and traits_c)):
                     return False
-                hits_c = scan_phonetic_puns(idioms_c, opts_map, min_score=min_score)
+                hits_c = scan_phonetic_puns(
+                    idioms_c,
+                    opts_map,
+                    min_score=min_score,
+                    option_en_map=opt_en_c or None,
+                    trait_id_synonyms=traits_c or None,
+                )
                 return len(hits_c) == 1 and ltr_c in hits_c and float(hits_c[ltr_c].get("score") or 0.0) >= min_score
 
             def _harvest_scout_idioms() -> None:
@@ -4583,9 +4834,14 @@ class QuizSolver:
                 done, _ = wait(list(pending), timeout=wait_s, return_when=FIRST_COMPLETED)
                 for f_d in done:
                     role = pending.pop(f_d)
+                    ps_mid = primary_m if role == "primary" else (active_v if role == "verifier" else emerg_m)
+                    ps_prog = p_prog if role == "primary" else (v_prog if role == "verifier" else e_prog)
                     try:
                         r_d = f_d.result()
+                        self._record_model_success(ps_mid, max(1, ps_prog.snapshot()["bytes_received"]))
                     except Exception:
+                        if not entry.cancel_event.is_set():
+                            self._record_model_stall(ps_mid, ps_prog.snapshot()["bytes_received"])
                         continue
                     if role == "emergency":
                         _stop_all()
@@ -4687,9 +4943,14 @@ class QuizSolver:
             done, _ = wait(list(pending_b), timeout=wait_s, return_when=FIRST_COMPLETED)
             for f_d in done:
                 role = pending_b.pop(f_d)
+                ps_mid = primary_m if role == "primary" else (hedge_m if role == "hedge" else emerg_m)
+                ps_prog = p_prog if role == "primary" else (h_prog if role == "hedge" else e_prog)
                 try:
                     r_d = f_d.result()
+                    self._record_model_success(ps_mid, max(1, ps_prog.snapshot()["bytes_received"]))
                 except Exception:
+                    if not entry.cancel_event.is_set():
+                        self._record_model_stall(ps_mid, ps_prog.snapshot()["bytes_received"])
                     continue
                 if role == "primary":
                     _abort_b()
@@ -4934,10 +5195,14 @@ class QuizSolver:
             done, _ = wait(list(pending), timeout=wait_s, return_when=FIRST_COMPLETED)
             for f_d in done:
                 si = pending.pop(f_d)
+                sl_ps = slots_by_idx[si]
                 try:
                     completed[si] = f_d.result()
+                    self._record_model_success(sl_ps["model_id"], max(1, sl_ps["prog"].snapshot()["bytes_received"]))
                 except Exception as exc:
                     failed[si] = str(exc)[:80]
+                    if not entry.cancel_event.is_set():
+                        self._record_model_stall(sl_ps["model_id"], sl_ps["prog"].snapshot()["bytes_received"])
             grp = _find_agreement()
             if grp:
                 is_cons = len(grp) == len(completed)
@@ -5125,7 +5390,7 @@ class QuizSolver:
         prof = self._effective_profile(prof_key, payload_mode="TEXT-ONLY")
         model = str(prof.get("wordplay_seeds_model") or "claude-haiku-5-5")
         seeds_spec = get_model_spec(model)
-        timeout = min(2.0, float(prof.get("wordplay_seeds_timeout_sec", 2.0)))
+        timeout = min(2.4, float(prof.get("wordplay_seeds_timeout_sec", 2.4)))
         seeds: dict[str, list[str]] = {}
         in_cd, _ = is_model_in_cooldown(model)
         if not entry.cancel_event.is_set() and not get_model_caps(model).disabled and not in_cd:
@@ -5137,7 +5402,7 @@ class QuizSolver:
                 "thinking_enabled": False,
                 "thinking_budget": 0,
                 "reasoning_effort": seeds_spec.get("default_reasoning_effort"),
-                "max_tokens": max(180, int(prof.get("wordplay_seeds_max_tokens", 180))),
+                "max_tokens": min(140, int(prof.get("wordplay_seeds_max_tokens", 140))),
                 "read_timeout_sec": timeout,
                 "stream": True,
                 "use_json_schema": False,
@@ -5154,6 +5419,11 @@ class QuizSolver:
                     riddle_mode=_riddle_kind(risk_reason),
                 )
                 seeds = {
+                    "trait_id_synonyms": [
+                        str(x)
+                        for x in (res.get("trait_id_synonyms") or [])
+                        if str(x or "").strip()
+                    ],
                     "slang_roots": [
                         str(x)
                         for x in (res.get("slang_roots") or res.get("slang_synonyms") or [])
@@ -5753,6 +6023,41 @@ class QuizSolver:
 
         if card_phase == "QUESTION_ONLY":
             clean_q = strip_spectator_banner_text(strip_ready_phase_lines(ocr_question or extract_ocr_question_and_options(ocr_text)[0]))
+            if has_graphic or str(risk_reason or "").lower().startswith("emoji_visual_puzzle:"):
+                ps_key_em = normalize_question_key(clean_q)
+                print(
+                    f"[PRESOLVE-DEFER] {prof_key} key={ps_key_em} embedded_graphic (0 kuota)",
+                    flush=True,
+                )
+                self._emit_event("presolve", {"phase": "QUESTION_ONLY", "status": "DEFERRED_EMOJI", "question": clean_q})
+                return {
+                    "phase": "QUESTION_ONLY",
+                    "presolve_status": "DEFERRED_EMOJI",
+                    "predicted_answer": "",
+                    "solved": False,
+                    "skip": False,
+                    "speak_tts": False,
+                    "ignored": False,
+                    "spectator": is_spectator,
+                    "is_spectator": is_spectator,
+                    "spectator_stopped": bool(effective_stop_on_spectator),
+                    "question_key": ps_key_em,
+                    "question": clean_q,
+                    "reasoning": "Soal visual/emoji menunggu opsi A-D untuk Vision.",
+                    "confidence_pct": 0,
+                    "needs_check": True,
+                    "ocr_ms": ocr_ms,
+                    "llm_ms": 0,
+                    "model": primary_m,
+                    "decision": "SKIPPED_EMOJI",
+                    "stats": self.get_stats_snapshot(prof_key),
+                }, 200
+            if (
+                s_mode in ("auto", "always")
+                and is_option_dependent_question(clean_q)
+                and str(risk_reason or "").lower().startswith(("current_promo_trivia:", "niche_local_trivia:"))
+            ):
+                self._launch_bg_presearch(clean_q, ocr_text)
             ps_presearch_ev: str | None = None
             ps_presearch_meta: dict[str, Any] | None = None
             if (
@@ -6264,13 +6569,21 @@ class QuizSolver:
             if math_res and math_res.summary:
                 presearch_evidence = f"{presearch_evidence}\n{math_res.summary}" if presearch_evidence else math_res.summary
                 print(f"[MATH-SOLVER] {math_res.summary}", flush=True)
-        if s_mode != "off" and should_presearch(ocr_text):
+        bg_ps_ev, bg_ps_meta = self._pop_bg_presearch(ocr_question or ocr_text)
+        if bg_ps_ev and s_mode != "off":
+            presearch_evidence = f"{presearch_evidence}\n\n[WEB_CONTEXT]\n{bg_ps_ev}" if presearch_evidence else f"[WEB_CONTEXT]\n{bg_ps_ev}"
+            presearch_meta = bg_ps_meta
+            print(
+                f"[PRE-SEARCH-HIT] q='{str((bg_ps_meta or {}).get('query') or '')[:60]}' (0ms Phase-2 wait)",
+                flush=True,
+            )
+        elif s_mode != "off" and (should_presearch(ocr_text) or str(risk_reason or "").lower().startswith(("current_promo_trivia:", "niche_local_trivia:"))):
             gen_q, lrc_q = extract_presearch_queries(ocr_text)
             cand_opts = extract_ocr_options(ocr_text)
             if gen_q or lrc_q:
                 presearch_cap_sec = min(
                     float(WEB_SEARCH_TIMEOUT_SEC),
-                    1.4 if str(risk_reason or "").lower().startswith("niche_local_trivia:") else 1.5,
+                    1.6 if str(risk_reason or "").lower().startswith(("current_promo_trivia:", "niche_local_trivia:")) else 1.5,
                 )
                 search_budget = max(0.35, min(presearch_cap_sec, float(prof["hard_deadline_sec"]) - 2.2))
                 t_ps0 = time.time()
@@ -6567,22 +6880,24 @@ class QuizSolver:
             ):
                 body = opt_body
 
-        # Deterministic Phonetic Rescue Against Literal Metaphor Decoys
+        # Bidirectional Deterministic Phonetic Rescue Against Literal Metaphor Decoys
         r_kind_cur = _riddle_kind(risk_reason)
-        all_idioms_union: list[str] = []
-        seen_id_u: set[str] = set()
-        for raw_id in list(result.get("idioms") or result.get("en_idioms") or []) + list(
-            presolve_en_idioms or []
-        ) + list((wordplay_seeds or {}).get("en_idioms") or []) + list(
-            (wordplay_seeds or {}).get("slang_roots") or []
-        ):
-            s_id = str(raw_id or "").strip()
-            if s_id and s_id.lower() not in seen_id_u:
-                seen_id_u.add(s_id.lower())
-                all_idioms_union.append(s_id)
-        phon_hits_map = scan_phonetic_puns(all_idioms_union, options, question=question, min_score=0.84) if (
-            r_kind_cur in ("pun", "joke") and all_idioms_union and options
-        ) else {}
+        all_idioms_union, all_traits_union, all_opt_en_map = _collect_bidirectional_pun_ctx(
+            [result],
+            wordplay_seeds,
+        )
+        for ex in (presolve_en_idioms or []):
+            s_ex = str(ex or "").strip()
+            if s_ex and s_ex.lower() not in {x.lower() for x in all_idioms_union}:
+                all_idioms_union.append(s_ex)
+        phon_hits_map = scan_phonetic_puns(
+            all_idioms_union,
+            options,
+            question=question,
+            min_score=0.84,
+            option_en_map=all_opt_en_map or None,
+            trait_id_synonyms=all_traits_union or None,
+        ) if (r_kind_cur in ("pun", "joke") and options and (all_idioms_union or (all_opt_en_map and all_traits_union))) else {}
         pun_confirmed = (letter in phon_hits_map) or _phonetic_scan_matches_letter(result)
         pun_confirmed_unique_score = 0.0
         if len(phon_hits_map) == 1 and letter in phon_hits_map:
@@ -6592,7 +6907,7 @@ class QuizSolver:
         unique_exact_puns = [
             (ltr_p, hit_p)
             for ltr_p, hit_p in phon_hits_map.items()
-            if float(hit_p.get("score") or 0.0) >= 0.98
+            if float(hit_p.get("score") or 0.0) >= 0.94
         ]
         strong_alt_puns = [
             (ltr_p, hit_p)
@@ -6643,7 +6958,7 @@ class QuizSolver:
             elapsed_now = time.time() - t_llm_start
             promoted = False
             tie_res: dict[str, Any] | None = None
-            if 0.86 <= cand_score < 0.98 and elapsed_now <= 4.2:
+            if 0.86 <= cand_score < 0.94 and elapsed_now <= 4.2:
                 tie_rem = min(1.4, max(0.0, hard_deadline - time.time()))
                 promoted, tie_res = self._run_pun_tiebreaker(
                     question=question,

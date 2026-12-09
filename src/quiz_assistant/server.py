@@ -241,6 +241,8 @@ def create_app(
         fn = getattr(solver, "is_spectator_stopped", None)
         return bool(fn()) if callable(fn) else False
 
+    last_tls_ms: list[int] = [0]
+
     if default_night_turbo is not None:
         _set_night_turbo(bool(default_night_turbo))
     elif DEFAULT_NIGHT_TURBO:
@@ -286,6 +288,7 @@ def create_app(
                 "effective_poll_ms": effective_poll_ms,
                 "stable_consecutive_frames": STABLE_CONSECUTIVE_FRAMES,
                 "stop_on_spectator": _get_spectator_stopped(),
+                "tls_ms": last_tls_ms[0],
             }
         ), 200
 
@@ -355,6 +358,7 @@ def create_app(
             try:
                 init_state = {
                     **event_bus.last_state(),
+                    "tls_ms": last_tls_ms[0],
                     "night_turbo": _get_night_turbo(),
                     "night_turbo_allowed": is_night_turbo_window(),
                     "night_turbo_model": NIGHT_TURBO_MODEL,
@@ -421,7 +425,10 @@ def create_app(
             return jsonify({"error": "unauthorized"}), 403
         try:
             ok, codes, ms, bal = solver.client.warmup_pool()
-            return jsonify({"ok": ok, "ms": ms, "codes": codes, "balance": bal}), (200 if ok else 400)
+            if ok and isinstance(ms, (int, float)) and int(ms) > 0:
+                last_tls_ms[0] = int(round(float(ms)))
+                event_bus.emit("state", {"tls_ms": last_tls_ms[0]})
+            return jsonify({"ok": ok, "ms": ms, "tls_ms": last_tls_ms[0], "codes": codes, "balance": bal}), (200 if ok else 400)
         except Exception as exc:
             return jsonify({"ok": False, "error": str(exc)}), 500
 
@@ -634,6 +641,12 @@ def create_app(
             )
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
+        if isinstance(body, dict) and status == 200:
+            llm_ms_val = int(body.get("llm_ms") or 0)
+            if llm_ms_val > 0 and last_tls_ms[0] <= 0:
+                last_tls_ms[0] = min(999, llm_ms_val)
+            if last_tls_ms[0] > 0:
+                body.setdefault("tls_ms", last_tls_ms[0])
         if isinstance(body, dict) and not isinstance(sys.stdout, _StdoutEventTee):
             phase_b = str(body.get("phase") or "")
             if phase_b == "FULL_CARD":
