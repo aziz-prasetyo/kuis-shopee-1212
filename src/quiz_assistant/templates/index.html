@@ -1350,9 +1350,9 @@
           if (ssePingCore) ssePingCore.className = 'relative inline-flex rounded-full h-2.5 w-2.5 bg-emerald-500';
         };
         es.onerror = () => {
-          if (sseStatusBadge) sseStatusBadge.textContent = 'Reconnecting';
-          if (ssePingRing) ssePingRing.className = 'animate-ping absolute inline-flex h-full w-full rounded-full bg-amber-400 opacity-75';
-          if (ssePingCore) ssePingCore.className = 'relative inline-flex rounded-full h-2.5 w-2.5 bg-amber-500';
+          if (sseStatusBadge) sseStatusBadge.textContent = 'Disconnected';
+          if (ssePingRing) ssePingRing.className = 'animate-ping absolute inline-flex h-full w-full rounded-full bg-rose-400 opacity-75';
+          if (ssePingCore) ssePingCore.className = 'relative inline-flex rounded-full h-2.5 w-2.5 bg-rose-500';
         };
         es.addEventListener('log', (evt) => {
           const seq = Number(evt.lastEventId || 0);
