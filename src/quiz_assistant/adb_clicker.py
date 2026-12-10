@@ -81,10 +81,19 @@ class AdbClicker:
             pass
 
     def _close_monkey_locked(self) -> None:
+        # Clean shutdown: tell the active monkey bridge to quit before closing pipes/sockets.
+        if self._monkey_bridge_proc is not None:
+            b_stdin = getattr(self._monkey_bridge_proc, "stdin", None)
+            if b_stdin is not None:
+                try:
+                    b_stdin.write("quit\n")
+                    b_stdin.flush()
+                except (BrokenPipeError, OSError, ValueError):
+                    pass
         if self._monkey_sock is not None:
             try:
                 self._monkey_sock.sendall(b"quit\n")
-            except Exception:
+            except (BrokenPipeError, OSError, ValueError):
                 pass
             try:
                 self._monkey_sock.close()
@@ -347,6 +356,49 @@ class AdbClicker:
                         pass
         return None
 
+    def _probe_warm_monkey_nc(self, adb_bin: str, serial: str) -> bool:
+        """One-shot warm-daemon probe: `adb shell -T toybox nc 127.0.0.1 <port>` + getvar -> OK:<width>."""
+        for nc_cmd in (
+            f"toybox nc 127.0.0.1 {self._monkey_port}",
+            f"nc 127.0.0.1 {self._monkey_port}",
+        ):
+            cmd = [adb_bin]
+            if serial:
+                cmd.extend(["-s", serial])
+            cmd.extend(["shell", "-T", nc_cmd])
+            try:
+                res = subprocess.run(
+                    cmd, input="getvar display.width\n", capture_output=True, text=True, timeout=0.6, check=False
+                )
+            except Exception:
+                continue
+            out = f"{res.stdout or ''}\n{res.stderr or ''}"
+            if "OK:" in out:
+                return True
+        return False
+
+    def _kill_stale_monkey(self, adb_bin: str, serial: str) -> None:
+        """Kill any stale on-device `monkey --port` daemon holding the port (daemon_exit:251 recovery)."""
+        cmd = [adb_bin]
+        if serial:
+            cmd.extend(["-s", serial])
+        cmd.extend(["shell", "pkill -f 'monkey --port' 2>/dev/null || true"])
+        try:
+            subprocess.run(cmd, capture_output=True, text=True, timeout=0.8, check=False)
+        except Exception:
+            pass
+
+    def _forward_monkey_port(self, adb_bin: str, serial: str) -> None:
+        port_str = f"tcp:{self._monkey_port}"
+        try:
+            fwd_cmd = [adb_bin]
+            if serial:
+                fwd_cmd.extend(["-s", serial])
+            fwd_cmd.extend(["forward", port_str, port_str])
+            subprocess.run(fwd_cmd, capture_output=True, text=True, timeout=1.0, check=False)
+        except Exception:
+            pass
+
     def _ensure_monkey_daemon(self, adb_bin: str, serial: str) -> bool:
         """Ensure Tier-1 persistent monkey daemon (TCP forward or WSL2 toybox nc bridge) is warm."""
         with self._transport_lock:
@@ -366,16 +418,10 @@ class AdbClicker:
             elif self._monkey_sock is not None or self._monkey_bridge_proc is not None:
                 self._close_monkey_locked()
 
-            port_str = f"tcp:{self._monkey_port}"
-            try:
-                fwd_cmd = [adb_bin]
-                if serial:
-                    fwd_cmd.extend(["-s", serial])
-                fwd_cmd.extend(["forward", port_str, port_str])
-                subprocess.run(fwd_cmd, capture_output=True, text=True, timeout=1.0, check=False)
-            except Exception:
-                pass
+            base_port = self._monkey_port
+            self._forward_monkey_port(adb_bin, serial)
 
+            # 1) Reuse a warm daemon first: local TCP probe, then one-shot `toybox nc` probe.
             sock = self._connect_monkey_socket()
             if sock is not None:
                 self._monkey_sock = sock
@@ -383,45 +429,7 @@ class AdbClicker:
                 self._active_transport = "monkey"
                 self._monkey_diag_logged = False
                 return True
-
-            fail_reason = "tcp_unreachable"
-            try:
-                m_cmd = [adb_bin]
-                if serial:
-                    m_cmd.extend(["-s", serial])
-                m_cmd.extend(["shell", "monkey", "--port", str(self._monkey_port)])
-                self._monkey_proc = subprocess.Popen(
-                    m_cmd,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                )
-            except Exception as exc:
-                self._monkey_proc = None
-                self._monkey_disabled = True
-                fail_reason = f"spawn_err:{type(exc).__name__}"
-                if not self._monkey_diag_logged:
-                    self._monkey_diag_logged = True
-                    fallback_name = "shell_pipe" if self._shell_pipe_allowed(adb_bin) else "direct exec"
-                    print(f"[ADB-TRANSPORT] monkey unavailable ({fail_reason}) -> using {fallback_name}", flush=True)
-                return False
-
-            deadline = time.perf_counter() + 1.5
-            while time.perf_counter() < deadline:
-                if self._monkey_proc.poll() is not None:
-                    fail_reason = f"daemon_exit:{self._monkey_proc.returncode}"
-                    self._close_monkey_locked()
-                    break
-                sock = self._connect_monkey_socket()
-                if sock is not None:
-                    self._monkey_sock = sock
-                    self._monkey_serial = serial
-                    self._active_transport = "monkey"
-                    self._monkey_diag_logged = False
-                    return True
-                time.sleep(0.15)
-
-            if self._monkey_proc is not None and self._monkey_proc.poll() is None:
+            if self._probe_warm_monkey_nc(adb_bin, serial):
                 bridge = self._open_monkey_bridge(adb_bin, serial)
                 if bridge is not None:
                     self._monkey_bridge_proc = bridge
@@ -429,7 +437,68 @@ class AdbClicker:
                     self._active_transport = "monkey"
                     self._monkey_diag_logged = False
                     return True
-                fail_reason = "tcp+toybox_nc_unreachable"
+
+            fail_reason = "tcp_unreachable"
+            # 2) Spawn with stale-cleanup + port rotation on daemon_exit (e.g. 251 BindException).
+            for attempt in range(4):
+                self._monkey_port = base_port + attempt
+                if attempt > 0:
+                    self._kill_stale_monkey(adb_bin, serial)
+                    self._forward_monkey_port(adb_bin, serial)
+                try:
+                    m_cmd = [adb_bin]
+                    if serial:
+                        m_cmd.extend(["-s", serial])
+                    m_cmd.extend(["shell", "monkey", "--port", str(self._monkey_port)])
+                    self._monkey_proc = subprocess.Popen(
+                        m_cmd,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                    )
+                except Exception as exc:
+                    self._monkey_proc = None
+                    self._monkey_disabled = True
+                    fail_reason = f"spawn_err:{type(exc).__name__}"
+                    if not self._monkey_diag_logged:
+                        self._monkey_diag_logged = True
+                        fallback_name = "shell_pipe" if self._shell_pipe_allowed(adb_bin) else "direct exec"
+                        print(f"[ADB-TRANSPORT] monkey unavailable ({fail_reason}) -> using {fallback_name}", flush=True)
+                    return False
+
+                daemon_exited = False
+                deadline = time.perf_counter() + 1.5
+                while time.perf_counter() < deadline:
+                    if self._monkey_proc.poll() is not None:
+                        fail_reason = f"daemon_exit:{self._monkey_proc.returncode}"
+                        daemon_exited = True
+                        self._close_monkey_locked()
+                        break
+                    sock = self._connect_monkey_socket()
+                    if sock is not None:
+                        self._monkey_sock = sock
+                        self._monkey_serial = serial
+                        self._active_transport = "monkey"
+                        self._monkey_diag_logged = False
+                        return True
+                    time.sleep(0.15)
+
+                if daemon_exited:
+                    if attempt < 3:
+                        self._kill_stale_monkey(adb_bin, serial)
+                        continue
+                    break
+
+                if self._monkey_proc is not None and self._monkey_proc.poll() is None:
+                    bridge = self._open_monkey_bridge(adb_bin, serial)
+                    if bridge is not None:
+                        self._monkey_bridge_proc = bridge
+                        self._monkey_serial = serial
+                        self._active_transport = "monkey"
+                        self._monkey_diag_logged = False
+                        return True
+                    fail_reason = "tcp+toybox_nc_unreachable"
+                break
 
             self._close_monkey_locked()
             self._monkey_disabled = True

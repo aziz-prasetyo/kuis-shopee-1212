@@ -839,6 +839,33 @@ def clean_ocr_edge_artifacts(text: str) -> str:
     # Strip leading/trailing low-signal speck token (e.g. 'e@e', 'eee')
     s = re.sub(r"^(?:[A-Za-z]?@[A-Za-z0-9@]*|([a-z])\1{2,})\s+", "", s).strip()
     s = re.sub(r"\s+(?:[A-Za-z]?@[A-Za-z0-9@]*|([a-z])\1{2,})$", "", s).strip()
+    # Strip isolated 1-4 char alphanumeric+dot confetti fragments at the very edges,
+    # preserving valid Indonesian words/numbers that make sense in context.
+    _valid_edge_words = {
+        "dan", "yang", "di", "ke", "dari", "untuk", "pada", "adalah", "ini", "itu",
+        "atau", "dengan", "tidak", "bukan", "soal", "apa", "siapa", "kapan", "berapa",
+    }
+    def _is_garbage_frag(frag: str) -> bool:
+        f = frag.strip().lower().strip(".")
+        if not f or f in _valid_edge_words:
+            return False
+        if frag.isdigit():
+            return False  # plain numbers can start/end valid questions
+        has_digit = any(c.isdigit() for c in f)
+        has_letter = any(c.isalpha() for c in f)
+        has_dot = "." in frag
+        repeated = len(set(f)) == 1 and len(f) >= 2
+        single = len(f) == 1
+        no_vowel = has_letter and not any(c in "aeiou" for c in f) and len(f) >= 2
+        mixed = has_digit and has_letter
+        return bool(mixed or has_dot or repeated or single or no_vowel)
+    if len(s) >= 12:
+        m_lead = re.match(r"^([A-Za-z0-9.]{1,4})\s+(?=\S)", s)
+        if m_lead and _is_garbage_frag(m_lead.group(1)):
+            s = s[m_lead.end():].strip()
+        m_trail = re.search(r"\s+([A-Za-z0-9.]{1,4})$", s)
+        if m_trail and _is_garbage_frag(m_trail.group(1)) and len(s[: m_trail.start()].strip()) >= 12:
+            s = s[: m_trail.start()].strip()
     return s
 
 
@@ -2003,6 +2030,78 @@ def _needs_multiline_psm(crop_rgb: Image.Image, card_h: int) -> bool:
     return bands >= 2
 
 
+def find_option_badge_right_x(row_rgb: Image.Image) -> int | None:
+    """Locate the square letter-badge right edge within x in [4%..16%] of option-row width."""
+    if row_rgb is None:
+        return None
+    rgb = row_rgb if row_rgb.mode == "RGB" else row_rgb.convert("RGB")
+    arr = np.asarray(rgb, dtype=np.int16)
+    h, w = arr.shape[:2]
+    if w < 40 or h < 10:
+        return None
+    gray = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
+    chroma = arr.max(axis=2) - arr.min(axis=2)
+    # Badge fill: tinted/grey tile (not pure white card background), solid vertically.
+    badge_fill = (((arr[:, :, 2] - arr[:, :, 0]) >= 4) & (gray < 248)) | ((chroma < 24) & (gray >= 195) & (gray <= 247)) | ((arr[:, :, 1] - arr[:, :, 0]) >= 10) | ((arr[:, :, 0] - arr[:, :, 1]) >= 12)
+    x_lo, x_hi = int(w * 0.04), max(int(w * 0.04) + 1, int(w * 0.16))
+    col_ratio = badge_fill[:, x_lo:x_hi].mean(axis=0)
+    solid = np.where(col_ratio >= 0.45)[0]
+    if solid.size == 0:
+        return None
+    # Badge is the first contiguous solid run starting near the left edge.
+    start = int(solid[0])
+    end = start
+    for idx in range(start + 1, len(col_ratio)):
+        if col_ratio[idx] >= 0.45 or (idx + 1 < len(col_ratio) and col_ratio[idx + 1] >= 0.45):
+            end = idx
+        else:
+            break
+    return x_lo + end + 1
+
+
+def refine_option_text_crop(
+    row_rgb: Image.Image,
+    fallback_box: tuple[int, int, int, int] | None = None,
+) -> Image.Image:
+    """Exact option-text crop: start at badgeRightX+2px, trim 2px top/bottom row padding.
+
+    Preserves the leftmost option characters (no shrink-back into the first glyph)
+    while trimming vertical padding inside the row to prevent adjacent-row bleed.
+    """
+    rgb = row_rgb if row_rgb.mode == "RGB" else row_rgb.convert("RGB")
+    w, h = rgb.size
+    badge_right = find_option_badge_right_x(rgb)
+    fb: tuple[int, int, int, int] | None = None
+    if fallback_box is not None:
+        fx0, fy0, fx1, fy1 = (int(v) for v in fallback_box)
+        if 0 <= fx0 < w and 0 <= fy0 < fy1 <= h and (fx1 - fx0) >= 10:
+            fb = (fx0, fy0, fx1, fy1)
+    if badge_right is not None:
+        # Start at badgeRightX+2px, but never later than the detected text-box start:
+        # this preserves leftmost glyphs even if badge-fill detection overextends.
+        x0 = badge_right + 2
+        if fb is not None:
+            x0 = min(x0, fb[0])
+        x0 = max(0, min(w - 12, x0))
+        x1 = fb[2] if fb is not None else w
+        if fb is not None and (fb[3] - fb[1]) > 10:
+            y0, y1 = fb[1] + 2, fb[3] - 2
+        else:
+            y0, y1 = (2, h - 2) if h > 12 else (1, h - 1)
+        if (x1 - x0) >= 10 and (y1 - y0) >= 6:
+            return rgb.crop((x0, y0, x1, y1))
+    if fb is not None:
+        fx0, fy0, fx1, fy1 = fb
+        y0 = min(fy0 + 2, fy1 - 6) if fy1 - fy0 > 10 else fy0
+        y1 = max(y0 + 6, fy1 - 2) if fy1 - fy0 > 10 else fy1
+        return rgb.crop((fx0, y0, fx1, y1))
+    y0, y1 = (2, h - 2) if h > 12 else (0, h)
+    x0 = int(w * 0.16)
+    if w - x0 < 12:
+        x0 = max(0, w - 12)
+    return rgb.crop((x0, y0, w, y1))
+
+
 def render_card_zones_overlay(
     card_rgb: Image.Image,
     structured: StructuredCardOCR,
@@ -2111,7 +2210,16 @@ def extract_structured_card_ocr(
                 is_practice_hint=is_practice_mode,
             )
             q_crop = card_rgb.crop(q_box)
-            opt_crops = {k: card_rgb.crop(text_boxes[k]) for k in ("A", "B", "C", "D")}
+            # Exact per-row text crops: badgeRightX+2px start (preserve leftmost chars), 2px vertical trim.
+            opt_crops = {}
+            for k in ("A", "B", "C", "D"):
+                row_img = card_rgb.crop(opt_boxes[k])
+                # Convert card-coord text box to row-local fallback coords.
+                tb = text_boxes[k]
+                local_tb = (tb[0] - opt_boxes[k][0], tb[1] - opt_boxes[k][1], tb[2] - opt_boxes[k][0], tb[3] - opt_boxes[k][1])
+                refined = refine_option_text_crop(row_img, local_tb)
+                # Never widen beyond the detected text box right edge by more than the row itself.
+                opt_crops[k] = refined
             is_spec_visual = bool((not is_practice_mode) and (has_lock or card_mode == "SPECTATOR" or (dark_cnt >= 30 and 65.0 < p5 < 210.0)))
 
             b2_x1 = min(b[0] for b in opt_boxes.values())

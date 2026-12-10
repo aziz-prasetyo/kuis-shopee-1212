@@ -233,7 +233,7 @@ def test_eco_smart_circuit_breaker_and_cooldown_fallback(monkeypatch) -> None:
     )
 
     def _fake_pool_create(**kw):
-        if kw.get("model") == "gpt-6-luna":
+        if kw.get("model") == "gemini/gemini-3.5-flash-lite":
             raise _make_status_error(503, "upstream overloaded")
         return _make_fake_response(valid_json)
 
@@ -250,7 +250,7 @@ def test_eco_smart_circuit_breaker_and_cooldown_fallback(monkeypatch) -> None:
     img_bytes = _make_dummy_jpeg_bytes()
 
     try:
-        # 1st 503 on gpt-6-luna -> immediate hedge rescue to gemini/gemini-3.5-flash-lite
+        # 1st 503 on gemini/gemini-3.5-flash-lite -> immediate hedge rescue to gpt-6-luna
         body1, status1 = solver.solve_card_image(
             img_bytes=img_bytes,
             source="manual",
@@ -258,10 +258,10 @@ def test_eco_smart_circuit_breaker_and_cooldown_fallback(monkeypatch) -> None:
             bypass_cache=True,
         )
         assert status1 == 200
-        assert body1["model"] == "gemini/gemini-3.5-flash-lite"
+        assert body1["model"] == "gpt-6-luna"
         assert body1["decision"] == "HEDGE-RESCUE"
 
-        # 2nd 503 -> trips 90s circuit breaker on gpt-6-luna
+        # 2nd 503 -> trips 90s circuit breaker on gemini/gemini-3.5-flash-lite
         body2, status2 = solver.solve_card_image(
             img_bytes=img_bytes,
             source="manual",
@@ -269,11 +269,11 @@ def test_eco_smart_circuit_breaker_and_cooldown_fallback(monkeypatch) -> None:
             bypass_cache=True,
         )
         assert status2 == 200
-        in_cd, rem = is_model_in_cooldown("gpt-6-luna")
+        in_cd, rem = is_model_in_cooldown("gemini/gemini-3.5-flash-lite")
         assert in_cd is True
         assert rem > 60.0
 
-        # 3rd call -> skips cooled-down gpt-6-luna and routes primary directly to claude-haiku-5-5
+        # 3rd call -> skips cooled-down lite primary and routes primary directly to claude-haiku-5-5
         fake_openai.chat.completions.create.reset_mock()
         body3, status3 = solver.solve_card_image(
             img_bytes=img_bytes,
@@ -282,8 +282,8 @@ def test_eco_smart_circuit_breaker_and_cooldown_fallback(monkeypatch) -> None:
             bypass_cache=True,
         )
         assert status3 == 200
-        assert body3["model"] == "gemini/gemini-3.5-flash-lite"
-        assert fake_openai.chat.completions.create.call_args.kwargs["model"] == "gemini/gemini-3.5-flash-lite"
+        assert body3["model"] == "claude-haiku-5-5"
+        assert fake_openai.chat.completions.create.call_args.kwargs["model"] == "claude-haiku-5-5"
     finally:
         client.close()
         reset_model_caps()
@@ -1323,7 +1323,7 @@ def test_strict_two_profiles_and_invalid_profile_raises() -> None:
     assert eco["label"] == "Eco-Smart (Murah, Cepat, & Tepat)"
     assert eco["routing"] == "eco_smart"
     assert eco["payload_preference"] == "text_first"
-    assert eco["primary_model"] == "gpt-6-luna"
+    assert eco["primary_model"] == "gemini/gemini-3.5-flash-lite"
     assert eco["primary_reasoning_effort"] is None
     assert eco["primary_max_tokens"] == 768
     assert eco["deep_primary_max_tokens"] == 1024
@@ -1348,7 +1348,7 @@ def test_strict_two_profiles_and_invalid_profile_raises() -> None:
     assert eco["lyric_verifier_max_tokens"] == 1024
     assert cfg.CONNECT_TIMEOUT_SEC == 2.5
     assert cfg.KEEPALIVE_EXPIRY_SEC == 12.0
-    assert eco["fast_hedge_model"] == "gemini/gemini-3.5-flash-lite"
+    assert eco["fast_hedge_model"] == "gpt-6-luna"
     assert eco["emergency_rescue_model"] == "gemini/gemini-3.5-flash-lite"
     assert eco["emergency_rescue_reasoning_effort"] is None
     assert eco["emergency_rescue_max_tokens"] == 200
@@ -1358,7 +1358,7 @@ def test_strict_two_profiles_and_invalid_profile_raises() -> None:
     assert eco["vision_fallback_model"] == "claude-haiku-5-5"
     assert eco["vision_secondary_fallback_model"] == "gemini/gemini-3.8-flash"
     assert eco["authority_priority"] == ["primary", "verifier"]
-    assert eco["hedge_trigger_sec"] == 2.1
+    assert eco["hedge_trigger_sec"] == 1.60
     assert eco["hedge_grace_sec"] == 0.35
     assert eco["partner_grace_sec"] == 0.4
     assert eco["escalated_partner_grace_sec"] == 0.75
@@ -3228,7 +3228,7 @@ def test_question_has_embedded_graphic_and_text_first_auto_vision_fallback(monke
         assert st_txt == 200
         assert body_txt["payload_mode"] == "TEXT-ONLY"
         assert len(recorded_calls) == 1
-        assert recorded_calls[0]["model_id"] == "gpt-6-luna"
+        assert recorded_calls[0]["model_id"] == "gemini/gemini-3.5-flash-lite"
         assert recorded_calls[0]["b64_img"] is None
         assert recorded_calls[0]["text_prompt"].startswith("Soal: Apa nama planet kedua dari Matahari?")
 
@@ -3362,7 +3362,7 @@ def test_eco_smart_solo_hedge_verify_and_risky_dual_routing(monkeypatch) -> None
         assert body["letter"] == "B"
         assert body["confidence_pct"] == 92
         assert body["needs_check"] is False
-        assert calls_solo == ["gpt-6-luna"]
+        assert calls_solo == ["gemini/gemini-3.5-flash-lite"]
     finally:
         client_solo.close()
 
@@ -3415,13 +3415,13 @@ def test_eco_smart_solo_hedge_verify_and_risky_dual_routing(monkeypatch) -> None
             search_mode="off",
             bypass_cache=True,
         )
-        assert calls_esc == ["gpt-6-luna", "gemini/gemini-3.8-flash"]
+        assert calls_esc == ["gemini/gemini-3.5-flash-lite", "gemini/gemini-3.8-flash"]
         assert body_e["decision"] == "ECO-VERIFY"
         assert body_e["letter"] == "B"  # Tier-First: VERIFIED_FACT Seat #2 overrides MODERATE_UNCERTAIN Luna
         assert body_e["alt_letter"] == "A"
         assert body_e["confidence_pct"] == 76
         assert body_e["needs_check"] is True
-        assert body_e["votes_str"] == "Luna:A G3.8:B"
+        assert body_e["votes_str"] == "G3.5L:A G3.8:B"
     finally:
         client_esc.close()
 
@@ -3430,12 +3430,12 @@ def test_eco_smart_solo_hedge_verify_and_risky_dual_routing(monkeypatch) -> None
     monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hedge_trigger_sec", 0.05)
     monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "dual_cutoff_sec", 0.22)
     client_hdg = SumoPodClient(api_key="test-key")
-    expected_hedge_id = "gemini/gemini-3.5-flash-lite"
+    expected_hedge_id = "gpt-6-luna"
     calls_hdg: list[str] = []
 
     def _hdg_complete(**kwargs):
         calls_hdg.append(kwargs["model_id"])
-        if kwargs["model_id"] == "gpt-6-luna":
+        if kwargs["model_id"] == "gemini/gemini-3.5-flash-lite":
             time.sleep(0.35)
             return {"letter": "A", "text": "Osaka", "answer": "A. Osaka", "confidence_tier": "HIGH_LOGIC", "model": kwargs["model_id"]}
         return {
@@ -3470,7 +3470,7 @@ def test_eco_smart_solo_hedge_verify_and_risky_dual_routing(monkeypatch) -> None
         assert body_h["hedge_launched"] is True
     finally:
         client_hdg.close()
-        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hedge_trigger_sec", 2.6)
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hedge_trigger_sec", 1.60)
         monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "dual_cutoff_sec", 6.6)
 
     # 4. Lyric risky card -> concurrent Primary Luna + Verifier G3.5 -> ECO-CONSENSUS (Conf 95%)
@@ -3508,12 +3508,12 @@ def test_eco_smart_solo_hedge_verify_and_risky_dual_routing(monkeypatch) -> None
             search_mode="off",
             bypass_cache=True,
         )
-        assert set(calls_rsk) == {"gpt-6-luna", "gemini/gemini-3.8-flash"}
+        assert set(calls_rsk) == {"gemini/gemini-3.5-flash-lite", "gemini/gemini-3.8-flash"}
         assert body_r["decision"] == "ECO-CONSENSUS"
         assert body_r["confidence_pct"] == 95
         assert body_r["needs_check"] is False
         assert body_r["letter"] == "B"
-        assert body_r["votes_str"] == "Luna:B G3.8:B"
+        assert body_r["votes_str"] == "G3.5L:B G3.8:B"
     finally:
         client_rsk.close()
         reset_model_caps()
@@ -4007,7 +4007,7 @@ def test_eco_smart_zero_result_guard_fast_hedge_grace_and_early_release(monkeypa
     client_h = SumoPodClient(api_key="test-key")
 
     def _hedge_grace_fn(**kwargs):
-        if kwargs["model_id"] == "gpt-6-luna":
+        if kwargs["model_id"] == "gemini/gemini-3.5-flash-lite":
             time.sleep(1.2)
         return {
             "question": "",
@@ -4042,7 +4042,7 @@ def test_eco_smart_zero_result_guard_fast_hedge_grace_and_early_release(monkeypa
         assert dt_h < 0.65
     finally:
         client_h.close()
-        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hedge_trigger_sec", 2.1)
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hedge_trigger_sec", 1.60)
         monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hedge_grace_sec", 0.35)
         monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "dual_cutoff_sec", 4.7)
         monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hard_deadline_sec", 5.2)
@@ -4061,7 +4061,7 @@ def test_eco_smart_zero_result_guard_fast_hedge_grace_and_early_release(monkeypa
     client_er = SumoPodClient(api_key="test-key")
 
     def _er_complete(**kwargs):
-        if kwargs["model_id"] != "gpt-6-luna":
+        if kwargs["model_id"] != "gemini/gemini-3.5-flash-lite":
             time.sleep(0.42)
         return {
             "question": "",
@@ -4361,7 +4361,7 @@ def test_riddle_pun_vs_state_scratchpad_determinism_and_stability(monkeypatch, c
     def _state_complete(**kwargs):
         mid = kwargs["model_id"]
         seen_st.append((mid, str(kwargs.get("riddle_mode") or ""), int(kwargs["profile"]["max_tokens"])))
-        if mid == "gpt-6-luna":
+        if mid == "gemini/gemini-3.5-flash-lite":
             if luna_sleep["sec"] > 0:
                 time.sleep(luna_sleep["sec"])
             return {
@@ -4406,17 +4406,17 @@ def test_riddle_pun_vs_state_scratchpad_determinism_and_stability(monkeypatch, c
             bypass_cache=True,
         )
         assert s_st == 200
-        assert {m for m, _, _ in seen_st} == {"gpt-6-luna", "claude-haiku-5-5"}
+        assert {m for m, _, _ in seen_st} == {"gemini/gemini-3.5-flash-lite", "claude-haiku-5-5"}
         assert "gemini/gemini-3.8-flash" not in {m for m, _, _ in seen_st}
         assert all(rm == "state" and tok == 768 for m, rm, tok in seen_st)
-        # Disagreement on riddle_state: keeps Authority #1 Luna ("C") and caps <= 58%
+        # Disagreement on riddle_state: keeps Authority #1 lite primary ("C") and caps <= 58%
         assert b_st["letter"] == "C"
         assert b_st["alt_letter"] == "A"
         assert b_st["question_type"] == "PUN_JOKE_AMBIGUOUS"
         assert b_st["confidence_pct"] <= 58
         assert b_st["needs_check"] is True
 
-        # Early partner-grace cutoff on riddle_state when Luna stalls -> ECO-SINGLE + [CONCURRENT-DROP Luna]
+        # Early partner-grace cutoff on riddle_state when lite primary stalls -> ECO-SINGLE + [CONCURRENT-DROP G3.5L]
         import contextlib
         import io
 
@@ -4441,7 +4441,7 @@ def test_riddle_pun_vs_state_scratchpad_determinism_and_stability(monkeypatch, c
         assert b_st2["decision"] == "ECO-SINGLE"
         assert b_st2["hedge_launched"] is False
         assert b_st2["question_type"] == "PUN_JOKE_AMBIGUOUS"
-        assert "[CONCURRENT-DROP Luna]" in out_st
+        assert "[CONCURRENT-DROP G3.5L]" in out_st
     finally:
         cfg.MODEL_PROFILES["eco_smart"]["partner_grace_sec"] = 0.4
         cfg.MODEL_PROFILES["eco_smart"]["risky_partner_cap_sec"] = 4.8
@@ -4551,7 +4551,7 @@ def test_riddle_pun_vs_state_scratchpad_determinism_and_stability(monkeypatch, c
 
     def _lyr_fast_primary(**kwargs):
         seen_lyr_models.append((kwargs["model_id"], int(kwargs["profile"]["max_tokens"])))
-        if kwargs["model_id"] == "gpt-6-luna":
+        if kwargs["model_id"] == "gemini/gemini-3.5-flash-lite":
             return {
                 "letter": "B",
                 "text": "Penyanyi Dua",
@@ -4591,7 +4591,7 @@ def test_riddle_pun_vs_state_scratchpad_determinism_and_stability(monkeypatch, c
         )
         dt_lc = time.time() - t0
         assert s_lc == 200
-        assert {m for m, _ in seen_lyr_models} == {"gpt-6-luna", "gemini/gemini-3.8-flash"}
+        assert {m for m, _ in seen_lyr_models} == {"gemini/gemini-3.5-flash-lite", "gemini/gemini-3.8-flash"}
         assert all(tok == 1024 for _, tok in seen_lyr_models)
         assert b_lc["decision"] == "ECO-SOLO-VERIFIED"
         assert b_lc["confidence_pct"] == 78
@@ -4732,7 +4732,7 @@ def test_relaxed_deadlines_asymmetric_grace_cipher_route_and_secondary_cap(monke
     def _asym_case_b(**kwargs):
         mid = kwargs["model_id"]
         seen_ciph.append((mid, int(kwargs["profile"]["max_tokens"]), kwargs["profile"].get("reasoning_effort")))
-        if mid == "gpt-6-luna":
+        if mid == "gemini/gemini-3.5-flash-lite":
             time.sleep(0.30)  # Slower than partner_grace_sec=0.12s, but well within deep_primary_protect_cap_sec=0.70s!
             return {
                 "letter": "B",
@@ -4776,19 +4776,19 @@ def test_relaxed_deadlines_asymmetric_grace_cipher_route_and_secondary_cap(monke
             bypass_cache=True,
         )
         assert s_cb == 200
-        assert {m for m, _, _ in seen_ciph} == {"gpt-6-luna", "gemini/gemini-3.8-flash"}
+        assert {m for m, _, _ in seen_ciph} == {"gemini/gemini-3.5-flash-lite", "gemini/gemini-3.8-flash"}
         assert "claude-haiku-5-5" not in {m for m, _, _ in seen_ciph}
         assert all(tok == 1024 for _, tok, _ in seen_ciph)
         g35_eff = next(eff for m, _, eff in seen_ciph if m == "gemini/gemini-3.8-flash")
         assert g35_eff == "low"
-        # Luna completed under protection -> Authority #1 wins B (not A), ECO-VERIFY <= 72%, needs_check=True
+        # Primary completed under protection -> Authority #1 wins B (not A), ECO-VERIFY <= 72%, needs_check=True
         assert b_cb["decision"] == "ECO-VERIFY"
         assert b_cb["letter"] == "B"
         assert b_cb["alt_letter"] == "A"
         assert b_cb["confidence_pct"] <= 72
         assert b_cb["needs_check"] is True
 
-        # Case A: Luna finishes fast on cipher_decode:, G3.5 stalls past partner_grace -> ECO-SINGLE <= 74%, needs_check=True, [CONCURRENT-DROP G3.8]
+        # Case A: primary finishes fast on cipher_decode:, G3.8 stalls past partner_grace -> ECO-SINGLE <= 74%, needs_check=True, [CONCURRENT-DROP G3.8]
         def _asym_case_a(**kwargs):
             mid = kwargs["model_id"]
             if mid == "gemini/gemini-3.8-flash":
@@ -5131,7 +5131,7 @@ def test_tier_first_math_word_phonetic_pun_override_and_escalated_grace(monkeypa
 
     def _tier_override_fn(**kwargs):
         mid = kwargs["model_id"]
-        if mid == "gpt-6-luna":
+        if mid == "gemini/gemini-3.5-flash-lite":
             return {
                 "letter": "D",
                 "text": "Artis D",
@@ -5169,7 +5169,7 @@ def test_tier_first_math_word_phonetic_pun_override_and_escalated_grace(monkeypa
         )
         assert s_tf == 200
         assert b_tf["decision"] == "ECO-VERIFY"
-        assert b_tf["letter"] == "B"  # G3.5 VERIFIED_FACT beats Luna LOW_GUESS
+        assert b_tf["letter"] == "B"  # G3.8 VERIFIED_FACT beats lite-primary LOW_GUESS
         assert b_tf["alt_letter"] == "D"
         assert b_tf["confidence_pct"] == 76
         assert b_tf["needs_check"] is True
@@ -5177,7 +5177,7 @@ def test_tier_first_math_word_phonetic_pun_override_and_escalated_grace(monkeypa
         # Equal-tier on lyric_pop prefers gemini/gemini-3.8-flash (Conf 72% with concrete title)
         def _equal_lyric_fn(**kwargs):
             mid = kwargs["model_id"]
-            if mid == "gpt-6-luna":
+            if mid == "gemini/gemini-3.5-flash-lite":
                 return {
                     "letter": "A",
                     "text": "Artis A",
@@ -5217,7 +5217,7 @@ def test_tier_first_math_word_phonetic_pun_override_and_escalated_grace(monkeypa
         assert b_eq_lyr["confidence_pct"] == 72
         assert b_eq_lyr["needs_check"] is True
 
-        # math_word: routes concurrently to gpt-6-luna + claude-haiku-5-5 (95% agree, <=68% equal-tier tie keeping Luna)
+        # math_word: routes concurrently to lite primary + claude-haiku-5-5 (95% agree, <=68% equal-tier tie keeping primary)
         mw_ocr = "Panjang pagar 40 meter dipasang tiang tiap 10 meter dari ujung ke ujung. Berapa total tiang?\nA. 4\nB. 5\nC. 6\nD. 3"
         monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(mw_ocr), False, False, 8, mw_ocr))
         seen_mw: list[str] = []
@@ -5245,14 +5245,14 @@ def test_tier_first_math_word_phonetic_pun_override_and_escalated_grace(monkeypa
             search_mode="off",
             bypass_cache=True,
         )
-        assert set(seen_mw).issubset({"gpt-6-luna", "claude-haiku-5-5"}) and len(seen_mw) >= 1
+        assert set(seen_mw).issubset({"gemini/gemini-3.5-flash-lite", "claude-haiku-5-5"}) and len(seen_mw) >= 1
         assert b_mwa["decision"] in ("ECO-SINGLE", "ECO-CONSENSUS")
         assert b_mwa["confidence_pct"] >= 94
         assert b_mwa["needs_check"] is False
 
         def _mw_disagree(**kwargs):
             mid = kwargs["model_id"]
-            if mid == "gpt-6-luna":
+            if mid == "gemini/gemini-3.5-flash-lite":
                 return {
                     "letter": "B",
                     "text": "5",
@@ -5574,8 +5574,8 @@ def test_transport_hardening_branch_b_emergency_rescue_buffer_salvage_and_pool_r
         assert "[HEDGE-DROP Luna]" in out_b3
         assert "[HEDGE-DROP G3.5L]" in out_b3
         assert [c[0] for c in calls_b3] == [
-            "gpt-6-luna",
             "gemini/gemini-3.5-flash-lite",
+            "gpt-6-luna",
             "claude-haiku-5-5",
         ]
         assert calls_b3[0][1] is False  # Stage 1 pooled
@@ -5586,7 +5586,7 @@ def test_transport_hardening_branch_b_emergency_rescue_buffer_salvage_and_pool_r
         assert calls_b3[2][4] == 1.8
     finally:
         client_b3.close()
-        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hedge_trigger_sec", 2.1)
+        monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hedge_trigger_sec", 1.60)
         monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "emergency_rescue_trigger_sec", 3.0)
         monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "dual_cutoff_sec", 4.7)
         monkeypatch.setitem(cfg.MODEL_PROFILES["eco_smart"], "hard_deadline_sec", 5.2)
@@ -5614,7 +5614,7 @@ def test_transport_hardening_branch_b_emergency_rescue_buffer_salvage_and_pool_r
         mid = kwargs["model_id"]
         prog = kwargs.get("progress")
         ev = kwargs.get("cancel_event")
-        if mid == "gpt-6-luna":
+        if mid == "gemini/gemini-3.5-flash-lite":
             return {
                 "letter": "B",
                 "text": "Tulus",
@@ -7378,7 +7378,7 @@ def test_two_phase_inflight_grace_and_cancellation(monkeypatch, capsys) -> None:
         assert b_fb["decision"] != "PRESOLVE-MATCH"
         assert b_fb["letter"] == "B"
         assert cancel_observed.wait(timeout=1.0) is True
-        assert "[PHASE2-FALLBACK] reason=inflight_timeout" in capsys.readouterr().out
+        assert "[PHASE2-FALLBACK] reason=presolve_timeout" in capsys.readouterr().out
     finally:
         client.close()
         reset_model_caps()
@@ -8880,7 +8880,7 @@ def test_phase2_inflight_grace_1400ms_and_math_fast_handoff(monkeypatch) -> None
         sec_cancelled = []
 
         def _math_fast_primary(*, model_id="", cancel_event=None, **kwargs):
-            if "gpt-6-luna" in model_id:
+            if "3.5-flash-lite" in model_id:
                 time.sleep(0.05)
                 return {
                     "canonical_answer": "Rp80.000",
@@ -9781,7 +9781,7 @@ def test_novel_archetypes_detection_routing_presearch_and_zero_leakage(monkeypat
     try:
         res_sc, st_sc = solver.solve_card_image(_make_dummy_jpeg_bytes(), source="manual", profile_key="eco_smart", search_mode="off", bypass_cache=True)
         assert st_sc == 200
-        assert set(seen_models) == {"gpt-6-luna", "gemini/gemini-3.8-flash"}
+        assert set(seen_models) == {"gemini/gemini-3.5-flash-lite", "gemini/gemini-3.8-flash"}
         assert res_sc["letter"] == "C"
     finally:
         client.close()
@@ -9819,14 +9819,14 @@ def test_eco_smart_zero_overhead_and_adaptive_escalate(monkeypatch) -> None:
     try:
         res1, st1 = solver.solve_card_image(_make_dummy_jpeg_bytes(), source="manual", profile_key="eco_smart", search_mode="off", bypass_cache=True)
         assert st1 == 200 and res1["decision"] == "ECO-SOLO"
-        assert len(calls) == 1 and calls[0]["model_id"] == "gpt-6-luna"
+        assert len(calls) == 1 and calls[0]["model_id"] == "gemini/gemini-3.5-flash-lite"
 
         # 2. Fast uncertain Luna -> [ECO-ADAPTIVE-ESCALATE] to gemini/gemini-3.8-flash (tb=160, max_tokens=480)
         calls.clear()
 
         def _uncertain_adaptive(**kwargs):
             calls.append(kwargs)
-            if kwargs["model_id"] == "gpt-6-luna":
+            if kwargs["model_id"] == "gemini/gemini-3.5-flash-lite":
                 return {
                     "letter": "A",
                     "text": "7",
@@ -9837,7 +9837,7 @@ def test_eco_smart_zero_overhead_and_adaptive_escalate(monkeypatch) -> None:
                     "has_alt_interpretation": True,
                     "alt_letter": "B",
                     "backup_letter": "B",
-                    "model": "gpt-6-luna",
+                    "model": "gemini/gemini-3.5-flash-lite",
                 }
             return {
                 "letter": "B",
@@ -11526,7 +11526,7 @@ def test_niche_local_trivia_inapp_and_luna_uncertain_g35_escalate(monkeypatch) -
         nonlocal clock_offset
         calls.append(kwargs)
         mid = kwargs["model_id"]
-        if mid == "gpt-6-luna":
+        if mid == "gemini/gemini-3.5-flash-lite":
             clock_offset += 2.95  # simulate > 2.6s primary elapsed while >= 2.8s remains of 7.6s
             return {
                 "letter": "B",
@@ -11536,7 +11536,7 @@ def test_niche_local_trivia_inapp_and_luna_uncertain_g35_escalate(monkeypatch) -
                 "confidence_tier": "MODERATE_UNCERTAIN",
                 "question_type": "FACTUAL",
                 "has_alt_interpretation": False,
-                "model": "gpt-6-luna",
+                "model": "gemini/gemini-3.5-flash-lite",
             }
         return {
             "letter": "A",
@@ -11804,7 +11804,7 @@ def test_night_turbo_manual_toggle_vision_exclusion_and_fallback_warning(monkeyp
         record_transient_error(cfg.NIGHT_TURBO_MODEL, status_code=503, error_msg="unavailable")
         seen_models.clear()
         b_fb, _ = solver.solve_card_image(_make_dummy_jpeg_bytes(), source="manual", profile_key="eco_smart", bypass_cache=True)
-        assert seen_models == ["gpt-6-luna"]
+        assert seen_models == ["gemini/gemini-3.5-flash-lite"]
         sse_txt = tc.get(f"/events?once=1&t={tok}").get_data(as_text=True)
         assert "night_turbo_warning" in sse_txt
     finally:
@@ -11935,7 +11935,7 @@ def test_alt_reason_guaranteed_and_clean_verified_eco_single(monkeypatch) -> Non
 
     def _side_eff(**kw):
         m = kw["model"]
-        if m == "gpt-6-luna":
+        if m == "gemini/gemini-3.5-flash-lite":
             return _make_fake_response('{"reasoning": "Jakarta ibu kota.", "letter": "B", "text": "Jakarta", "confidence_tier": "VERIFIED_FACT", "question_type": "FACTUAL"}')
         return _make_fake_response('{"reasoning": "Opsi C alternatif masuk akal.", "letter": "C", "text": "Bandung", "confidence_tier": "MODERATE_UNCERTAIN", "question_type": "PUN_JOKE_AMBIGUOUS", "has_alt_interpretation": true, "alt_letter": "D", "backup_letter": "D", "backup_reason": "Makna ganda menuju opsi C."}')
 
@@ -12410,8 +12410,8 @@ def test_footer_alignment_universal_stall_breaker_text_fallback_stopwords_and_au
 
         eff_eco = solver._effective_profile("eco_smart", payload_mode="TEXT-ONLY")
         assert eff_eco["primary_model"] == "gemini/gemini-3.5-flash-lite"
-        assert eff_eco["fast_hedge_model"] == "claude-haiku-5-5"
-        assert eff_eco["hedge_trigger_sec"] == 2.20
+        assert eff_eco["fast_hedge_model"] == "gpt-6-luna"
+        assert eff_eco["hedge_trigger_sec"] == 1.60
 
         eff_p2w = solver._effective_profile("pay_to_win", payload_mode="TEXT-ONLY")
         ens_ids = [m["model_id"] for m in eff_p2w["ensemble_models"]]
@@ -12600,7 +12600,7 @@ def test_deterministic_exact_pun_promotion_single_survivor_calibration_and_2150m
 
         # 4. Healthy primary bytes==0 hedge threshold = 1.35s; tightens to 1.15s after 1 stall
         eco_p = cfg.get_profile("eco_smart")
-        assert solver._factual_zero_byte_hedge_sec("gpt-6-luna", eco_p) == 1.35
+        assert solver._factual_zero_byte_hedge_sec("gpt-6-luna", eco_p) == 1.60
         solver._record_model_stall("gpt-6-luna", 0)
         assert solver._factual_zero_byte_hedge_sec("gpt-6-luna", eco_p) == 1.15
 
@@ -13846,7 +13846,7 @@ def test_adb_wsl2_monkey_bridge_pipe_demote_hedge_stall_and_cipher_verified(monk
             progress=None,
             cancel_event=None,
         ):
-            if model_id == "gpt-6-luna":
+            if model_id == "gemini/gemini-3.5-flash-lite":
                 for _ in range(45):
                     if cancel_event is not None and cancel_event.is_set():
                         raise TimeoutError("cancelled")
@@ -13889,8 +13889,8 @@ def test_adb_wsl2_monkey_bridge_pipe_demote_hedge_stall_and_cipher_verified(monk
             )
             assert res_e is not None and res_e["letter"] == "B"
             assert dec_e == "HEDGE-RESCUE"
-        assert s_hedge._is_model_in_cooldown("gpt-6-luna") is True
-        assert "[MODEL-COOLDOWN] gpt-6-luna" in capsys.readouterr().out
+        assert s_hedge._is_model_in_cooldown("gemini/gemini-3.5-flash-lite") is True
+        assert "[MODEL-COOLDOWN] gemini/gemini-3.5-flash-lite" in capsys.readouterr().out
     finally:
         s_hedge.client.close()
 
@@ -14104,3 +14104,206 @@ def test_practice_all_4_key_positions_skip_presearch_joke_presolve_g35l_cd_and_c
 
 
 
+
+
+def test_task1234_spectator_pill_adb_daemon_lite_presolve_and_ocr_crop(monkeypatch) -> None:
+    """Synthetic zero-leakage coverage for spectator pill, ADB daemon reuse,
+    lite-primary trickle breaker + unique-value PRESOLVE, and option-row OCR crop."""
+    import quiz_assistant.screen_layout as sl
+    import quiz_assistant.config as cfg
+    import quiz_assistant.solver as solver_mod
+    import quiz_assistant.ocr_guard as og
+    import quiz_assistant.adb_clicker as adb_clicker
+    from quiz_assistant.sumopod_client import SumoPodClient, reset_model_caps
+    from PIL import Image, ImageDraw
+    import numpy as np
+
+    reset_model_caps()
+
+    # 1. Spectator grey pill restores MASK PENONTON; Active/Practice stay null.
+    card = Image.new("RGB", (360, 540), (255, 255, 255))
+    dr = ImageDraw.Draw(card)
+    dr.rectangle((24, 90, 310, 115), fill=(35, 35, 35))  # synthetic question ink
+    dr.rectangle((24, 180, 336, 208), fill=(236, 238, 241))  # synthetic neutral grey pill
+    dr.rectangle((60, 190, 150, 198), fill=(40, 40, 40))  # synthetic pill ink
+    opt_top = 222
+    box = sl.detect_spectator_pill_in_band(card, last_question_ink_y=115, opt_top=opt_top, opt_left=20, opt_right=340)
+    assert box is not None
+    pill_top, pill_bot, pill_left, pill_right = box
+    assert pill_left == 20 and pill_right == 340
+    q_bottom = pill_top - 2
+    assert q_bottom <= pill_top - 2 and opt_top >= pill_bot + 2
+    opt_boxes = {"A": (20, opt_top, 340, 282), "B": (20, 294, 340, 354), "C": (20, 366, 340, 426), "D": (20, 438, 340, 498)}
+    _, excl_spec, has_lock_spec = sl.detect_question_box(card, opt_boxes, is_spectator_hint=True)
+    assert has_lock_spec is True
+    pill_excl = [e for e in excl_spec if e[1] >= 150]
+    assert pill_excl and pill_excl[0][1] == pill_top
+    _, _, has_lock_act = sl.detect_question_box(card, opt_boxes, is_spectator_hint=False)
+    assert has_lock_act is False
+    _, _, has_lock_prac = sl.detect_question_box(card, opt_boxes, is_spectator_hint=True, is_practice_hint=True)
+    assert has_lock_prac is False
+    blank = Image.new("RGB", (360, 540), (255, 255, 255))
+    assert sl.detect_spectator_pill_in_band(blank, last_question_ink_y=100, opt_top=opt_top) is None
+
+    # 2. ADB warm-daemon reuse, stale cleanup + port rotation, quit on shutdown.
+    clicker = adb_clicker.AdbClicker(adb_path="/usr/bin/adb", serial="DEVX", jitter_px=0, monkey_port=1080)
+    try:
+        run_cmds: list[list[str]] = []
+
+        def _fake_run_ok(cmd, **kw):
+            run_cmds.append(list(cmd))
+            return MagicMock(returncode=0, stdout="OK:1080\n", stderr="")
+
+        monkeypatch.setattr(adb_clicker.subprocess, "run", _fake_run_ok)
+        assert clicker._probe_warm_monkey_nc("/usr/bin/adb", "DEVX") is True
+        assert any("toybox nc 127.0.0.1 1080" in " ".join(c) for c in run_cmds)
+
+        run_cmds.clear()
+
+        def _fake_run_plain(cmd, **kw):
+            run_cmds.append(list(cmd))
+            return MagicMock(returncode=0, stdout="", stderr="")
+
+        monkeypatch.setattr(adb_clicker.subprocess, "run", _fake_run_plain)
+        clicker._kill_stale_monkey("/usr/bin/adb", "DEVX")
+        assert any("pkill -f 'monkey --port'" in " ".join(c) for c in run_cmds)
+
+        # Rotation: first spawn exits 251, second spawn on port+1 attaches.
+        popen_ports: list[str] = []
+        state = {"n": 0}
+
+        class _FakeProc:
+            def __init__(self, rc):
+                self.returncode = rc
+                self.stdin = None
+                self.stdout = None
+                self.stderr = None
+
+            def poll(self):
+                return self.returncode
+
+            def terminate(self):
+                pass
+
+            def wait(self, timeout=None):
+                return self.returncode
+
+            def kill(self):
+                pass
+
+        def _fake_popen(cmd, **kw):
+            state["n"] += 1
+            popen_ports.append(str(cmd[-1]))
+            return _FakeProc(251 if state["n"] == 1 else None)
+
+        monkeypatch.setattr(adb_clicker.subprocess, "Popen", _fake_popen)
+        monkeypatch.setattr(clicker, "_probe_warm_monkey_nc", lambda *a, **k: False)
+        fake_sock = MagicMock()
+        monkeypatch.setattr(clicker, "_connect_monkey_socket", lambda: fake_sock if state["n"] >= 2 else None)
+        assert clicker._ensure_monkey_daemon("/usr/bin/adb", "DEVX") is True
+        assert popen_ports == ["1080", "1081"]
+        assert clicker._active_transport == "monkey"
+        assert any("pkill -f 'monkey --port'" in " ".join(c) for c in run_cmds)
+
+        # Clean shutdown sends quit\n to the bridge before closing it.
+        written: list[str] = []
+
+        class _FakeStream:
+            def write(self, txt):
+                written.append(txt)
+
+            def flush(self):
+                pass
+
+            def close(self):
+                pass
+
+        class _FakeBridge:
+            stdin = _FakeStream()
+            stdout = _FakeStream()
+            stderr = None
+
+            def poll(self):
+                return None
+
+            def terminate(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 0
+
+            def kill(self):
+                pass
+
+        clicker._monkey_bridge_proc = _FakeBridge()  # type: ignore[assignment]
+        clicker._close_monkey_locked()
+        assert "quit\n" in written
+    finally:
+        clicker.close()
+
+    # 3. Eco lite primary at t=0, trickle-stall breaker, unique-value PRESOLVE.
+    assert cfg.get_profile("eco_smart")["primary_model"] == "gemini/gemini-3.5-flash-lite"
+    solver = solver_mod.QuizSolver(client=SumoPodClient(api_key="sk-test", openai_client=MagicMock()))
+    try:
+        assert solver._effective_profile("eco_smart")["primary_model"] == "gemini/gemini-3.5-flash-lite"
+        solver._model_zero_stalls.clear()
+        solver._model_cooldown_until.clear()
+        solver._record_model_stall("gemini/gemini-3.5-flash-lite", 20, elapsed_sec=2.0)
+        assert solver._get_model_stall_count("gemini/gemini-3.5-flash-lite") == 1
+        solver._record_model_stall("gemini/gemini-3.5-flash-lite", 20, elapsed_sec=1.0)
+        assert solver._get_model_stall_count("gemini/gemini-3.5-flash-lite") == 1  # <1.50s does not count
+        solver._record_model_stall("gemini/gemini-3.5-flash-lite", 20, elapsed_sec=2.0)
+        assert solver._is_model_in_cooldown("gemini/gemini-3.5-flash-lite") is True
+    finally:
+        solver.client.close()
+        reset_model_caps()
+
+    ps = solver_mod.PreSolveResult(
+        question_key="k",
+        question_text="Berapa jumlahnya?",
+        profile_key="eco_smart",
+        status="PREDICTED",
+        canonical_answer="63",
+        confidence_tier="VERIFIED_FACT",
+        question_type="MATH_LOGIC",
+    )
+    m = solver_mod.match_presolve_to_options(ps, {"A": "16 peserta", "B": "63 peserta", "C": "36 peserta", "D": "26 peserta"})
+    assert m.matched is True and m.letter == "B" and m.matched_via == "unique_value"
+
+    # 4. Option-row crop preserves leftmost text after the badge; arithmetic mismatch -> Vision.
+    row = Image.new("RGB", (220, 44), (255, 255, 255))
+    rdr = ImageDraw.Draw(row)
+    rdr.rectangle((10, 8, 40, 36), fill=(70, 120, 220))  # synthetic square badge
+    rdr.rectangle((52, 14, 58, 30), fill=(20, 20, 20))  # synthetic first glyph stroke near left edge
+    rdr.rectangle((66, 14, 120, 30), fill=(20, 20, 20))
+    badge_right = og.find_option_badge_right_x(row)
+    assert badge_right is not None and 8 <= badge_right <= 36
+    refined = og.refine_option_text_crop(row)
+    arr = np.asarray(refined.convert("L"))
+    dark_cols = np.where((arr < 100).any(axis=0))[0]
+    assert dark_cols.size and int(dark_cols[0]) < 24  # leftmost glyph preserved, not clipped
+    assert refined.height == 40  # 2px top/bottom trim inside the 44px row
+
+    assert solver_mod.arithmetic_mismatch_needs_vision(
+        question_type="MATH_LOGIC",
+        risk_reason="math_word:berapa",
+        question="Berapa hasil 8 : 2?",
+        options={"A": "3", "B": "4", "C": "5", "D": "6"},
+        presolve_reason="ambiguous_match",
+    ) is True
+    assert solver_mod.arithmetic_mismatch_needs_vision(
+        question_type="MATH_LOGIC",
+        risk_reason="math_word:berapa",
+        question="Berapa hasil 8 : 2?",
+        options={"A": "3", "B": "4", "C": "5", "D": "6"},
+        phase2_result={"reasoning": "Hasil hitungannya ? tidak ada, mungkin 99.", "letter": "A", "text": "3"},
+    ) is True
+    assert solver_mod.arithmetic_mismatch_needs_vision(
+        question_type="FACTUAL",
+        risk_reason="standard",
+        question="Apa ibu kota negara?",
+        options={"A": "Satu"},
+        presolve_reason="ambiguous_match",
+    ) is False
+    # Edge-confetti fragment stripping keeps valid short Indonesian words.
+    assert og.clean_ocr_edge_artifacts("x9. Apa arti kata ini? adalah") == "Apa arti kata ini? adalah"

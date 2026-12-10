@@ -3032,6 +3032,7 @@
         for (let y = bestStart + Math.floor(bestLen * rowScanMinRel); y < bestStart + bestLen; y++) {
           const yRel = (y - bestStart) / Math.max(1, bestLen);
           let pillNeutral = 0, pillLight = 0, borderContrast = 0, badgeTinted = 0, hlRowPx = 0, chromaSum = 0;
+          let pillGreySpec = 0, pillLeftMargin = 0, pillRightMargin = 0, pillDarkInk = 0;
           for (let x = bX0; x <= bX1; x++) {
             const idx = (y * W + x) * 4;
             const r = data[idx], g = data[idx + 1], b = data[idx + 2];
@@ -3053,6 +3054,12 @@
             chromaSum += chroma;
             if (chroma < 15 && luma >= 55 && luma <= 245) pillNeutral++;
             if (chroma < 15 && r >= 218 && g >= 218 && b >= 218 && luma <= 245) pillLight++;
+            // Spec grey-pill row: luma in [218..247] and chroma <= 16 across inner card [8%..92%] (approx via x0..x1)
+            if (chroma <= 16 && luma >= 218 && luma <= 247) pillGreySpec++;
+            if (luma < 170 && chroma <= 60) pillDarkInk++;
+            const relX = innerW > 0 ? (x - x0) / innerW : 0;
+            if (chroma <= 16 && luma >= 224 && luma <= 247 && relX >= 0.04 && relX <= 0.12) pillLeftMargin++;
+            if (chroma <= 16 && luma >= 224 && luma <= 247 && relX >= 0.88 && relX <= 0.96) pillRightMargin++;
             const isSelBlue = (b > (r + 45) && b > 130) || ((b - r) >= 8 && b >= 220 && r < 248);
             const isRevGreen = isPractice ? (g >= 145 && (g - r) >= 10 && (g - b) >= 8) : ((g - r) >= 12 && g >= 85);
             const isRevRed = (r - g) >= 14 && r >= 165 && Math.abs(g - b) < 55;
@@ -3066,10 +3073,12 @@
           const pillLightRatio = pillLight / innerW;
           const rowChromaMean = chromaSum / innerW;
 
+          const pillGreyRatio = pillGreySpec / innerW;
+          const pillFlanked = (pillLeftMargin >= Math.max(1, innerW * 0.06)) && (pillRightMargin >= Math.max(1, innerW * 0.06)) && pillDarkInk > 0;
           if (!isPractice && !isActiveUpper && yRel >= 0.25 && yRel <= 0.44) {
             specRowFlags.push({
               yRel,
-              ok: (pillNeutralRatio >= 0.65) && (pillLightRatio >= 0.35) && (hlRatio < 0.08) && (rowChromaMean < 15),
+              ok: (((pillNeutralRatio >= 0.65) && (pillLightRatio >= 0.35)) || pillGreyRatio >= 0.40 || pillFlanked) && (hlRatio < 0.08) && (rowChromaMean < 15 || pillGreyRatio >= 0.40),
               lightRatio: pillLightRatio,
               rowChromaMean,
               hlRatio
@@ -3172,13 +3181,26 @@
           }
         }
 
-        const isSpectator = isPractice
+        const isSpectatorMode = isPractice
           ? false
           : (isActiveUpper ? false : Boolean(hasSpectatorPill || isSpectatorUpper || (sessionSpectatorMode && !hasBlueTimerBar)));
-        if (!isSpectator || isActiveUpper || isPractice) {
+        const isSpectator = isSpectatorMode;
+        // spectatorBox stays null in Active (hasBlueActiveBanner/isActiveUpper) and Practice modes.
+        let spectatorBox = null;
+        if (!isSpectatorMode || isActiveUpper || isPractice) {
           hasSpectatorPill = false;
           specPillTopPct = 0;
           specPillBotPct = 0;
+          spectatorBox = null;
+        } else if (hasSpectatorPill && specPillBotPct > specPillTopPct) {
+          spectatorBox = { topPct: Math.max(0, specPillTopPct - 0.2), botPct: specPillBotPct + 0.2, top: specPillTopPct, bottom: specPillBotPct };
+          // Enforce scan band [lastQuestionInkY+2px .. optTop-2px] when question ink is known.
+          if (questionLastInkRel > 0 && (specPillTopPct / 100) < questionLastInkRel + 0.004) {
+            spectatorBox = null;
+            hasSpectatorPill = false;
+            specPillTopPct = 0;
+            specPillBotPct = 0;
+          }
         }
         const minOptTopCap = (isPractice && !hasBlueTimerBar) ? 8.0 : (isSpectator ? 35.0 : 31.5);
         const maxOptTopCap = hasSpectatorPill ? Math.max(46.5, specPillBotPct + 3.0) : (isSpectator ? 44.5 : 40.0);
@@ -3230,8 +3252,14 @@
           optATopPct = Math.max(33.5, Math.min(44.5, projOptAPct));
         }
 
+        if (spectatorBox && optATopPct > 0 && specPillBotPct >= optATopPct - 0.2) {
+          spectatorBox = null;
+          hasSpectatorPill = false;
+          specPillTopPct = 0;
+          specPillBotPct = 0;
+        }
         let optStartPct;
-        if (isSpectator && hasSpectatorPill && specPillBotPct > specPillTopPct) {
+        if (isSpectatorMode && spectatorBox && hasSpectatorPill && specPillBotPct > specPillTopPct) {
           // Strict separation invariant: BLOK OPSI A-D must start cleanly BELOW the grey spectator pill
           const minOptAfterPill = Math.round((specPillBotPct + 0.5) * 10) / 10;
           const optFromBorder = candOptAPct > 0 ? Math.round((candOptAPct - 0.6) * 10) / 10 : minOptAfterPill;
@@ -3269,6 +3297,7 @@
               hasSpectatorPill = true;
               specPillTopPct = lockedSpectatorBand.specPillTopPct;
               specPillBotPct = lockedSpectatorBand.specPillBotPct;
+              spectatorBox = { topPct: Math.max(0, specPillTopPct - 0.2), botPct: specPillBotPct + 0.2, top: specPillTopPct, bottom: specPillBotPct };
               optStartPct = Math.max(optStartPct, Math.round((specPillBotPct + 0.5) * 10) / 10);
             }
           }
@@ -3307,7 +3336,7 @@
         }
         const hasVisibleOptions = passedOptBands >= 3;
 
-        const splitPct = hasSpectatorPill ? Math.max(maskEndPct + 0.5, specPillTopPct) : optStartPct;
+        const splitPct = spectatorBox ? Math.max(maskEndPct + 0.5, spectatorBox.topPct - 0.2) : (hasSpectatorPill ? Math.max(maskEndPct + 0.5, specPillTopPct) : optStartPct);
         detectedPostQuizSummary = false;
 
         cardLayout = {
@@ -3320,6 +3349,7 @@
           maskEndPct,
           hasBlueTimerBar,
           hasSpectatorPill,
+          spectatorBox,
           specPillTopPct,
           specPillBotPct,
           optStartPct,

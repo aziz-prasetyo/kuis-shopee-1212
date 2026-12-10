@@ -1043,6 +1043,39 @@ def match_presolve_to_options(
     top_ltr, top_score = ranked[0]
     second_score = ranked[1][1]
 
+    # Unique value-token match: crisp standalone numeric/short token appearing as a
+    # whole token in EXACTLY ONE option (0 matches in the other three) wins.
+    def _norm_value_token(tok: str) -> str:
+        return tok.strip().lower().replace(",", ".")
+    for cand in cands:
+        cand_txt = str(cand or "").strip()
+        if not re.fullmatch(r"[+-]?\d+(?:[.,]\d+)?|[A-Za-z0-9]{1,6}", cand_txt):
+            continue
+        # Crisp tokens only: pure numeric, or a single short alphanumeric token.
+        if not re.fullmatch(r"[+-]?\d+(?:[.,]\d+)?", cand_txt) and (
+            " " in cand_txt or len(cand_txt) > 6 or cand_txt.isdigit() is False and not any(c.isdigit() for c in cand_txt)
+        ):
+            # Short value tokens must contain a digit (or be pure numeric above).
+            if not any(c.isdigit() for c in cand_txt):
+                continue
+        tok_norm = _norm_value_token(cand_txt)
+        hits: list[str] = []
+        for ltr in ("A", "B", "C", "D"):
+            opt_tokens = {_norm_value_token(t) for t in re.findall(r"[+-]?\d+(?:[.,]\d+)?|[A-Za-z0-9]+", clean_opts[ltr])}
+            if tok_norm in opt_tokens:
+                hits.append(ltr)
+        if len(hits) == 1:
+            win_ltr = hits[0]
+            return MatchResult(
+                matched=True,
+                letter=win_ltr,
+                option_text=clean_opts[win_ltr],
+                top_score=1.0,
+                second_score=second_score,
+                matched_via="unique_value",
+                reason="unique_value",
+                scores=scores,
+            )
     if len(exact_hits) == 1:
         win_ltr = exact_hits[0]
         return MatchResult(
@@ -1112,6 +1145,64 @@ def match_presolve_to_options(
         reason=reason,
         scores=scores,
     )
+
+
+_ARITHMETIC_OP_RE = re.compile(r"\d\s*(?:\+|-|÷|×|\*|/|x|:)\s*\d", re.I)
+
+
+def has_arithmetic_operator(text: str) -> bool:
+    """True when text contains a digit-operator-digit arithmetic expression."""
+    return bool(_ARITHMETIC_OP_RE.search(str(text or "")))
+
+
+def _is_arithmetic_question(question_type: str, risk_reason: str, question: str) -> bool:
+    qt = str(question_type or "").strip().upper()
+    risk_low = str(risk_reason or "").strip().lower()
+    if qt in ("MATH_LOGIC", "LOGIC_NUMERICAL_REASONING"):
+        return True
+    if risk_low.startswith(("math_word:", "logic_numerical", "math_logic")):
+        return True
+    return False
+
+
+def arithmetic_mismatch_needs_vision(
+    *,
+    question_type: str = "",
+    risk_reason: str = "",
+    question: str = "",
+    options: dict[str, str] | None = None,
+    presolve_reason: str = "",
+    phase2_result: dict[str, Any] | None = None,
+) -> bool:
+    """True when a text-only arithmetic read mismatches A-D and Vision must re-read operators.
+
+    (a) presolve_reason == ambiguous_match for an arithmetic question, or
+    (b) Phase-2 text response signals mismatch ("?" / computed value absent from A-D).
+    """
+    is_arith = _is_arithmetic_question(question_type, risk_reason, question) or has_arithmetic_operator(question)
+    if not is_arith:
+        return False
+    # Presolve path: arithmetic question (kind gate or an explicit digit-operator expression).
+    if presolve_reason == "ambiguous_match" and (
+        _is_arithmetic_question(question_type, risk_reason, question) or has_arithmetic_operator(question)
+    ):
+        return True
+    if phase2_result is not None:
+        reasoning = str(phase2_result.get("reasoning") or "")
+        result_text = str(phase2_result.get("text") or phase2_result.get("answer") or "")
+        blob = f"{reasoning} {result_text}"
+        if "?" in reasoning:
+            # Computed numbers in the text response that appear in NO option -> mismatch.
+            opt_nums: set[str] = set()
+            for opt_val in (options or {}).values():
+                for tok in re.findall(r"[+-]?\d+(?:[.,]\d+)?", str(opt_val or "")):
+                    opt_nums.add(tok.replace(",", "."))
+            computed = [t.replace(",", ".") for t in re.findall(r"[+-]?\d+(?:[.,]\d+)?", blob)]
+            if computed and any(c not in opt_nums for c in computed):
+                return True
+            if not computed:
+                return True
+    return False
 
 
 def _maybe_apply_phonetic_pun_override(
@@ -1882,14 +1973,15 @@ class QuizSolver:
                     eff_cd["primary_reasoning_effort"] = None
                     eff_cd["primary_thinking_budget"] = 0
                     eff_cd["primary_max_tokens"] = 240
-                    eff_cd["fast_hedge_model"] = "claude-haiku-5-5"
+                    luna_ok_cd = (not self._is_model_in_cooldown("gpt-6-luna")) and (not is_model_in_cooldown("gpt-6-luna")[0]) and (not get_model_caps("gpt-6-luna").disabled)
+                    eff_cd["fast_hedge_model"] = "gpt-6-luna" if luna_ok_cd and "lite" not in str(base.get("primary_model") or "").lower() else "claude-haiku-5-5"
                 else:
                     eff_cd["primary_model"] = "claude-haiku-5-5"
                     eff_cd["primary_reasoning_effort"] = None
                     eff_cd["primary_thinking_budget"] = 0
                     eff_cd["primary_max_tokens"] = 640
                     eff_cd["fast_hedge_model"] = "gemini/gemini-3.8-flash"
-                eff_cd["hedge_trigger_sec"] = 2.20
+                eff_cd["hedge_trigger_sec"] = 1.60
                 eff_cd["_primary_cooldown_fallback"] = True
                 return eff_cd
             if str(base.get("routing")) == "tri_ensemble":
@@ -1933,13 +2025,14 @@ class QuizSolver:
                 eff_fb["primary_reasoning_effort"] = None
                 eff_fb["primary_thinking_budget"] = 0
                 eff_fb["primary_max_tokens"] = 240 if g35_ok_nt else 640
-                eff_fb["fast_hedge_model"] = "claude-haiku-5-5" if g35_ok_nt else "gemini/gemini-3.8-flash"
-                eff_fb["hedge_trigger_sec"] = 2.20
+                eff_fb["fast_hedge_model"] = "gpt-6-luna" if g35_ok_nt else "gemini/gemini-3.8-flash"
+                eff_fb["hedge_trigger_sec"] = 1.60
             return eff_fb
         eff = dict(base)
         eff["_night_turbo_applied"] = True
         if str(eff.get("routing")) == "eco_smart":
-            if "luna" in str(eff.get("primary_model") or "").lower():
+            # Manual Turbo Malam ON (20:00-08:00 WIB) is the ONLY switch away from the lite primary.
+            if "luna" in str(eff.get("primary_model") or "").lower() or "3.5-flash-lite" in str(eff.get("primary_model") or "").lower():
                 eff["primary_model"] = NIGHT_TURBO_MODEL
                 eff["primary_reasoning_effort"] = "none"
                 eff["primary_max_tokens"] = 240
@@ -1965,6 +2058,7 @@ class QuizSolver:
         NIGHT_TURBO_MODEL,
         "claude-haiku-5-5",
         "gemini/gemini-3.8-flash",
+        "gemini/gemini-3.5-flash-lite",
         "qwen4-max",
     )
 
@@ -1998,9 +2092,19 @@ class QuizSolver:
                 self._night_turbo_zero_stalls = 0
                 self._night_turbo_cooldown_until = 0.0
 
-    def _record_model_stall(self, model_id: str, bytes_received: int = 0) -> None:
+    def _record_model_stall(
+        self, model_id: str, bytes_received: int = 0, elapsed_sec: float | None = None
+    ) -> None:
+        """Circuit-breaker for zero-byte AND trickle stalls (content_bytes < 40).
+
+        Counts when a tracked model is dropped/cancelled with <40 content bytes
+        and no parsed answer. When elapsed_sec is supplied, only stalls at
+        elapsed >= 1.50s count (trickle-stall definition).
+        """
         key = str(model_id or "").strip().lower()
-        if bytes_received != 0 or key not in {m.lower() for m in self._PRIMARY_STALL_BREAKER_MODELS}:
+        if int(bytes_received or 0) >= 40 or key not in {m.lower() for m in self._PRIMARY_STALL_BREAKER_MODELS}:
+            return
+        if elapsed_sec is not None and float(elapsed_sec) < 1.50:
             return
         with self._night_lock:
             cnt = self._model_zero_stalls.get(key, 0) + 1
@@ -2053,14 +2157,14 @@ class QuizSolver:
         if prof.get("_primary_cooldown_fallback"):
             return configured
         stalls = self._get_model_stall_count(primary_model)
-        base_zero_sec = 1.15 if stalls >= 1 else 1.35
+        base_zero_sec = 1.15 if stalls >= 1 else 1.60
         return min(configured, base_zero_sec)
 
     def _record_night_turbo_outcome(self, model_id: str, bytes_received: int, *, succeeded: bool) -> None:
         """Record model outcome into the universal per-model 90s stall circuit breaker."""
         if succeeded and bytes_received > 0:
             self._record_model_success(model_id, bytes_received)
-        elif bytes_received == 0 or not succeeded:
+        elif int(bytes_received or 0) < 40 or not succeeded:
             self._record_model_stall(model_id, bytes_received)
 
     def is_spectator_stopped(self) -> bool:
@@ -2519,7 +2623,10 @@ class QuizSolver:
             spec = get_model_spec(mid)
             is_bad_vision_model = ("luna" in mid.lower()) or ("deepseek" in mid.lower()) or (not get_model_caps(mid).vision)
             if payload_mode == "VISION" and is_bad_vision_model:
-                mid = vis_fb_mid or ("claude-haiku-5-5" if "haiku" not in mid.lower() else "gemini/gemini-3.8-flash")
+                if prof.get("_arithmetic_vision") and "luna" in mid.lower():
+                    mid = "gemini/gemini-3.5-flash-lite"  # arithmetic escalation: lite re-reads BLOK SOAL
+                else:
+                    mid = vis_fb_mid or ("claude-haiku-5-5" if "haiku" not in mid.lower() else "gemini/gemini-3.8-flash")
                 spec = get_model_spec(mid)
                 label = str(member.get("vision_fallback_label") or spec.get("short") or mid)
                 code = str(member.get("vision_fallback_code") or spec.get("provider_code") or mid[0].upper())
@@ -2962,11 +3069,9 @@ class QuizSolver:
                         f"[CONCURRENT-DROP {sl['code']}] {reason_label} (bytes={snap_c['bytes_received']}{rb_tag}, t={now_c - t_start:.2f}s)",
                         flush=True,
                     )
-                    if (
-                        snap_c["bytes_received"] == 0
-                        and (now_c - float(sl.get("submitted_at") or t_start)) >= 1.35
-                    ):
-                        self._record_model_stall(sl["model_id"], 0)
+                    elapsed_c = now_c - float(sl.get("submitted_at") or t_start)
+                    if snap_c["bytes_received"] < 40 and elapsed_c >= 1.50:
+                        self._record_model_stall(sl["model_id"], snap_c["bytes_received"], elapsed_sec=elapsed_c)
                 sl["cancel_event"].set()
                 sl["prog"].abort_stream()
                 f_rem.cancel()
@@ -3624,6 +3729,8 @@ class QuizSolver:
             using_riddle_lateral_duo = True
 
         hedge_m = prof.get("fast_hedge_model") or "gemini/gemini-3.5-flash-lite"
+        if "luna" in str(hedge_m).lower() and not _usable(hedge_m) and _usable("claude-haiku-5-5"):
+            hedge_m = "claude-haiku-5-5"  # Luna in cooldown -> Haiku hedge seat
         vision_fb_m = prof.get("vision_fallback_model") or "gemini/gemini-3.5-flash-lite"
         vision_sec_fb_m = prof.get("vision_secondary_fallback_model") or "gemini/gemini-3.8-flash"
         verifier_vis_fb = prof.get("verifier_vision_fallback") or "gemini/gemini-3.5-flash-lite"
@@ -3727,7 +3834,11 @@ class QuizSolver:
                 _apply_joke_caps(verifier_m, verifier_prof)
 
         if payload_mode == "VISION":
-            primary_m = "gemini/gemini-3.8-flash" if _usable("gemini/gemini-3.8-flash") else vision_fb_m
+            if prof.get("_arithmetic_vision") and _usable("gemini/gemini-3.5-flash-lite"):
+                # Arithmetic-mismatch escalation: lite re-reads operators from the BLOK SOAL crop.
+                primary_m = "gemini/gemini-3.5-flash-lite"
+            else:
+                primary_m = "gemini/gemini-3.8-flash" if _usable("gemini/gemini-3.8-flash") else vision_fb_m
             primary_prof = _role_profile(primary_m, None, "vision_fallback_max_tokens", 360)
             primary_prof.update(thinking_enabled=True, thinking_budget=None, reasoning_effort="low", max_tokens=360, bypass_thinking_floor=True)
             verifier_m = "claude-haiku-5-5"
@@ -3968,7 +4079,7 @@ class QuizSolver:
             emerg_prof = _role_profile(emerg_m, "primary_reasoning_effort", "deep_primary_max_tokens", 1024)
         else:
             emerg_m = str(prof.get("emergency_rescue_model") or "gemini/gemini-3.5-flash-lite")
-            if (not is_risky) and (emerg_m == hedge_m or not _usable(emerg_m)):
+            if (not is_risky) and (emerg_m == hedge_m or emerg_m == primary_m or not _usable(emerg_m)):
                 for cand_em in ("claude-haiku-5-5", "gemini/gemini-3.8-flash", "gemini/gemini-3.5-flash-lite"):
                     if cand_em != hedge_m and cand_em != primary_m and _usable(cand_em):
                         emerg_m = cand_em
@@ -4141,8 +4252,8 @@ class QuizSolver:
                             f"(bytes={snap_d['bytes_received']}{rb_d_tag}, t={now_d - t_start:.2f}s)",
                             flush=True,
                         )
-                        if snap_d["bytes_received"] == 0 and (now_d - t_start) >= 1.35:
-                            self._record_model_stall(mid_d, 0)
+                        if snap_d["bytes_received"] < 40 and (now_d - t_start) >= 1.50:
+                            self._record_model_stall(mid_d, snap_d["bytes_received"], elapsed_sec=now_d - t_start)
                     cancel_d.set()
                     prog_d.abort_stream()
                     fut_d.cancel()
@@ -4639,8 +4750,8 @@ class QuizSolver:
                     mid_rem, prog_rem, sub_rem = hedge_m, hedge_prog, hedge_started_at
                 else:
                     mid_rem, prog_rem, sub_rem = emerg_m, emerg_prog, emerg_started_at
-                if prog_rem.snapshot()["bytes_received"] == 0 and (now_ab - sub_rem) >= 1.35:
-                    self._record_model_stall(mid_rem, 0)
+                if prog_rem.snapshot()["bytes_received"] < 40 and (now_ab - sub_rem) >= 1.50:
+                    self._record_model_stall(mid_rem, prog_rem.snapshot()["bytes_received"], elapsed_sec=now_ab - sub_rem)
                 f_rem.cancel()
             if pending_s and hasattr(self.client, "mark_sibling_aborted"):
                 self.client.mark_sibling_aborted()
@@ -4696,6 +4807,10 @@ class QuizSolver:
             h_bytes_now = hedge_prog.snapshot()["bytes_received"]
             if p_bytes_now == 0:
                 eff_hedge_at = early_zero_hedge_at
+            elif p_bytes_now < 40:
+                # Slow trickle-stall: hedge at 2.30s unless a shorter configured trigger applies.
+                _trickle_sec = float(prof.get("slow_trickle_hedge_sec", 2.30))
+                eff_hedge_at = (t_start + _trickle_sec) if (hedge_at - t_start) >= 1.0 else hedge_at
             elif p_bytes_now < 140:
                 eff_hedge_at = hedge_at
             else:
@@ -5286,6 +5401,8 @@ class QuizSolver:
             if primary_m != "gemini/gemini-3.5-flash-lite" and _usable("gemini/gemini-3.5-flash-lite")
             else hedge_m
         )
+        if "luna" in str(ps_hedge_m).lower() and not _usable(ps_hedge_m) and _usable("claude-haiku-5-5"):
+            ps_hedge_m = "claude-haiku-5-5"  # Luna in cooldown -> Haiku presolve hedge
         ps_hedge_prof = (
             _role_prof(ps_hedge_m, None, "fast_backup_max_tokens", 200)
             if "3.5-flash-lite" in ps_hedge_m.lower()
@@ -6823,6 +6940,7 @@ class QuizSolver:
         is_practice: bool = False,
     ) -> tuple[dict[str, Any], int]:
         complete_ocr = bool((ocr_question or "").strip()) and has_valid_four_options(ocr_options)
+        arithmetic_vision_needed = False
         presolve_en_idioms: list[str] | None = None
         wordplay_seeds: dict[str, Any] | None = None
         if (ocr_question or "").strip():
@@ -6867,7 +6985,7 @@ class QuizSolver:
                         ps_entry.cancel_all()
                         self._cancel_other_active_presolves(prof_key)
                         ps_res = None
-                        print("[PHASE2-FALLBACK] reason=inflight_timeout", flush=True)
+                        print("[PHASE2-FALLBACK] reason=presolve_timeout", flush=True)
                 if ps_entry.cancel_event.is_set() and source == "auto" and is_spectator and self.is_spectator_stopped():
                     return {
                         "phase": "NOT_QUIZ",
@@ -6984,7 +7102,19 @@ class QuizSolver:
                         ps_entry.cancel_all()
                         self._cancel_other_active_presolves(prof_key)
                         raw_reason = str(ps_match.reason or "")
-                        if (
+                        # Phase-1 actually ran and failed/timed out: never log the misleading
+                        # option_dependent reason; surface presolve_miss / presolve_timeout.
+                        _ps_ran_failed = ps_res.status in ("FAILED", "CANCELLED") or (
+                            ps_res.status != "PREDICTED"
+                            and ps_res.status not in ("DEFERRED_OPTION_DEPENDENT", "DEFERRED_RIDDLE", "SEEDS_READY", "DEFERRED_EMOJI")
+                            and bool(ps_res.model or ps_res.canonical_answer or ps_res.decision)
+                            and ps_res.option_dependent
+                        )
+                        if ps_res.status == "CANCELLED" or raw_reason.startswith("status:cancelled"):
+                            canon_reason = "presolve_timeout"
+                        elif _ps_ran_failed:
+                            canon_reason = "presolve_miss"
+                        elif (
                             raw_reason in ("option_dependent", "status:deferred_option_dependent")
                             or (ps_res.option_dependent and ps_res.status not in ("DEFERRED_RIDDLE", "SEEDS_READY"))
                         ):
@@ -6999,11 +7129,22 @@ class QuizSolver:
                         elif raw_reason in ("tie_exact", "low_score", "narrow_margin", "empty_canonical_answer"):
                             canon_reason = "ambiguous_match"
                         elif raw_reason.startswith("status:cancelled"):
-                            canon_reason = "inflight_timeout"
+                            canon_reason = "presolve_timeout"
                         elif raw_reason.startswith("status:"):
                             canon_reason = "cache_miss"
                         else:
                             canon_reason = raw_reason or "cache_miss"
+                        # Arithmetic-mismatch (a): implausible Phase-1 value matching no option.
+                        _amb_reason = "ambiguous_match" if canon_reason == "ambiguous_match" else raw_reason
+                        if arithmetic_mismatch_needs_vision(
+                            question_type=str(ps_res.question_type or ""),
+                            risk_reason=str(risk_reason or ps_res.risk_reason or ""),
+                            question=ocr_question,
+                            options=ocr_options,
+                            presolve_reason=_amb_reason,
+                        ):
+                            arithmetic_vision_needed = True
+                            print("[ARITHMETIC-VISION] Phase-1 PRESOLVE implausible (ambiguous_match) -> BLOK SOAL Vision escalation", flush=True)
                         if canon_reason == "cache_miss":
                             print(f"[PHASE2-FALLBACK] reason=cache_miss (best_sim={ps_q_sim:.2f})", flush=True)
                         else:
@@ -7092,6 +7233,8 @@ class QuizSolver:
         hard_deadline = llm_t_start + float(prof["hard_deadline_sec"])
 
         riddle_kind = _riddle_kind(risk_reason)
+        if arithmetic_vision_needed:
+            force_vision = True
         want_text_first = (prof.get("payload_preference") == "text_first") and (not force_vision)
         if want_text_first and complete_ocr and (not has_graphic):
             payload_mode = "TEXT-ONLY"
@@ -7137,6 +7280,15 @@ class QuizSolver:
                         v_buf = io.BytesIO()
                         full_card_vis.save(v_buf, format="JPEG", quality=92, subsampling=0)
                         img_bytes = v_buf.getvalue()
+                        if arithmetic_vision_needed:
+                            # Pass the cropped BLOK SOAL (question band) so Vision reads operators directly.
+                            _fcw, _fch = full_card_vis.size
+                            _blok = full_card_vis.crop(
+                                (0, int(_fch * 0.08), _fcw, max(int(_fch * 0.08) + 8, int(_fch * 0.48)))
+                            )
+                            _b_buf = io.BytesIO()
+                            _blok.save(_b_buf, format="JPEG", quality=92, subsampling=0)
+                            img_bytes = _b_buf.getvalue()
             img_bytes = normalize_vision_jpeg(
                 img_bytes,
                 min_long_edge=VISION_MIN_LONG_EDGE,
@@ -7172,6 +7324,8 @@ class QuizSolver:
         errors: list[str] = []
 
         prof = self._effective_profile(prof_key, payload_mode=payload_mode, force_vision=force_vision)
+        if arithmetic_vision_needed:
+            prof = {**prof, "_arithmetic_vision": True}
         if prof.get("_night_turbo_fallback"):
             print(
                 f"[NIGHT-TURBO-FALLBACK] {NIGHT_TURBO_MODEL} tidak tersedia -> fallback {prof['primary_model']}",
@@ -7296,6 +7450,67 @@ class QuizSolver:
                     "decision": "AWAITING_OPTIONS",
                     "stats": self.get_stats_snapshot(prof_key),
                 }, 200
+
+        # Arithmetic-mismatch (b): TEXT-ONLY Phase-2 signalled mismatch -> re-read BLOK SOAL via lite Vision.
+        if (
+            payload_mode == "TEXT-ONLY"
+            and result is not None
+            and result.get("letter") in ("A", "B", "C", "D")
+            and arithmetic_mismatch_needs_vision(
+                question_type=str(result.get("question_type") or ""),
+                risk_reason=str(risk_reason or ""),
+                question=ocr_question,
+                options=ocr_options,
+                phase2_result=result,
+            )
+            and (hard_deadline - time.time()) >= 1.2
+        ):
+            try:
+                _vis_src = raw_card_img
+                if _vis_src is None and img_bytes:
+                    try:
+                        with Image.open(io.BytesIO(img_bytes)) as _vim2:
+                            _vis_src = _vim2.convert("RGB")
+                    except Exception:
+                        _vis_src = None
+                _vis_bytes = img_bytes
+                if _vis_src is not None:
+                    _vw2, _vh2 = _vis_src.size
+                    _blok2 = _vis_src.crop((0, int(_vh2 * 0.08), _vw2, max(int(_vh2 * 0.08) + 8, int(_vh2 * 0.48))))
+                    _bb2 = io.BytesIO()
+                    _blok2.save(_bb2, format="JPEG", quality=92, subsampling=0)
+                    _vis_bytes = _bb2.getvalue()
+                _lite_prof = {
+                    **prof,
+                    "thinking_enabled": False,
+                    "thinking_budget": 0,
+                    "reasoning_effort": None,
+                    "max_tokens": 240,
+                    "stream": True,
+                    "use_json_schema": bool(prof.get("use_json_schema", False)),
+                }
+                print("[ARITHMETIC-VISION] Phase-2 text mismatch -> BLOK SOAL Vision (gemini/gemini-3.5-flash-lite)", flush=True)
+                _vis_res = self.client.complete_quiz(
+                    model_id="gemini/gemini-3.5-flash-lite",
+                    img_bytes=_vis_bytes,
+                    b64_img=base64.b64encode(_vis_bytes).decode("ascii") if _vis_bytes else None,
+                    profile=_lite_prof,
+                    search_mode="off",
+                    hard_deadline=hard_deadline,
+                    fresh_connection=True,
+                    mime_type=mime_type,
+                    text_prompt=build_text_quiz_user_prompt(
+                        ocr_question, ocr_options, evidence_text="", riddle_mode=riddle_kind, archetype_tag=risk_reason, search_mode="off"
+                    ),
+                )
+                if _vis_res and _vis_res.get("letter") in ("A", "B", "C", "D"):
+                    _vis_res.setdefault("model", "gemini/gemini-3.5-flash-lite")
+                    result = _vis_res
+                    decision = "ARITHMETIC-VISION"
+                    payload_mode = "VISION"
+            except Exception as _vis_exc:
+                errors.append(f"arithmetic-vision({type(_vis_exc).__name__}): {str(_vis_exc)[:100]}")
+                print(f"[ARITHMETIC-VISION] skipped: {type(_vis_exc).__name__}: {str(_vis_exc)[:80]}", flush=True)
 
         # Tier 4 Zero-ERR guarantee: last-resort OCR fallback if all model paths returned nothing
         if result is None or result.get("letter") not in ("A", "B", "C", "D"):

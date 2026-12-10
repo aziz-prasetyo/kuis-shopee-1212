@@ -1002,6 +1002,72 @@ def detect_option_boxes(
     return opt_boxes, text_boxes
 
 
+def _spectator_grey_pill_runs(
+    arr: np.ndarray, gray: np.ndarray, y0: int, y1: int, w: int
+) -> list[tuple[int, int]]:
+    """Contiguous grey-pill row runs in [y0, y1) across inner card width x in [8%..92%]."""
+    if y1 <= y0 + 2 or w < 60:
+        return []
+    x0, x1 = int(w * 0.08), max(int(w * 0.08) + 1, int(w * 0.92))
+    band_rgb = arr[y0:y1, x0:x1].astype(np.int16)
+    band_g = gray[y0:y1, x0:x1]
+    chroma = band_rgb.max(axis=2) - band_rgb.min(axis=2)
+    grey_ratio = ((band_g >= 218.0) & (band_g <= 247.0) & (chroma <= 16)).mean(axis=1)
+    # Flanked-by-margins variant: light-grey margins at [8%..15%] & [85%..92%] around dark ink.
+    lx0, lx1 = int(w * 0.08), max(int(w * 0.08) + 1, int(w * 0.15))
+    rx0, rx1 = int(w * 0.85), max(int(w * 0.85) + 1, int(w * 0.92))
+    full_g = gray[y0:y1]
+    full_chr = arr[y0:y1].astype(np.int16).max(axis=2) - arr[y0:y1].astype(np.int16).min(axis=2)
+    left_m = ((full_g[:, lx0:lx1] >= 224.0) & (full_g[:, lx0:lx1] <= 247.0) & (full_chr[:, lx0:lx1] <= 16)).mean(axis=1)
+    right_m = ((full_g[:, rx0:rx1] >= 224.0) & (full_g[:, rx0:rx1] <= 247.0) & (full_chr[:, rx0:rx1] <= 16)).mean(axis=1)
+    has_dark_ink = ((band_g < 170.0) & (chroma <= 60)).any(axis=1)
+    is_pill_row = (grey_ratio >= 0.40) | ((left_m >= 0.80) & (right_m >= 0.80) & has_dark_ink)
+    runs: list[tuple[int, int]] = []
+    cur: int | None = None
+    for i, flg in enumerate(is_pill_row):
+        if flg and cur is None:
+            cur = i
+        elif (not flg) and cur is not None:
+            runs.append((y0 + cur, y0 + i))
+            cur = None
+    if cur is not None:
+        runs.append((y0 + cur, y1))
+    return runs
+
+
+def detect_spectator_pill_in_band(
+    card_rgb: Image.Image,
+    last_question_ink_y: int,
+    opt_top: int,
+    opt_left: int | None = None,
+    opt_right: int | None = None,
+) -> tuple[int, int, int, int] | None:
+    """Spectator grey-pill box strictly inside [lastQuestionInkY+2 .. optTop-2], or None.
+
+    A row is pill-grey when neutralGreyRatio >= 0.40 (luma 218..247, chroma <= 16)
+    across x in [8%..92%], or dark ink is flanked by neutral margins. A contiguous
+    run of height >= 2.2% of card height below lastQuestionInkY and above optTop wins.
+    Returns {top: pillTop-1, bottom: pillBottom+1, left: optLeft, right: optRight}.
+    """
+    rgb = card_rgb if card_rgb.mode == "RGB" else card_rgb.convert("RGB")
+    arr = np.asarray(rgb, dtype=np.uint8)
+    h, w = arr.shape[:2]
+    if w < 60 or h < 80:
+        return None
+    gray = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
+    scan_top = int(last_question_ink_y) + 2
+    scan_bot = int(opt_top) - 2
+    if scan_bot <= scan_top + 2:
+        return None
+    min_run = max(6, int(round(h * 0.022)))
+    for run_top, run_bot in reversed(_spectator_grey_pill_runs(arr, gray, scan_top, scan_bot, w)):
+        if (run_bot - run_top) >= min_run and run_top > int(last_question_ink_y):
+            left = int(opt_left) if opt_left is not None else int(w * 0.08)
+            right = int(opt_right) if opt_right is not None else int(w * 0.92)
+            return (max(0, run_top - 1), min(h, run_bot + 1), left, right)
+    return None
+
+
 def detect_spectator_lock_pill(
     card_rgb: Image.Image,
     opt_a_y1: int | None = None,
@@ -1082,6 +1148,25 @@ def detect_spectator_lock_pill(
             p_bot = min((opt_a_y1 - max(2, int(round(h * 0.004)))) if opt_a_y1 is not None else h, by2 + pad_y)
             if p_bot > p_top + 4:
                 return p_top, p_bot
+
+    # Fallback (Spectator only): spec band scan [lastQuestionInkY+2 .. optTop-2].
+    if opt_a_y1 is not None:
+        band_top = max(int(h * 0.15), scan_top)
+        band_bot = min(int(opt_a_y1) - 2, scan_bot)
+        if band_bot > band_top + 4:
+            runs = _spectator_grey_pill_runs(arr, gray, band_top, band_bot, w)
+            min_run = max(6, int(round(h * 0.022)))
+            bx0f, bx1f = int(w * 0.08), max(int(w * 0.08) + 1, int(w * 0.92))
+            for r_top, r_bot in reversed(runs):
+                if (r_bot - r_top) < min_run:
+                    continue
+                # Last question ink strictly above this run (dark neutral ink, inner width).
+                above = gray[:r_top, bx0f:bx1f]
+                above_chr = arr[:r_top, bx0f:bx1f].astype(np.int16).max(axis=2) - arr[:r_top, bx0f:bx1f].astype(np.int16).min(axis=2)
+                ink_rows = np.where(((above < 170.0) & (above_chr <= 60)).any(axis=1))[0]
+                last_ink = int(ink_rows[-1]) if ink_rows.size else 0
+                if r_top >= last_ink + 2:
+                    return (max(0, r_top - 1), min(h, r_bot + 1))
     return None
 
 
@@ -1113,7 +1198,8 @@ def detect_question_box(
         if spec_bot > spec_top + 3 and (spec_bot + min_pill_opt_gap) <= opt_a_y1:
             excluded.append((int(w * 0.05), spec_top, int(w * 0.95), spec_bot))
             has_lock_banner = True
-            q_y2 = max(12, spec_top - 1)
+            # spectatorBox.top == spec_top; BLOK SOAL stops 2px above it.
+            q_y2 = max(12, spec_top - 2)
 
     # Top boundary q_y1: chrome bottom vs first dark bold Question Line 1 ink
     start_y = max(3, int(h * 0.025))
@@ -1415,17 +1501,23 @@ def inspect_screen_layout(
             spec_top_frac = ey1 / float(ch)
             spec_bot_frac = ey2 / float(ch)
 
+    spectator_pill_found = bool(has_lock)
     if is_spec:
-        # Enforce exact pill scan even on Empty frames and attach BLOK OPSI A-D flush to MASK PENONTON bottom
+        # Enforce exact pill scan even on Empty frames and attach BLOK OPSI A-D flush to MASK PENONTON bottom.
+        # When the pill is absent (delayed slide-in), spectatorBox stays None: no fabricated MASK PENONTON.
         pill_direct = detect_spectator_lock_pill(card, opt_a_y1=(opt_boxes["A"][1] if has_opts_boxes else None), cal=cal)
         if pill_direct is not None:
+            spectator_pill_found = True
             spec_top_frac = pill_direct[0] / float(ch)
             spec_bot_frac = pill_direct[1] / float(ch)
+            blok_soal_bot_frac = spec_top_frac
+            options_stack_top_frac = spec_bot_frac
         else:
-            spec_bot_frac = max(mask_end_frac + 0.04, opt_a_top - cal.spec_pill_min_gap_above_opt)
-            spec_top_frac = max(mask_end_frac + 0.01, spec_bot_frac - cal.spec_pill_height_default)
-        blok_soal_bot_frac = spec_top_frac
-        options_stack_top_frac = spec_bot_frac
+            spectator_pill_found = False
+            spec_top_frac = opt_a_top
+            spec_bot_frac = opt_a_top
+            blok_soal_bot_frac = opt_a_top
+            options_stack_top_frac = opt_a_top
     else:
         # Mode Aktif & Mode Latihan: anchor BLOK OPSI A-D cleanly via 4-row pitch (yA - 0.50*pitch)
         if has_opts_boxes:
@@ -1449,7 +1541,7 @@ def inspect_screen_layout(
         spectator_mask_bot_frac=round(spec_bot_frac, 4),
         options_top_frac=round(options_stack_top_frac, 4),
         bottom_d_frac=round(bottom_d, 4),
-        has_spectator_pill=bool((not is_practice) and is_spec and (has_lock or is_spec)),
+        has_spectator_pill=bool((not is_practice) and is_spec and spectator_pill_found),
         has_blue_timer_bar=bool((not is_spec) and (has_top_timer_mask or not is_reveal)),
         has_visible_options=bool(has_opts_boxes and max(badge_q, vis_text_q) >= 3),
         is_answer_reveal=is_reveal,
@@ -1481,6 +1573,7 @@ __all__ = [
     "detect_practice_background",
     "detect_question_box",
     "detect_spectator_lock_pill",
+    "detect_spectator_pill_in_band",
     "detect_white_card_bbox",
     "inspect_screen_layout",
     "is_answer_reveal_visual",
