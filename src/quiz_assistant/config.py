@@ -785,7 +785,7 @@ if DEFAULT_PROFILE not in VALID_PROFILES:
 
 MODEL_PROFILES: dict[str, dict[str, Any]] = {
     "eco_smart": {
-        "label": "Eco-Smart (Murah, Cepat, & Tepat)",
+        "label": "Eco-Smart (Cheap, Fast, & Accurate)",
         "routing": "eco_smart",
         "payload_preference": "text_first",
         "primary_model": "gemini/gemini-3.5-flash-lite",

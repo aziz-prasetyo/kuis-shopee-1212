@@ -1,9 +1,9 @@
 <!doctype html>
-<html lang="id">
+<html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Asisten Kuis Shopee 12.12</title>
+  <title>Kuis Shopee 12.12 Assistant</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
@@ -473,11 +473,11 @@
       <div class="flex flex-col gap-2">
         <div class="flex items-center gap-2.5">
           <span class="w-1.5 h-6 rounded-full bg-[#EE4D2D] shrink-0"></span>
-          <h1 class="text-base sm:text-lg font-extrabold text-slate-900 tracking-tight m-0">Asisten Kuis Shopee 12.12</h1>
+          <h1 class="text-base sm:text-lg font-extrabold text-slate-900 tracking-tight m-0">Kuis Shopee 12.12 Assistant</h1>
         </div>
         <div class="flex flex-wrap items-center gap-3 pl-4">
           <div class="flex items-center gap-2">
-            <div id="questionProgressBar" class="flex items-center gap-1" aria-label="Progres Soal">
+            <div id="questionProgressBar" class="flex items-center gap-1" aria-label="Question Progress">
               <span class="w-2.5 h-1.5 rounded-xs bg-slate-200"></span>
               <span class="w-2.5 h-1.5 rounded-xs bg-slate-200"></span>
               <span class="w-2.5 h-1.5 rounded-xs bg-slate-200"></span>
@@ -489,7 +489,7 @@
               <span class="w-2.5 h-1.5 rounded-xs bg-slate-200"></span>
               <span class="w-2.5 h-1.5 rounded-xs bg-slate-200"></span>
             </div>
-            <span id="questionCounterBadge" class="text-xs font-bold text-slate-800 tabular-nums">Soal 0 / 10</span>
+            <span id="questionCounterBadge" class="text-xs font-bold text-slate-800 tabular-nums">Question 0 / 10</span>
           </div>
           <span class="h-3.5 w-px bg-slate-200"></span>
           <div class="inline-flex items-center gap-1.5">
@@ -497,15 +497,15 @@
               <svg class="w-3.5 h-3.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
               <span>Eco-Smart</span>
             </span>
-            <span id="nightTurboBadge" class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-indigo-50 text-indigo-700 text-xs font-semibold" style="display:{{ 'inline-flex' if default_night_turbo else 'none' }};">Turbo Malam</span>
+            <span id="nightTurboBadge" class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-indigo-50 text-indigo-700 text-xs font-semibold" style="display:{{ 'inline-flex' if default_night_turbo else 'none' }};">Night Turbo</span>
           </div>
         </div>
       </div>
 
       <!-- Center Zone: 3-Cell Stacked KPI Telemetry Grid (Fixed Widths, 0px Layout Shift) -->
       <div class="inline-flex items-center shrink-0 divide-x divide-slate-200 border-y lg:border-y-0 lg:border-x border-slate-200 py-2 lg:py-0">
-        <div id="balanceBadge" class="w-[96px] px-3 shrink-0 cursor-pointer" title="Klik untuk segarkan saldo SumoPod">
-          <div class="text-[10px] font-semibold tracking-wider text-slate-400 uppercase leading-none">SALDO</div>
+        <div id="balanceBadge" class="w-[96px] px-3 shrink-0 cursor-pointer" title="Click to refresh balance">
+          <div class="text-[10px] font-semibold tracking-wider text-slate-400 uppercase leading-none">BALANCE</div>
           <div id="balanceValText" class="text-sm font-bold text-[#059669] tabular-nums font-mono whitespace-nowrap leading-tight mt-1">--</div>
         </div>
         <div class="w-[88px] px-3 shrink-0">
@@ -527,14 +527,14 @@
           </span>
           <span id="sseStatusBadge" class="text-xs font-semibold text-slate-800 whitespace-nowrap">Live</span>
         </div>
-        <span id="spectatorStateBadge" class="w-[122px] inline-flex items-center border-l-2 border-[#1677FF] pl-2.5 h-5 text-xs font-semibold text-slate-700 shrink-0 whitespace-nowrap">Pemain Aktif</span>
-        <button type="button" id="btnSpectatorStop" class="w-[144px] h-9 inline-flex items-center justify-center gap-2 shrink-0 whitespace-nowrap rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold cursor-pointer focus:outline-none focus:ring-0" title="Hentikan paksa solving saat Mode Penonton">
+        <span id="spectatorStateBadge" class="w-[122px] inline-flex items-center border-l-2 border-[#1677FF] pl-2.5 h-5 text-xs font-semibold text-slate-700 shrink-0 whitespace-nowrap">Active Player</span>
+        <button type="button" id="btnSpectatorStop" class="w-[144px] h-9 inline-flex items-center justify-center gap-2 shrink-0 whitespace-nowrap rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold cursor-pointer focus:outline-none focus:ring-0" title="Force-stop solving in Spectator Mode">
           <svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="12" cy="12" r="10"/><rect x="9" y="9" width="6" height="6" fill="currentColor"/></svg>
-          <span>Stop Penonton</span>
+          <span>Stop Spectator</span>
         </button>
-        <button type="button" id="btnSpectatorStart" class="w-[144px] h-9 inline-flex items-center justify-center gap-2 shrink-0 whitespace-nowrap rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold cursor-pointer focus:outline-none focus:ring-0" title="Aktifkan kembali solving Mode Penonton" style="display:none;">
+        <button type="button" id="btnSpectatorStart" class="w-[144px] h-9 inline-flex items-center justify-center gap-2 shrink-0 whitespace-nowrap rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold cursor-pointer focus:outline-none focus:ring-0" title="Resume Spectator Mode solving" style="display:none;">
           <svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polygon points="6 4 20 12 6 20 6 4" fill="currentColor"/></svg>
-          <span>Start Penonton</span>
+          <span>Start Spectator</span>
         </button>
       </div>
     </header>
@@ -546,13 +546,13 @@
         <div id="scrcpyWarningBanner" class="scrcpy-banner"></div>
         <section class="preview-wrap">
           <div class="w-full flex items-center justify-between px-1">
-            <span class="text-xs font-bold text-slate-800">Layar HP (scrcpy)</span>
+            <span class="text-xs font-bold text-slate-800">Phone Screen</span>
             <div class="flex items-center gap-2">
               <span class="relative flex h-2 w-2">
                 <span id="previewPingRing" class="animate-ping absolute inline-flex h-full w-full rounded-full bg-amber-400 opacity-75"></span>
                 <span id="previewPingCore" class="relative inline-flex rounded-full h-2 w-2 bg-amber-500"></span>
               </span>
-              <span id="scrcpyViewportInfo" class="text-[11px] font-mono shimmer-text">Menunggu stream...</span>
+              <span id="scrcpyViewportInfo" class="text-[11px] font-mono shimmer-text">Waiting for stream...</span>
             </div>
           </div>
           <div class="video-stage w-full">
@@ -564,9 +564,9 @@
             <span class="inline-flex items-center gap-1.5"><i class="w-2.5 h-2.5 rounded-xs shrink-0" style="background:#06b6d4;"></i>Viewport</span>
             <span class="inline-flex items-center gap-1.5"><i class="w-2.5 h-2.5 rounded-xs shrink-0" style="background:#f59e0b;"></i>Card-Box</span>
             <span class="inline-flex items-center gap-1.5"><i class="w-2.5 h-2.5 rounded-xs shrink-0" style="background:#94a3b8;"></i>Mask Timer</span>
-            <span class="inline-flex items-center gap-1.5"><i class="w-2.5 h-2.5 rounded-xs shrink-0" style="background:#3b82f6;"></i>Blok Soal</span>
-            <span class="inline-flex items-center gap-1.5"><i class="w-2.5 h-2.5 rounded-xs shrink-0" style="background:#a855f7;"></i>Mask Penonton</span>
-            <span class="inline-flex items-center gap-1.5"><i class="w-2.5 h-2.5 rounded-xs shrink-0" style="background:#22c55e;"></i>Blok Opsi A-D</span>
+            <span class="inline-flex items-center gap-1.5"><i class="w-2.5 h-2.5 rounded-xs shrink-0" style="background:#3b82f6;"></i>Question Block</span>
+            <span class="inline-flex items-center gap-1.5"><i class="w-2.5 h-2.5 rounded-xs shrink-0" style="background:#a855f7;"></i>Spectator Mask</span>
+            <span class="inline-flex items-center gap-1.5"><i class="w-2.5 h-2.5 rounded-xs shrink-0" style="background:#22c55e;"></i>Options Block A-D</span>
           </div>
         </section>
       </div>
@@ -578,7 +578,7 @@
           <div class="flex items-center justify-between gap-3 pb-3 mb-4 border-b border-slate-100 min-w-0">
             <div class="flex items-center gap-2 shrink-0">
               <span id="heroPhaseDot" class="w-2.5 h-2.5 rounded-full shrink-0 bg-[#EE4D2D]"></span>
-              <span id="heroPhaseTitle" class="text-xs font-bold uppercase tracking-wider text-slate-700 whitespace-nowrap">SIAP MENJAWAB</span>
+              <span id="heroPhaseTitle" class="text-xs font-bold uppercase tracking-wider text-slate-700 whitespace-nowrap">READY TO ANSWER</span>
             </div>
           </div>
 
@@ -588,25 +588,25 @@
               <circle cx="12" cy="8" r="1.25" fill="#ffffff"/>
               <rect x="11" y="11" width="2" height="6" rx="1" fill="#ffffff"/>
             </svg>
-            <span>Klik Pilih Layar HP, lalu parkir kursor di luar jendela HP.</span>
+            <span>Click Select Phone Screen, then park the cursor outside the phone window.</span>
           </div>
 
           <div class="flex items-center gap-4">
             <span id="letterBox">?</span>
             <div class="flex-1 min-w-0">
-              <div id="answerText" class="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900">Menunggu Soal 1/10</div>
+              <div id="answerText" class="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900">Waiting for Question 1/10</div>
               <div id="confRow" class="mt-2.5 flex items-center gap-3" style="display:none;">
                 <div class="flex-1 h-2 rounded-full bg-slate-100 overflow-hidden max-w-[200px]">
                   <div id="confBarFill" class="h-full rounded-full bg-emerald-500 transition-all duration-300" style="width:0%"></div>
                 </div>
-                <span id="confBadge" class="text-xs font-bold text-slate-700 tabular-nums">Keyakinan 0%</span>
+                <span id="confBadge" class="text-xs font-bold text-slate-700 tabular-nums">Confidence 0%</span>
               </div>
             </div>
           </div>
 
           <div id="backupOptionBar" class="backup-bar">
             <div class="flex items-center flex-wrap gap-2">
-              <span class="backup-pill">OPSI CADANGAN</span>
+              <span class="backup-pill">BACKUP OPTION</span>
               <span id="backupText"></span>
               <span id="backupSourceBadge" class="backup-src"></span>
             </div>
@@ -617,7 +617,7 @@
           <div id="cardFooterBar" class="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between gap-3 min-h-[36px]">
             <div class="inline-flex items-center gap-2 min-w-0">
               <svg id="cardFooterSpinner" class="hidden w-3.5 h-3.5 animate-spin text-[#EE4D2D] shrink-0 block" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>
-              <div id="liveStateBanner" class="live-state-strip state-idle">Hubungkan layar HP untuk mulai memantau.</div>
+              <div id="liveStateBanner" class="live-state-strip state-idle">Connect the phone screen to start monitoring.</div>
             </div>
             <div id="responseFooterTelemetry" class="hidden inline-flex items-center justify-end gap-1.5 h-5 text-xs font-medium text-slate-500 tabular-nums shrink-0 whitespace-nowrap ml-auto">
               <svg id="metaClockIcon" class="w-3.5 h-3.5 shrink-0 block text-slate-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -648,29 +648,29 @@
           <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
             <button id="btnSolve" disabled class="inline-flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl font-bold text-xs bg-[#EE4D2D] hover:bg-[#D73211] text-white transition cursor-pointer">
               <svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>
-              <span>Jawab Sekarang</span>
-              <kbd class="px-1.5 py-0.5 text-[10px] rounded bg-white/20 font-mono">Spasi</kbd>
+              <span>Answer Now</span>
+              <kbd class="px-1.5 py-0.5 text-[10px] rounded bg-white/20 font-mono">Space</kbd>
             </button>
             <button id="btnShare" class="inline-flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl font-bold text-xs bg-[#1677FF] hover:bg-[#0958D9] text-white transition cursor-pointer">
               <svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><rect x="2" y="3" width="14" height="14" rx="2"/><rect x="14" y="9" width="8" height="12" rx="1.5"/></svg>
-              <span>Pilih Layar HP</span>
+              <span>Select Phone Screen</span>
             </button>
             <button id="btnWarmup" class="inline-flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl font-bold text-xs bg-emerald-600 hover:bg-emerald-700 text-white transition cursor-pointer">
               <svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
               <span>Warm-up</span>
             </button>
-            <button id="btnNewSession" title="Reset hitungan 0/10 &amp; detektor" class="inline-flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl font-bold text-xs bg-slate-700 hover:bg-slate-800 text-white transition cursor-pointer">
+            <button id="btnNewSession" title="Reset 0/10 counter &amp; detector" class="inline-flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl font-bold text-xs bg-slate-700 hover:bg-slate-800 text-white transition cursor-pointer">
               <svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
               <span>Reset</span>
             </button>
           </div>
         </section>
 
-        <!-- Pengaturan & Kalibrasi (OPEN by Default) -->
+        <!-- Settings & Calibration (OPEN by Default) -->
         <details id="settingsDrawer" class="settings-drawer" open>
           <summary class="hover:bg-slate-50 transition-colors">
             <span class="flex items-center gap-2 font-bold text-slate-800">
-              <span>Pengaturan &amp; Kalibrasi</span>
+              <span>Settings &amp; Calibration</span>
               <span id="settingsSummaryPills" class="text-xs font-normal text-slate-400"></span>
             </span>
             <svg class="w-4 h-4 text-slate-500 transition-transform" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="6 9 12 15 18 9"/></svg>
@@ -678,9 +678,9 @@
           <div class="drawer-body">
             <div class="grid grid-cols-1 md:grid-cols-3 gap-3.5">
               <div>
-                <label for="profileSelect" class="block text-xs font-semibold text-slate-600 mb-1.5">Profil AI</label>
+                <label for="profileSelect" class="block text-xs font-semibold text-slate-600 mb-1.5">AI Profile</label>
                 <div class="relative">
-                  <select id="profileSelect" class="appearance-none w-full h-10 pl-3.5 pr-9 rounded-lg border border-slate-300 bg-slate-50/70 hover:bg-white hover:border-slate-400 focus:bg-white focus:border-[#EE4D2D] outline-none focus:outline-none focus-visible:outline-none focus:ring-0 text-sm font-medium text-slate-800 transition-colors cursor-pointer" title="Profil Model SumoPod">
+                  <select id="profileSelect" class="appearance-none w-full h-10 pl-3.5 pr-9 rounded-lg border border-slate-300 bg-slate-50/70 hover:bg-white hover:border-slate-400 focus:bg-white focus:border-[#EE4D2D] outline-none focus:outline-none focus-visible:outline-none focus:ring-0 text-sm font-medium text-slate-800 transition-colors cursor-pointer" title="Model profile">
                     {% for key, prof in profiles.items() %}
                     <option value="{{ key }}"{% if key == default_profile %} selected{% endif %}>{{ prof.label }}</option>
                     {% endfor %}
@@ -689,9 +689,9 @@
                 </div>
               </div>
               <div>
-                <label for="searchModeSelect" class="block text-xs font-semibold text-slate-600 mb-1.5">Pencarian Web</label>
+                <label for="searchModeSelect" class="block text-xs font-semibold text-slate-600 mb-1.5">Web Search</label>
                 <div class="relative">
-                  <select id="searchModeSelect" class="appearance-none w-full h-10 pl-3.5 pr-9 rounded-lg border border-slate-300 bg-slate-50/70 hover:bg-white hover:border-slate-400 focus:bg-white focus:border-[#EE4D2D] outline-none focus:outline-none focus-visible:outline-none focus:ring-0 text-sm font-medium text-slate-800 transition-colors cursor-pointer" title="Kebijakan Web Search">
+                  <select id="searchModeSelect" class="appearance-none w-full h-10 pl-3.5 pr-9 rounded-lg border border-slate-300 bg-slate-50/70 hover:bg-white hover:border-slate-400 focus:bg-white focus:border-[#EE4D2D] outline-none focus:outline-none focus-visible:outline-none focus:ring-0 text-sm font-medium text-slate-800 transition-colors cursor-pointer" title="Web Search policy">
                     <option value="off"{% if default_search_mode == 'off' %} selected{% endif %}>Off (Default)</option>
                     <option value="auto"{% if default_search_mode == 'auto' %} selected{% endif %}>Auto</option>
                     <option value="always"{% if default_search_mode == 'always' %} selected{% endif %}>Always</option>
@@ -701,17 +701,17 @@
               </div>
               <div>
                 <div class="flex items-center justify-between mb-1.5">
-                  <label for="ttsMode" class="text-xs font-semibold text-slate-600">Suara Voice Over</label>
-                  <button type="button" id="btnTestVoice" class="inline-flex items-center gap-1 text-[11px] font-bold text-[#1677FF] hover:text-[#0958D9] cursor-pointer" title="Uji kejelasan suara TTS">
+                  <label for="ttsMode" class="text-xs font-semibold text-slate-600">Voice Over Audio</label>
+                  <button type="button" id="btnTestVoice" class="inline-flex items-center gap-1 text-[11px] font-bold text-[#1677FF] hover:text-[#0958D9] cursor-pointer" title="Test TTS clarity">
                     <svg class="w-3.5 h-3.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
-                    <span>Uji Suara</span>
+                    <span>Test Voice</span>
                   </button>
                 </div>
                 <div class="relative">
                   <select id="ttsMode" class="appearance-none w-full h-10 pl-3.5 pr-9 rounded-lg border border-slate-300 bg-slate-50/70 hover:bg-white hover:border-slate-400 focus:bg-white focus:border-[#EE4D2D] outline-none focus:outline-none focus-visible:outline-none focus:ring-0 text-sm font-medium text-slate-800 transition-colors cursor-pointer">
-                    <option value="full" selected>Huruf + Jawaban (ID/EN)</option>
-                    <option value="fast_letter">Huruf Saja (Super Cepat)</option>
-                    <option value="off">Mati (Ding saja)</option>
+                    <option value="full" selected>Letter + Answer (ID/EN)</option>
+                    <option value="fast_letter">Letter Only (Super Fast)</option>
+                    <option value="off">Off (Ding only)</option>
                   </select>
                   <svg class="w-4 h-4 text-slate-500 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="6 9 12 15 18 9"/></svg>
                 </div>
@@ -721,20 +721,20 @@
             <div class="flex flex-col divide-y divide-slate-100 rounded-xl border border-slate-200 bg-white overflow-hidden">
               <label class="flex items-center justify-between gap-4 px-4 py-3 hover:bg-slate-50/70 transition-colors cursor-pointer">
                 <div class="min-w-0 flex-1">
-                  <div class="text-xs font-bold text-slate-800">Auto-Kunci Kartu Putih</div>
-                  <div class="text-[11px] text-slate-500 mt-0.5">Deteksi otomatis batas kartu kuis di layar HP.</div>
+                  <div class="text-xs font-bold text-slate-800">Auto-Lock White Card</div>
+                  <div class="text-[11px] text-slate-500 mt-0.5">Automatically detect quiz card bounds on the phone screen.</div>
                 </div>
                 <input type="checkbox" id="autoCardToggle" checked class="sr-only peer">
                 <span class="relative w-10 h-5 rounded-full bg-slate-300 peer-checked:bg-[#EE4D2D] transition-colors shrink-0 after:content-[''] after:absolute after:top-0.5 after:left-0.5 after:w-4 after:h-4 after:rounded-full after:bg-white after:transition-transform peer-checked:after:translate-x-5"></span>
               </label>
 
-              <label id="nightTurboWrap" class="flex items-center justify-between gap-4 px-4 py-3 hover:bg-slate-50/70 transition-colors cursor-pointer" title="Pakai deepseek-v4.1-flash:night hanya untuk soal teks saat diaktifkan manual pada 20:00-08:00 WIB">
+              <label id="nightTurboWrap" class="flex items-center justify-between gap-4 px-4 py-3 hover:bg-slate-50/70 transition-colors cursor-pointer" title="Use deepseek-v4.1-flash:night only for text questions when manually enabled 20:00-08:00 WIB">
                 <div class="min-w-0 flex-1">
                   <div class="flex flex-wrap items-center gap-2">
-                    <span class="text-xs font-bold text-slate-800">Turbo Malam</span>
+                    <span class="text-xs font-bold text-slate-800">Night Turbo</span>
                     <span class="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 font-mono text-[10px] font-semibold">{{ night_turbo_model | default('deepseek-v4.1-flash:night') }}</span>
                   </div>
-                  <div id="nightTurboHelperText" class="text-[11px] text-slate-500 mt-0.5">Aktif otomatis pada 20:00-08:00 WIB.</div>
+                  <div id="nightTurboHelperText" class="text-[11px] text-slate-500 mt-0.5">Automatically active 20:00-08:00 WIB.</div>
                 </div>
                 <input type="checkbox" id="nightTurboToggle" class="sr-only peer"{% if default_night_turbo %} checked{% endif %}>
                 <span class="relative w-10 h-5 rounded-full bg-slate-300 peer-checked:bg-indigo-600 transition-colors shrink-0 after:content-[''] after:absolute after:top-0.5 after:left-0.5 after:w-4 after:h-4 after:rounded-full after:bg-white after:transition-transform peer-checked:after:translate-x-5"></span>
@@ -743,14 +743,14 @@
               <div id="autoClickWrap" class="flex items-center justify-between gap-4 px-4 py-3 hover:bg-slate-50/70 transition-colors">
                 <div class="min-w-0 flex-1">
                   <div class="flex flex-wrap items-center gap-2">
-                    <span class="text-xs font-bold text-slate-800">Auto-Klik Jawaban (ADB)</span>
-                    <span id="adbStatusText" class="text-[11px] text-slate-500">Memeriksa ADB...</span>
+                    <span class="text-xs font-bold text-slate-800">Auto-Click Answer</span>
+                    <span id="adbStatusText" class="text-[11px] text-slate-500">Checking connection...</span>
                   </div>
-                  <div class="text-[11px] text-slate-500 mt-0.5">Tap otomatis di HP via ADB (Mode Aktif &amp; Latihan, tetap bisa diganti manual).</div>
+                  <div class="text-[11px] text-slate-500 mt-0.5">Automatically taps the phone (Active &amp; Practice modes; manual override still possible).</div>
                 </div>
                 <div class="flex items-center gap-3 shrink-0">
-                  <button type="button" id="btnRefreshAdb" class="text-[11px] font-semibold text-[#1677FF] hover:underline cursor-pointer" title="Periksa ulang koneksi ADB">Refresh</button>
-                  <label class="inline-flex items-center cursor-pointer shrink-0" aria-label="Toggle Auto-Klik Jawaban (ADB)">
+                  <button type="button" id="btnRefreshAdb" class="text-[11px] font-semibold text-[#1677FF] hover:underline cursor-pointer" title="Re-check connection">Refresh</button>
+                  <label class="inline-flex items-center cursor-pointer shrink-0" aria-label="Toggle Auto-Click Answer">
                     <input type="checkbox" id="autoClickToggle" class="sr-only peer"{% if default_auto_click %} checked{% endif %}>
                     <span class="relative w-10 h-5 rounded-full bg-slate-300 peer-checked:bg-emerald-600 transition-colors shrink-0 after:content-[''] after:absolute after:top-0.5 after:left-0.5 after:w-4 after:h-4 after:rounded-full after:bg-white after:transition-transform peer-checked:after:translate-x-5"></span>
                   </label>
@@ -759,21 +759,21 @@
             </div>
 
             <div id="nightTurboWarningBanner" class="hidden px-3 py-2 rounded-lg text-xs font-semibold bg-amber-50 border border-amber-300 text-amber-900"></div>
-            <div id="autoStatus">AUTO PENUH (stabilisasi {{ transition_settle_ms }}ms): hubungkan layar HP dulu...</div>
+            <div id="autoStatus">FULL AUTO ({{ transition_settle_ms }}ms stabilization): connect the phone screen first...</div>
             <div id="manualSlidersWrap" class="sliders" style="display:none;">
               <div>
-                Batas Atas Manual: <span id="topVal">26</span>%
+                Manual Top Bound: <span id="topVal">26</span>%
                 <input type="range" id="cropTop" min="10" max="45" value="26">
               </div>
               <div>
-                Batas Bawah Manual: <span id="botVal">69</span>%
+                Manual Bottom Bound: <span id="botVal">69</span>%
                 <input type="range" id="cropBot" min="55" max="85" value="69">
               </div>
             </div>
             <div class="quota-bar" id="quotaBar">
               <span>Luna: 0</span>
               <span>Haiku/Flash: 0</span>
-              <span>Sesi: --</span>
+              <span>Session: --</span>
             </div>
           </div>
         </details>
@@ -790,21 +790,21 @@
             <span class="relative inline-flex rounded-full h-2 w-2 bg-emerald-400" id="termDotIndicator"></span>
           </span>
           <span class="text-xs font-bold text-slate-100 tracking-tight">Live Terminal</span>
-          <span class="text-[11px] font-mono text-slate-400" id="termCountLabel">0 baris</span>
+          <span class="text-[11px] font-mono text-slate-400" id="termCountLabel">0 lines</span>
         </div>
         <div class="flex flex-wrap items-center gap-1.5">
           <input type="text" id="termFilterInput" placeholder="Filter log..." class="px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-xs font-mono text-slate-200 placeholder-slate-500 w-36 focus:outline-none focus:border-slate-500" />
           <button type="button" id="termAllBtn" class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-bold bg-[#EE4D2D] text-white cursor-pointer">
             <svg class="w-3.5 h-3.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/></svg>
-            <span>Semua</span>
+            <span>All</span>
           </button>
           <button type="button" id="termAnswerOnlyBtn" class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-bold bg-slate-800 text-slate-200 hover:bg-slate-700 cursor-pointer">
             <svg class="w-3.5 h-3.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
-            <span>Jawaban</span>
+            <span>Answers</span>
           </button>
           <button type="button" id="termWarnOnlyBtn" class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-bold bg-slate-800 text-slate-200 hover:bg-slate-700 cursor-pointer">
             <svg class="w-3.5 h-3.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
-            <span>Peringatan</span>
+            <span>Warnings</span>
           </button>
           <button type="button" id="termAutoScrollBtn" class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-bold bg-indigo-600 text-white cursor-pointer">
             <svg class="w-3.5 h-3.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 5v14"/><path d="m19 12-7 7-7-7"/><path d="M5 21h14"/></svg>
@@ -816,11 +816,11 @@
           </button>
           <button type="button" id="btnTermDownload" class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-bold bg-teal-600 hover:bg-teal-500 text-white cursor-pointer">
             <svg class="w-3.5 h-3.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-            <span>Unduh .txt</span>
+            <span>Download .txt</span>
           </button>
           <button type="button" id="btnTermClear" class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-bold bg-rose-600 hover:bg-rose-500 text-white cursor-pointer">
             <svg class="w-3.5 h-3.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
-            <span>Bersihkan</span>
+            <span>Clear</span>
           </button>
         </div>
       </div>
@@ -931,7 +931,7 @@
     const quotaBar = document.getElementById('quotaBar');
     const autoStatusEl = document.getElementById('autoStatus');
 
-    const DEFAULT_BTN_TEXT = "JAWAB (SPASI)";
+    const DEFAULT_BTN_TEXT = "ANSWER (SPACE)";
     const FETCH_TIMEOUT_MS = 8800;
     const PHASE2_SUBMIT_COOLDOWN_MS = 1800;
     const TRANSITION_SETTLE_MS = {{ transition_settle_ms | tojson }};
@@ -946,7 +946,7 @@
     const NIGHT_TURBO_ALLOWED_INIT = {{ (night_turbo_allowed if night_turbo_allowed is defined else false) | tojson }};
     let autoClickEnabled = Boolean(DEFAULT_AUTO_CLICK);
     let lastAutoClickedQuestionKey = "";
-    let uiPhaseState = { label: 'SIAP MENJAWAB', tone: 'orange', updatedAt: Date.now() };
+    let uiPhaseState = { label: 'READY TO ANSWER', tone: 'orange', updatedAt: Date.now() };
     const pillCanvas = document.createElement('canvas');
     pillCanvas.width = 36;
     pillCanvas.height = 220;
@@ -1178,11 +1178,11 @@
       }
       if (nightTurboHelperText) {
         if (!allowed) {
-          nightTurboHelperText.textContent = 'Nonaktif otomatis di luar 20:00-08:00 WIB';
+          nightTurboHelperText.textContent = 'Automatically off outside 20:00-08:00 WIB';
         } else if (nightTurboEnabled) {
-          nightTurboHelperText.textContent = 'Aktif · deepseek-v4.1-flash:night';
+          nightTurboHelperText.textContent = 'Active · deepseek-v4.1-flash:night';
         } else {
-          nightTurboHelperText.textContent = 'Tersedia manual 20:00-08:00 WIB';
+          nightTurboHelperText.textContent = 'Manually available 20:00-08:00 WIB';
         }
       }
       return allowed;
@@ -1193,9 +1193,9 @@
       const pName = profileSelect.value === 'pay_to_win' ? 'Pay-to-Win' : 'Eco-Smart';
       const sMap = { off: 'Off', auto: 'Auto', always: 'Always' };
       const sName = sMap[searchModeSelect.value] || searchModeSelect.value;
-      const kName = autoCardToggle.checked ? 'Auto-Kunci' : 'Manual';
-      const tTag = (allowed && nightTurboEnabled) ? ' · Turbo Malam' : '';
-      const adbTag = autoClickEnabled ? ' · Auto-Klik ADB' : '';
+      const kName = autoCardToggle.checked ? 'Auto-Lock' : 'Manual';
+      const tTag = (allowed && nightTurboEnabled) ? ' · Night Turbo' : '';
+      const adbTag = autoClickEnabled ? ' · Auto-Click' : '';
       if (settingsSummaryPills) settingsSummaryPills.textContent = `${pName} · ${sName} · ${kName}${tTag}${adbTag}`;
       if (activeProfileBadge) activeProfileBadge.textContent = pName;
       if (nightTurboBadge) nightTurboBadge.style.display = (allowed && nightTurboEnabled) ? 'inline-flex' : 'none';
@@ -1210,7 +1210,7 @@
           nightTurboToggle.checked = false;
           nightTurboEnabled = false;
           syncSettingsSummaryPills();
-          showToast('Turbo Malam tersedia manual pada 20:00-08:00 WIB.', 'warning');
+          showToast('Night Turbo is available manually 20:00-08:00 WIB.', 'warning');
           return;
         }
         const nextVal = Boolean(nightTurboToggle.checked);
@@ -1232,7 +1232,7 @@
             if (d.night_turbo_note) {
               showToast(d.night_turbo_note, 'warning');
             } else {
-              showToast(nightTurboEnabled ? 'Turbo Malam diaktifkan.' : 'Turbo Malam dimatikan.', 'info', 3000);
+              showToast(nightTurboEnabled ? 'Night Turbo enabled.' : 'Night Turbo disabled.', 'info', 3000);
             }
           }
         } catch {}
@@ -1268,7 +1268,7 @@
         frag.appendChild(div);
       }
       terminalLogBody.replaceChildren(frag);
-      if (termCountLabel) termCountLabel.textContent = `${filtered.length}/${terminalLogs.length} baris`;
+      if (termCountLabel) termCountLabel.textContent = `${filtered.length}/${terminalLogs.length} lines`;
       if (termAutoScroll) {
         terminalLogBody.scrollTop = terminalLogBody.scrollHeight;
       }
@@ -1318,7 +1318,7 @@
         try { await navigator.clipboard.writeText(allTxt); } catch {}
         const label = btnTermCopy.querySelector('span');
         if (label) label.textContent = 'Tersalin!';
-        showToast('Log terminal disalin ke clipboard.', 'success', 2500);
+        showToast('Terminal log copied to clipboard.', 'success', 2500);
         setTimeout(() => { if (label) label.textContent = 'Copy Output'; }, 1200);
       };
     }
@@ -1430,7 +1430,7 @@
       const totalQ = getTotalQuestions();
       const dispSolved = Math.max(0, Math.min(totalQ, Number(solvedCount || 0)));
       if (questionCounterBadge) {
-        questionCounterBadge.textContent = `Soal ${dispSolved} / ${totalQ}`;
+        questionCounterBadge.textContent = `Question ${dispSolved} / ${totalQ}`;
       }
       if (questionProgressBar) {
         const segs = questionProgressBar.children;
@@ -1475,7 +1475,7 @@
           || altAns.toUpperCase() === `${altLtr}.`;
         let displayBackup;
         if (altLtr && isAltJustLetter) {
-          displayBackup = `${altLtr} (Cadangan AI)`;
+          displayBackup = `${altLtr} (AI Backup)`;
         } else if (altLtr && altAns && !altAns.toUpperCase().startsWith(altLtr + ".")) {
           displayBackup = `${altLtr}. ${altAns}`;
         } else {
@@ -1510,7 +1510,7 @@
           : (confPct >= 85 ? 'h-full rounded-full bg-emerald-500 transition-all duration-300' : 'h-full rounded-full bg-blue-500 transition-all duration-300');
       }
       setPhaseIndicator(
-        needsCheck ? 'PERLU CEK' : 'TERJAWAB',
+        needsCheck ? 'NEEDS CHECK' : 'ANSWERED',
         needsCheck ? 'amber' : 'emerald',
         false
       );
@@ -1518,13 +1518,13 @@
       const typeTag = (data && data.question_type) ? ` · ${data.question_type}` : "";
       if (needsCheck) {
         confBadge.className = "conf-pill conf-low";
-        confBadge.textContent = `Perlu Cek · Keyakinan ${confPct}%${altTag}${typeTag}`;
+        confBadge.textContent = `Needs Check · Confidence ${confPct}%${altTag}${typeTag}`;
       } else if (confPct >= 85) {
         confBadge.className = "conf-pill conf-high";
-        confBadge.textContent = `Keyakinan ${confPct}% · Sangat Kuat`;
+        confBadge.textContent = `Confidence ${confPct}% · Very Strong`;
       } else {
         confBadge.className = "conf-pill conf-mid";
-        confBadge.textContent = `Keyakinan ${confPct}% · Cukup Kuat`;
+        confBadge.textContent = `Confidence ${confPct}% · Fairly Strong`;
       }
 
       if (data && data.reasoning) {
@@ -1556,7 +1556,7 @@
     }
 
     function setPhaseIndicator(label, tone = 'orange') {
-      uiPhaseState = { label: String(label || 'SIAP MENJAWAB'), tone: String(tone || 'orange'), updatedAt: Date.now() };
+      uiPhaseState = { label: String(label || 'READY TO ANSWER'), tone: String(tone || 'orange'), updatedAt: Date.now() };
       const toneMap = {
         orange:  'bg-[#EE4D2D]',
         emerald: 'bg-emerald-500',
@@ -1593,20 +1593,20 @@
           cache: 'no-store'
         });
         if (!r.ok) {
-          adbStatusText.textContent = 'ADB tidak tersedia';
+          adbStatusText.textContent = 'Auto-click unavailable';
           return;
         }
         const st = await r.json();
         if (st && st.connected && st.width > 0 && st.height > 0) {
           const tMode = st.transport === 'monkey' ? 'Fast' : (st.transport === 'shell_pipe' ? 'Pipe' : 'Direct');
-          adbStatusText.textContent = `ADB Siap: ${st.width}×${st.height} (${st.serial || 'device'}) · ${tMode}`;
+          adbStatusText.textContent = `Ready: ${st.width}×${st.height} (${st.serial || 'device'}) · ${tMode}`;
           adbStatusText.className = 'text-[11px] font-semibold text-emerald-700';
         } else {
-          adbStatusText.textContent = (st && st.error) ? st.error : 'ADB tidak terdeteksi';
+          adbStatusText.textContent = (st && st.error) ? st.error : 'No device detected';
           adbStatusText.className = 'text-[11px] text-slate-500';
         }
       } catch {
-        adbStatusText.textContent = 'ADB tidak terdeteksi';
+        adbStatusText.textContent = 'No device detected';
         adbStatusText.className = 'text-[11px] text-slate-500 truncate';
       }
     }
@@ -1693,11 +1693,11 @@
         .then(r => r.json())
         .then(tapRes => {
           if (tapRes && tapRes.ok) {
-            if (uiPhaseState.label === 'TERJAWAB' || uiPhaseState.label === 'PERLU CEK') {
-              setPhaseIndicator('OPSI DIPILIH', 'cobalt');
+            if (uiPhaseState.label === 'ANSWERED' || uiPhaseState.label === 'NEEDS CHECK') {
+              setPhaseIndicator('OPTION SELECTED', 'cobalt');
             }
             if (metaSummary) {
-              setFooterTelemetry(`${metaSummary} · ADB Tap ${ltr}`);
+              setFooterTelemetry(`${metaSummary} · Auto-Tap ${ltr}`);
             }
           }
         })
@@ -1712,7 +1712,7 @@
       letterBox.className = "";
       letterBox.style.display = "inline-flex";
       letterBox.textContent = "?";
-      answerText.textContent = `Menunggu Soal 1/${getTotalQuestions()}`;
+      answerText.textContent = `Waiting for Question 1/${getTotalQuestions()}`;
       if (confBarFill) confBarFill.style.width = '0%';
       if (backupOptionBar) backupOptionBar.style.display = "none";
       if (backupReasonText) {
@@ -1726,17 +1726,17 @@
       if (cardFooterSpinner) cardFooterSpinner.classList.add('hidden');
 
       if (isSpecIdle) {
-        setPhaseIndicator('MODE PENONTON', 'purple', isScreenStreamActive);
+        setPhaseIndicator('SPECTATOR MODE', 'purple', isScreenStreamActive);
         if (shareHintAlert) shareHintAlert.style.display = isScreenStreamActive ? 'none' : 'flex';
-        setLiveStateBanner("IDLE", isScreenStreamActive ? "Mode Penonton aktif. Menunggu soal baru tampil." : "Hubungkan layar HP untuk mulai memantau.");
+        setLiveStateBanner("IDLE", isScreenStreamActive ? "Spectator Mode active. Waiting for a new question." : "Connect the phone screen to start monitoring.");
       } else if (isScreenStreamActive) {
-        setPhaseIndicator('MEMANTAU LAYAR', 'emerald', true);
+        setPhaseIndicator('MONITORING SCREEN', 'emerald', true);
         if (shareHintAlert) shareHintAlert.style.display = 'none';
-        setLiveStateBanner("IDLE", isPracticeMode ? "Mode Latihan aktif. Menunggu soal baru tampil." : "Layar HP terhubung. Menunggu soal baru tampil.");
+        setLiveStateBanner("IDLE", isPracticeMode ? "Practice Mode active. Waiting for a new question." : "Phone screen connected. Waiting for a new question.");
       } else {
-        setPhaseIndicator('SIAP MENJAWAB', 'orange', false);
+        setPhaseIndicator('READY TO ANSWER', 'orange', false);
         if (shareHintAlert) shareHintAlert.style.display = 'flex';
-        setLiveStateBanner("IDLE", "Hubungkan layar HP untuk mulai memantau.");
+        setLiveStateBanner("IDLE", "Connect the phone screen to start monitoring.");
       }
     }
 
@@ -1796,12 +1796,12 @@
       resultTicks = 0;
       resetQuestionWindow();
       resetOptionsWindow();
-      const stripMsg = bannerText || "Kunci jawaban tampil. Menunggu soal berikutnya...";
+      const stripMsg = bannerText || "Answer key shown. Waiting for the next question...";
       const isRevealBanner = Boolean(
-        (info && info.isAnswerReveal) || (bannerText && String(bannerText).toLowerCase().includes('kunci'))
+        (info && info.isAnswerReveal) || (bannerText && String(bannerText).toLowerCase().includes('answer key'))
       );
       if (isRevealBanner) {
-        setPhaseIndicator('KUNCI TAMPIL', 'emerald');
+        setPhaseIndicator('KEY SHOWN', 'emerald');
         if (isPracticeMode) {
           practiceSessionActive = true;
           wasPracticeSession = true;
@@ -1813,30 +1813,30 @@
 
     function syncSpectatorControlUI() {
       if (isPracticeMode) {
-        spectatorStateBadge.textContent = "Mode Latihan";
+        spectatorStateBadge.textContent = "Practice Mode";
         spectatorStateBadge.className = "w-[122px] inline-flex items-center border-l-2 border-sky-500 pl-2.5 h-5 text-xs font-semibold text-sky-700 shrink-0 whitespace-nowrap";
         btnSpectatorStop.style.display = "inline-flex";
         btnSpectatorStart.style.display = "none";
         btnSpectatorStop.disabled = true;
         btnSpectatorStop.classList.add('opacity-50', 'cursor-not-allowed');
-        btnSpectatorStop.title = "Tidak tersedia di Mode Latihan (tidak ada Mode Penonton)";
+        btnSpectatorStop.title = "Unavailable in Practice Mode (no Spectator Mode)";
         return;
       }
       btnSpectatorStop.disabled = false;
       btnSpectatorStop.classList.remove('opacity-50', 'cursor-not-allowed');
-      btnSpectatorStop.title = "Hentikan paksa solving saat Mode Penonton";
+      btnSpectatorStop.title = "Force-stop solving in Spectator Mode";
       if (spectatorStopped) {
-        spectatorStateBadge.textContent = "Penonton Dijeda";
+        spectatorStateBadge.textContent = "Spectator Paused";
         spectatorStateBadge.className = "w-[122px] inline-flex items-center border-l-2 border-rose-600 pl-2.5 h-5 text-xs font-semibold text-rose-700 shrink-0 whitespace-nowrap";
         btnSpectatorStop.style.display = "none";
         btnSpectatorStart.style.display = "inline-flex";
       } else if (sessionSpectatorMode || detectedSpectatorMode) {
-        spectatorStateBadge.textContent = "Mode Penonton";
+        spectatorStateBadge.textContent = "Spectator Mode";
         spectatorStateBadge.className = "w-[122px] inline-flex items-center border-l-2 border-purple-600 pl-2.5 h-5 text-xs font-semibold text-purple-700 shrink-0 whitespace-nowrap";
         btnSpectatorStop.style.display = "inline-flex";
         btnSpectatorStart.style.display = "none";
       } else {
-        spectatorStateBadge.textContent = "Pemain Aktif";
+        spectatorStateBadge.textContent = "Active Player";
         spectatorStateBadge.className = "w-[122px] inline-flex items-center border-l-2 border-[#1677FF] pl-2.5 h-5 text-xs font-semibold text-slate-700 shrink-0 whitespace-nowrap";
         btnSpectatorStop.style.display = "inline-flex";
         btnSpectatorStart.style.display = "none";
@@ -1857,21 +1857,21 @@
     }
 
     function renderSpectatorPausedState() {
-      setLiveStateBanner("SPECTATOR_PAUSED", "Mode Penonton dihentikan. Tekan Start untuk lanjut (0 Kuota).");
-      setPhaseIndicator('PEMANTAUAN DIJEDA', 'rose');
+      setLiveStateBanner("SPECTATOR_PAUSED", "Spectator Mode stopped. Press Start to resume (0 quota).");
+      setPhaseIndicator('MONITORING PAUSED', 'rose');
       if (!lastRenderedAnswer) {
         resultCard.className = "result-card opt-WARN";
         letterBox.style.display = "inline-flex";
         letterBox.className = "bg-rose-50 border border-rose-200 flex items-center justify-center";
         letterBox.innerHTML = '<svg class="w-9 h-9 text-rose-600" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="12" cy="12" r="10"/><line x1="10" y1="15" x2="10" y2="9"/><line x1="14" y1="15" x2="14" y2="9"/></svg>';
-        answerText.textContent = "Penonton Dijeda";
+        answerText.textContent = "Spectator Paused";
         if (backupOptionBar) backupOptionBar.style.display = "none";
         confRow.style.display = "none";
         reasoningBox.style.display = "none";
         setFooterTelemetry("");
       }
       if (cardFooterSpinner) cardFooterSpinner.classList.add('hidden');
-      autoStatusEl.textContent = "Mode Penonton dihentikan. Tekan Start untuk lanjut (0 Kuota).";
+      autoStatusEl.textContent = "Spectator Mode stopped. Press Start to resume (0 quota).";
     }
 
     function renderSpectatorPausedCard(_msg = null) {
@@ -1907,14 +1907,14 @@
         cardState = "SPECTATOR_PAUSED";
         renderSpectatorPausedState();
       } else {
-        autoStatusEl.textContent = `[#${solvedCount}/${getTotalQuestions()}] Penonton dihentikan (kartu Pemain Aktif tetap diproses)`;
+        autoStatusEl.textContent = `[#${solvedCount}/${getTotalQuestions()}] Spectator stopped (active-player cards still processed)`;
       }
 
       await Promise.all([
         postSpectatorControl('/control/spectator', { action: 'stop' }),
         postSpectatorControl('/cancel', { spectator_only: true })
       ]);
-      showToast('Mode Penonton dijeda (0 Kuota).', 'warning', 3500);
+      showToast('Spectator Mode paused (0 quota).', 'warning', 3500);
     }
 
     async function startSpectatorMode() {
@@ -1947,14 +1947,14 @@
             inkCount: nowInfo.optInkCount
           };
           lastPhase1Snapshot = { qInkGrid: nowInfo.qInkGrid, ts: Date.now() };
-          autoStatusEl.textContent = `[#${solvedCount}/${getTotalQuestions()}] PENONTON DILANJUTKAN: memproses soal...`;
+          autoStatusEl.textContent = `[#${solvedCount}/${getTotalQuestions()}] SPECTATOR RESUMED: processing question...`;
           solveNow("auto", nowInfo, 0, null, "INITIAL");
-          showToast('Mode Penonton dilanjutkan.', 'success', 3000);
+          showToast('Spectator Mode resumed.', 'success', 3000);
           return;
         }
       }
-      autoStatusEl.textContent = `[#${solvedCount}/${getTotalQuestions()}] PENONTON AKTIF: memantau kartu soal...`;
-      showToast('Mode Penonton dilanjutkan.', 'success', 3000);
+      autoStatusEl.textContent = `[#${solvedCount}/${getTotalQuestions()}] SPECTATOR ACTIVE: monitoring question card...`;
+      showToast('Spectator Mode resumed.', 'success', 3000);
     }
 
     btnSpectatorStop.onclick = () => { stopSpectatorMode(); };
@@ -2036,11 +2036,11 @@
       if (mManual) mManual.className = (mode === 'MANUAL') ? `${baseModeCls} bg-slate-800 text-white` : idleModeCls;
 
       if (mode === 'AUTO') {
-        resetSession(false, streamActive ? `AUTO PENUH (${TRANSITION_SETTLE_MS}ms): siaga memantau kartu soal...` : "AUTO PENUH: hubungkan layar HP dulu...");
+        resetSession(false, streamActive ? `FULL AUTO (${TRANSITION_SETTLE_MS}ms): watching for question card...` : "FULL AUTO: connect the phone screen first...");
       } else if (mode === 'SEMI') {
-        resetSession(false, "SEMI-AUTO: tekan SPASI atau klik JAWAB SEKARANG saat soal tampil");
+        resetSession(false, "SEMI-AUTO: press SPACE or click ANSWER NOW when the question appears");
       } else {
-        resetSession(false, "MANUAL PENUH: kendali penuh (cooldown 0.4d)");
+        resetSession(false, "FULL MANUAL: full control (0.4s cooldown)");
       }
     }
     window.setAppMode = setAppMode;
@@ -2048,9 +2048,9 @@
     btnNewSession.onclick = () => {
       initAudio();
       const totalQ = getTotalQuestions();
-      resetSession(true, appMode === 'AUTO' ? `Sesi direset (0/${totalQ}), siap memantau soal.` : `Sesi direset (0/${totalQ})`);
+      resetSession(true, appMode === 'AUTO' ? `Session reset (0/${totalQ}), ready to monitor questions.` : `Session reset (0/${totalQ})`);
       renderIdleResponseState();
-      showToast(`Sesi direset ke Soal 1/${totalQ}.`, 'info', 3000);
+      showToast(`Session reset to Question 1/${totalQ}.`, 'info', 3000);
     };
 
     function initAudio() {
@@ -2152,8 +2152,8 @@
     if (btnTestVoice) {
       btnTestVoice.onclick = () => {
         initAudio();
-        speakAnswer("B", "Jawaban uji suara jernih", "id", 95, false);
-        showToast('Menguji suara voice over...', 'info', 2500);
+        speakAnswer("B", "Clear voice test answer", "id", 95, false);
+        showToast('Testing voice over...', 'info', 2500);
       };
     }
 
@@ -2175,12 +2175,12 @@
             ? 'text-sm font-bold text-[#059669] tabular-nums font-mono whitespace-nowrap leading-tight mt-1'
             : 'text-sm font-bold text-rose-600 tabular-nums font-mono whitespace-nowrap leading-tight mt-1';
         } else if (balanceBadge) {
-          balanceBadge.textContent = `Saldo: ${formatted}`;
+          balanceBadge.textContent = `Balance: ${formatted}`;
         }
       } else if (balanceValText) {
         balanceValText.textContent = "N/A";
       } else if (balanceBadge) {
-        balanceBadge.textContent = "Saldo: N/A";
+        balanceBadge.textContent = "Balance: N/A";
       }
     }
 
@@ -2196,18 +2196,18 @@
       if (ens) {
         const ensHtml = ens.map(m => `<span>${m.short}: ${m.total} (${m.ema_ms}ms)</span>`).join('');
         quotaBar.innerHTML =
-          `<span><strong>Soal: ${solvedCount}/${getTotalQuestions()}</strong></span>` +
+          `<span><strong>Question: ${solvedCount}/${getTotalQuestions()}</strong></span>` +
           ensHtml +
-          `<span>Sesi: ${sessSpend}</span>`;
+          `<span>Session: ${sessSpend}</span>`;
         return;
       }
       const pr = (lastStats && lastStats.primary) || { short: "primary", total: 0, rpm: 0, ema_ms: 0 };
       const bk = (lastStats && lastStats.backup) || { short: "rescue", total: 0, failovers_to: 0 };
       quotaBar.innerHTML =
-        `<span><strong>Soal: ${solvedCount}/${getTotalQuestions()}</strong></span>` +
+        `<span><strong>Question: ${solvedCount}/${getTotalQuestions()}</strong></span>` +
         `<span>${pr.short}: ${pr.total} (${pr.ema_ms}ms)</span>` +
         `<span>${bk.short}: ${bk.total} (FO:${bk.failovers_to || 0})</span>` +
-        `<span>Sesi: ${sessSpend}</span>`;
+        `<span>Session: ${sessSpend}</span>`;
     }
 
     async function refreshBalance() {
@@ -2239,16 +2239,16 @@
         if (d.balance) updateQuotaUI(null, d.balance);
         if (d.ok) {
           updateHealthLatencyUI(d.ms);
-          if (!silent) showToast(`Soket TLS hangat & API Key valid (${d.ms}ms, 0 kuota)`, 'success');
+          if (!silent) showToast(`TLS socket warm & API key valid (${d.ms}ms, 0 quota)`, 'success');
         } else {
-          healthBadge.textContent = "Cek Key";
+          healthBadge.textContent = "Check Key";
           healthBadge.className = "text-sm font-bold text-rose-600 tabular-nums font-mono whitespace-nowrap leading-tight mt-1";
-          if (!silent) showToast(d.error || "Warm-up gagal", 'error');
+          if (!silent) showToast(d.error || "Warm-up failed", 'error');
         }
       } catch (e) {
-        healthBadge.textContent = "Putus";
+        healthBadge.textContent = "Disconnected";
         healthBadge.className = "text-sm font-bold text-rose-600 tabular-nums font-mono whitespace-nowrap leading-tight mt-1";
-        if (!silent) showToast("Warm-up gagal: " + e.message, 'error');
+        if (!silent) showToast("Warm-up failed: " + e.message, 'error');
       } finally {
         if (!silent) {
           btnWarmup.disabled = false;
@@ -2314,14 +2314,14 @@
         btnSolve.disabled = false;
         btnSolve.textContent = DEFAULT_BTN_TEXT;
         renderIdleResponseState();
-        showToast("Layar terhubung. Parkir kursor mouse di luar jendela HP.", 'success');
-        if (appMode === 'AUTO') resetSession(false, `AUTO PENUH (${TRANSITION_SETTLE_MS}ms): memantau kartu soal...`);
+        showToast("Screen connected. Park the mouse cursor outside the phone window.", 'success');
+        if (appMode === 'AUTO') resetSession(false, `FULL AUTO (${TRANSITION_SETTLE_MS}ms): monitoring question card...`);
 
         stream.getVideoTracks()[0].onended = () => {
           stopCapture();
         };
       } catch (err) {
-        showToast("Gagal akses layar: " + err.message, 'error');
+        showToast("Failed to access screen: " + err.message, 'error');
       }
     };
 
@@ -2340,17 +2340,17 @@
       practiceSessionActive = false;
       isPracticeMode = false;
       solvedCount = 0;
-      resetSession(true, "Menunggu layar HP dihubungkan...");
+      resetSession(true, "Waiting for phone screen connection...");
       if (pvCtx && previewCanvas) {
         pvCtx.clearRect(0, 0, previewCanvas.width, previewCanvas.height);
         pvCtx.fillStyle = '#0f172a';
         pvCtx.fillRect(0, 0, previewCanvas.width, previewCanvas.height);
       }
-      if (scrcpyViewportInfo) scrcpyViewportInfo.textContent = "Menunggu stream...";
+      if (scrcpyViewportInfo) scrcpyViewportInfo.textContent = "Waiting for stream...";
       renderIdleResponseState();
-      setPhaseIndicator('SIAP MENJAWAB', 'orange');
-      if (autoStatusEl) autoStatusEl.textContent = "Menunggu layar HP dihubungkan...";
-      showToast("Berbagi layar dihentikan.", 'info');
+      setPhaseIndicator('READY TO ANSWER', 'orange');
+      if (autoStatusEl) autoStatusEl.textContent = "Waiting for phone screen connection...";
+      showToast("Screen sharing stopped.", 'info');
     }
 
     function updateScrcpyComplianceGuard(vp) {
@@ -2364,15 +2364,15 @@
       const aspect = vw / Math.max(1, vh);
       if (aspect < 0.38 || aspect > 0.62) {
         scrcpyWarningBanner.className = "scrcpy-banner scrcpy-error";
-        scrcpyWarningBanner.textContent = `Peringatan scrcpy: Rasio layar HP tidak sesuai (${vw}x${vh}). Pastikan layar HP posisi potret penuh & tidak terpotong.`;
+        scrcpyWarningBanner.textContent = `Screen warning: phone aspect ratio mismatch (${vw}x${vh}). Keep the phone in full portrait without cropping.`;
         scrcpyWarningBanner.style.display = "block";
       } else if (vh < 560 || vw < 240) {
         scrcpyWarningBanner.className = "scrcpy-banner";
-        scrcpyWarningBanner.textContent = `Peringatan scrcpy: Ukuran jendela terlalu kecil (${vh}px). Perbesar tinggi jendela minimal 700px agar OCR akurat.`;
+        scrcpyWarningBanner.textContent = `Screen warning: window too small (${vh}px). Increase window height to at least 700px for accurate OCR.`;
         scrcpyWarningBanner.style.display = "block";
       } else if (vp.titleBarTrimmed) {
         scrcpyWarningBanner.className = "scrcpy-banner scrcpy-info";
-        scrcpyWarningBanner.textContent = "Title bar Windows dipotong otomatis. Tips: tambah --window-borderless.";
+        scrcpyWarningBanner.textContent = "Title bar trimmed automatically.";
         scrcpyWarningBanner.style.display = "block";
       } else {
         scrcpyWarningBanner.style.display = "none";
@@ -3260,7 +3260,7 @@
         }
         let optStartPct;
         if (isSpectatorMode && spectatorBox && hasSpectatorPill && specPillBotPct > specPillTopPct) {
-          // Strict separation invariant: BLOK OPSI A-D must start cleanly BELOW the grey spectator pill
+          // Strict separation invariant: OPTIONS BLOCK A-D must start cleanly BELOW the grey spectator pill
           const minOptAfterPill = Math.round((specPillBotPct + 0.5) * 10) / 10;
           const optFromBorder = candOptAPct > 0 ? Math.round((candOptAPct - 0.6) * 10) / 10 : minOptAfterPill;
           optStartPct = Math.min(maxOptTopCap, Math.max(minOptTopCap, minOptAfterPill, optFromBorder));
@@ -3503,11 +3503,11 @@
       }
       pvCtx.drawImage(video, vp.x, vp.y, vp.w, vp.h, 0, 0, cw, ch);
 
-      const vpTag = vp.trimmed ? "VIEWPORT AKTIF (AUTO-TRIM)" : "VIEWPORT AKTIF";
+      const vpTag = vp.trimmed ? "ACTIVE VIEWPORT (AUTO-TRIM)" : "ACTIVE VIEWPORT";
       _drawZoneBox(2, 2, cw - 4, ch - 4, "#06b6d4", vpTag, false, 2);
 
       if (sessionState !== "QUIZ_ACTIVE" || (autoCardToggle.checked && detectedCardBox === null)) {
-        const pillMsg = sessionState === "POST_QUIZ_ENDED" ? "KUIS SELESAI" : "KUIS BELUM DIMULAI (LOBI)";
+        const pillMsg = sessionState === "POST_QUIZ_ENDED" ? "QUIZ FINISHED" : "QUIZ NOT STARTED (LOBBY)";
         pvCtx.save();
         pvCtx.font = 'bold 10px system-ui, sans-serif';
         const tw = Math.ceil(pvCtx.measureText(pillMsg).width);
@@ -3544,13 +3544,13 @@
 
       const splitFrac = (cardLayout.found ? cardLayout.splitPct : 33.4) / 100;
       const yQEnd = cy + Math.round(chBox * splitFrac);
-      nextRightBadgeY = _drawZoneBox(ix, yMaskEnd, iw, Math.max(8, yQEnd - yMaskEnd), "#3b82f6", "BLOK SOAL", false, Math.max(yMaskEnd + 1, nextRightBadgeY), 'right-edge');
+      nextRightBadgeY = _drawZoneBox(ix, yMaskEnd, iw, Math.max(8, yQEnd - yMaskEnd), "#3b82f6", "QUESTION BLOCK", false, Math.max(yMaskEnd + 1, nextRightBadgeY), 'right-edge');
 
       let yOptStart = cardLayout.found ? (cy + Math.round(chBox * (cardLayout.optStartPct / 100))) : yQEnd;
       if (cardLayout.found && !cardLayout.isPractice && cardLayout.isSpectator && !cardLayout.isActiveUpper && cardLayout.hasSpectatorPill && cardLayout.specPillBotPct > cardLayout.specPillTopPct) {
         const ySpecTop = Math.max(yQEnd, cy + Math.round(chBox * (cardLayout.specPillTopPct / 100)));
         const ySpecBot = cy + Math.round(chBox * (cardLayout.specPillBotPct / 100));
-        nextRightBadgeY = _drawZoneBox(ix, ySpecTop, iw, Math.max(10, ySpecBot - ySpecTop), "#a855f7", "MASK PENONTON", true, Math.max(ySpecTop + 1, nextRightBadgeY), 'right-edge');
+        nextRightBadgeY = _drawZoneBox(ix, ySpecTop, iw, Math.max(10, ySpecBot - ySpecTop), "#a855f7", "SPECTATOR MASK", true, Math.max(ySpecTop + 1, nextRightBadgeY), 'right-edge');
         yOptStart = Math.max(yOptStart, ySpecBot + 2);
       }
 
@@ -3558,14 +3558,14 @@
       const yOptEnd = cy + Math.round(chBox * optEndFrac);
       const optH = Math.max(12, yOptEnd - yOptStart);
       if (info && info.isAnswerReveal) {
-        _drawZoneBox(ix, yOptStart, iw, optH, "#ef4444", "BLOK OPSI A-D (KUNCI)", false, Math.max(yOptStart + 1, nextRightBadgeY), 'right-edge');
+        _drawZoneBox(ix, yOptStart, iw, optH, "#ef4444", "OPTIONS BLOCK A-D (KEY)", false, Math.max(yOptStart + 1, nextRightBadgeY), 'right-edge');
         _drawZoneBox(ix + 2, yOptStart + 2, iw - 4, Math.max(6, optH - 4), "#22c55e", "", true, yOptStart + 3, 'right-edge');
       } else if (info && (info.optBlueRatio >= 0.025 || (cardState === "SOLVED" && lastSolvedOptBlueRatio >= 0.025))) {
-        _drawZoneBox(ix, yOptStart, iw, optH, "#38bdf8", "BLOK OPSI A-D (DIPILIH)", false, Math.max(yOptStart + 1, nextRightBadgeY), 'right-edge');
+        _drawZoneBox(ix, yOptStart, iw, optH, "#38bdf8", "OPTIONS BLOCK A-D (SELECTED)", false, Math.max(yOptStart + 1, nextRightBadgeY), 'right-edge');
       } else if ((cardState === "AWAITING_OPTIONS" || (isSolving && inFlightPhase === "QUESTION_ONLY")) && !(info && info.hasVisibleOptions)) {
-        _drawZoneBox(ix, yOptStart, iw, optH, "#eab308", "BLOK OPSI A-D (MENUNGGU)", false, Math.max(yOptStart + 1, nextRightBadgeY), 'right-edge');
+        _drawZoneBox(ix, yOptStart, iw, optH, "#eab308", "OPTIONS BLOCK A-D (WAITING)", false, Math.max(yOptStart + 1, nextRightBadgeY), 'right-edge');
       } else {
-        _drawZoneBox(ix, yOptStart, iw, optH, "#22c55e", "BLOK OPSI A-D", false, Math.max(yOptStart + 1, nextRightBadgeY), 'right-edge');
+        _drawZoneBox(ix, yOptStart, iw, optH, "#22c55e", "OPTIONS BLOCK A-D", false, Math.max(yOptStart + 1, nextRightBadgeY), 'right-edge');
       }
     }
 
@@ -3757,7 +3757,7 @@
           optFourBandSince = Number(info.visibleBandCount || 0) === 4 ? now : 0;
           optThreeBandSince = Number(info.visibleBandCount || 0) >= 3 ? now : 0;
         }
-        autoStatusEl.textContent = `[#${solvedCount}/${getTotalQuestions()} ${lockTag}] STABILISASI_Q 0/${TRANSITION_SETTLE_MS}ms (0/${REQUIRED_STABLE_FRAMES}f) | Beda:${dSolvedPct}%`;
+        autoStatusEl.textContent = `[#${solvedCount}/${getTotalQuestions()} ${lockTag}] STABILIZING_Q 0/${TRANSITION_SETTLE_MS}ms (0/${REQUIRED_STABLE_FRAMES}f) | Diff:${dSolvedPct}%`;
         return true;
       }
 
@@ -3844,14 +3844,14 @@
             );
           } else {
             console.info(
-              `[AUTO-LOCK-Q] Question sub-region settled | lock_q_ms=${lockQMs}ms (${REQUIRED_STABLE_FRAMES}f @ ${EFFECTIVE_POLL_MS}ms, target_q=${TRANSITION_SETTLE_MS}ms target_opt=${optionSettleMs}ms) | Beda=${dSolvedPct}%`
+              `[AUTO-LOCK-Q] Question sub-region settled | lock_q_ms=${lockQMs}ms (${REQUIRED_STABLE_FRAMES}f @ ${EFFECTIVE_POLL_MS}ms, target_q=${TRANSITION_SETTLE_MS}ms target_opt=${optionSettleMs}ms) | Diff=${dSolvedPct}%`
             );
           }
-          autoStatusEl.textContent = `TERKUNCI Q (lock_q=${lockQMs}ms) | Beda:${dSolvedPct}%`;
+          autoStatusEl.textContent = `Q LOCKED (lock_q=${lockQMs}ms) | Diff:${dSolvedPct}%`;
           solveNow("auto", freshInfo, lockQMs, lastLockOptMs, "INITIAL");
           return true;
         }
-        autoStatusEl.textContent = `[#${solvedCount}/${getTotalQuestions()} ${lockTag}] STABILISASI_Q ${lockQMs}/${targetSettleMs}ms (${qStableFrames}/${REQUIRED_STABLE_FRAMES}f) | Beda:${dSolvedPct}%`;
+        autoStatusEl.textContent = `[#${solvedCount}/${getTotalQuestions()} ${lockTag}] STABILIZING_Q ${lockQMs}/${targetSettleMs}ms (${qStableFrames}/${REQUIRED_STABLE_FRAMES}f) | Diff:${dSolvedPct}%`;
         return true;
       }
 
@@ -3940,11 +3940,11 @@
           console.info(
             `[AUTO-LOCK] lock_q_ms=${lastLockQMs}ms lock_opt_ms=${lockOptMs}ms (target_q=${TRANSITION_SETTLE_MS}ms target_opt=${optionSettleMs}ms)`
           );
-          autoStatusEl.textContent = `OPSI A-D TERKUNCI (lock_q=${lastLockQMs}ms lock_opt=${lockOptMs}ms)`;
+          autoStatusEl.textContent = `OPTIONS A-D LOCKED (lock_q=${lastLockQMs}ms lock_opt=${lockOptMs}ms)`;
           solveNow("auto", freshInfo, lastLockQMs, lockOptMs, "OPTIONS_REVEAL");
           return;
         }
-        autoStatusEl.textContent = `[#${solvedCount}/${getTotalQuestions()} ${lockTag}] STABILISASI_OPSI ${lockOptMs}/${optionSettleMs}ms (${optStableFrames}/${REQUIRED_STABLE_FRAMES}f)`;
+        autoStatusEl.textContent = `[#${solvedCount}/${getTotalQuestions()} ${lockTag}] STABILIZING_OPTIONS ${lockOptMs}/${optionSettleMs}ms (${optStableFrames}/${REQUIRED_STABLE_FRAMES}f)`;
         return;
       }
 
@@ -3994,7 +3994,7 @@
       if (info.avgLuma < 5) {
         resetQuestionWindow();
         resetOptionsWindow();
-        autoStatusEl.textContent = `LAYAR HITAM | cek jendela HP`;
+        autoStatusEl.textContent = `BLACK SCREEN | check the phone window`;
         return;
       }
 
@@ -4015,9 +4015,9 @@
             wasPracticeSession = false;
             practiceSessionActive = false;
             practiceLobbyAwaySince = 0;
-            resetSession(true, "Latihan selesai, kembali ke lobi. Siap mulai sesi baru.");
+            resetSession(true, "Practice finished, back to lobby. Ready for a new session.");
             renderIdleResponseState();
-            showToast("Latihan selesai, kembali ke lobi. Siap mulai sesi baru.", "info", 4000);
+            showToast("Practice finished, back to lobby. Ready for a new session.", "info", 4000);
             return;
           }
         } else {
@@ -4031,10 +4031,10 @@
           detectedSpectatorMode = false;
           syncSpectatorControlUI();
           resetCardToIdle(false);
-          setPhaseIndicator('KUIS SELESAI', 'purple');
+          setPhaseIndicator('QUIZ FINISHED', 'purple');
           renderPreviewOverlay(info, true);
-          setLiveStateBanner("POST_QUIZ_ENDED", "Sesi kuis selesai!");
-          autoStatusEl.textContent = "SESI KUIS SELESAI | 0 request";
+          setLiveStateBanner("POST_QUIZ_ENDED", "Quiz session finished!");
+          autoStatusEl.textContent = "QUIZ SESSION FINISHED | 0 requests";
           return;
         }
         if (!isPracticeMode && solvedCount >= 10) {
@@ -4047,10 +4047,10 @@
             detectedSpectatorMode = false;
             syncSpectatorControlUI();
             resetCardToIdle(false);
-            setPhaseIndicator('KUIS SELESAI', 'purple');
+            setPhaseIndicator('QUIZ FINISHED', 'purple');
             renderPreviewOverlay(info, true);
-            setLiveStateBanner("POST_QUIZ_ENDED", "Sesi kuis selesai (10/10). Siap untuk ronde berikutnya.");
-            autoStatusEl.textContent = "KUIS SELESAI (10/10) | 0 request";
+            setLiveStateBanner("POST_QUIZ_ENDED", "Quiz session finished (10/10). Ready for the next round.");
+            autoStatusEl.textContent = "QUIZ FINISHED (10/10) | 0 requests";
             return;
           }
         } else if (solvedCount === 0) {
@@ -4062,8 +4062,8 @@
           syncSpectatorControlUI();
           resetQuestionWindow();
           resetOptionsWindow();
-          setLiveStateBanner("PRE_QUIZ_LOBBY", isPracticeMode ? "Lobi Mode Latihan, siap memulai soal..." : "Kuis belum dimulai (Lobi).");
-          autoStatusEl.textContent = isPracticeMode ? "Lobi Mode Latihan | 0 request" : "Kuis belum dimulai (Lobi) | 0 request";
+          setLiveStateBanner("PRE_QUIZ_LOBBY", isPracticeMode ? "Practice Mode lobby, ready to start..." : "Quiz not started (Lobby).");
+          autoStatusEl.textContent = isPracticeMode ? "Practice Mode lobby | 0 requests" : "Quiz not started (Lobby) | 0 requests";
           return;
         }
       }
@@ -4076,8 +4076,8 @@
         } else {
           resetQuestionWindow();
           resetOptionsWindow();
-          setLiveStateBanner("PRE_QUIZ_LOBBY", "Kuis belum dimulai (Lobi).");
-          autoStatusEl.textContent = "Kuis belum dimulai (Lobi) | 0 request";
+          setLiveStateBanner("PRE_QUIZ_LOBBY", "Quiz not started (Lobby).");
+          autoStatusEl.textContent = "Quiz not started (Lobby) | 0 requests";
           return;
         }
       } else if (sessionState === "POST_QUIZ_ENDED") {
@@ -4091,9 +4091,9 @@
         } else {
           resetQuestionWindow();
           resetOptionsWindow();
-          setPhaseIndicator('KUIS SELESAI', 'purple');
-          setLiveStateBanner("POST_QUIZ_ENDED", "Sesi kuis selesai. Siap untuk ronde berikutnya.");
-          autoStatusEl.textContent = "SESI KUIS SELESAI | 0 request";
+          setPhaseIndicator('QUIZ FINISHED', 'purple');
+          setLiveStateBanner("POST_QUIZ_ENDED", "Quiz session finished. Ready for the next round.");
+          autoStatusEl.textContent = "QUIZ SESSION FINISHED | 0 requests";
           return;
         }
       } else if (!isPracticeMode && solvedCount >= 10 && cardState !== "AWAITING_OPTIONS" && !isSolving) {
@@ -4102,10 +4102,10 @@
           if ((Date.now() - quizCardGoneSince) >= 1500) {
             sessionState = "POST_QUIZ_ENDED";
             resetCardToIdle(false);
-            setPhaseIndicator('KUIS SELESAI', 'purple');
+            setPhaseIndicator('QUIZ FINISHED', 'purple');
             renderPreviewOverlay(info, true);
-            setLiveStateBanner("POST_QUIZ_ENDED", "Sesi kuis 10/10 selesai!");
-            autoStatusEl.textContent = "SESI KUIS SELESAI (10/10) | 0 request";
+            setLiveStateBanner("POST_QUIZ_ENDED", "Quiz session 10/10 finished!");
+            autoStatusEl.textContent = "QUIZ SESSION FINISHED (10/10) | 0 requests";
             return;
           }
         } else {
@@ -4132,10 +4132,10 @@
           activeRecoveryTicks = 0;
           resetQuestionWindow();
           resetOptionsWindow();
-          setLiveStateBanner("SPECTATOR_PAUSED", "Mode Penonton dihentikan. Tekan Start untuk lanjut (0 Kuota).");
+          setLiveStateBanner("SPECTATOR_PAUSED", "Spectator Mode stopped. Press Start to resume (0 quota).");
           setFooterTelemetry("");
       if (cardFooterSpinner) cardFooterSpinner.classList.add('hidden');
-      autoStatusEl.textContent = "Mode Penonton dihentikan. Tekan Start untuk lanjut (0 Kuota).";
+      autoStatusEl.textContent = "Spectator Mode stopped. Press Start to resume (0 quota).";
           return;
         }
       }
@@ -4143,7 +4143,7 @@
       if (spectatorStopped && !isPracticeMode && ((detectedCardBox && detectedCardBox.isSpectator) || (isCleanQuestion && info.isSpectatorVisual && !info.isActiveVisual))) {
         resetCardToIdle(false);
         cardState = "SPECTATOR_PAUSED";
-        renderSpectatorPausedCard("Mode Penonton dihentikan. Tekan Start untuk lanjut (0 Kuota).");
+        renderSpectatorPausedCard("Spectator Mode stopped. Press Start to resume (0 quota).");
         return;
       }
 
@@ -4156,9 +4156,9 @@
           if ((nowW - waitingCardGoneSince) >= 220) {
             cardGoneDuringWait = true;
             resetCardToIdle(false);
-            setPhaseIndicator(sessionSpectatorMode || detectedSpectatorMode ? 'MODE PENONTON' : 'MEMANTAU LAYAR', sessionSpectatorMode || detectedSpectatorMode ? 'purple' : 'emerald');
-            setLiveStateBanner("IDLE", "Kartu selesai. Menunggu soal berikutnya...");
-            autoStatusEl.textContent = `[#${solvedCount}/${getTotalQuestions()} ${lockTag}] Kartu selesai. Menunggu soal baru...`;
+            setPhaseIndicator(sessionSpectatorMode || detectedSpectatorMode ? 'SPECTATOR MODE' : 'MONITORING SCREEN', sessionSpectatorMode || detectedSpectatorMode ? 'purple' : 'emerald');
+            setLiveStateBanner("IDLE", "Card done. Waiting for the next question...");
+            autoStatusEl.textContent = `[#${solvedCount}/${getTotalQuestions()} ${lockTag}] Card done. Waiting for a new question...`;
             return;
           }
         } else {
@@ -4171,8 +4171,8 @@
         if (!revealCleared) {
           resetQuestionWindow();
           resetOptionsWindow();
-          setLiveStateBanner("WAITING_NEXT_QUESTION", "Kunci jawaban tampil. Menunggu soal berikutnya...");
-          autoStatusEl.textContent = `[#${solvedCount}/${getTotalQuestions()} ${lockTag}] Kunci jawaban tampil. Menunggu soal berikutnya...`;
+          setLiveStateBanner("WAITING_NEXT_QUESTION", "Answer key shown. Waiting for the next question...");
+          autoStatusEl.textContent = `[#${solvedCount}/${getTotalQuestions()} ${lockTag}] Answer key shown. Waiting for the next question...`;
           return;
         }
         if (isCleanQuestion || tallNonRevealWatchdog) {
@@ -4181,32 +4181,32 @@
           if (cardGoneDuringWait || qDiverged || softRevealCleared || tallNonRevealWatchdog) {
             if (isPracticeMode && solvedCount >= 5 && cardGoneDuringWait) {
               practiceSessionActive = false;
-              resetSession(true, "Sesi latihan 5/5 selesai, memulai ronde baru.");
+              resetSession(true, "Practice session 5/5 finished, starting a new round.");
               renderIdleResponseState();
             } else {
               resetCardToIdle(false);
-              setPhaseIndicator('MEMANTAU LAYAR', 'emerald');
-              setLiveStateBanner("IDLE", "Soal baru terdeteksi, menstabilkan...");
+              setPhaseIndicator('MONITORING SCREEN', 'emerald');
+              setLiveStateBanner("IDLE", "New question detected, stabilizing...");
             }
           } else {
             resetQuestionWindow();
             resetOptionsWindow();
-            setLiveStateBanner("WAITING_NEXT_QUESTION", "Kunci jawaban tampil. Menunggu soal berikutnya...");
-            autoStatusEl.textContent = `[#${solvedCount}/${getTotalQuestions()} ${lockTag}] Kunci jawaban tampil. Menunggu soal baru...`;
+            setLiveStateBanner("WAITING_NEXT_QUESTION", "Answer key shown. Waiting for the next question...");
+            autoStatusEl.textContent = `[#${solvedCount}/${getTotalQuestions()} ${lockTag}] Answer key shown. Waiting for a new question...`;
             return;
           }
         } else {
           resetQuestionWindow();
           resetOptionsWindow();
-          setLiveStateBanner("WAITING_NEXT_QUESTION", "Kunci jawaban tampil. Menunggu soal berikutnya...");
-          autoStatusEl.textContent = `[#${solvedCount}/${getTotalQuestions()} ${lockTag}] Menunggu soal baru...`;
+          setLiveStateBanner("WAITING_NEXT_QUESTION", "Answer key shown. Waiting for the next question...");
+          autoStatusEl.textContent = `[#${solvedCount}/${getTotalQuestions()} ${lockTag}] Waiting for a new question...`;
           return;
         }
       }
 
       const blueLockActive = hasTallCard && (sessionState === "QUIZ_ACTIVE") && ((info.optBlueRatio >= 0.025 && (info.optBlueRatio - lastSolvedOptBlueRatio) >= 0.015) || (info.optBlueRatio >= 0.06));
       if (hasTallCard && sessionState === "QUIZ_ACTIVE" && info.isAnswerReveal) {
-        enterWaitingNextQuestion(info, lockTag, resPct, "Kunci jawaban tampil. Menunggu soal berikutnya...");
+        enterWaitingNextQuestion(info, lockTag, resPct, "Answer key shown. Waiting for the next question...");
         return;
       }
 
@@ -4219,9 +4219,9 @@
         if (blueLockActive) {
           resultTicks = 0;
           resetQuestionWindow();
-          setPhaseIndicator('OPSI DIPILIH', 'cobalt');
-          setLiveStateBanner("SOLVED", "Opsi sudah dipilih, menunggu kunci jawaban...");
-          autoStatusEl.textContent = `[#${solvedCount}/${getTotalQuestions()} ${lockTag}] Opsi sudah dipilih, menunggu kunci jawaban...`;
+          setPhaseIndicator('OPTION SELECTED', 'cobalt');
+          setLiveStateBanner("SOLVED", "Option selected, waiting for the answer key...");
+          autoStatusEl.textContent = `[#${solvedCount}/${getTotalQuestions()} ${lockTag}] Option selected, waiting for the answer key...`;
           return;
         }
         if (isResultOrBlank) {
@@ -4229,14 +4229,14 @@
             resultTicks++;
             if (resultTicks >= 2) {
               resetCardToIdle(false);
-              setPhaseIndicator('MEMANTAU LAYAR', 'emerald');
-              setLiveStateBanner("IDLE", "Menunggu soal berikutnya...");
+              setPhaseIndicator('MONITORING SCREEN', 'emerald');
+              setLiveStateBanner("IDLE", "Waiting for the next question...");
             }
           } else {
             resultTicks = 0;
-            setLiveStateBanner("SOLVED", "Selesai dijawab, menunggu kunci jawaban...");
+            setLiveStateBanner("SOLVED", "Answered, waiting for the answer key...");
           }
-          autoStatusEl.textContent = `[#${solvedCount}/${getTotalQuestions()} ${lockTag}] Selesai dijawab, menunggu kunci jawaban... | H/M:${resPct}%`;
+          autoStatusEl.textContent = `[#${solvedCount}/${getTotalQuestions()} ${lockTag}] Answered, waiting for the answer key... | H/M:${resPct}%`;
           return;
         }
         resultTicks = 0;
@@ -4260,8 +4260,8 @@
           return;
         }
         resetQuestionWindow();
-        setLiveStateBanner("SOLVED", "Selesai dijawab, menunggu kunci jawaban...");
-        autoStatusEl.textContent = `[#${solvedCount}/${getTotalQuestions()} ${lockTag}] Selesai dijawab, menunggu kunci jawaban... | Putih:${whitePct}%`;
+        setLiveStateBanner("SOLVED", "Answered, waiting for the answer key...");
+        autoStatusEl.textContent = `[#${solvedCount}/${getTotalQuestions()} ${lockTag}] Answered, waiting for the answer key... | White:${whitePct}%`;
         return;
       }
 
@@ -4298,7 +4298,7 @@
         if (!optionsRevealed) {
           optStableSince = 0;
           optStableFrames = 0;
-          autoStatusEl.textContent = `[#${solvedCount}/${getTotalQuestions()} ${lockTag}] SIAP-SIAP (menunggu opsi A-D | lock_q=${lastLockQMs}ms)`;
+          autoStatusEl.textContent = `[#${solvedCount}/${getTotalQuestions()} ${lockTag}] GETTING READY (waiting for options A-D | lock_q=${lastLockQMs}ms)`;
           return;
         }
         evaluateOptionsRevealLock(info, lockTag);
@@ -4306,19 +4306,19 @@
       }
 
       if (isSolving) {
-        autoStatusEl.textContent = `[#${solvedCount}/${getTotalQuestions()} ${lockTag}] MENALAR...`;
+        autoStatusEl.textContent = `[#${solvedCount}/${getTotalQuestions()} ${lockTag}] REASONING...`;
         return;
       }
 
       if (!isCleanQuestion) {
         resetQuestionWindow();
-        autoStatusEl.textContent = `[#${solvedCount}/${getTotalQuestions()} ${lockTag}] MENUNGGU_KARTU | Putih:${whitePct}% H/M:${resPct}%`;
+        autoStatusEl.textContent = `[#${solvedCount}/${getTotalQuestions()} ${lockTag}] WAITING_FOR_CARD | White:${whitePct}% H/M:${resPct}%`;
         return;
       }
 
       if (lastSolvedGrid && dSolvedFull < 0.18 && (!lastSolvedQuestionGrid || dSolvedQ < 0.18)) {
         resetQuestionWindow();
-        autoStatusEl.textContent = `[#${solvedCount}/${getTotalQuestions()} ${lockTag}] SIAGA | Beda:${dSolvedPct}%`;
+        autoStatusEl.textContent = `[#${solvedCount}/${getTotalQuestions()} ${lockTag}] STANDBY | Diff:${dSolvedPct}%`;
         return;
       }
 
@@ -4387,7 +4387,7 @@
       if (source === "auto" && spectatorStopped && predSpec) {
         resetCardToIdle(false);
         cardState = "SPECTATOR_PAUSED";
-        renderSpectatorPausedCard("Mode Penonton dihentikan. Tekan Start untuk lanjut (0 Kuota).");
+        renderSpectatorPausedCard("Spectator Mode stopped. Press Start to resume (0 quota).");
         return;
       }
       if (cardLayout && cardLayout.found && (cardLayout.hasVisibleOptions || triggerPhase !== "INITIAL") && lockedOptionsTopPct === null) {
@@ -4399,11 +4399,11 @@
       if (preCheck.avgLuma < 5) {
         resultCard.className = "result-card opt-ERR";
         letterBox.textContent = "";
-        answerText.textContent = "Layar Hitam";
+        answerText.textContent = "Black Screen";
         if (backupOptionBar) backupOptionBar.style.display = "none";
         confRow.style.display = "none";
         reasoningBox.style.display = "none";
-        setFooterTelemetry("Pastikan layar HP menyala & tidak di-minimize (0 kuota)");
+        setFooterTelemetry("Make sure the phone screen is on and not minimized (0 quota)");
         return;
       }
 
@@ -4417,11 +4417,11 @@
         lastPhase1Snapshot = { qInkGrid: preCheck.qInkGrid, ts: Date.now() };
       }
       btnSolve.disabled = true;
-      btnSolve.textContent = triggerPhase === "OPTIONS_REVEAL" ? "Mencocokkan Opsi..." : "Menalar...";
+      btnSolve.textContent = triggerPhase === "OPTIONS_REVEAL" ? "Matching options..." : "Reasoning...";
       const isPhase1Analyze = triggerPhase === "INITIAL";
       if (isPhase1Analyze) {
         lastRenderedAnswer = null;
-        setPhaseIndicator('MENGANALISIS SOAL', 'cobalt');
+        setPhaseIndicator('ANALYZING QUESTION', 'cobalt');
         resultCard.className = "result-card";
         letterBox.textContent = "";
         answerText.textContent = "...";
@@ -4429,12 +4429,12 @@
         confRow.style.display = "none";
         reasoningBox.style.display = "none";
         reasoningBox.textContent = "";
-        setFooterTelemetry("Menyiapkan prediksi awal...");
-        setLiveStateBanner("SOLVING_PHASE2", "Menyiapkan prediksi awal...");
+        setFooterTelemetry("Preparing initial prediction...");
+        setLiveStateBanner("SOLVING_PHASE2", "Preparing initial prediction...");
       } else {
-        setPhaseIndicator('MENCARI JAWABAN', 'cobalt');
+        setPhaseIndicator('SEARCHING FOR ANSWER', 'cobalt');
         if (triggerPhase === "OPTIONS_REVEAL") {
-          setLiveStateBanner("SOLVING_PHASE2", "Menganalisis opsi A-D...");
+          setLiveStateBanner("SOLVING_PHASE2", "Analyzing options A-D...");
         } else {
           const keepSolvedDisplayVisible = Boolean(
             lastRenderedAnswer && (source === "auto" || cardState === "SOLVED" || cardState === "WAITING_NEXT_QUESTION")
@@ -4447,9 +4447,9 @@
             confRow.style.display = "none";
             reasoningBox.style.display = "none";
             reasoningBox.textContent = "";
-            setFooterTelemetry("Menganalisis opsi A-D...");
+            setFooterTelemetry("Analyzing options A-D...");
           }
-          setLiveStateBanner("SOLVING_PHASE2", "Menganalisis opsi A-D...");
+          setLiveStateBanner("SOLVING_PHASE2", "Analyzing options A-D...");
         }
       }
       if (cardFooterSpinner) cardFooterSpinner.classList.remove('hidden');
@@ -4571,7 +4571,7 @@
         if (source === "auto" && spectatorStopped && (data.spectator_stopped || data.spectator_paused || data.spectator || data.is_spectator)) {
           resetCardToIdle(false);
           cardState = "SPECTATOR_PAUSED";
-          renderSpectatorPausedCard("Mode Penonton dihentikan. Tekan Start untuk lanjut (0 Kuota).");
+          renderSpectatorPausedCard("Spectator Mode stopped. Press Start to resume (0 quota).");
           return;
         }
 
@@ -4579,24 +4579,24 @@
           sessionState = data.phase;
           resetCardToIdle(false);
           if (data.phase === "POST_QUIZ_ENDED") {
-            setPhaseIndicator('KUIS SELESAI', 'purple');
+            setPhaseIndicator('QUIZ FINISHED', 'purple');
           } else {
-            setPhaseIndicator(streamActive ? 'MEMANTAU LAYAR' : 'SIAP MENJAWAB', streamActive ? 'emerald' : 'orange');
+            setPhaseIndicator(streamActive ? 'MONITORING SCREEN' : 'READY TO ANSWER', streamActive ? 'emerald' : 'orange');
           }
           renderPreviewOverlay(preCheck, true);
-          setLiveStateBanner(data.phase, data.reason || (data.phase === "PRE_QUIZ_LOBBY" ? "Kuis belum dimulai (Lobi)." : "SESI KUIS SELESAI"));
-          autoStatusEl.textContent = `${data.phase} | 0 kuota`;
+          setLiveStateBanner(data.phase, data.reason || (data.phase === "PRE_QUIZ_LOBBY" ? "Quiz not started (Lobby)." : "QUIZ SESSION FINISHED"));
+          autoStatusEl.textContent = `${data.phase} | 0 quota`;
           return;
         }
 
         if (data.phase === "READY_NO_QUESTION") {
           if (cardState !== "SOLVED" && cardState !== "WAITING_NEXT_QUESTION") {
             resetCardToIdle(false);
-            setLiveStateBanner("IDLE", "Kartu siap-siap, menunggu teks pertanyaan...");
+            setLiveStateBanner("IDLE", "Card getting ready, waiting for question text...");
           }
           lastPhase1Snapshot = null;
           readyBlankUntil = Date.now() + 350;
-          autoStatusEl.textContent = `[#${solvedCount}/${getTotalQuestions()}] Kartu siap-siap, menunggu teks pertanyaan...`;
+          autoStatusEl.textContent = `[#${solvedCount}/${getTotalQuestions()}] Card getting ready, waiting for question text...`;
           return;
         }
 
@@ -4615,25 +4615,25 @@
             if (data.spectator_paused || spectatorStopped) {
               resetCardToIdle(false);
               cardState = "SPECTATOR_PAUSED";
-              renderSpectatorPausedCard(data.reason || "Mode Penonton dihentikan manual");
+              renderSpectatorPausedCard(data.reason || "Spectator Mode stopped manually");
             } else if (!lastRenderedAnswer) {
               resetCardToIdle(false);
               resultCard.className = "result-card opt-WARN";
               letterBox.textContent = "";
-              answerText.textContent = "Mode Penonton";
+              answerText.textContent = "Spectator Mode";
               if (backupOptionBar) backupOptionBar.style.display = "none";
               confRow.style.display = "none";
               reasoningBox.style.display = "none";
-              setFooterTelemetry(`${data.reason} (${elapsed}d | 0 kuota)`);
+              setFooterTelemetry(`${data.reason} (${elapsed}s | 0 quota)`);
             }
           } else {
             if (!lastRenderedAnswer && cardState !== "WAITING_NEXT_QUESTION") {
               resetCardToIdle(false);
-              setLiveStateBanner("IDLE", `Siaga 0-kuota: ${data.reason}`);
+              setLiveStateBanner("IDLE", `Standby 0-quota: ${data.reason}`);
             } else if (cardState === "WAITING_NEXT_QUESTION") {
-              setLiveStateBanner("WAITING_NEXT_QUESTION", "Menunggu soal berikutnya...");
+              setLiveStateBanner("WAITING_NEXT_QUESTION", "Waiting for the next question...");
             }
-            autoStatusEl.textContent = `[SIAGA 0-KUOTA] ${data.reason}`;
+            autoStatusEl.textContent = `[STANDBY 0-QUOTA] ${data.reason}`;
           }
           return;
         }
@@ -4663,13 +4663,13 @@
           confRow.style.display = "flex";
           confBadge.className = "conf-pill conf-presolve";
           if (waitingOnly) {
-            answerText.textContent = "Menunggu opsi A-D...";
-            confBadge.textContent = "[SIAP-SIAP] Menunggu opsi A-D...";
+            answerText.textContent = "Waiting for options A-D...";
+            confBadge.textContent = "[GETTING READY] Waiting for options A-D...";
             reasoningBox.style.display = "none";
           } else {
-            answerText.textContent = `[SIAP-SIAP | PREDIKSI] ${predAns}`;
+            answerText.textContent = `[GETTING READY | PREDICTION] ${predAns}`;
             const psConf = typeof data.confidence_pct === 'number' && data.confidence_pct > 0 ? ` (${data.confidence_pct}%)` : "";
-            confBadge.textContent = `[SIAP-SIAP | PREDIKSI] ${psStatus}${psConf}`;
+            confBadge.textContent = `[GETTING READY | PREDICTION] ${psStatus}${psConf}`;
             if (data.reasoning) {
               reasoningBox.textContent = data.reasoning;
               reasoningBox.style.display = "block";
@@ -4678,16 +4678,16 @@
             }
           }
           const decTag = data.decision ? ` [${data.decision}]` : "";
-          setFooterTelemetry(`${elapsed.replace('.', ',')} d · Presolve · ${waitingOnly ? 'Menunggu A-D' : 'Siap'}`);
+          setFooterTelemetry(`${elapsed}s · Presolve · ${waitingOnly ? 'Waiting for A-D' : 'Ready'}`);
           if (cardFooterSpinner) cardFooterSpinner.classList.add('hidden');
           if (waitingOnly) {
-            setPhaseIndicator('MENGANALISIS SOAL', 'cobalt');
-            setLiveStateBanner("AWAITING_OPTIONS", "Menunggu opsi A-D tampil...");
+            setPhaseIndicator('ANALYZING QUESTION', 'cobalt');
+            setLiveStateBanner("AWAITING_OPTIONS", "Waiting for options A-D to appear...");
           } else {
-            setPhaseIndicator('PREDIKSI SIAP', 'emerald');
-            setLiveStateBanner("AWAITING_OPTIONS", "Prediksi awal siap. Menunggu opsi A-D tampil.");
+            setPhaseIndicator('PREDICTION READY', 'emerald');
+            setLiveStateBanner("AWAITING_OPTIONS", "Initial prediction ready. Waiting for options A-D to appear.");
           }
-          autoStatusEl.textContent = `[#${solvedCount}/${getTotalQuestions()}] SIAP-SIAP: tunggu opsi A-D (${psStatus})`;
+          autoStatusEl.textContent = `[#${solvedCount}/${getTotalQuestions()}] GETTING READY: waiting for options A-D (${psStatus})`;
           setTimeout(() => {
             if (typeof recheckOptionsAndDispatch === 'function') recheckOptionsAndDispatch();
           }, 30);
@@ -4704,10 +4704,10 @@
           if (!lastRenderedAnswer && (data.letter || data.text || data.answer)) {
             renderSolvedAnswerCard(
               data,
-              `0,00 d · Lokal · Terjawab`
+              `0.00s · Local · Answered`
             );
           }
-          enterWaitingNextQuestion(preCheck, curLockTag, null, "Selesai dijawab, menunggu kunci jawaban...");
+          enterWaitingNextQuestion(preCheck, curLockTag, null, "Answered, waiting for the answer key...");
           return;
         }
 
@@ -4719,7 +4719,7 @@
         const needsCheck = Boolean(data.needs_check) || confPct < 70;
 
         function formatCompactSolveMeta(elapsedSec, d) {
-          const elapsedId = `${String(elapsedSec || '0.00').replace('.', ',')} d`;
+          const elapsedFmt = `${String(elapsedSec || '0.00')}s`;
           const rawM = String((d && d.model) || '').toLowerCase();
           let modelLabel = String((d && d.model) || 'AI').split('/').pop();
           if (rawM.includes('gpt-6-luna') || rawM.includes('luna')) modelLabel = 'GPT-6 Luna';
@@ -4731,14 +4731,14 @@
 
           const dec = String((d && d.decision) || '').toUpperCase();
           const pmode = String((d && d.payload_mode) || '').toUpperCase();
-          let sourceLabel = 'Tunggal';
+          let sourceLabel = 'Single';
           if (dec.includes('PRESOLVE')) sourceLabel = 'Presolve';
           else if (pmode.includes('VISION')) sourceLabel = 'Vision';
-          else if (dec.includes('CONSENSUS') || dec.includes('MAJORITY')) sourceLabel = 'Konsensus';
+          else if (dec.includes('CONSENSUS') || dec.includes('MAJORITY')) sourceLabel = 'Consensus';
           else if (dec.includes('HEDGE')) sourceLabel = 'Hedge';
-          else if (dec.includes('EMERGENCY') || dec.includes('RESCUE')) sourceLabel = 'Darurat';
+          else if (dec.includes('EMERGENCY') || dec.includes('RESCUE')) sourceLabel = 'Emergency';
 
-          return `${elapsedId} · ${modelLabel} · ${sourceLabel}`;
+          return `${elapsedFmt} · ${modelLabel} · ${sourceLabel}`;
         }
 
         // Paint hero letter tile + trigger TTS immediately BEFORE secondary UI/log updates
@@ -4757,9 +4757,9 @@
         if (data.auto_clicked === true && letter) {
           const qKeyDirect = String(data.question_key || `q_${solvedCount}_${String(data.question || '').slice(0, 32)}`).trim();
           if (qKeyDirect) lastAutoClickedQuestionKey = qKeyDirect;
-          renderSolvedAnswerCard(data, `${metaSummary} · ADB Tap ${letter}`);
-          if (uiPhaseState.label === 'TERJAWAB' || uiPhaseState.label === 'PERLU CEK') {
-            setPhaseIndicator('OPSI DIPILIH', 'cobalt');
+          renderSolvedAnswerCard(data, `${metaSummary} · Auto-Tap ${letter}`);
+          if (uiPhaseState.label === 'ANSWERED' || uiPhaseState.label === 'NEEDS CHECK') {
+            setPhaseIndicator('OPTION SELECTED', 'cobalt');
           }
         } else {
           renderSolvedAnswerCard(data, metaSummary);
@@ -4777,7 +4777,7 @@
         }
         updateQuestionCounterBadge();
         updateQuotaUI(data.stats, data.balance);
-        setLiveStateBanner("SOLVED", "Selesai dijawab, menunggu kunci jawaban...");
+        setLiveStateBanner("SOLVED", "Answered, waiting for the answer key...");
         refreshBalance();
       } catch (err) {
         if (reqSeq !== activeReqSeq || (err.name === 'AbortError' && (lastRenderedAnswer || triggerPhase === "INITIAL" || spectatorStopped || cardState === "WAITING_NEXT_QUESTION" || cardState === "SOLVED"))) {
@@ -4790,7 +4790,7 @@
         confRow.style.display = "none";
         reasoningBox.style.display = "none";
         setFooterTelemetry(err.name === 'AbortError'
-          ? `Timeout ${FETCH_TIMEOUT_MS / 1000}d. Tekan SPASI!`
+          ? `Timeout ${FETCH_TIMEOUT_MS / 1000}s. Press SPACE!`
           : err.message);
         playDing(320);
       } finally {

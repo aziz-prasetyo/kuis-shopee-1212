@@ -30,7 +30,7 @@ def ensure_cloudflared(binary_path: str = "cloudflared") -> str:
     arch = platform.machine().lower()
     cf_arch = "arm64" if arch in ("aarch64", "arm64") else "amd64"
     url = f"https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-{cf_arch}"
-    print(f"[TUNNEL] Mengunduh cloudflared ({cf_arch})...", flush=True)
+    print(f"[TUNNEL] Downloading cloudflared ({cf_arch})...", flush=True)
     with httpx.Client(follow_redirects=True, timeout=60.0) as client:
         with client.stream("GET", url) as resp:
             resp.raise_for_status()
@@ -127,12 +127,12 @@ def run_cloudflare_tunnel(
                     tunnel_proc.terminate()
                 log_file.close()
                 tail = _read_log_tail(log_path)
-                print(f"[TUNNEL] Gagal start (proto={proto}, exit={code}). Log:\n{tail}\n", flush=True)
+                print(f"[TUNNEL] Failed to start (proto={proto}, exit={code}). Log:\n{tail}\n", flush=True)
                 if attempt >= max_attempts:
-                    print(f"[TUNNEL] Berhenti setelah {max_attempts} kali gagal.", flush=True)
+                    print(f"[TUNNEL] Stopping after {max_attempts} failed attempts.", flush=True)
                     break
                 delay, rate_limit_hits = _next_retry_delay(tail, rate_limit_hits)
-                print(f"[TUNNEL] Mencoba ulang dalam {delay:.1f} detik...", flush=True)
+                print(f"[TUNNEL] Retrying in {delay:.1f}s...", flush=True)
                 time.sleep(delay)
                 continue
 
@@ -141,7 +141,7 @@ def run_cloudflare_tunnel(
                 code = tunnel_proc.poll()
                 log_file.close()
                 tail = _read_log_tail(log_path)
-                print(f"[TUNNEL] Putus sesaat setelah aktif (proto={proto}, exit={code}). Retry...\n{tail}\n", flush=True)
+                print(f"[TUNNEL] Dropped shortly after becoming active (proto={proto}, exit={code}). Retry...\n{tail}\n", flush=True)
                 if attempt >= max_attempts:
                     break
                 delay, rate_limit_hits = _next_retry_delay(tail, rate_limit_hits)
@@ -161,22 +161,22 @@ def run_cloudflare_tunnel(
             secure_link = f"{public_url}/?t={session_token}"
             prof_tag = f" [{resolved_key}]" if resolved_key else ""
             print("\n============================================================", flush=True)
-            print(f"ASISTEN KUIS 12.12 — SUMOPOD MULTI-MODEL AI (PROTO: {proto.upper()} | AKTIF)", flush=True)
-            print(f"Profil Aktif: {effective_label}{prof_tag} | Protokol: {proto.upper()}", flush=True)
-            print(f"Buka link aman ini:\n{secure_link}", flush=True)
+            print(f"KUIS SHOPEE 12.12 - MULTI-MODEL AI (PROTO: {proto.upper()} | ACTIVE)", flush=True)
+            print(f"Active Profile: {effective_label}{prof_tag} | Protocol: {proto.upper()}", flush=True)
+            print(f"Open this secure link:\n{secure_link}", flush=True)
             print("============================================================\n", flush=True)
 
             exit_code = tunnel_proc.wait()
             log_file.close()
             tail = _read_log_tail(log_path)
-            print(f"[TUNNEL] Terputus mendadak (exit={exit_code}). Log terakhir:\n{tail}", flush=True)
+            print(f"[TUNNEL] Disconnected unexpectedly (exit={exit_code}). Latest log:\n{tail}", flush=True)
             if attempt >= max_attempts:
-                print("[TUNNEL] Batas restart otomatis tercapai.", flush=True)
+                print("[TUNNEL] Automatic restart limit reached.", flush=True)
                 break
             delay, rate_limit_hits = _next_retry_delay(tail, rate_limit_hits)
-            print(f"[TUNNEL] Memulai ulang tunnel dalam {delay:.1f} detik...", flush=True)
+            print(f"[TUNNEL] Restarting tunnel in {delay:.1f}s...", flush=True)
             time.sleep(delay)
     except KeyboardInterrupt:
         if tunnel_proc and tunnel_proc.poll() is None:
             tunnel_proc.terminate()
-        print("Tunnel & server dihentikan.", flush=True)
+        print("Tunnel & server stopped.", flush=True)

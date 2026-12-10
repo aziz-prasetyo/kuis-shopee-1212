@@ -322,13 +322,13 @@ def create_app(
                 requested = bool(payload.get("night_turbo"))
                 enabled = _set_night_turbo(requested)
                 if requested and not allowed:
-                    note = "Turbo Malam nonaktif otomatis di luar 20:00-08:00 WIB."
-                    msg = "[CONFIG] Turbo Malam: OFF (di luar jendela 20:00-08:00 WIB)"
+                    note = "Night Turbo automatically off outside 20:00-08:00 WIB."
+                    msg = "[CONFIG] Night Turbo: OFF (outside 20:00-08:00 WIB window)"
                 else:
                     msg = (
-                        f"[CONFIG] Turbo Malam: ON ({NIGHT_TURBO_MODEL} untuk TEXT-ONLY)"
+                        f"[CONFIG] Night Turbo: ON ({NIGHT_TURBO_MODEL} for TEXT-ONLY)"
                         if enabled
-                        else "[CONFIG] Turbo Malam: OFF (Stack Standar)"
+                        else "[CONFIG] Night Turbo: OFF (Standard Stack)"
                     )
                 print(msg, flush=True)
                 _emit_route_log(msg, "info")
@@ -342,7 +342,7 @@ def create_app(
                 )
             if "auto_click" in payload:
                 ac_enabled = _set_auto_click(bool(payload.get("auto_click")))
-                ac_msg = f"[CONFIG] Auto-Klik ADB: {'ON' if ac_enabled else 'OFF'}"
+                ac_msg = f"[CONFIG] Auto-Click: {'ON' if ac_enabled else 'OFF'}"
                 print(ac_msg, flush=True)
                 _emit_route_log(ac_msg, "info")
                 event_bus.emit("state", {"auto_click": ac_enabled})
@@ -468,7 +468,7 @@ def create_app(
                 "night_turbo": _get_night_turbo(),
             },
         )
-        msg = f"[RESET] Sesi direset ({reason}): cache & auto-click history dibersihkan."
+        msg = f"[RESET] Session reset ({reason}): cache & auto-click history cleared."
         print(msg, flush=True)
         _emit_route_log(msg, "info")
         return jsonify({"ok": True, "reason": reason}), 200

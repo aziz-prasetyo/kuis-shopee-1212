@@ -6408,7 +6408,7 @@ class QuizSolver:
                 "speak_tts": False,
                 "spectator": False,
                 "next_state": "WAITING_NEXT_QUESTION",
-                "reason": "Kunci jawaban tampil. Menunggu soal berikutnya...",
+                "reason": "Answer key shown. Waiting for the next question...",
                 "ocr_ms": reveal_ms,
                 "llm_ms": 0,
                 "stats": self.get_stats_snapshot(prof_key),
@@ -6495,9 +6495,9 @@ class QuizSolver:
                 session_phase = "POST_QUIZ_ENDED"
         if source == "auto" and session_phase in ("PRE_QUIZ_LOBBY", "POST_QUIZ_ENDED"):
             reason_msg = (
-                "Layar lobi, kuis belum dimulai."
+                "Lobby screen, quiz not started."
                 if session_phase == "PRE_QUIZ_LOBBY"
-                else "Sesi kuis telah berakhir."
+                else "Quiz session finished."
             )
             print(f"[SKIP-0KUOTA] {session_phase} terdeteksi (Guard {ocr_ms}ms)", flush=True)
             out_sess = {
@@ -6529,7 +6529,7 @@ class QuizSolver:
                 "question_no": question_no,
                 "night_turbo": self.is_night_turbo(),
                 "next_state": "WAITING_NEXT_QUESTION",
-                "reason": "Kunci jawaban tampil. Menunggu soal berikutnya...",
+                "reason": "Answer key shown. Waiting for the next question...",
                 "ocr_ms": ocr_ms,
                 "llm_ms": 0,
                 "stats": self.get_stats_snapshot(prof_key),
@@ -6553,7 +6553,7 @@ class QuizSolver:
                 "spectator_stopped": True,
                 "question_no": question_no,
                 "night_turbo": self.is_night_turbo(),
-                "reason": "Mode Penonton dihentikan manual",
+                "reason": "Spectator Mode stopped manually",
                 "stats": self.get_stats_snapshot(prof_key),
             }, 200
 
@@ -6568,7 +6568,7 @@ class QuizSolver:
                 "spectator": is_spectator,
                 "question_no": question_no,
                 "night_turbo": self.is_night_turbo(),
-                "reason": "Kartu siap-siap, menunggu teks pertanyaan...",
+                "reason": "Card getting ready, waiting for question text...",
                 "ocr_ms": ocr_ms,
                 "llm_ms": 0,
                 "stats": self.get_stats_snapshot(prof_key),
@@ -6717,7 +6717,7 @@ class QuizSolver:
                     "spectator": is_spectator,
                     "spectator_paused": bool(is_spectator and self.is_spectator_stopped()),
                     "speak_tts": False,
-                    "reason": "Pre-solve dibatalkan",
+                    "reason": "Pre-solve cancelled",
                     "stats": self.get_stats_snapshot(prof_key),
                 }, 200
             q1_payload = {
@@ -6765,7 +6765,7 @@ class QuizSolver:
                     "speak_tts": False,
                     "ignored": True,
                     "spectator": False,
-                    "reason": "Layar Lobby/Countdown/Transisi",
+                    "reason": "Lobby/Countdown/Transition screen",
                     "stats": self.get_stats_snapshot(prof_key),
                 }, 200
 
@@ -6994,7 +6994,7 @@ class QuizSolver:
                         "cancelled": True,
                         "spectator": True,
                         "spectator_paused": True,
-                        "reason": "Mode Penonton dihentikan manual",
+                        "reason": "Spectator Mode stopped manually",
                         "stats": self.get_stats_snapshot(prof_key),
                     }, 200
                 if ps_res is not None:
@@ -7314,7 +7314,7 @@ class QuizSolver:
                 "is_spectator": True,
                 "spectator_paused": True,
                 "spectator_stopped": True,
-                "reason": "Mode Penonton dihentikan manual",
+                "reason": "Spectator Mode stopped manually",
                 "stats": self.get_stats_snapshot(prof_key),
             }, 200
 
@@ -7409,7 +7409,7 @@ class QuizSolver:
                 "cancelled": True,
                 "spectator": is_spectator,
                 "spectator_paused": bool(is_spectator and self.is_spectator_stopped()),
-                "reason": "Permintaan dibatalkan (Mode Penonton dihentikan)" if is_spectator else "Permintaan dibatalkan",
+                "reason": "Request cancelled (Spectator Mode stopped)" if is_spectator else "Request cancelled",
                 "stats": self.get_stats_snapshot(prof_key),
             }, 200
 

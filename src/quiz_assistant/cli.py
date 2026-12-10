@@ -178,7 +178,7 @@ def format_warmup_banner(
 
     status = "OK" if ok else f"WARN ({_sanitize_status_codes(codes)})"
     return (
-        f"[WARMUP] {status} ({int(ms)}ms) | Saldo: {bal_str} | "
+        f"[WARMUP] {status} ({int(ms)}ms) | Balance: {bal_str} | "
         f"Profile: {profile_key} | Search: {search_mode} | Settle: {int(settle_ms)}ms"
     )
 
@@ -187,7 +187,7 @@ def resolve_bind_port(host: str, requested_port: int) -> int:
     """Validate port availability and allocate an ephemeral port when requested_port == 0."""
     port_num = int(requested_port)
     if not (0 <= port_num <= 65535):
-        raise ValueError(f"Port tidak valid: {port_num}. Gunakan 0 atau 1-65535.")
+        raise ValueError(f"Invalid port: {port_num}. Use 0 or 1-65535.")
 
     bind_addr = (host or "").strip() or "0.0.0.0"
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
@@ -237,7 +237,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         api_key = load_api_key(allow_interactive=True)
     except KeyboardInterrupt:
-        print("\n[STOP] Dibatalkan.", flush=True)
+        print("\n[STOP] Cancelled.", flush=True)
         return 130
     except Exception as exc:
         print(f"[ERROR] {exc}", flush=True)
@@ -258,12 +258,12 @@ def main(argv: list[str] | None = None) -> int:
         except OSError as exc:
             if _is_addr_in_use(exc):
                 print(
-                    f"[ERROR] Port {args.port} sudah dipakai proses lain. "
-                    "Coba lagi dengan --port 5050 (atau --port 0 untuk port otomatis).",
+                    f"[ERROR] Port {args.port} is already in use by another process. "
+                    "Try again with --port 5050 (or --port 0 for an automatic port).",
                     flush=True,
                 )
             else:
-                print(f"[ERROR] Gagal bind {bind_host}:{args.port} ({type(exc).__name__}).", flush=True)
+                print(f"[ERROR] Failed to bind {bind_host}:{args.port} ({type(exc).__name__}).", flush=True)
             return 1
 
         if args.no_warmup:
@@ -303,7 +303,7 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"[SERVER] {mode_tag} | {args.profile} ({prof_label})\n"
             f"[URL]    {local_url}\n"
-            "[INFO]   Tekan Ctrl+C untuk berhenti.",
+            "[INFO]   Press Ctrl+C to stop.",
             flush=True,
         )
 
@@ -322,7 +322,7 @@ def main(argv: list[str] | None = None) -> int:
                     default_profile=args.profile,
                 )
             except KeyboardInterrupt:
-                print("\n[STOP] Server & tunnel dihentikan.", flush=True)
+                print("\n[STOP] Server & tunnel stopped.", flush=True)
             return 0
 
         if args.open:
@@ -330,16 +330,16 @@ def main(argv: list[str] | None = None) -> int:
         try:
             serve_app(app, host=bind_host, port=port)
         except KeyboardInterrupt:
-            print("\n[STOP] Server dihentikan.", flush=True)
+            print("\n[STOP] Server stopped.", flush=True)
         except OSError as exc:
             if _is_addr_in_use(exc):
                 print(
-                    f"[ERROR] Port {port} sudah dipakai proses lain. "
-                    "Coba lagi dengan --port 5050 (atau --port 0 untuk port otomatis).",
+                    f"[ERROR] Port {port} is already in use by another process. "
+                    "Try again with --port 5050 (or --port 0 for an automatic port).",
                     flush=True,
                 )
                 return 1
-            print(f"[ERROR] Gagal menjalankan server ({type(exc).__name__}).", flush=True)
+            print(f"[ERROR] Failed to run server ({type(exc).__name__}).", flush=True)
             return 1
         return 0
     finally:

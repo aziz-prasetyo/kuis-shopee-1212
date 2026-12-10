@@ -479,7 +479,7 @@ def test_balance_calculation_and_flask_routes() -> None:
     # Authorized index, balance, warmup, solve
     r_idx = test_client.get(f"/?t={token}")
     assert r_idx.status_code == 200
-    assert b"Eco-Smart (Murah, Cepat, &amp; Tepat)" in r_idx.data
+    assert b"Eco-Smart (Cheap, Fast, &amp; Accurate)" in r_idx.data
     assert b"Pay-to-Win (D-Day 3-Vendor: G3.8-Flash + GPT-6-Luna + Qwen4-Max)" in r_idx.data
     assert b"searchModeSelect" in r_idx.data
 
@@ -1320,7 +1320,7 @@ def test_strict_two_profiles_and_invalid_profile_raises() -> None:
             cfg.get_profile(invalid_key)
 
     eco = cfg.MODEL_PROFILES["eco_smart"]
-    assert eco["label"] == "Eco-Smart (Murah, Cepat, & Tepat)"
+    assert eco["label"] == "Eco-Smart (Cheap, Fast, & Accurate)"
     assert eco["routing"] == "eco_smart"
     assert eco["payload_preference"] == "text_first"
     assert eco["primary_model"] == "gemini/gemini-3.5-flash-lite"
@@ -6755,7 +6755,7 @@ def test_transition_settle_ms_clamping_server_config_and_masked_frame_stability(
         assert r_idx.status_code == 200
         html_txt = r_idx.data.decode("utf-8")
         assert "500ms" not in html_txt
-        assert "AUTO PENUH (stabilisasi 220ms)" in html_txt
+        assert "FULL AUTO (220ms stabilization)" in html_txt
         assert "const TRANSITION_SETTLE_MS = 220;" in html_txt
         assert "const EFFECTIVE_POLL_MS = 75;" in html_txt
         assert "const REQUIRED_STABLE_FRAMES = 2;" in html_txt
@@ -7455,7 +7455,7 @@ def test_two_phase_frontend_state_machine_and_dedup(monkeypatch) -> None:
             "AWAITING_OPTIONS",
             "evaluateQuestionLock",
             "evaluateOptionsRevealLock",
-            "[SIAP-SIAP | PREDIKSI]",
+            "[GETTING READY | PREDICTION]",
             "lock_q_ms",
             "lock_opt_ms",
             "opt-PRESOLVE",
@@ -8036,7 +8036,7 @@ def test_cli_warmup_banner_no_leakage_and_local_url_auth(monkeypatch, capsys) ->
         search_mode="off",
         settle_ms=220,
     )
-    assert banner_ok == "[WARMUP] OK (123ms) | Saldo: $0.1210 | Profile: eco_smart | Search: off | Settle: 220ms"
+    assert banner_ok == "[WARMUP] OK (123ms) | Balance: $0.1210 | Profile: eco_smart | Search: off | Settle: 220ms"
     for forbidden in ("secret@example.com", "usr_12345", "sk-secret-key", "raw", "email", "api_key"):
         assert forbidden not in banner_ok
 
@@ -8049,7 +8049,7 @@ def test_cli_warmup_banner_no_leakage_and_local_url_auth(monkeypatch, capsys) ->
         search_mode="auto",
         settle_ms=220,
     )
-    assert banner_warn.startswith("[WARMUP] WARN (TimeoutError,502) (45ms) | Saldo: N/A")
+    assert banner_warn.startswith("[WARMUP] WARN (TimeoutError,502) (45ms) | Balance: N/A")
     assert "secret@example.com" not in banner_warn
 
     # 2. Local URL token query matches server.py session auth exactly
@@ -8084,7 +8084,7 @@ def test_cli_warmup_banner_no_leakage_and_local_url_auth(monkeypatch, capsys) ->
     monkeypatch.setattr(cli, "create_app", lambda **kwargs: (_MockApp(), "tok_kbi", MagicMock()))
     rc_kbi = cli.main(["--host", "127.0.0.1", "--port", "0", "--no-warmup"])
     assert rc_kbi == 0
-    assert "[STOP] Server dihentikan." in capsys.readouterr().out
+    assert "[STOP] Server stopped." in capsys.readouterr().out
 
     repo_root = Path(__file__).resolve().parents[1]
     ps1_txt = (repo_root / "scripts" / "scrcpy_quiz.ps1").read_text(encoding="utf-8")
@@ -9334,7 +9334,7 @@ def test_concurrent_phase1_atomic_dedup_and_top_chrome_mask(monkeypatch) -> None
     assert "const yInkStart = 21;" in html_src
     assert 'data.phase === "READY_NO_QUESTION"' in html_src
     assert "inFlightSolve" in html_src
-    assert "Menunggu opsi A-D..." in html_src
+    assert "Waiting for options A-D..." in html_src
 
 
 def test_safe_ocr_crop_eliminates_tiny_and_border_hairline_strips(monkeypatch) -> None:
@@ -9496,9 +9496,9 @@ def test_blue_selection_vs_answer_key_reveal_and_pill_stillness(monkeypatch) -> 
     assert obs_rev["trigger"] is False and obs_rev["card_state"] == "WAITING_NEXT_QUESTION"
 
     html_txt = (Path(__file__).resolve().parents[1] / "src" / "quiz_assistant" / "templates" / "index.html").read_text(encoding="utf-8")
-    assert "Selesai dijawab, menunggu kunci jawaban..." in html_txt
-    assert "Opsi sudah dipilih, menunggu kunci jawaban..." in html_txt
-    assert "Kunci jawaban tampil. Menunggu soal berikutnya..." in html_txt
+    assert "Answered, waiting for the answer key..." in html_txt
+    assert "Option selected, waiting for the answer key..." in html_txt
+    assert "Answer key shown. Waiting for the next question..." in html_txt
 
 
 def test_dashscope_param_mutual_exclusion_starvation_guard_and_joke_hedge_fresh_socket(monkeypatch) -> None:
@@ -10064,9 +10064,9 @@ def test_tunnel_banner_and_429_progressive_backoff(capsys) -> None:
     # 2. Startup banner displays SUMOPOD MULTI-MODEL AI & active profile (never legacy name)
     from pathlib import Path
     t_src = (Path(__file__).resolve().parents[1] / "src" / "quiz_assistant" / "tunnel.py").read_text(encoding="utf-8")
-    assert "ASISTEN KUIS 12.12 — SUMOPOD MULTI-MODEL AI" in t_src
+    assert "KUIS SHOPEE 12.12 - MULTI-MODEL AI" in t_src
     assert "DEEPSEEK V4.1" not in t_src
-    assert "Profil Aktif:" in t_src
+    assert "Active Profile:" in t_src
 
 
 def test_session_lifecycle_pre_quiz_lobby_and_post_quiz_ended(monkeypatch) -> None:
@@ -10119,8 +10119,8 @@ def test_session_lifecycle_pre_quiz_lobby_and_post_quiz_ended(monkeypatch) -> No
     html = (Path(__file__).resolve().parents[1] / "src" / "quiz_assistant" / "templates" / "index.html").read_text(encoding="utf-8")
     assert 'let sessionState = "PRE_QUIZ_LOBBY"' in html
     assert 'if (sessionState !== "QUIZ_ACTIVE"' in html
-    assert "Kuis belum dimulai (Lobi)." in html
-    assert "SESI KUIS SELESAI" in html
+    assert "Quiz not started (Lobby)." in html
+    assert "QUIZ SESSION FINISHED" in html
 
 
 def test_dynamic_card_snapping_hm_scoping_and_antistall_watchdogs() -> None:
@@ -10582,11 +10582,11 @@ def test_frontend_no_manual_fallback_scrcpy_guard_and_unified_viewport() -> None
     assert "(autoCardToggle.checked && detectedCardBox === null)" in html
     # 2. scrcpy compliance guard + warnings exist
     assert "scrcpyWarningBanner" in html
-    assert "Peringatan scrcpy: Ukuran jendela terlalu kecil" in html
-    assert "Peringatan scrcpy: Rasio layar HP tidak sesuai" in html
+    assert "Screen warning: window too small" in html
+    assert "Screen warning: phone aspect ratio mismatch" in html
     # 3. Spectator detection badge + MASK PENONTON overlay exist
-    assert "Mode Penonton" in html
-    assert "MASK PENONTON" in html
+    assert "Spectator Mode" in html
+    assert "SPECTATOR MASK" in html
     # 4. Unified full-height Active Android Screen upload (no y=14%..82% pre-crop mismatch)
     assert "const sx = vp.x;" in html and "const sy = vp.y;" in html
     assert "card_box: cardBoxPayload" in html
@@ -10700,7 +10700,7 @@ def test_spectator_stopped_contract_and_zero_loop_frontend_latch(monkeypatch) ->
         client.close()
 
     html = (Path(__file__).resolve().parents[1] / "src" / "quiz_assistant" / "templates" / "index.html").read_text(encoding="utf-8")
-    assert "Mode Penonton dihentikan. Tekan Start untuk lanjut (0 Kuota)." in html
+    assert "Spectator Mode stopped. Press Start to resume (0 quota)." in html
     assert "detectedCardBox.hasBlueTimerBar && detectedCardBox.topPct < 29.5" in html
     assert "activeRecoveryTicks >= 4" in html
 
@@ -11033,9 +11033,9 @@ def test_index_html_spectator_latch_cadangan_and_micro_pills() -> None:
 
     html = (Path(__file__).resolve().parents[1] / "src" / "quiz_assistant" / "templates" / "index.html").read_text(encoding="utf-8")
     assert "let sessionSpectatorMode = false;" in html
-    assert "Mode Penonton" in html
+    assert "Spectator Mode" in html
     assert "hasVisibleOptions" in html
-    assert "(Cadangan AI)" in html
+    assert "(AI Backup)" in html
 
 
 def test_mask_timer_bottom_strictly_above_question_first_ink() -> None:
@@ -11998,11 +11998,11 @@ def test_sse_events_endpoint_and_redesigned_ui_invariants(monkeypatch) -> None:
         sse_body = r_ev.get_data(as_text=True)
         assert "event: state" in sse_body
         assert "event: log" in sse_body
-        assert "Turbo Malam: ON" in sse_body
+        assert "Night Turbo: ON" in sse_body
 
         r_reconn = tc.get(f"/events?once=1&since=9999&t={tok}")
         assert r_reconn.status_code == 200
-        assert "Turbo Malam: ON" not in r_reconn.get_data(as_text=True)
+        assert "Night Turbo: ON" not in r_reconn.get_data(as_text=True)
 
         html_rendered = tc.get(f"/?t={tok}").get_data(as_text=True)
         for token in (
@@ -12116,7 +12116,7 @@ def test_night_turbo_time_gating_and_ui_craft(monkeypatch) -> None:
         assert solver.is_night_turbo() in (True, False)
 
     html_src = (Path(__file__).resolve().parents[1] / "src" / "quiz_assistant" / "templates" / "index.html").read_text(encoding="utf-8")
-    assert "Asisten Kuis Shopee 12.12" in html_src
+    assert "Kuis Shopee 12.12 Assistant" in html_src
     assert 'id="questionProgressBar"' in html_src
     assert 'id="btnTestVoice"' in html_src
     assert 'id="termAllBtn"' in html_src
@@ -12139,16 +12139,16 @@ def test_night_turbo_time_gating_and_ui_craft(monkeypatch) -> None:
     assert 'w-[118px] px-3 shrink-0' in html_src
     assert "healthBadge.textContent = `TLS " not in html_src
     assert 'id="shareHintAlert"' in html_src
-    assert "Klik Pilih Layar HP, lalu parkir kursor di luar jendela HP." in html_src
+    assert "Click Select Phone Screen, then park the cursor outside the phone window." in html_src
     assert 'fill="currentColor"' in html_src and '<circle cx="12" cy="12" r="10"/>' in html_src
     assert 'id="toastContainer"' in html_src
     assert "function showToast(" in html_src
-    assert 'showToast(`Soket TLS hangat' in html_src
-    assert 'showToast("Gagal akses layar: "' in html_src
+    assert 'showToast(`TLS socket warm' in html_src
+    assert 'showToast("Failed to access screen: "' in html_src
     assert '<div class="inline-flex items-center gap-1.5">' in html_src
     assert "qwen3-max-preview" not in html_src
     assert "function renderIdleResponseState(" in html_src
-    assert "SIAP MENJAWAB" in html_src and "MEMANTAU LAYAR" in html_src
+    assert "READY TO ANSWER" in html_src and "MONITORING SCREEN" in html_src
     assert "#letterBox:empty" not in html_src
     assert "—" not in html_src
     assert "&mdash;" not in html_src
@@ -12160,8 +12160,8 @@ def test_night_turbo_time_gating_and_ui_craft(monkeypatch) -> None:
     assert 'id="btnSpectatorStart" class="w-[144px] h-9 inline-flex items-center justify-center gap-2 shrink-0 whitespace-nowrap' in html_src
     assert "Mode Penonton dihentikan paksa" not in html_src
     assert "function renderSpectatorPausedState(" in html_src
-    assert "PEMANTAUAN DIJEDA" in html_src
-    assert "MODE PENONTON" in html_src
+    assert "MONITORING PAUSED" in html_src
+    assert "SPECTATOR MODE" in html_src
     assert "function setPhaseIndicator(" in html_src
     assert 'id="heroPhasePing"' not in html_src
     assert 'id="heroPhaseDot" class="w-2.5 h-2.5 rounded-full shrink-0' in html_src
@@ -12995,18 +12995,18 @@ def test_active_cv_mask_gate_opt_a_anchor_no_tools_haiku_floor_and_dynamic_phase
         app, tok, _ = create_app(solver=solver)
         rendered = app.test_client().get(f"/?t={tok}").get_data(as_text=True)
         for phrase in (
-            "SIAP MENJAWAB",
-            "MEMANTAU LAYAR",
-            "MODE PENONTON",
-            "PEMANTAUAN DIJEDA",
-            "MENGANALISIS SOAL",
-            "PREDIKSI SIAP",
-            "MENCARI JAWABAN",
-            "TERJAWAB",
-            "PERLU CEK",
-            "OPSI DIPILIH",
-            "KUNCI TAMPIL",
-            "KUIS SELESAI",
+            "READY TO ANSWER",
+            "MONITORING SCREEN",
+            "SPECTATOR MODE",
+            "MONITORING PAUSED",
+            "ANALYZING QUESTION",
+            "PREDICTION READY",
+            "SEARCHING FOR ANSWER",
+            "ANSWERED",
+            "NEEDS CHECK",
+            "OPTION SELECTED",
+            "KEY SHOWN",
+            "QUIZ FINISHED",
             "function detectSpectatorLockBanner(",
             "borderTopColor",
         ):
@@ -13420,8 +13420,8 @@ def test_practice_mode_detection_geometry_and_ui(monkeypatch):
     # 4. Header 5-question progress + Mode Latihan badge + lobby auto-reset UI hooks + zero em-dash
     html_src = tc.get(f"/?t={tok}").get_data(as_text=True)
     assert "getTotalQuestions" in html_src
-    assert "Mode Latihan" in html_src
-    assert "Latihan selesai, kembali ke lobi. Siap mulai sesi baru." in html_src
+    assert "Practice Mode" in html_src
+    assert "Practice finished, back to lobby. Ready for a new session." in html_src
     assert "\u2014" not in html_src
 
 
