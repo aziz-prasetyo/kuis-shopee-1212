@@ -836,7 +836,7 @@ def clean_ocr_edge_artifacts(text: str) -> str:
     if not s:
         return ""
     # Strip stray leading/trailing punctuation bursts (preserve valid quotes, brackets, signed numbers +-digit, ?, !, ..., …, %, etc.)
-    s = re.sub(r"^(?:[,.;:~\u2014\u2013_|\\/`^]+|[-+=*](?=[\s,.;:~\-\u2014\u2013_|\\/=+*`^]))\s*", "", s).strip()
+    s = re.sub(r"^(?:[,.;:~\u2014\u2013_|\\/`^\u00bb\u2022\u00b7]+|[-+=*](?=[\s,.;:~\-\u2014\u2013_|\\/=+*`^]))\s*", "", s).strip()
     s = re.sub(r"(?<!\.\.)[,;:~\-\u2014\u2013_|\\/=+*`^]+$", "", s).strip()
     # Strip leading/trailing low-signal speck token (e.g. 'e@e', 'eee')
     s = re.sub(r"^(?:[A-Za-z]?@[A-Za-z0-9@]*|([a-z])\1{2,})\s+", "", s).strip()
@@ -868,6 +868,22 @@ def clean_ocr_edge_artifacts(text: str) -> str:
         m_trail = re.search(r"\s+([A-Za-z0-9.]{1,4})$", s)
         if m_trail and _is_garbage_frag(m_trail.group(1)) and len(s[: m_trail.start()].strip()) >= 12:
             s = s[: m_trail.start()].strip()
+        # Leading digit-burst / symbol-mixed confetti before a capitalized sentence start
+        # (preserves acronyms and numbers that belong to an equation or list).
+        m_lead2 = re.match(r"^([A-Za-z0-9][A-Za-z0-9.\-]{0,3})\s+(?=[A-Z\u00c0-\u00de])", s)
+        if m_lead2:
+            tok2 = m_lead2.group(1)
+            plain2 = tok2.strip(".")
+            if plain2.isdigit() and len(plain2) >= 2:
+                s = s[m_lead2.end() :].strip()
+            elif any(c.isdigit() for c in plain2) and not re.fullmatch(r"[A-Z]{2,4}", tok2):
+                s = s[m_lead2.end() :].strip()
+        # Trailing junk token after terminal punctuation (... ? !).
+        m_trail2 = re.search(r"([?!.])\s+([A-Za-z0-9.\-]{1,5})$", s)
+        if m_trail2:
+            tail2 = m_trail2.group(2)
+            if any(c.isdigit() for c in tail2) or (len(tail2) <= 2 and not tail2.isalpha()):
+                s = s[: m_trail2.start(1) + 1].strip()
     return s
 
 
@@ -1315,6 +1331,14 @@ def _detect_math_word_risk(question_text: str) -> str | None:
     if not flat or _TRIVIAL_BARE_ARITH_RE.match(flat):
         return None
     flat = re.sub(r"^\s*(?:q\s*:\s*)?\d{1,2}\s+(?=[A-Z\u00C0-\u00DF])", "", flat)
+    m_expr = re.search(r"\d+(?:[.,]\d+)?\s*[+\-\u2212*\u00d7\u00f7/]\s*\d+(?:[.,]\d+)?", flat)
+    if m_expr:
+        _residual = flat[: m_expr.start()] + " " + flat[m_expr.end() :]
+        _resid_words = re.findall(r"[A-Za-z]{2,}", _residual.lower())
+        if len(_resid_words) >= 3 or re.search(
+            r"\b(?:digit|kode|hasil dari|dikali|dikalikan|dibagi|dikurangi|ditambah)\b", flat, re.I
+        ):
+            return "math_word:expr"
     m_frac = _FRAC_OR_UNIT_CUE_RE.search(flat)
     m_cue = _MATH_WORD_CUE_RE.search(flat) or m_frac
     if not m_cue:
@@ -1564,6 +1588,7 @@ class StructuredCardOCR:
     session_phase: str = ""
     embedded_graphic: bool = False
     ambiguous_math_symbol: bool = False
+    needs_math_vision: bool = False
     q_reused: bool = False
     q_mad: float | None = None
     session_mode: str = "ACTIVE"
@@ -1739,13 +1764,26 @@ def build_exclusion_search_query(question_text: str, options: dict[str, str] | N
 
 
 def _strip_leaked_next_option_prefix(val: str, next_letter: str, next_text: str) -> str:
-    """Strip a trailing leaked next-option fragment when it duplicates the next option's text."""
+    """Strip a trailing leaked next-option fragment when it duplicates the next option's text.
+
+    Handles both a clean next badge (`` B. <text>``) and a corrupted 1-2 char badge
+    misread (`` b <text>`` / `` 8 <text>``) by also matching the tail against the next
+    option's full text.
+    """
     s = str(val or "").strip()
     nxt = str(next_text or "").strip()
     if not s or not nxt:
         return s
     pat = rf"\s+{re.escape(next_letter)}[._:\s]+{re.escape(nxt[:14])}.*$"
-    return re.sub(pat, "", s, flags=re.I | re.S).strip()
+    stripped = re.sub(pat, "", s, flags=re.I | re.S).strip()
+    if stripped != s:
+        return stripped
+    m_tail = re.match(r"^(.*?)\s+([A-Za-z0-9_]{1,2})\s+(.+)$", s, flags=re.S)
+    if m_tail:
+        tail = m_tail.group(3).strip()
+        if tail.lower() == nxt.lower() or (len(tail) >= 4 and nxt.lower().startswith(tail.lower())):
+            return m_tail.group(1).strip()
+    return s
 
 
 def _is_dense_or_arithmetic_question(crop_rgb: Image.Image, text_hint: str = "") -> bool:
@@ -1769,6 +1807,32 @@ def _is_dense_or_arithmetic_question(crop_rgb: Image.Image, text_hint: str = "")
         elif not flg:
             in_band = False
     return bands >= 3
+
+
+def _estimate_question_lines(crop_rgb: Image.Image) -> tuple[int, float]:
+    """Estimate (ink line-band count, median line height px) inside a QUESTION BLOCK crop."""
+    try:
+        gray = np.asarray(crop_rgb.convert("L"), dtype=np.float32)
+    except Exception:
+        return 0, 0.0
+    if gray.ndim != 2 or gray.size == 0:
+        return 0, 0.0
+    bg = float(np.percentile(gray, 85))
+    row_ink = (gray < (bg - 18.0)).mean(axis=1) > 0.015
+    heights: list[int] = []
+    band_start: int | None = None
+    for yi, flg in enumerate(row_ink):
+        if flg and band_start is None:
+            band_start = yi
+        elif not flg and band_start is not None:
+            heights.append(yi - band_start)
+            band_start = None
+    if band_start is not None:
+        heights.append(len(row_ink) - band_start)
+    heights = [hh for hh in heights if hh >= 3]
+    if not heights:
+        return 0, 0.0
+    return len(heights), float(np.median(heights))
 
 
 _ARITH_OP_PATTERN_RE = re.compile(r"(\d+(?:[.,]\d+)?)\s*([+\-\u2212xX*/:\u00f7%])\s*(\d+(?:[.,]\d+)?)")
@@ -2040,6 +2104,9 @@ def classify_card_risk(
         playful_tag = detect_playful_superlative_riddle(q_clean)
         if playful_tag:
             return True, playful_tag
+        excl_cue = detect_exclusion_cue(q_clean)
+        if excl_cue:
+            return True, f"exclusion_odd_one_out:{excl_cue}"
         m_ltrans = _LYRIC_TRANSLATION_RE.search(q_clean)
         if m_ltrans:
             cue = re.sub(r"\s+", " ", m_ltrans.group(0).lower()).strip()[:24]
@@ -2080,9 +2147,6 @@ def classify_card_risk(
         if m_niche:
             cue = re.sub(r"\s+", " ", m_niche.group(0).lower()).strip()[:24]
             return True, f"niche_local_trivia:{cue}"
-        excl_cue = detect_exclusion_cue(q_clean)
-        if excl_cue:
-            return True, f"exclusion_odd_one_out:{excl_cue}"
         m_kw = _RISK_KW_RE.search(re.sub(r"\s+", " ", combined_clean).strip())
         if m_kw:
             kw_label = re.sub(r"\s+", " ", m_kw.group(0).lower()).strip()
@@ -2128,6 +2192,9 @@ def classify_card_risk(
     playful_tag = detect_playful_superlative_riddle(q_only_flat)
     if playful_tag:
         return True, playful_tag
+    excl_cue = detect_exclusion_cue(q_only_flat)
+    if excl_cue:
+        return True, f"exclusion_odd_one_out:{excl_cue}"
     m_lyr = _LYRIC_POP_CUE_RE.search(flat_cleaned)
     if m_lyr:
         cue = re.sub(r"\s+", " ", m_lyr.group(0).lower()).strip()[:24]
@@ -2170,9 +2237,6 @@ def classify_card_risk(
         cue = re.sub(r"\s+", " ", m_niche.group(0).lower()).strip()[:24]
         return True, f"niche_local_trivia:{cue}"
 
-    excl_cue = detect_exclusion_cue(q_only_flat)
-    if excl_cue:
-        return True, f"exclusion_odd_one_out:{excl_cue}"
 
     m_kw = _RISK_KW_RE.search(flat_cleaned)
     if m_kw:
@@ -2402,6 +2466,10 @@ def _preprocess_ocr_strip(
     cmin = arr_rgb.min(axis=2)
     delta = cmax - cmin
     confetti_mask = (delta.astype(np.int32) * 255 >= 55 * np.maximum(1, cmax.astype(np.int32))) & (cmax >= 90)
+    # Chromatic confetti whitening (Tesseract input only; original RGB stays untouched for Vision/emoji):
+    # question/option text is dark neutral ink (chroma < 26), so any strongly chromatic pixel is noise.
+    confetti_mask |= (delta >= 26) & (cmax >= 50)
+    confetti_mask |= (delta >= 14) & (cmax >= 200)
     if (not is_option) and cw_c >= 100 and ch_c >= 12:
         # Whiten only faint light/colored edge noise at outer 2% L/R margins without ever erasing dark text ink
         trim_x = max(1, int(round(cw_c * 0.02)))
@@ -2526,10 +2594,11 @@ def refine_option_text_crop(
             x0 = min(x0, fb[0])
         x0 = max(0, min(w - 12, x0))
         x1 = fb[2] if fb is not None else w
-        if fb is not None and (fb[3] - fb[1]) > 10:
+        if fb is not None and (fb[3] - fb[1]) > 12:
             y0, y1 = fb[1] + 2, fb[3] - 2
         else:
-            y0, y1 = (3, h - 3) if h > 14 else (1, h - 1)
+            _trim = max(2, int(round(h * 0.08))) if h > 16 else 1
+            y0, y1 = (_trim, h - _trim) if h > 2 * _trim + 6 else (1, h - 1)
         if (x1 - x0) >= 10 and (y1 - y0) >= 6:
             return rgb.crop((x0, y0, x1, y1))
     if fb is not None:
@@ -2537,7 +2606,8 @@ def refine_option_text_crop(
         y0 = min(fy0 + 2, fy1 - 6) if fy1 - fy0 > 10 else fy0
         y1 = max(y0 + 6, fy1 - 2) if fy1 - fy0 > 10 else fy1
         return rgb.crop((fx0, y0, fx1, y1))
-    y0, y1 = (3, h - 3) if h > 14 else (0, h)
+    _trim_fb = max(2, int(round(h * 0.08))) if h > 16 else 0
+    y0, y1 = (_trim_fb, h - _trim_fb) if h > 2 * _trim_fb + 6 else (0, h)
     x0 = int(w * 0.14)
     if w - x0 < 12:
         x0 = max(0, w - 12)
@@ -2706,6 +2776,14 @@ def extract_structured_card_ocr(
             ambiguous_math_symbol = False
             if _ARITH_OP_PATTERN_RE.search(raw_q_txt or ""):
                 raw_q_txt, ambiguous_math_symbol = _correct_arithmetic_operators(q_crop, raw_q_txt)
+            _line_count, _median_line_h = _estimate_question_lines(q_crop)
+            needs_math_vision = bool(
+                ambiguous_math_symbol
+                or (
+                    (_line_count >= 3 or _median_line_h < 30)
+                    and re.search(r"\d+(?:[.,]\d+)?\s*[+\-\u2212*\u00d7\u00f7/]\s*\d+(?:[.,]\d+)?", raw_q_txt or "")
+                )
+            )
 
             _, opts = extract_ocr_question_and_options(raw_b2_txt, options_only=True)
             # Upward expansion recovery (<50ms): if Option A missing or A==B or <4 distinct options, expand Block-2 upward +12% of card_h
@@ -2827,6 +2905,7 @@ def extract_structured_card_ocr(
                 session_phase=session_phase,
                 embedded_graphic=emb_graphic,
                 ambiguous_math_symbol=bool(ambiguous_math_symbol),
+                needs_math_vision=bool(needs_math_vision),
                 q_reused=q_reused,
                 q_mad=reused_q_mad,
                 session_mode=card_mode,

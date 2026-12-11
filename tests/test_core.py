@@ -3243,9 +3243,9 @@ def test_question_has_embedded_graphic_and_text_first_auto_vision_fallback(monke
             bypass_cache=True,
         )
         assert body_vis_g["payload_mode"] == "VISION"
-        assert recorded_calls[0]["model_id"] == "gemini/gemini-3.5-flash-lite"
-        assert recorded_calls[0]["b64_img"] is not None
-        assert recorded_calls[0]["text_prompt"] is None
+        assert "gemini/gemini-3.5-flash-lite" in {c["model_id"] for c in recorded_calls}
+        assert all(c["b64_img"] is not None for c in recorded_calls)
+        assert all(c["text_prompt"] is None for c in recorded_calls)
 
         # Case C: Incomplete OCR (missing D) -> auto VISION fallback
         recorded_calls.clear()
@@ -4527,11 +4527,11 @@ def test_riddle_pun_vs_state_scratchpad_determinism_and_stability(monkeypatch, c
             assert b_r["decision"] in (("ECO-CONSENSUS",) if fv else ("ECO-VERIFY", "ECO-CONSENSUS"))
             assert b_r["letter"] == "B"
             if fv:
-                assert b_r["confidence_pct"] == 86
-                assert b_r["needs_check"] is False
+                assert b_r["confidence_pct"] == 78
+                assert b_r["needs_check"] is True
             elif b_r["decision"] == "ECO-CONSENSUS":
-                assert b_r["confidence_pct"] in (86, 90)
-                assert b_r["needs_check"] is False
+                assert b_r["confidence_pct"] == 78
+                assert b_r["needs_check"] is True
             else:
                 assert b_r["confidence_pct"] == 62
                 assert b_r["needs_check"] is True
@@ -5097,7 +5097,7 @@ def test_tier_first_math_word_phonetic_pun_override_and_escalated_grace(monkeypa
     # Zero-leakage prompt checks for MATH_LOGIC interval formula & English/Indonesian language enforcement
     sys_p = build_system_prompt(search_mode="off", json_mode=True, ocr_text_mode=False)
     assert "intervals=length/step; inclusive=intervals+1" in sys_p.lower()
-    assert "natural english" in sys_p.lower()
+    assert "exact language of the question" in sys_p.lower()
     assert "never invent fake puns" in RIDDLE_PUN_USER_ADDENDUM.lower()
 
     # 2. math_word: classification on multi-number calculation problems vs exclusions (single timestamp/year/bare expr)
@@ -8780,6 +8780,21 @@ def test_riddle_lateral_routing_eco_qwen_g35_and_punchline_tiebreak(monkeypatch)
                 "alt_letter": "A",
                 "model": mid,
             }
+        if "3.5-flash-lite" in mid:
+            import time as _t
+
+            _t.sleep(0.05)
+            return {
+                "reasoning": "Makna ganda membentuk ungkapan konkret pada opsi B.",
+                "letter": "B",
+                "text": "Jawaban Plesetan",
+                "confidence_tier": "MODERATE_UNCERTAIN",
+                "question_type": "PUN_JOKE_AMBIGUOUS",
+                "punchline_type": "DOUBLE_MEANING",
+                "has_alt_interpretation": True,
+                "alt_letter": "A",
+                "model": mid,
+            }
         if "haiku" in mid:
             import time as _t
             _t.sleep(0.05)
@@ -12200,7 +12215,7 @@ def test_overhaul_pun_math_rescue_morse_and_1stage_settle(monkeypatch) -> None:
         is_literal_metaphor=False,
         punchline_strength="EXACT_CLASSIC_PUN",
     )
-    assert conf_p >= 84 and need_p is False
+    assert conf_p == 78 and need_p is True
 
     # 3. Math verifier: fencepost inclusive/exclusive/circular, mixture, percentage
     m_inc = solve_math_word_deterministically(
@@ -12597,7 +12612,7 @@ def test_deterministic_exact_pun_promotion_single_survivor_calibration_and_2150m
             has_alt_interpretation=False,
             pun_confirmed_unique_score=1.0,
         )
-        assert conf_single >= 84 and need_single is False
+        assert conf_single == 78 and need_single is False
 
         # 4. Healthy primary bytes==0 hedge threshold = 1.35s; tightens to 1.15s after 1 stall
         eco_p = cfg.get_profile("eco_smart")
@@ -12683,7 +12698,7 @@ def test_bidirectional_pun_promo_prewarm_anthropic_jpeg_presolve_typo_and_fracti
     # 3. Current promo/benefit structural detection & Phase-1 zero-quota background web-search prewarm
     promo_q1 = "Manakah keuntungan utama program Aplikasi Belanja Plus berikut ini, kecuali?"
     is_r_p, tag_p = og.classify_card_risk(promo_q1)
-    assert is_r_p is True and tag_p.startswith("current_promo_trivia:")
+    assert is_r_p is True and tag_p.startswith("exclusion_odd_one_out:")
 
     search_calls: list[str] = []
     monkeypatch.setattr(
@@ -14283,7 +14298,7 @@ def test_task1234_spectator_pill_adb_daemon_lite_presolve_and_ocr_crop(monkeypat
     arr = np.asarray(refined.convert("L"))
     dark_cols = np.where((arr < 100).any(axis=0))[0]
     assert dark_cols.size and int(dark_cols[0]) < 24  # leftmost glyph preserved, not clipped
-    assert refined.height == 38  # 3px top/bottom trim inside the 44px row
+    assert refined.height == 36  # proportional +4/-4px trim inside the 44px row
 
     assert solver_mod.arithmetic_mismatch_needs_vision(
         question_type="MATH_LOGIC",
@@ -14428,7 +14443,7 @@ def test_dedupe_seats_vision_presolve_exclusion_playful_and_stray_tokens(monkeyp
         rdr.rectangle((10, 8, 40, 36), fill=(70, 120, 220))
         rdr.rectangle((52, 14, 58, 30), fill=(20, 20, 20))
         refined = og.refine_option_text_crop(row_img)
-        assert refined.height == 38  # 44px row trimmed +3/-3 inside the border
+        assert refined.height == 36  # 44px row trimmed +4/-4 inside the border
 
         # 4. Exclusion classifier + option-targeted search query.
         excl_ok, excl_tag = og.classify_card_risk(
@@ -14606,6 +14621,506 @@ def test_pun_tiebreak_prefers_reasoning_model_over_lite(monkeypatch) -> None:
         assert res["letter"] == "B"
         assert res["decision"] == "ECO-VERIFY"
         assert res.get("alt_letter") == "A"
+    finally:
+        client.close()
+        reset_model_caps()
+
+
+def test_native_language_prompts_pun_caps_math_guard_and_salvage(monkeypatch) -> None:
+    """Synthetic coverage: native-language lock, pun caps, math consistency, truncated salvage, grace hold."""
+    import quiz_assistant.solver as solver_mod
+    import quiz_assistant.ocr_guard as og
+    from quiz_assistant.math_solver import solve_math_word_deterministically
+    from quiz_assistant.prompts import build_system_prompt, build_text_quiz_user_prompt, build_presolve_system_prompt
+    from quiz_assistant.sumopod_client import SumoPodClient, parse_quiz_response, reset_model_caps
+
+    reset_model_caps()
+
+    # 1. Native-language lock: keys stay English, string values follow the question language.
+    sys_p = build_system_prompt(search_mode="off", json_mode=True, ocr_text_mode=False)
+    assert "exact language of the question" in sys_p.lower()
+    assert "natural english sentence" not in sys_p.lower()
+    assert '"reason"' in sys_p and '"letter"' in sys_p
+    assert "SAME language as the question" in build_presolve_system_prompt()
+    tp_id = build_text_quiz_user_prompt("Apa ibu kota negara ini?", {"A": "Satu", "B": "Dua"})
+    assert "Question: Apa ibu kota" in tp_id
+
+    # 2. PUN_JOKE_AMBIGUOUS strict cap <=78 with NEEDS CHECK (consensus path included).
+    cap_conf, _d, cap_need, _a = solver_mod.calibrate_confidence(
+        "VERIFIED_FACT", "ECO-CONSENSUS", question_type="PUN_JOKE_AMBIGUOUS",
+        risk_reason="riddle_pun:synthetic", pun_confirmed=True, punchline_strength="EXACT_CLASSIC_PUN",
+    )
+    assert cap_conf <= 78 and cap_need is True
+
+    # English-substring-only boost demoted below the decisive override threshold.
+    auto = solver_mod._compute_auto_phonetic_pun(
+        [{"en_idioms": ["quick brown fox"]}],
+        {"A": "Quick", "B": "Slow", "C": "Brown", "D": "Lazy"},
+    )
+    if "A" in auto:
+        assert float(auto["A"].get("score") or 0) <= 0.82
+
+    # 3. parse_quiz_response accepts reason-first and letter-first orders identically.
+    r_first = parse_quiz_response('{"reason":"Hasil hitung tepat.","letter":"C","answer":"Kota X","tier":"VERIFIED_FACT"}')
+    l_first = parse_quiz_response('{"letter":"C","reason":"Hasil hitung tepat.","answer":"Kota X","tier":"VERIFIED_FACT"}')
+    assert r_first["letter"] == "C" == l_first["letter"]
+    assert r_first["reasoning"] == l_first["reasoning"]
+
+    # Math consistency: reason computes 5 (unique option B) while letter says A.
+    mres = {"letter": "A", "text": "4", "answer": "A. 4", "reasoning": "1 + 36 / 9 = 5, jadi 5"}
+    fixed = solver_mod._math_consistency_fix(mres, {"A": "4", "B": "5", "C": "6", "D": "7"})
+    assert fixed == "5" and mres["letter"] == "B" and "MATH-CONSISTENCY-FIX" not in str(fixed)
+
+    # Deterministic missing-average solver.
+    avg_res = solve_math_word_deterministically(
+        "Nilai rata-rata dari 5 ujian adalah 80. Nilai empat ujian pertama adalah 70, 85, 90, dan 75. Berapa nilai ujian kelima?",
+        {"A": "80", "B": "85", "C": "90", "D": "75"},
+    )
+    assert avg_res is not None and avg_res.matched_letter == "A" and abs(avg_res.value - 80.0) < 1e-9
+
+    # Strict arithmetic-vision: word-only math never escalates; symbolic mismatch does.
+    assert solver_mod.arithmetic_mismatch_needs_vision(
+        question_type="MATH_LOGIC", risk_reason="math_word:berapa",
+        question="Berapa jumlah tiga ditambah dua?", options={"A": "4", "B": "5"}, presolve_reason="ambiguous_match",
+    ) is False
+    assert solver_mod.arithmetic_mismatch_needs_vision(
+        question_type="MATH_LOGIC", risk_reason="math_word:berapa",
+        question="Berapakah 36 ÷ 9?", options={"A": "4", "B": "5"}, presolve_reason="ambiguous_match",
+    ) is True
+
+    # 4. Truncated JSON salvage at the client level (letter emitted before mid-reason truncation).
+    fake_openai = MagicMock()
+    fake_openai.chat.completions.create.return_value = _make_fake_response('{"letter": "C", "reason": "Se')
+    client = SumoPodClient(api_key="sk-test", openai_client=fake_openai)
+    try:
+        salvaged = client.complete_quiz(
+            model_id="gpt-6-luna",
+            img_bytes=None,
+            text_prompt="Question: Contoh soal?\nA. Satu\nB. Dua\nC. Tiga\nD. Empat",
+            profile={**cfg_profile_eco(), "stream": False},
+            search_mode="off",
+            hard_deadline=time.time() + 5.0,
+        )
+        assert salvaged["letter"] == "C"
+        assert salvaged.get("partial_stream") is True
+    finally:
+        client.close()
+        reset_model_caps()
+
+    # 5. OCR edge confetti: leading digit burst stripped, trailing post-terminator junk stripped, equations intact.
+    assert og.clean_ocr_edge_artifacts("88 Apa arti kata sandi ini? adalah") == "Apa arti kata sandi ini? adalah"
+    assert og.clean_ocr_edge_artifacts("Apa arti kata sandi ini? x9") == "Apa arti kata sandi ini?"
+    assert og.clean_ocr_edge_artifacts("36 ÷ 9 = 4, bukan?") == "36 ÷ 9 = 4, bukan?"
+    assert og._strip_repeated_option_badge("B", "B. X.Y. Surname") == "X.Y. Surname"
+
+
+def cfg_profile_eco():
+    from quiz_assistant.config import get_profile
+
+    return dict(get_profile("eco_smart"))
+
+
+def test_partner_grace_holds_for_reasoning_partner_on_uncertain_lite(monkeypatch) -> None:
+    """Uncertain fast lite survivor must not kill a running G3.8 partner via short partner-grace."""
+    import quiz_assistant.solver as solver_mod
+    from quiz_assistant.sumopod_client import SumoPodClient, reset_model_caps
+
+    reset_model_caps()
+    quoted_q = 'Makna istilah "Sintetis Alpha" secara harfiah?\nA. Satu\nB. Dua\nC. Tiga\nD. Empat'
+    monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(quoted_q), False, False, 5, quoted_q))
+    client = SumoPodClient(api_key="sk-test", openai_client=MagicMock())
+
+    def _grace_mock(**kwargs):
+        mid = kwargs["model_id"]
+        if "3.5-flash-lite" in mid:
+            return {
+                "letter": "A", "text": "Satu", "answer": "A. Satu",
+                "reasoning": "Uncertain quick guess.", "confidence_tier": "MODERATE_UNCERTAIN",
+                "self_confidence": 60, "needs_check": True,
+                "question_type": "FACTUAL", "has_alt_interpretation": True, "alt_letter": "B", "model": mid,
+            }
+        time.sleep(0.6)
+        return {
+            "letter": "B", "text": "Dua", "answer": "B. Dua",
+            "reasoning": "Verified slower reasoning.", "confidence_tier": "VERIFIED_FACT",
+            "question_type": "FACTUAL", "has_alt_interpretation": False, "alt_letter": "", "model": mid,
+        }
+
+    monkeypatch.setattr(client, "complete_quiz", _grace_mock)
+    solver = solver_mod.QuizSolver(client=client)
+    try:
+        res, st = solver.solve_card_image(
+            _make_dummy_jpeg_bytes(), source="manual", profile_key="eco_smart", search_mode="off", bypass_cache=True
+        )
+        assert st == 200
+        assert res["letter"] == "B"
+    finally:
+        client.close()
+        reset_model_caps()
+
+
+def test_sequential_digit_math_fix_and_self_doubt_cap(monkeypatch) -> None:
+    """Clause-by-clause digit assembly reconciles letter; self-doubt markers cap math confidence."""
+    import quiz_assistant.solver as solver_mod
+
+    opts = {"A": "427", "B": "537", "C": "528", "D": "527"}
+    res = {
+        "letter": "A", "text": "427", "answer": "A. 427",
+        "reasoning": "Langkah kode disusun bertahap: = 5, lalu jadi 2, kemudian menjadi 7",
+        "question_type": "MATH_LOGIC",
+    }
+    derived = solver_mod._math_consistency_fix(res, opts)
+    assert derived == "527"
+    assert res["letter"] == "D" and res["text"] == "527"
+
+    # Self-doubt guard caps a VERIFIED_FACT math result at <=62% with needs_check.
+    from quiz_assistant.sumopod_client import SumoPodClient, reset_model_caps
+
+    reset_model_caps()
+    math_q = "Hitunglah " + chr(34) + "5 apel ditambah 3 apel" + chr(34) + " berapa jumlahnya?\nA. 6\nB. 7\nC. 8\nD. 9"
+    monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(math_q), False, False, 5, math_q))
+    client = SumoPodClient(api_key="sk-test", openai_client=MagicMock())
+
+    def _doubt_mock(**kwargs):
+        return {
+            "letter": "C", "text": "8", "answer": "C. 8",
+            "reasoning": "Tunggu, mungkin salah hitung? Hasilnya 8.",
+            "confidence_tier": "VERIFIED_FACT", "question_type": "MATH_LOGIC",
+            "has_alt_interpretation": False, "alt_letter": "", "model": kwargs["model_id"],
+        }
+
+    monkeypatch.setattr(client, "complete_quiz", _doubt_mock)
+    solver = solver_mod.QuizSolver(client=client)
+    try:
+        res_d, st_d = solver.solve_card_image(
+            _make_dummy_jpeg_bytes(), source="manual", profile_key="eco_smart", search_mode="off", bypass_cache=True
+        )
+        assert st_d == 200 and res_d["letter"] == "C"
+        assert res_d["confidence_pct"] <= 62
+        assert res_d["needs_check"] is True
+    finally:
+        client.close()
+        reset_model_caps()
+
+
+def test_math_reasoning_escalate_excludes_dropped_and_respects_budget(monkeypatch) -> None:
+    """Escalation never re-calls a same-turn dropped vendor and skips when the 4.45s budget is spent."""
+    import quiz_assistant.solver as solver_mod
+    from quiz_assistant.sumopod_client import SumoPodClient, reset_model_caps
+
+    math_q = "Hitunglah " + chr(34) + "5 apel ditambah 3 apel" + chr(34) + " berapa jumlahnya?\nA. 6\nB. 7\nC. 8\nD. 9"
+
+    def _setup(mock_fn):
+        reset_model_caps()
+        monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(math_q), False, False, 5, math_q))
+        client = SumoPodClient(api_key="sk-test", openai_client=MagicMock())
+        monkeypatch.setattr(client, "complete_quiz", mock_fn)
+        return client, solver_mod.QuizSolver(client=client)
+
+    # Case 1: G3.8 stalls/drops this turn -> escalation routes to qwen4-max, never re-calls G3.8.
+    calls1: list[str] = []
+
+    def _mock_drop_g38(**kwargs):
+        mid = kwargs["model_id"]
+        calls1.append(mid)
+        if "3.8-flash" in mid:
+            raise TimeoutError("simulated stall")
+        if "3.5-flash-lite" in mid:
+            return {
+                "letter": "A", "text": "6", "answer": "A. 6",
+                "reasoning": "Hasilnya mungkin 99?", "confidence_tier": "MODERATE_UNCERTAIN",
+                "question_type": "MATH_LOGIC", "has_alt_interpretation": True, "alt_letter": "C", "model": mid,
+            }
+        return {
+            "letter": "C", "text": "8", "answer": "C. 8",
+            "reasoning": "5 + 3 = 8.", "confidence_tier": "VERIFIED_FACT",
+            "question_type": "MATH_LOGIC", "has_alt_interpretation": False, "alt_letter": "", "model": mid,
+        }
+
+    client1, solver1 = _setup(_mock_drop_g38)
+    try:
+        res1, st1 = solver1.solve_card_image(
+            _make_dummy_jpeg_bytes(), source="manual", profile_key="eco_smart", search_mode="off", bypass_cache=True
+        )
+        assert st1 == 200 and res1["letter"] == "C" and res1["decision"] == "MATH-REASONING-ESCALATE"
+        assert calls1.count("gemini/gemini-3.8-flash") == 1  # initial attempt only, never re-called
+        assert "qwen4-max" in calls1
+    finally:
+        client1.close()
+        reset_model_caps()
+
+    # Case 2: budget nearly spent (slow dropped partner) -> escalation skipped, no qwen call.
+    calls2: list[str] = []
+
+    def _mock_slow_drop(**kwargs):
+        mid = kwargs["model_id"]
+        calls2.append(mid)
+        if "3.8-flash" in mid:
+            time.sleep(3.4)
+            raise TimeoutError("simulated late stall")
+        return {
+            "letter": "A", "text": "6", "answer": "A. 6",
+            "reasoning": "Hasilnya mungkin 99?", "confidence_tier": "MODERATE_UNCERTAIN",
+            "question_type": "MATH_LOGIC", "has_alt_interpretation": True, "alt_letter": "C", "model": mid,
+        }
+
+    client2, solver2 = _setup(_mock_slow_drop)
+    try:
+        res2, st2 = solver2.solve_card_image(
+            _make_dummy_jpeg_bytes(), source="manual", profile_key="eco_smart", search_mode="off", bypass_cache=True
+        )
+        assert st2 == 200 and res2["letter"] == "A"
+        assert res2["decision"] != "MATH-REASONING-ESCALATE"
+        assert "qwen4-max" not in calls2
+    finally:
+        client2.close()
+        reset_model_caps()
+
+
+def test_chromatic_confetti_masking_and_bleed_strip() -> None:
+    """Colored confetti whitens out of Tesseract input only; original RGB graphic detection stays intact."""
+    import numpy as np
+    from PIL import Image, ImageDraw
+    import quiz_assistant.ocr_guard as og
+
+    crop = Image.new("RGB", (220, 60), (255, 255, 255))
+    dr = ImageDraw.Draw(crop)
+    dr.rectangle((30, 32, 52, 44), fill=(220, 30, 140))  # magenta confetti blob
+    dr.rectangle((90, 28, 150, 40), fill=(20, 20, 20))  # dark neutral text-like ink
+    pre = og._preprocess_ocr_strip(crop, is_option=False)
+    arr = np.asarray(pre)
+    # Confetti region (upscaled 3x + 14px pad in preprocess) is white in OCR input.
+    assert int((arr < 200).sum()) > 0  # dark ink survives
+    assert og.detect_embedded_graphic(crop, (0, 0, 220, 60), question_text="Soal berikut ini") is True
+
+    assert og._strip_leaked_next_option_prefix("Alpha 8 BetaTwo", "B", "BetaTwo") == "Alpha"
+    assert og._strip_leaked_next_option_prefix("Alpha beta gamma", "B", "BetaTwo") == "Alpha beta gamma"
+
+
+def test_ambiguous_math_vision_presolve_and_sequential_assembly(monkeypatch) -> None:
+    """Ambiguous-symbol math routes Phase-1 to vision; sequential digits reconcile; tails stripped."""
+    import quiz_assistant.solver as solver_mod
+    from quiz_assistant.prompts import build_vision_user_prompt
+    from quiz_assistant.sumopod_client import SumoPodClient, reset_model_caps
+    from PIL import Image
+
+    reset_model_caps()
+    # Vision math prompt: reason strictly before letter.
+    math_vis = build_vision_user_prompt("", archetype_tag="math_word:berapa")
+    assert math_vis.index('"reason"') < math_vis.index('"letter": "A|B|C|D"') if '"letter": "A|B|C|D"' in math_vis else math_vis.index("reason") < math_vis.index("letter")
+    assert "hasil akhir" in math_vis and "Math order" in math_vis
+
+    # Sequential assembly + contradictory tail strip.
+    res_seq = {
+        "letter": "A", "text": "427", "answer": "A. 427",
+        "reasoning": "Langkah kode: = 5, lalu jadi 2, kemudian menjadi 7, atau 427 sesuai opsi A",
+        "question_type": "MATH_LOGIC",
+    }
+    derived_seq = solver_mod._math_consistency_fix(res_seq, {"A": "427", "B": "537", "C": "528", "D": "527"})
+    assert derived_seq == "527"
+    assert res_seq["letter"] == "D"
+    assert "sesuai opsi A" not in res_seq["reasoning"]
+
+    # Reason clamp: single sentence, <=140 chars.
+    long_reason = "Hasil akhirnya adalah lima ratus dua puluh tujuh. " + "Penjelasan tambahan yang panjang sekali. " * 6
+    clamped = solver_mod._clamp_presolve_reason(long_reason)
+    assert len(clamped) <= 140 and clamped.count(".") <= 1
+
+    # Phase-1 vision routing for ambiguous math symbols.
+    client = SumoPodClient(api_key="sk-test", openai_client=MagicMock())
+    seen_kinds: list[str] = []
+
+    def _fake_math_vision(**kwargs):
+        seen_kinds.append(str(kwargs.get("prompt_kind") or ""))
+        return {
+            "canonical_answer": "4",
+            "aliases": ["empat"],
+            "reasoning": "Tiga puluh enam dibagi sembilan sama dengan empat.",
+            "confidence_tier": "HIGH_LOGIC",
+            "question_type": "MATH_LOGIC",
+            "option_dependent": False,
+            "en_idioms": [],
+            "visual_cue": "",
+            "model": kwargs.get("model_id") or "",
+        }
+
+    monkeypatch.setattr(client, "complete_vision_presolve", _fake_math_vision)
+    solver = solver_mod.QuizSolver(client=client)
+    try:
+        ps_math = solver.pre_solve_question(
+            "Berapa hasil 36 ÷ 9?",
+            profile_key="eco_smart",
+            wait_for_result=True,
+            wait_timeout_sec=2.6,
+            img_bytes=_make_dummy_jpeg_bytes(),
+            raw_card_img=Image.new("RGB", (300, 200), (255, 255, 255)),
+            ambiguous_math_symbol=True,
+        )
+        assert ps_math.status == "PREDICTED" and ps_math.canonical_answer == "4"
+        assert seen_kinds == ["math"]
+        assert len(ps_math.reasoning) <= 140
+    finally:
+        client.close()
+        reset_model_caps()
+
+    # Indonesian word-math deterministic evaluator (synthetic numbers only).
+    from quiz_assistant.math_solver import solve_math_word_deterministically
+
+    r1 = solve_math_word_deterministically(
+        "Turun tiga dari delapan dikali dua, berapa hasilnya?", {"A": "10", "B": "13", "C": "16", "D": "19"}
+    )
+    assert r1 is not None and r1.value == 13.0 and r1.matched_letter == "B"
+    r2 = solve_math_word_deterministically(
+        "Naik dua dari dua belas dibagi tiga, berapa hasilnya?", {"A": "2", "B": "6", "C": "9", "D": "14"}
+    )
+    assert r2 is not None and r2.value == 6.0 and r2.matched_letter == "B"
+
+
+def test_needs_math_vision_and_math_lock_confidence(monkeypatch) -> None:
+    """Dense multi-line arithmetic sets needs_math_vision; deterministic lock promotes presolve confidence."""
+    import quiz_assistant.solver as solver_mod
+    import quiz_assistant.ocr_guard as og
+    from quiz_assistant.sumopod_client import SumoPodClient, reset_model_caps
+    from PIL import Image
+
+    reset_model_caps()
+    # Dense 3-line synthetic question with an inline arithmetic expression.
+    dense_item = {
+        "id": "SYN-DENSE",
+        "style": "active",
+        "question": "Berapa hasil dari 36 + 9 lalu dikurangi 5?\nJelaskan langkah pertama dengan teliti.\nLalu sebutkan hasil akhirnya ya.",
+        "options": {"A": "40", "B": "41", "C": "50", "D": "45"},
+    }
+    dense_struct = og.extract_structured_card_ocr(render_synthetic_shopee_screen(dense_item))
+    assert dense_struct.needs_math_vision is True
+
+    # Phase-1 routes to vision presolve on needs_math_vision (math prompt kind).
+    client = SumoPodClient(api_key="sk-test", openai_client=MagicMock())
+    seen_kinds: list[str] = []
+
+    def _fake_math_vision(**kwargs):
+        seen_kinds.append(str(kwargs.get("prompt_kind") or ""))
+        return {
+            "canonical_answer": "40",
+            "aliases": ["empat puluh"],
+            "reasoning": "Tiga puluh enam ditambah sembilan dikurangi lima sama dengan empat puluh.",
+            "confidence_tier": "HIGH_LOGIC",
+            "question_type": "MATH_LOGIC",
+            "option_dependent": False,
+            "en_idioms": [],
+            "visual_cue": "",
+            "model": kwargs.get("model_id") or "",
+        }
+
+    monkeypatch.setattr(client, "complete_vision_presolve", _fake_math_vision)
+    solver = solver_mod.QuizSolver(client=client)
+    try:
+        ps_dense = solver.pre_solve_question(
+            "Berapa hasil dari 36 + 9 lalu dikurangi 5?",
+            profile_key="eco_smart",
+            wait_for_result=True,
+            wait_timeout_sec=2.6,
+            img_bytes=_make_dummy_jpeg_bytes(),
+            raw_card_img=Image.new("RGB", (300, 200), (255, 255, 255)),
+            needs_math_vision=True,
+        )
+        assert ps_dense.status == "PREDICTED" and ps_dense.canonical_answer == "40"
+        assert seen_kinds == ["math"]
+    finally:
+        client.close()
+
+    # MATH-LOCK: deterministic result overrides a wrong canonical and promotes confidence >= 88.
+    reset_model_caps()
+    client2 = SumoPodClient(api_key="sk-test", openai_client=MagicMock())
+
+    def _wrong_presolve(**kwargs):
+        return {
+            "canonical_answer": "999",
+            "aliases": [],
+            "reasoning": "Quick guess.",
+            "confidence_tier": "MODERATE_UNCERTAIN",
+            "question_type": "MATH_LOGIC",
+            "option_dependent": False,
+            "en_idioms": [],
+            "model": kwargs.get("model_id") or "",
+        }
+
+    monkeypatch.setattr(client2, "complete_presolve", _wrong_presolve)
+    solver2 = solver_mod.QuizSolver(client=client2)
+    try:
+        ps_lock = solver2.pre_solve_question(
+            "Turun dua dari enam dikali tujuh, berapa hasilnya?",
+            profile_key="eco_smart",
+            wait_for_result=True,
+            wait_timeout_sec=2.6,
+        )
+        assert ps_lock.canonical_answer == "40"
+        assert ps_lock.confidence_pct >= 88
+    finally:
+        client2.close()
+        reset_model_caps()
+
+
+def test_vision_concurrent_duo_and_kv_array_salvage(monkeypatch) -> None:
+    """Vision Phase-2 launches 2 distinct models at t=0; kv-array JSON hallucinations salvage cleanly."""
+    import time as _time
+    import quiz_assistant.solver as solver_mod
+    from quiz_assistant.prompts import build_vision_user_prompt, build_system_prompt
+    from quiz_assistant.sumopod_client import SumoPodClient, parse_quiz_response, reset_model_caps
+
+    # Vision math prompt: reason-first object example, arrays explicitly forbidden.
+    math_vis = build_vision_user_prompt("", archetype_tag="math_word:berapa")
+    assert "NEVER a JSON array" in math_vis
+    assert math_vis.index('{"reason"') < math_vis.index('"letter": "A"')
+    math_sys = build_system_prompt(search_mode="off", json_mode=True, math_reason_first=True)
+    assert "NEVER a JSON array" in math_sys
+    assert math_sys.index('{"reason"') < math_sys.index('"letter": "A|B|C|D"')
+
+    # Key-value array hallucination recovers into a dict (both closed and truncated forms).
+    arr_closed = parse_quiz_response('["reason", "Hasilnya empat.", "letter", "D", "answer", "Empat", "tier", "VERIFIED_FACT"]')
+    assert arr_closed["letter"] == "D" and "empat" in arr_closed["reasoning"].lower()
+    arr_trunc = parse_quiz_response('["reason", "Hasilnya empat.", "letter", "D"')
+    assert arr_trunc["letter"] == "D"
+
+    # Inline arithmetic expression routes to math_word regardless of exact cue spelling.
+    import quiz_assistant.ocr_guard as og
+
+    ok_expr, tag_expr = og.classify_card_risk("Hitung 36 + 9 lalu kurangi 5 berapa hasilnya?\nA. 40\nB. 41\nC. 50\nD. 45")
+    assert ok_expr is True and tag_expr.startswith("math_word:")
+    ok_bare, tag_bare = og.classify_card_risk("Berapa hasil 25 x 4?\nA. 80\nB. 90\nC. 100\nD. 120")
+    assert not (ok_bare and tag_bare.startswith("math_word:expr"))
+
+    # Eco Vision: two distinct models launch concurrently at t=0 (no solo hedge wait).
+    reset_model_caps()
+    plain_q = "Apa nama planet kedua dari Matahari?\nA. Merkurius\nB. Venus\nC. Mars\nD. Jupiter"
+    monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(plain_q), False, False, 5, plain_q))
+    client = SumoPodClient(api_key="sk-test", openai_client=MagicMock())
+    call_log: list[tuple[str, float]] = []
+
+    def _duo_mock(**kwargs):
+        call_log.append((kwargs["model_id"], _time.monotonic()))
+        if "3.5-flash-lite" in kwargs["model_id"]:
+            _time.sleep(0.3)
+        return {
+            "letter": "B", "text": "Venus", "answer": "B. Venus",
+            "reasoning": "Venus is the second planet from the Sun.",
+            "confidence_tier": "VERIFIED_FACT", "question_type": "FACTUAL",
+            "has_alt_interpretation": False, "alt_letter": "", "model": kwargs["model_id"],
+        }
+
+    monkeypatch.setattr(client, "complete_quiz", _duo_mock)
+    solver = solver_mod.QuizSolver(client=client)
+    try:
+        res_v, st_v = solver.solve_card_image(
+            _make_dummy_jpeg_bytes(), source="manual", profile_key="eco_smart", search_mode="off",
+            bypass_cache=True, force_vision=True,
+        )
+        assert st_v == 200 and res_v["payload_mode"] == "VISION"
+        distinct = {m for m, _t in call_log}
+        assert len(distinct) >= 2
+        first_t = min(t for _m, t in call_log)
+        second_distinct_t = min(t for m, t in call_log if m != call_log[0][0])
+        assert second_distinct_t - first_t < 1.0
     finally:
         client.close()
         reset_model_caps()

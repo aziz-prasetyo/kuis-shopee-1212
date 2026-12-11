@@ -41,6 +41,7 @@ from .config import (
 )
 from .ocr_guard import (
     _detect_math_word_risk,
+    _is_math_expr_question_text,
     classify_card_risk,
     classify_non_quiz_screen,
     clear_question_block_ocr_cache,
@@ -79,7 +80,7 @@ from .ocr_guard import (
 )
 from .math_solver import solve_math_word_deterministically
 from .phonetics import find_bilingual_phonetic_pun_scored
-from .prompts import TIER_SCORE_MAP, build_phonetic_scout_prompt, build_text_quiz_user_prompt
+from .prompts import MATH_ORDER_NOTE, TIER_SCORE_MAP, build_phonetic_scout_prompt, build_text_quiz_user_prompt
 from .pun_matcher import scan_phonetic_puns
 
 PRESOLVE_CACHE_TTL_SEC = 30.0
@@ -455,6 +456,15 @@ def _compute_auto_phonetic_pun(
                 "match_type": str(info.get("match_type") or "near_phonetic"),
                 "desc": f"{info.get('token', '')}~{info.get('option_part', '')} ({sc:.2f}, {info.get('match_type', '')})",
             }
+    # Demote English-only substring echoes: a verbatim EN token matching the option word
+    # (no Indonesian phonetic mutation) must not earn a decisive 1.00 boost on Indonesian riddles.
+    for _ltr_d, _info_d in auto_scored.items():
+        _en_w = str(_info_d.get("en_word") or _info_d.get("token") or "").strip().lower()
+        _opt_w = str(_info_d.get("opt_word") or _info_d.get("option_part") or "").strip().lower()
+        if _en_w and _opt_w and _en_w == _opt_w and float(_info_d.get("score") or 0.0) > 0.82:
+            _info_d["score"] = 0.82
+            _info_d["match_type"] = "english_substring_demoted"
+            _info_d["desc"] = f"{_opt_w}~'{_en_w}' (0.82, english_substring_demoted)"
     if auto_scored:
         print(
             f"[PUN-PHONETIC-AUTO] { {ltr: info['desc'] for ltr, info in auto_scored.items()} }",
@@ -1170,6 +1180,192 @@ def _is_arithmetic_question(question_type: str, risk_reason: str, question: str)
     return False
 
 
+def _norm_math_number_token(tok: str) -> float | None:
+    """Normalize an ID/EN numeric token (dot thousands / comma decimal) to a float."""
+    try:
+        from .math_solver import _parse_id_number
+
+        return _parse_id_number(tok)
+    except Exception:
+        try:
+            return float(re.sub(r"[^0-9.,-]", "", tok or "").replace(".", "").replace(",", ".")) if False else float(tok)
+        except (TypeError, ValueError):
+            return None
+
+
+def _clamp_presolve_reason(text: str) -> str:
+    """Clamp a presolve reason to one clean sentence (<=140 chars) for display."""
+    raw = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not raw:
+        return ""
+    m_first = re.match(r"^[^.!?]+[.!?]?\s*", raw)
+    first = (m_first.group(0).strip() if m_first else raw)
+    if len(first) <= 140:
+        return first
+    cut = first[:140]
+    last_space = cut.rfind(" ")
+    return (cut[:last_space] if last_space > 80 else cut).strip()
+
+
+def _strip_contradictory_reason_tail(reasoning: str) -> str:
+    """Remove trailing fallback clauses that contradict a reconciled math letter."""
+    txt = str(reasoning or "").strip()
+    txt = re.sub(
+        r"(?:\s*atau\s+[^.,;]*\bopsi\s+[A-D]\b|\s*\(\s*catatan\s*:[^)]*\)|\s*\(\s*opsi terdekat[^)]*\))\s*$",
+        "",
+        txt,
+        flags=re.I,
+    )
+    return txt.rstrip(" ,;").strip()
+
+
+def _derive_math_value_from_reason(reasoning: str) -> str | None:
+    """Extract the final computed value or ordered digit sequence stated in a math reason string."""
+    txt = str(reasoning or "")
+    if not txt:
+        return None
+    # Ordered digits: first/second/third/last digit statements.
+    _pos_pats = (
+        ("first", r"(?:pertama|first)\D{0,24}?(\d)"),
+        ("second", r"(?:kedua|second)\D{0,24}?(\d)"),
+        ("third", r"(?:ketiga|third)\D{0,24}?(\d)"),
+        ("last", r"(?:terakhir|last)\D{0,24}?(\d)"),
+    )
+    _seq: list[str] = []
+    for _label, _pat in _pos_pats:
+        _m = re.search(_pat, txt, re.I)
+        if _m:
+            _seq.append(_m.group(1))
+    if len(_seq) >= 3:
+        return "".join(_seq)
+    # Final number after a result marker (=, jadi, hasilnya, equals, hasil).
+    _marker = None
+    for _cand in re.finditer(r"(?:hasil akhir|kodenya|kode|total|jadi|menjadi|adalah|hasilnya|equals|hasil\b|->|=)", txt, re.I):
+        _marker = _cand
+    if _marker is not None:
+        _tail = txt[_marker.end() :]
+        _nums = re.findall(r"-?\d{1,3}(?:\.\d{3})+(?:,\d+)?|-?\d+(?:[.,]\d+)?", _tail)
+        if _nums:
+            return _nums[0]
+    return None
+
+
+def _math_consistency_fix(result: dict[str, Any], options: dict[str, str]) -> str | None:
+    """Correct result letter when its reason computes a value uniquely matching another option.
+
+    Returns the derived value string when a correction was applied, else None.
+    """
+    reasoning = str(result.get("reasoning") or "")
+    # Arithmetic-slip validation: "<N> dikurangi/turun <K> ... menjadi <M>" with M != N-K must never pass clean.
+    _slip_m = re.search(
+        r"(-?\d+(?:[.,]\d+)?)\s*(?:dikurangi|kurang|turun)\s*(-?\d+(?:[.,]\d+)?)\b[^.]{0,30}?(?:menjadi|jadi|=)\s*(-?\d+(?:[.,]\d+)?)",
+        reasoning,
+        re.I,
+    )
+    if _slip_m:
+        _nv = _norm_math_number_token(_slip_m.group(1))
+        _kv = _norm_math_number_token(_slip_m.group(2))
+        _mv = _norm_math_number_token(_slip_m.group(3))
+        if None not in (_nv, _kv, _mv) and abs(_mv - (_nv - _kv)) > 1e-9:
+            _correct_v = _nv - _kv
+            _chits = []
+            for _ltr_s in ("A", "B", "C", "D"):
+                _ovals = re.findall(r"-?\d{1,3}(?:\.\d{3})+(?:,\d+)?|-?\d+(?:[.,]\d+)?", str((options or {}).get(_ltr_s) or ""))
+                _onums = [_norm_math_number_token(_t) for _t in _ovals]
+                if any(_on is not None and abs(_on - _correct_v) < 1e-9 for _on in _onums):
+                    _chits.append(_ltr_s)
+            _sold = str(result.get("letter") or "").strip().upper()[:1]
+            if len(_chits) == 1 and _chits[0] != _sold:
+                _derived_s = str(int(round(_correct_v))) if abs(_correct_v - round(_correct_v)) < 1e-9 else ("%g" % _correct_v)
+                print(f"[MATH-CONSISTENCY-FIX] {_sold} -> {_chits[0]} (derived='{_derived_s}' from reason)", flush=True)
+                result["letter"] = _chits[0]
+                result["reasoning"] = _strip_contradictory_reason_tail(str(result.get("reasoning") or ""))
+                result["text"] = str((options or {}).get(_chits[0]) or result.get("text") or "").strip()
+                result["answer"] = f"{_chits[0]}. {result['text']}" if result["text"] else _chits[0]
+                return _derived_s
+            result["_math_slip"] = True
+    derived = _derive_math_value_from_reason(reasoning)
+    if not derived:
+        return None
+    derived_val = _norm_math_number_token(derived)
+    if derived_val is None:
+        # Digit-sequence form: compare as digit strings when options are plain digit codes.
+        deriv_digits = re.sub(r"\D", "", derived)
+        hits = [
+            ltr for ltr in ("A", "B", "C", "D")
+            if re.sub(r"\D", "", str((options or {}).get(ltr) or "")) == deriv_digits and deriv_digits
+        ]
+        if len(hits) != 1:
+            return None
+        target = hits[0]
+    else:
+        hits = []
+        for ltr in ("A", "B", "C", "D"):
+            opt_val = str((options or {}).get(ltr) or "").strip()
+            if not opt_val:
+                continue
+            opt_toks = re.findall(r"-?\d{1,3}(?:\.\d{3})+(?:,\d+)?|-?\d+(?:[.,]\d+)?", opt_val)
+            for _tok in opt_toks:
+                _ov = _norm_math_number_token(_tok)
+                if _ov is not None and abs(_ov - derived_val) < 1e-9:
+                    hits.append(ltr)
+                    break
+        if len(hits) != 1:
+            # Pass B: sequential single-digit clause outputs assembled into a k-digit code.
+            _opt_digit_strs = {
+                ltr_b: re.sub(r"\D", "", str((options or {}).get(ltr_b) or ""))
+                for ltr_b in ("A", "B", "C", "D")
+            }
+            _lens = {len(v) for v in _opt_digit_strs.values() if v}
+            if len(_lens) == 1:
+                _k = next(iter(_lens))
+                if _k in (2, 3, 4):
+                    _clause_digits = re.findall(r"(?:=|jadi|menjadi|adalah|->|is)\s*(\d)\b", reasoning, re.I)
+                    if len(_clause_digits) == _k:
+                        _assembled = "".join(_clause_digits)
+                        _ahits = [ltr_b for ltr_b, dv in _opt_digit_strs.items() if dv == _assembled]
+                        if len(_ahits) == 1:
+                            _atarget = _ahits[0]
+                            _aold = str(result.get("letter") or "").strip().upper()[:1]
+                            if _atarget != _aold:
+                                print(f"[MATH-CONSISTENCY-FIX] {_aold} -> {_atarget} (assembled='{_assembled}' from reason)", flush=True)
+                                result["letter"] = _atarget
+                                result["reasoning"] = _strip_contradictory_reason_tail(str(result.get("reasoning") or ""))
+                                result["text"] = str((options or {}).get(_atarget) or result.get("text") or "").strip()
+                                result["answer"] = f"{_atarget}. {result['text']}" if result["text"] else _atarget
+                                return _assembled
+                            return None
+            return None
+        target = hits[0]
+    old_ltr = str(result.get("letter") or "").strip().upper()[:1]
+    if target == old_ltr:
+        return None
+    print(f"[MATH-CONSISTENCY-FIX] {old_ltr} -> {target} (derived='{derived}' from reason)", flush=True)
+    result["letter"] = target
+    result["reasoning"] = _strip_contradictory_reason_tail(str(result.get("reasoning") or ""))
+    result["text"] = str((options or {}).get(target) or result.get("text") or "").strip()
+    result["answer"] = f"{target}. {result['text']}" if result["text"] else target
+    return derived
+
+
+
+def _phase2_math_mismatch_hint(phase2_result: dict[str, Any] | None, options: dict[str, str] | None) -> bool:
+    """True when a text-only math response signals uncertainty or computes a value absent from A-D."""
+    if not phase2_result:
+        return False
+    reasoning = str(phase2_result.get("reasoning") or "")
+    if "?" not in reasoning:
+        return False
+    opt_nums = {
+        tok.replace(",", ".")
+        for opt_val in (options or {}).values()
+        for tok in re.findall(r"[+-]?\d+(?:[.,]\d+)?", str(opt_val or ""))
+    }
+    computed = [t.replace(",", ".") for t in re.findall(r"[+-]?\d+(?:[.,]\d+)?", reasoning)]
+    return (not computed) or any(c not in opt_nums for c in computed)
+
+
+
 def arithmetic_mismatch_needs_vision(
     *,
     question_type: str = "",
@@ -1184,6 +1380,10 @@ def arithmetic_mismatch_needs_vision(
     (a) presolve_reason == ambiguous_match for an arithmetic question, or
     (b) Phase-2 text response signals mismatch ("?" / computed value absent from A-D).
     """
+    # Strict trigger: symbolic operators between digits only (pure word-only math never escalates to Vision;
+    # the ambiguous-glyph case is handled by the caller via the OCR ambiguous_math_symbol flag).
+    if not has_arithmetic_operator(question):
+        return False
     is_arith = _is_arithmetic_question(question_type, risk_reason, question) or has_arithmetic_operator(question)
     if not is_arith:
         return False
@@ -1556,8 +1756,9 @@ def calibrate_confidence(
         ):
             tags.append("Tri-Consensus" if is_tri_consensus else ("Tri-Majority" if is_majority else "Eco-Consensus"))
             cap = 90 if (ps_norm == "EXACT_CLASSIC_PUN" or tier == "VERIFIED_FACT") else 86
+            cap = min(cap, 78)  # PUN_JOKE_AMBIGUOUS strict cap; [NEEDS CHECK] stays visible
             conf_pct = max(35, min(cap, cap - penalty))
-            return conf_pct, " | ".join(tags), bool(truncated_recovery or conf_pct < 70), final_alt
+            return conf_pct, " | ".join(tags), True, final_alt
         if is_disagree:
             if pun_match_win and decision == "ECO-VERIFY":
                 cap = 62
@@ -1577,7 +1778,7 @@ def calibrate_confidence(
             and pun_confirmed_unique_score >= 0.95
         ):
             tags.append("Pun-Confirmed")
-            cap = 88 if tier == "VERIFIED_FACT" else 84
+            cap = 78  # strict cap even for verified pun consensus (Overconfident-FAIL = 0)
             conf_pct = max(35, min(cap, cap - penalty))
             return conf_pct, " | ".join(tags), bool(truncated_recovery or conf_pct < 70), final_alt
         elif is_eco_single:
@@ -1936,6 +2137,7 @@ class QuizSolver:
         self._night_turbo_cooldown_until: float = 0.0
         self._model_zero_stalls: dict[str, int] = {}
         self._model_cooldown_until: dict[str, float] = {}
+        self._turn_dropped_models: set[str] = set()
         self._event_emitter: Any = None
         self._inflight_lock = threading.Lock()
         self._inflight_seq: int = 0
@@ -2641,7 +2843,7 @@ class QuizSolver:
             ]
         provider_priority = list(prof.get("ensemble_provider_priority") or ["alibaba", "google", "openai"])
         if is_riddle_pun or is_riddle_joke or is_riddle_state:
-            base_cutoff_sec = float(prof.get("riddle_dual_cutoff_sec", 4.9))
+            base_cutoff_sec = float(prof.get("riddle_dual_cutoff_sec", 4.25))
         elif is_high_complexity_risk:
             base_cutoff_sec = float(prof.get("risky_dual_cutoff_sec", 4.8))
         else:
@@ -3178,6 +3380,7 @@ class QuizSolver:
                     elapsed_c = now_c - float(sl.get("submitted_at") or t_start)
                     if snap_c["bytes_received"] < 40 and elapsed_c >= 1.50:
                         self._record_model_stall(sl["model_id"], snap_c["bytes_received"], elapsed_sec=elapsed_c)
+                self._turn_dropped_models.add(str(sl["model_id"] or "").strip().lower())
                 sl["cancel_event"].set()
                 sl["prog"].abort_stream()
                 f_rem.cancel()
@@ -3496,7 +3699,7 @@ class QuizSolver:
 
         def _try_tri_early_salvage(now_s: float) -> tuple[dict[str, Any], str, bool] | None:
             nonlocal last_early_salvage_scan
-            if (now_s - t_start) < 3.60 or len(completed) > 0 or (now_s - last_early_salvage_scan) < 0.15:
+            if (now_s - t_start) < 3.85 or len(completed) > 0 or (now_s - last_early_salvage_scan) < 0.15:
                 return None
             last_early_salvage_scan = now_s
             for f_s, si_s in list(pending.items()):
@@ -4197,7 +4400,7 @@ class QuizSolver:
             return chosen, "ECO-VERIFY", used_hedge
 
         cutoff_base_sec = float(
-            prof.get("riddle_dual_cutoff_sec", 4.9)
+            prof.get("riddle_dual_cutoff_sec", 4.25)
             if is_riddle_lateral
             else (prof.get("risky_dual_cutoff_sec", 4.8) if is_risky else prof.get("dual_cutoff_sec", 4.7))
         )
@@ -4364,7 +4567,7 @@ class QuizSolver:
                     primary_first_cap = min(primary_first_cap, float(prof["riddle_pun_partner_cap_sec"]))
                 secondary_first_cap = float(prof.get("deep_primary_protect_cap_sec", 4.9))
                 if r_kind == "joke":
-                    joke_cap = max(primary_first_cap, float(prof.get("riddle_dual_cutoff_sec", 4.9)) - 0.15)
+                    joke_cap = max(primary_first_cap, float(prof.get("riddle_dual_cutoff_sec", 4.25)) - 0.15)
                     primary_first_cap = joke_cap
                     secondary_first_cap = joke_cap
             else:
@@ -4380,9 +4583,10 @@ class QuizSolver:
                     elif role_d == "verifier":
                         mid_d, prog_d, cancel_d = active_v_model, v_prog, v_cancel
                     elif role_d == "haiku3":
-                        mid_d, prog_d, cancel_d = "claude-haiku-5-5", h3_prog, h3_cancel
+                        mid_d, prog_d, cancel_d = h3_mid, h3_prog, h3_cancel
                     else:
                         mid_d, prog_d, cancel_d = emerg_m, emerg_prog, e_cancel
+                    self._turn_dropped_models.add(str(mid_d or "").strip().lower())
                     snap_d = prog_d.snapshot()
                     salvaged = (
                         salvage_stream_buffer_vote(
@@ -4559,6 +4763,32 @@ class QuizSolver:
                         is_lyric_translation=is_lyric_translation,
                     )
                     primary_partner_dl = min(dual_cutoff, now_done + eff_partner_grace, t_start + primary_first_cap, partner_hard_cap)
+                    try:
+                        _first_tier_h = str(res.get("confidence_tier") or "").strip().upper()
+                        _first_mid_h = active_p_model if role == "primary" else active_v_model
+                        _first_uncertain_h = (
+                            _first_tier_h in ("MODERATE_UNCERTAIN", "LOW_GUESS")
+                            or bool(res.get("needs_check"))
+                            or float(res.get("self_confidence") or 100) <= 68
+                        )
+                        _partner_reasoning_pending_h = any(
+                            (r_name_h == "verifier" and ("3.8-flash" in active_v_model.lower() or "qwen4-max" in active_v_model.lower()))
+                            or (r_name_h == "primary" and ("3.8-flash" in active_p_model.lower() or "qwen4-max" in active_p_model.lower()))
+                            for r_name_h in pending.values()
+                        )
+                        if (
+                            "3.5-flash-lite" in str(_first_mid_h).lower()
+                            and _first_uncertain_h
+                            and _partner_reasoning_pending_h
+                            and (dual_cutoff - now_done) >= 1.2
+                        ):
+                            primary_partner_dl = min(partner_hard_cap, t_start + primary_first_cap)
+                            print(
+                                f"[PARTNER-GRACE-HOLD {_seat_alias(_first_mid_h)}] uncertain fast survivor; holding for reasoning partner",
+                                flush=True,
+                            )
+                    except Exception:
+                        pass
                     secondary_protect_dl = min(dual_cutoff, now_done + eff_partner_grace, t_start + secondary_first_cap, partner_hard_cap)
                     if role == "primary":
                         p_res = res
@@ -4579,6 +4809,7 @@ class QuizSolver:
                             v_res is None
                             and not r_kind
                             and not is_cipher_decode_risk
+                            and not is_exclusion_risk
                             and not is_math_word_risk
                             and p_tier == "VERIFIED_FACT"
                             and not p_alt
@@ -4707,7 +4938,7 @@ class QuizSolver:
 
             def _try_risky_early_salvage(now_s: float) -> tuple[dict[str, Any], str, bool] | None:
                 nonlocal last_risky_early_scan
-                if (now_s - t_start) < 3.60 or p_res is not None or v_res is not None or emergency_res is not None:
+                if (now_s - t_start) < 3.85 or p_res is not None or v_res is not None or emergency_res is not None:
                     return None
                 if (now_s - last_risky_early_scan) < 0.15:
                     return None
@@ -4757,6 +4988,25 @@ class QuizSolver:
                         configured_pg=partner_grace,
                         is_lyric_translation=is_lyric_translation,
                     )
+                    # Hold: uncertain fast lite survivor must not kill a running reasoning partner early.
+                    _surv_res_w = p_res if p_res is not None else v_res
+                    _surv_mid_w = active_p_model if p_res is not None else active_v_model
+                    if (
+                        _surv_res_w is not None
+                        and "3.5-flash-lite" in str(_surv_mid_w).lower()
+                        and (
+                            str(_surv_res_w.get("confidence_tier") or "").strip().upper() in ("MODERATE_UNCERTAIN", "LOW_GUESS")
+                            or bool(_surv_res_w.get("needs_check"))
+                            or float(_surv_res_w.get("self_confidence") or 100) <= 68
+                        )
+                        and any(
+                            (r_n2 == "verifier" and ("3.8-flash" in active_v_model.lower() or "qwen4-max" in active_v_model.lower()))
+                            or (r_n2 == "primary" and ("3.8-flash" in active_p_model.lower() or "qwen4-max" in active_p_model.lower()))
+                            for r_n2 in pending.values()
+                        )
+                        and (dual_cutoff - now) >= 1.2
+                    ):
+                        dyn_r_pg = max(dyn_r_pg, partner_hard_cap - first_risky_vote_at)
                     early_release_at = min(early_release_at or dual_cutoff, first_risky_vote_at + dyn_r_pg, partner_hard_cap)
                 if (
                     early_release_at is not None
@@ -4880,6 +5130,13 @@ class QuizSolver:
         pending_s: dict[Future[dict[str, Any]], str] = {}
         if p_fut is not None:
             pending_s[p_fut] = "primary"
+            if payload_mode == "VISION" and _usable(hedge_m) and hedge_m != primary_m:
+                # Mandatory concurrent 2-vendor Vision batch at t=0 (never solo hedge-wait on Vision).
+                hedge_launched = True
+                hedge_started_at = time.time()
+                record_hedge(primary_m, hedge_m)
+                print(f"[ECO-VISION-DUO] launching concurrent vision hedge {hedge_m} at t=0", flush=True)
+                pending_s[_submit(hedge_m, hedge_prof, True, hedge_prog, h_cancel)] = "hedge"
         elif _usable(hedge_m):
             hedge_launched = True
             pending_s[_submit(hedge_m, hedge_prof, True, hedge_prog, h_cancel)] = "hedge"
@@ -4909,6 +5166,7 @@ class QuizSolver:
                     mid_rem, prog_rem, sub_rem = hedge_m, hedge_prog, hedge_started_at
                 else:
                     mid_rem, prog_rem, sub_rem = emerg_m, emerg_prog, emerg_started_at
+                self._turn_dropped_models.add(str(mid_rem or "").strip().lower())
                 if prog_rem.snapshot()["bytes_received"] < 40 and (now_ab - sub_rem) >= 1.50:
                     self._record_model_stall(mid_rem, prog_rem.snapshot()["bytes_received"], elapsed_sec=now_ab - sub_rem)
                 f_rem.cancel()
@@ -4936,7 +5194,7 @@ class QuizSolver:
                 )
                 return hedge_res, "HEDGE-RESCUE", hedge_launched
 
-            if (now - t_start) >= 3.60 and hedge_res is None and (now - last_b_early_scan) >= 0.15:
+            if (now - t_start) >= 3.85 and hedge_res is None and (now - last_b_early_scan) >= 0.15:
                 last_b_early_scan = now
                 for f_b, r_b in list(pending_s.items()):
                     mid_b = primary_m if r_b == "primary" else (hedge_m if r_b == "hedge" else emerg_m)
@@ -6061,6 +6319,38 @@ class QuizSolver:
             winning_model=winning_m,
             tier_override=bool(raw_res.get("tier_override", False)),
         )
+        # Word-math guard: never accept a solo unverified Haiku presolve at high confidence.
+        if "haiku" in winning_m.lower() and conf_pct >= 85 and re.search(r"\b(?:rata-rata|selisih|kali|bagi|diskon|gratis|turun|naik)\b", clean_q, re.I):
+            try:
+                _det_hit = solve_math_word_deterministically(clean_q, None) is not None
+            except Exception:
+                _det_hit = False
+            if not _det_hit:
+                tier_name = "MODERATE_UNCERTAIN"
+                conf_pct = min(conf_pct, 72)
+                needs_check = True
+                print(f"[PRESOLVE-MATH-GUARD] solo unverified word-math presolve downgraded (conf<={conf_pct})", flush=True)
+        # Deterministic word-math lock: a verified computed value overrides the model's canonical answer.
+        try:
+            _det_lock = solve_math_word_deterministically(clean_q, None)
+        except Exception:
+            _det_lock = None
+        if _det_lock is not None:
+            _det_val_s = str(int(round(_det_lock.value))) if abs(_det_lock.value - round(_det_lock.value)) < 1e-9 else ("%g" % _det_lock.value)
+            _old_canon = str(raw_res.get("canonical_answer") or "").strip()
+            _canon_num_m = re.search(r"-?\d{1,3}(?:\.\d{3})+(?:,\d+)?|-?\d+(?:[.,]\d+)?", _old_canon)
+            _canon_val = _norm_math_number_token(_canon_num_m.group(0)) if _canon_num_m else None
+            if _canon_val is None or abs(_canon_val - _det_lock.value) > 1e-9:
+                _old_aliases = list(raw_res.get("aliases") or [])
+                raw_res = {
+                    **raw_res,
+                    "canonical_answer": _det_val_s,
+                    "aliases": ([_old_canon] + _old_aliases)[:5] if _old_canon else _old_aliases,
+                }
+                print(f"[MATH-LOCK] presolve canonical '{_old_canon}' -> deterministic '{_det_val_s}' ({_det_lock.formula})", flush=True)
+            tier_name = "VERIFIED_FACT"
+            conf_pct = max(conf_pct, 90)
+            needs_check = False
         ps_ok = PreSolveResult(
             question_key=q_key,
             question_text=clean_q,
@@ -6068,7 +6358,7 @@ class QuizSolver:
             status="PREDICTED",
             canonical_answer=str(raw_res.get("canonical_answer") or "").strip(),
             aliases=list(raw_res.get("aliases") or []),
-            reasoning=str(raw_res.get("reasoning") or "").strip(),
+            reasoning=_clamp_presolve_reason(str(raw_res.get("reasoning") or "")),
             confidence_tier=tier_name,
             question_type=qtype,
             option_dependent=bool(raw_res.get("option_dependent", False)),
@@ -6116,6 +6406,7 @@ class QuizSolver:
         entry: _PreSolveCacheEntry,
         img_bytes: bytes | None,
         raw_card_img: Any,
+        vision_kind: str = "emoji",
     ) -> PreSolveResult:
         """Phase-1 fast vision pre-solve on the cropped QUESTION BLOCK (single lite seat, 2.4s)."""
         t0 = time.time()
@@ -6184,6 +6475,7 @@ class QuizSolver:
                 hard_deadline=hard_deadline,
                 progress=prog,
                 cancel_event=c_ev,
+                prompt_kind=vision_kind,
             )
         except Exception as exc:
             if entry.cancel_event.is_set():
@@ -6231,9 +6523,9 @@ class QuizSolver:
             status="PREDICTED" if canonical else "FAILED",
             canonical_answer=canonical,
             aliases=list((parsed or {}).get("aliases") or []),
-            reasoning=str((parsed or {}).get("reasoning") or "").strip(),
+            reasoning=_clamp_presolve_reason(str((parsed or {}).get("reasoning") or "")),
             confidence_tier=tier,
-            question_type=str((parsed or {}).get("question_type") or "PUN_JOKE_AMBIGUOUS"),
+            question_type=str((parsed or {}).get("question_type") or ("MATH_LOGIC" if vision_kind == "math" else "PUN_JOKE_AMBIGUOUS")),
             option_dependent=bool((parsed or {}).get("option_dependent", False)),
             en_idioms=list((parsed or {}).get("en_idioms") or []),
             risk_reason=risk_reason,
@@ -6393,6 +6685,8 @@ class QuizSolver:
         img_bytes: bytes | None = None,
         raw_card_img: Any = None,
         has_embedded_graphic: bool = False,
+        ambiguous_math_symbol: bool = False,
+        needs_math_vision: bool = False,
     ) -> PreSolveResult:
         """Speculatively pre-solve Block-1 Question with solved-dedup, riddle deferral, and fuzzy atomic dedup."""
         prof_key = resolve_profile_key(profile_key)
@@ -6422,7 +6716,7 @@ class QuizSolver:
                     decision="SOLVED-DEDUP",
                 )
 
-        if not is_clean_phase1_question_text(clean_q):
+        if not is_clean_phase1_question_text(clean_q) and not _is_math_expr_question_text(clean_q):
             print(f"[PRESOLVE-NOISE-SKIP] {prof_key} key={q_key} (0 quota)", flush=True)
             return PreSolveResult(
                 question_key=q_key,
@@ -6459,6 +6753,13 @@ class QuizSolver:
                         best_sim = sim
                         existing = cand
 
+            if (
+                existing is not None
+                and ambiguous_math_symbol
+                and (img_bytes is not None or raw_card_img is not None)
+                and not getattr(existing, "is_vision_job", False)
+            ):
+                existing = None  # stale text-only presolve must not shadow the vision re-read
             if existing is not None and not existing.cancel_event.is_set():
                 if is_spectator:
                     existing.is_spectator = True
@@ -6474,7 +6775,12 @@ class QuizSolver:
                 print(f"[PRESOLVE-DEDUP] {prof_key} key={entry.question_key} attached to in-flight Future", flush=True)
             else:
                 _, q_risk_reason = classify_card_risk(clean_q)
-                _is_emoji_q = str(q_risk_reason or "").lower().startswith("emoji_visual_puzzle:") or bool(has_embedded_graphic)
+                _is_emoji_q = (
+                    str(q_risk_reason or "").lower().startswith("emoji_visual_puzzle:")
+                    or bool(has_embedded_graphic)
+                    or bool(ambiguous_math_symbol)
+                    or bool(needs_math_vision)
+                )
                 vision_launched = False
                 if _is_emoji_q and (img_bytes is not None or raw_card_img is not None):
                     entry = _PreSolveCacheEntry(
@@ -6495,10 +6801,11 @@ class QuizSolver:
                         entry=entry,
                         img_bytes=img_bytes,
                         raw_card_img=raw_card_img,
+                        vision_kind="math" if ((ambiguous_math_symbol or needs_math_vision) and not str(q_risk_reason or "").lower().startswith("emoji_visual_puzzle:")) else "emoji",
                     )
                     entry.future = fut
                     vision_launched = True
-                    print(f"[PRESOLVE-VISION] {prof_key} key={q_key} launching fast vision pre-solve (2.4s)", flush=True)
+                    print(f"[PRESOLVE-VISION] {prof_key} key={q_key} ambiguous_math_symbol={bool(ambiguous_math_symbol)} -> fast vision pre-solve (2.4s)", flush=True)
                 elif _is_emoji_q:
                     deferred_emoji = PreSolveResult(
                         question_key=q_key,
@@ -6982,7 +7289,7 @@ class QuizSolver:
             if (
                 s_mode in ("auto", "always")
                 and (is_option_dependent_question(clean_q) or lyric_fill_q1)
-                and (lyric_fill_q1 or str(risk_reason or "").lower().startswith(("current_promo_trivia:", "niche_local_trivia:")))
+                and (lyric_fill_q1 or str(risk_reason or "").lower().startswith(("current_promo_trivia:", "niche_local_trivia:", "exclusion_odd_one_out:")))
             ):
                 self._launch_bg_presearch(clean_q, ocr_text)
             ps_presearch_ev: str | None = None
@@ -7027,6 +7334,8 @@ class QuizSolver:
                 img_bytes=img_bytes,
                 raw_card_img=raw_card_img,
                 has_embedded_graphic=bool(has_graphic),
+                ambiguous_math_symbol=bool(getattr(locals().get("struct"), "ambiguous_math_symbol", False)),
+                needs_math_vision=bool(getattr(locals().get("struct"), "needs_math_vision", False)),
             )
             if pre_res.status == "ALREADY_SOLVED":
                 hydrated, _ = self._find_solved_dedup(prof_key, clean_q)
@@ -7206,6 +7515,7 @@ class QuizSolver:
                 question_no=question_no,
                 is_practice=is_practice,
                 ambiguous_math_symbol=bool(getattr(locals().get("struct"), "ambiguous_math_symbol", False)),
+                needs_math_vision=bool(getattr(locals().get("struct"), "needs_math_vision", False)),
             )
         finally:
             self._release_phase2_inflight(p2_slot_key)
@@ -7289,9 +7599,11 @@ class QuizSolver:
         question_no: int | None = None,
         is_practice: bool = False,
         ambiguous_math_symbol: bool = False,
+        needs_math_vision: bool = False,
     ) -> tuple[dict[str, Any], int]:
         complete_ocr = bool((ocr_question or "").strip()) and has_valid_four_options(ocr_options)
-        arithmetic_vision_needed = bool(ambiguous_math_symbol)
+        self._turn_dropped_models = set()
+        arithmetic_vision_needed = bool(ambiguous_math_symbol or needs_math_vision)
         presolve_en_idioms: list[str] | None = None
         visual_cue_hint = ""
         wordplay_seeds: dict[str, Any] | None = None
@@ -7522,13 +7834,15 @@ class QuizSolver:
                 flush=True,
             )
         math_res = None
-        if str(risk_reason or "").lower().startswith("math_word:") or re.search(
+        _math_gate_prev = str(risk_reason or "").lower().startswith("math_word:") or re.search(
             r"\b(?:setiap|tiap|jarak|sepanjang|diskon|potongan|total|sebanyak|persegi|keliling|luas)\b",
             ocr_question or ocr_text or "",
             re.I,
-        ):
-            math_res = solve_math_word_deterministically(ocr_question or ocr_text, ocr_options)
-            if math_res and math_res.summary:
+        )
+        _det_math = solve_math_word_deterministically(ocr_question or ocr_text, ocr_options)
+        if _det_math is not None and (_math_gate_prev or _det_math.matched_letter):
+            math_res = _det_math
+            if math_res.summary:
                 presearch_evidence = f"{presearch_evidence}\n{math_res.summary}" if presearch_evidence else math_res.summary
                 print(f"[MATH-SOLVER] {math_res.summary}", flush=True)
         has_det_verified = bool(
@@ -7549,7 +7863,7 @@ class QuizSolver:
             and math_res is None
             and not str(risk_reason or "").lower().startswith("math_word:")
             and not _detect_math_word_risk(ocr_question or ocr_text or "")
-            and (should_presearch(ocr_text) or str(risk_reason or "").lower().startswith(("current_promo_trivia:", "niche_local_trivia:")))
+            and (should_presearch(ocr_text) or str(risk_reason or "").lower().startswith(("current_promo_trivia:", "niche_local_trivia:", "exclusion_odd_one_out:")))
         ):
             gen_q, lrc_q = extract_presearch_queries(ocr_text)
             cand_opts = extract_ocr_options(ocr_text)
@@ -7593,6 +7907,8 @@ class QuizSolver:
                 f"[VISUAL_CUE] {visual_cue_hint}\n{presearch_evidence}" if presearch_evidence else f"[VISUAL_CUE] {visual_cue_hint}"
             )
             print(f"[VISION-CUE] injecting cached visual cue into Phase 2: '{visual_cue_hint[:60]}'", flush=True)
+        if arithmetic_vision_needed and MATH_ORDER_NOTE not in (presearch_evidence or ""):
+            presearch_evidence = f"{presearch_evidence}\n{MATH_ORDER_NOTE}" if presearch_evidence else MATH_ORDER_NOTE
 
         llm_t_start = t_start + presearch_elapsed_sec
         hard_deadline = llm_t_start + float(prof["hard_deadline_sec"])
@@ -7876,6 +8192,66 @@ class QuizSolver:
             except Exception as _vis_exc:
                 errors.append(f"arithmetic-vision({type(_vis_exc).__name__}): {str(_vis_exc)[:100]}")
                 print(f"[ARITHMETIC-VISION] skipped: {type(_vis_exc).__name__}: {str(_vis_exc)[:80]}", flush=True)
+        elif (
+            payload_mode == "TEXT-ONLY"
+            and result is not None
+            and result.get("letter") in ("A", "B", "C", "D")
+            and _is_arithmetic_question(str(result.get("question_type") or ""), str(risk_reason or ""), ocr_question)
+            and _phase2_math_mismatch_hint(result, ocr_options)
+        ):
+            # Word-only math mismatch: escalate to a reasoning TEXT model (never a repeat Vision call,
+            # and never the exact vendor that already stalled/dropped this turn).
+            try:
+                _dropped_now = set(self._turn_dropped_models)
+                for _err_e in errors:
+                    _em = str(_err_e or "").split("(", 1)[0].strip().lower()
+                    if _em:
+                        _dropped_now.add(_em)
+
+                def _esc_healthy(_cand: str) -> bool:
+                    _in_cd, _ = is_model_in_cooldown(_cand)
+                    return (
+                        _cand.lower() not in _dropped_now
+                        and not _in_cd
+                        and not self._is_model_in_cooldown(_cand)
+                        and not get_model_caps(_cand).disabled
+                    )
+
+                _esc_pool = ["qwen4-max", "gemini/gemini-3.8-flash"] if "gemini/gemini-3.8-flash" in _dropped_now else ["gemini/gemini-3.8-flash", "qwen4-max"]
+                _esc_model = next((_c for _c in _esc_pool if _esc_healthy(_c)), "")
+                _esc_remaining = 4.45 - (time.time() - t_start)
+                if not _esc_model or _esc_remaining < 1.40:
+                    print(f"[MATH-REASONING-ESCALATE] skipped: budget={max(0.0, _esc_remaining):.2f}s", flush=True)
+                    raise TimeoutError("escalation budget exhausted")
+                _esc_prof = {
+                    **prof,
+                    "thinking_enabled": True,
+                    "reasoning_effort": "low",
+                    "max_tokens": 480,
+                    "stream": True,
+                    "use_json_schema": bool(prof.get("use_json_schema", False)),
+                }
+                print(f"[MATH-REASONING-ESCALATE] word-math mismatch -> reasoning text model ({_esc_model})", flush=True)
+                _esc_res = self.client.complete_quiz(
+                    model_id=_esc_model,
+                    img_bytes=None,
+                    b64_img=None,
+                    profile=_esc_prof,
+                    search_mode="off",
+                    hard_deadline=min(hard_deadline, t_start + 4.60, time.time() + min(2.20, _esc_remaining)),
+                    fresh_connection=True,
+                    mime_type=mime_type,
+                    text_prompt=build_text_quiz_user_prompt(
+                        ocr_question, ocr_options, evidence_text="", riddle_mode=riddle_kind, archetype_tag=risk_reason, search_mode="off"
+                    ),
+                )
+                if _esc_res and _esc_res.get("letter") in ("A", "B", "C", "D"):
+                    _esc_res.setdefault("model", _esc_model)
+                    result = _esc_res
+                    decision = "MATH-REASONING-ESCALATE"
+            except Exception as _esc_exc:
+                errors.append(f"math-reasoning-escalate({type(_esc_exc).__name__}): {str(_esc_exc)[:100]}")
+                print(f"[MATH-REASONING-ESCALATE] skipped: {type(_esc_exc).__name__}: {str(_esc_exc)[:80]}", flush=True)
 
         # Tier 4 Zero-ERR guarantee: last-resort OCR fallback if all model paths returned nothing
         if result is None or result.get("letter") not in ("A", "B", "C", "D"):
@@ -8102,6 +8478,15 @@ class QuizSolver:
                     f"Possible sound pun '{cand_p_hit.get('token')}' -> '{cand_p_hit.get('option_part')}'."
                 )
 
+        if (
+            str(result.get("question_type") or "").strip().upper() in ("MATH_LOGIC", "LOGIC_NUMERICAL_REASONING")
+            or str(risk_reason or "").lower().startswith("math_word:")
+        ):
+            _fix_derived = _math_consistency_fix(result, options)
+            if _fix_derived:
+                letter = str(result.get("letter") or letter).strip().upper()[:1]
+                body = str(result.get("text") or body).strip()
+
         full_ans = f"{letter}. {body}" if (letter and body) else (result.get("answer") or letter)
 
         tier_name = result.get("confidence_tier") or "HIGH_LOGIC"
@@ -8149,6 +8534,23 @@ class QuizSolver:
             deterministic_pun_promoted=deterministic_pun_promoted,
             pun_confirmed_unique_score=pun_confirmed_unique_score,
         )
+        if str(risk_reason or "").lower().startswith("exclusion_odd_one_out:") and decision in (
+            "ECO-SOLO", "ECO-SOLO-FAST", "ECO-SINGLE", "TRI-SINGLE", "EMERGENCY-RESCUE", "HEDGE-RESCUE"
+        ):
+            conf_pct = min(conf_pct, 74)
+            needs_check = True
+        if (
+            qtype in ("MATH_LOGIC", "LOGIC_NUMERICAL_REASONING")
+            or str(risk_reason or "").lower().startswith("math_word:")
+        ) and (
+            "?" in reasoning
+            or re.search(r"\b(tunggu|salah|keliru|bingung|atau mungkin|wait|wrong|not sure)\b", reasoning, re.I)
+        ):
+            conf_pct = min(conf_pct, 62)
+            needs_check = True
+        if result.get("_math_slip"):
+            conf_pct = min(conf_pct, 62)
+            needs_check = True
         model_backup_ltr = str(result.get("backup_letter") or "").strip().upper()[:1]
         p_strength = str(result.get("punchline_strength") or "").strip().upper()
         if (

@@ -56,6 +56,7 @@ from .prompts import (
     build_presolve_user_prompt,
     build_riddle_lateral_system_prompt,
     build_system_prompt,
+    build_math_vision_presolve_user_prompt,
     build_vision_presolve_user_prompt,
     build_vision_user_prompt,
     build_wordplay_seeds_system_prompt,
@@ -1055,6 +1056,17 @@ def parse_quiz_response(raw_text: str) -> dict[str, Any]:
     phonetic_scan: dict[str, str] = {}
 
     parsed_obj = _extract_balanced_json_object(raw)
+    if parsed_obj is None and raw.lstrip().startswith("["):
+        # Salvage malformed key-value array hallucinations: ["reason", "...", "letter", "D", ...]
+        _kv_strings = re.findall(r'"((?:[^"\\]|\\.)*)"', raw)
+        if len(_kv_strings) >= 4:
+            _kv_dict: dict[str, Any] = {}
+            for _ki in range(0, len(_kv_strings) - 1, 2):
+                _kk = _kv_strings[_ki].strip()
+                if _kk and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", _kk):
+                    _kv_dict[_kk] = _kv_strings[_ki + 1]
+            if _kv_dict.get("letter"):
+                parsed_obj = _kv_dict
 
     if parsed_obj is not None:
         question = str(parsed_obj.get("question", "") or "").strip()
@@ -1250,6 +1262,16 @@ def parse_presolve_response(raw_text: str) -> dict[str, Any]:
     visual_cue = ""
 
     parsed_obj = _extract_balanced_json_object(raw)
+    if parsed_obj is None and raw.lstrip().startswith("["):
+        _kv_strings = re.findall(r'"((?:[^"\\]|\\.)*)"', raw)
+        if len(_kv_strings) >= 4:
+            _kv_dict: dict[str, Any] = {}
+            for _ki in range(0, len(_kv_strings) - 1, 2):
+                _kk = _kv_strings[_ki].strip()
+                if _kk and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", _kk):
+                    _kv_dict[_kk] = _kv_strings[_ki + 1]
+            if _kv_dict.get("letter"):
+                parsed_obj = _kv_dict
     if parsed_obj is not None:
         canonical_answer = _flatten_reasoning_text(parsed_obj.get("canonical_answer", ""))[:120]
         aliases = _normalize_aliases(parsed_obj.get("aliases"), canonical=canonical_answer)
@@ -1717,6 +1739,8 @@ class SumoPodClient:
         use_text_first = bool(clean_text_prompt) and (messages_override is None)
         use_vision = (not use_text_first) and bool(b64_img) and caps.vision
         ocr_fallback = ocr_fallback_override if ocr_fallback_override is not None else False
+        if profile.get("_arithmetic_vision") and not str(archetype_tag or "").lower().startswith("math_word:"):
+            archetype_tag = "math_word:arithmetic_vision"
         spec = get_model_spec(model_id)
         r_kind = _normalize_riddle_mode(riddle_mode)
 
@@ -1788,6 +1812,7 @@ class SumoPodClient:
                     search_mode="off" if ev_text else search_mode,
                     json_mode=json_mode,
                     ocr_text_mode=ocr_fallback,
+                    math_reason_first=str(archetype_tag or "").lower().startswith("math_word:"),
                 )
             messages = [
                 {"role": "system", "content": sys_prompt},
@@ -2658,7 +2683,47 @@ class SumoPodClient:
             if parsed.get("letter") not in ("A", "B", "C", "D"):
                 if not final_content:
                     raise RuntimeError(f"Empty completion content from {model_id} (finish_reason={finish_reason or 'unknown'})")
-                raise RuntimeError(f"Invalid/unparseable completion from {model_id}: {final_content[:90]}")
+                # Salvage a valid letter emitted before a mid-reason truncation instead of discarding the vote.
+                _salv_ltr_m = re.search(r'"letter"\s*:\s*"([A-Da-d])"', final_content)
+                _salv_ans_m = re.search(r'"(?:answer|text)"\s*:\s*"((?:[^"\\]|\\.)*)"', final_content)
+                if _salv_ltr_m:
+                    _salv_ltr = _salv_ltr_m.group(1).upper()
+                    _salv_body = _flatten_reasoning_text(_salv_ans_m.group(1)) if _salv_ans_m else ""
+                    parsed = {
+                        "question": "",
+                        "options": {},
+                        "domain": "",
+                        "reasoning": "Partial completion (truncated stream).",
+                        "confidence_tier": "LOW_GUESS",
+                        "self_confidence": TIER_SCORE_MAP["LOW_GUESS"],
+                        "question_type": "",
+                        "letter": _salv_ltr,
+                        "text": _salv_body,
+                        "answer": f"{_salv_ltr}. {_salv_body}" if _salv_body else _salv_ltr,
+                        "has_alt_interpretation": False,
+                        "alt_letter": "",
+                        "backup_letter": "",
+                        "backup_reason": "",
+                        "needs_check": True,
+                        "partial_stream": True,
+                        "decision_hint": "STREAM-PARTIAL",
+                        "parsed_json": False,
+                    }
+                    truncated_recovery = True
+                    print(f"[PARTIAL-JSON-SALVAGE {model_id}] letter={_salv_ltr}", flush=True)
+                else:
+                    raise RuntimeError(f"Invalid/unparseable completion from {model_id}: {final_content[:90]}")
+
+            if parsed.get("letter") in ("A", "B", "C", "D") and final_content.count("{") != final_content.count("}"):
+                # Stream ended mid-JSON after a valid letter: keep the vote as a flagged partial candidate.
+                parsed["partial_stream"] = True
+                parsed["decision_hint"] = "STREAM-PARTIAL"
+                parsed["needs_check"] = True
+                if str(parsed.get("confidence_tier") or "").upper() not in ("MODERATE_UNCERTAIN", "LOW_GUESS"):
+                    parsed["confidence_tier"] = "LOW_GUESS"
+                    parsed["self_confidence"] = TIER_SCORE_MAP["LOW_GUESS"]
+                truncated_recovery = True
+                print(f"[PARTIAL-JSON-SALVAGE {model_id}] letter={parsed['letter']}", flush=True)
 
             record_success(model_id, total_dt * 1000.0)
             used_rf = bool(used_features["json_schema"] or used_features["json_object"])
@@ -2914,6 +2979,7 @@ class SumoPodClient:
         hard_deadline: float | None = None,
         progress: CallProgress | None = None,
         cancel_event: threading.Event | None = None,
+        prompt_kind: str = "emoji",
     ) -> dict[str, Any]:
         """Fast Phase-1 vision pre-solve on a cropped question block (visual_cue + predicted answer)."""
         if not (img_bytes or b""):
@@ -2947,7 +3013,12 @@ class SumoPodClient:
                     "role": "user",
                     "content": [
                         {"type": "image_url", "image_url": img_url_obj},
-                        {"type": "text", "text": build_vision_presolve_user_prompt(question_text)},
+                        {
+                            "type": "text",
+                            "text": build_math_vision_presolve_user_prompt(question_text)
+                            if str(prompt_kind or "").lower() == "math"
+                            else build_vision_presolve_user_prompt(question_text),
+                        },
                     ],
                 },
             ]

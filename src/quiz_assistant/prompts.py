@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from functools import lru_cache
 from typing import Any
 
@@ -164,7 +165,7 @@ WEB_SEARCH_TOOL: dict[str, Any] = {
 
 USER_VISION_PROMPT = (
     "Read the question and options A-D carefully, compute/verify mentally, "
-    "then output compact Letter-First JSON with 'reason' in concise English (max 12 words) "
+    "then output compact Letter-First JSON with 'reason' written in the exact language of the question (max 12 words) "
     "(letter, answer, tier, reason, domain, question_type, has_alt_interpretation, alt_letter, backup_letter, backup_reason) "
     "without copying the question/options."
 )
@@ -177,7 +178,7 @@ RIDDLE_STATE_USER_ADDENDUM = (
 
 RIDDLE_PUN_USER_ADDENDUM = (
     "[Bilingual Pun & Action Audit A-D (think <=75 words):]\n"
-    "1) Emit FIRST: letter, confidence_tier, reason (<=12 words in English) as fast as possible.\n"
+    "1) Emit FIRST: letter, confidence_tier, reason (<=12 words in the question language) as fast as possible.\n"
     "2) Check 3 real pun mechanisms (NEVER copy Indonesian options into idioms & NEVER invent fake puns): "
     "(a) Forward EN idiom ~ ID option; (b) Reverse 'a '/'an '+EN option ~ ID trait synonym; "
     "(c) _CHECK_ACTION_PUN: 1-hop sound-alike pun from an everyday Indonesian action/attribute phrase ~ options A-D.\n"
@@ -189,7 +190,7 @@ RIDDLE_PUN_USER_ADDENDUM = (
 
 RIDDLE_JOKE_USER_ADDENDUM = (
     "[Bilingual Joke & Action Audit A-D (think <=75 words):]\n"
-    "1) Emit FIRST: letter, confidence_tier, reason (<=12 words in English).\n"
+    "1) Emit FIRST: letter, confidence_tier, reason (<=12 words in the question language).\n"
     "2) Test pronunciation aloud in BOTH directions (EN idiom ~ ID option, AND 'a '/'an '+EN option ~ ID trait synonym), "
     "_CHECK_ACTION_PUN (sound-alike pun from an everyday ID action/attribute phrase ~ option), plus double meaning/literalized components; NEVER invent fake puns.\n"
     "3) Fill compactly: letter, tier, reason, id_syn (<=3 trait synonyms), idioms (<=3 pure EN idioms), "
@@ -319,11 +320,11 @@ _SEARCH_POLICY_RULES: dict[str, str] = {
     "auto": (
         "6. GROUNDED EVIDENCE USE: Keep internal thinking brief (target under ~250 tokens) and avoid long self-debates. "
         "Whenever [WEB_CONTEXT] or [EXTERNAL VERIFICATION EVIDENCE] is supplied, verify facts strictly from those snippets "
-        "(and always write your 'reason' in concise English (6-14 words), even for Indonesian questions and English snippets)."
+        "(and always write your 'reason' in the exact language of the question (Indonesian for Indonesian questions; English only if the question itself is English), even when snippets are in the other language)."
     ),
     "always": (
         "6. GROUNDED VERIFICATION: Keep internal thinking brief (under ~250 tokens). Verify factual trivia, lyrics, names, or dates "
-        "strictly from supplied [WEB_CONTEXT] / [EXTERNAL VERIFICATION EVIDENCE], and write 'reason' in concise English (6-14 words)."
+        "strictly from supplied [WEB_CONTEXT] / [EXTERNAL VERIFICATION EVIDENCE], and write 'reason' in the exact language of the question (6-14 words)."
     ),
     "off": (
         "6. NO EXTERNAL SEARCH: Keep internal thinking brief (under ~250 tokens) and solve directly from visual/text "
@@ -365,6 +366,35 @@ def format_wordplay_seeds_line(wordplay_seeds: dict[str, Any] | str | None) -> s
     return ("[WORDPLAY_SEEDS] " + " | ".join(parts)) if parts else ""
 
 
+MATH_ORDER_NOTE = (
+    "[Math order]: compute first - emit 'reason' BEFORE 'letter' so the arithmetic finishes before the option "
+    "letter is chosen. Return ONLY a valid JSON object starting with { and ending with }, NEVER a JSON array. Compute in one direct clean pass (multiplication/division before addition/subtraction; "
+    "parse relative phrases literally) without rambling or self-contradicting, and end 'reason' with the concise "
+    "final assembled answer/code (e.g. '... -> hasil akhir: <value>') before emitting 'letter'. "
+    "Indonesian relative phrases '<turun/kurang/naik/tambah> X dari <ekspresi>': evaluate <ekspresi> FIRST "
+    "(multiplication/division before addition/subtraction), then apply -X or +X. "
+    "NEVER add fallback disclaimers like 'atau <other value> sesuai opsi X' after finishing the calculation."
+)
+
+USER_VISION_MATH_PROMPT = (
+    "Read every operator (÷, ×, +, -, /, :) and number directly from the image, compute step-by-step in ONE short "
+    "sentence in the question's language inside 'reason' BEFORE emitting 'letter', and end 'reason' with the final "
+    "assembled answer/code (e.g. '... -> hasil akhir: <value>'). Then emit the exact matching 'letter'. "
+    "Keys in exact order: (reason, letter, answer, tier, domain, question_type, has_alt_interpretation, alt_letter, backup_letter, backup_reason) "
+    "without copying the question/options. NEVER add fallback disclaimers like 'atau <other value> sesuai opsi X'. "
+    'Return ONLY a valid JSON object starting with { and ending with }, NEVER a JSON array: '
+    '{"reason": "<langkah hitung ringkas -> hasil akhir: X>", "letter": "A", "tier": "HIGH_LOGIC", "question_type": "MATH_LOGIC"}'
+)
+
+
+def _is_math_prompt(question: str, archetype_tag: str = "") -> bool:
+    """True when a question/archetype is arithmetic (digits with operators or math_word risk)."""
+    if str(archetype_tag or "").lower().startswith("math_word:"):
+        return True
+    flat = re.sub(r"\s+", " ", question or "")
+    return bool(re.search(r"\d\s*(?:\+|-|×|÷|/|x|=)\s*\d", flat, re.I))
+
+
 def build_vision_user_prompt(
     evidence_text: str = "",
     riddle_mode: str | bool = "",
@@ -377,6 +407,8 @@ def build_vision_user_prompt(
     base = (
         "Read the question + A-D in the image and fill the JSON per protocol directly."
         if r_kind == "joke"
+        else USER_VISION_MATH_PROMPT
+        if _is_math_prompt("", archetype_tag)
         else USER_VISION_PROMPT
     )
     ev = (evidence_text or "").strip()
@@ -394,6 +426,8 @@ def build_vision_user_prompt(
         has_evidence=bool(ev),
         search_mode=search_mode,
     )
+    if _is_math_prompt("", archetype_tag):
+        parts.append(MATH_ORDER_NOTE)
     return "\n\n".join(parts)
 
 
@@ -429,6 +463,8 @@ def build_text_quiz_user_prompt(
         has_evidence=bool(ev),
         search_mode=search_mode,
     )
+    if _is_math_prompt(question, archetype_tag):
+        parts.append(MATH_ORDER_NOTE)
     return "\n\n".join(parts)
 
 
@@ -483,12 +519,12 @@ def build_riddle_lateral_system_prompt(
         return "Indonesian lateral-joke solver. Think <=80 bullet words, output: LETTER. OPTION TEXT."
     return (
         "Indonesian Shopee-quiz bidirectional lateral-joke solver (plesetan bunyi / tebak-tebakan receh). "
-        "4-WAY CHECK A-D: (1) phonetic scan: test each option for a genuine 1-consonant/1-syllable mutation of core-keyword words (sports/food/objects/places; forward EN idiom, reverse EN option, or _CHECK_ACTION_PUN everyday action phrases); NEVER invent sound-alikes without real phonetic overlap; "
+        "4-WAY CHECK A-D (Indonesian links FIRST: ID slang/prefix puns, 1-consonant swaps; EN homonyms secondary): (1) phonetic scan: test each option for a genuine 1-consonant/1-syllable mutation of core-keyword words (sports/food/objects/places; forward EN idiom, reverse EN option, or _CHECK_ACTION_PUN everyday action phrases); NEVER invent sound-alikes without real phonetic overlap; "
         "(2) homonym/double-meaning scan ID<->EN linking 3 options or 1 option to the clue; (3) shared-trait vs outlier comparison across A-D; (4) impossible-premise check ('None'/'Tidak ada' may be the punchline). NOT serious metaphors.\n"
         "ANTI-FABRICATION RULE: Check all 4 options aloud carefully; NEVER invent or force fake puns and NEVER copy raw Indonesian option words into 'idioms'.\n"
         "Think <=65 bullet words. Emit ONLY valid Letter+Reason-First JSON in this exact compact order:\n"
         '{"letter":"A|B|C|D",'
-        '"reason":"<1 concrete English sentence, 6-14 words: explain the pun sound/fact/logic; NO generic phrases>",'
+        '"reason":"<1 concrete sentence in the question language, 6-14 words: explain the pun sound/fact/logic; NO generic phrases>",'
         '"tier":"HIGH_LOGIC|MODERATE_UNCERTAIN|LOW_GUESS",'
         '"answer":"<exact option text>",'
         '"id_syn":["<=3 ID synonyms of core trait>"],'
@@ -502,7 +538,7 @@ def build_riddle_lateral_system_prompt(
         '"question_type":"PUN_JOKE_AMBIGUOUS",'
         '"has_alt_interpretation":true,"alt_letter":"<competing letter or empty>",'
         '"backup_letter":"<second strongest option A-D != letter>",'
-        '"backup_reason":"<1 natural English sentence <=10 words>"}'
+        '"backup_reason":"<1 natural sentence in the question language <=10 words>"}'
     )
 
 
@@ -511,7 +547,7 @@ def build_phonetic_scout_prompt(question_text: str) -> str:
     q_clean = (question_text or "").strip()
     return (
         f"Question: {q_clean}\n"
-        "Extract 4-6 English idioms/expressions and Indonesian slang synonyms for the question's key trait/action (do NOT guess the answer). "
+        "Extract 4-6 English idioms/expressions and Indonesian slang synonyms for the question key trait/action (do NOT guess the answer). "
         'Output ONLY JSON: {"idioms":["..."],"slang":["..."]}'
     )
 
@@ -520,7 +556,8 @@ def build_phonetic_scout_prompt(question_text: str) -> str:
 def build_wordplay_seeds_system_prompt() -> str:
     """Build ultra-fast non-thinking Phase-1 linguistic cue extraction prompt (never guesses answer)."""
     return (
-        "Extract compact Indonesian/English wordplay cues for the question's key predicate/trait. "
+        "Extract compact Indonesian/English wordplay cues for the question key predicate/trait. "
+        "Prioritize Indonesian slang/colloquialisms, syllable-prefix pickup-line puns (an option name forming the prefix of a common Indonesian verb/phrase), and 1-consonant Indonesian phonetic swaps FIRST; treat English homonyms/idioms only as secondary checks. "
         "NEVER guess any quiz answer. Output ONLY valid JSON:\n"
         '{"trait_id_synonyms":["<4-6 common Indonesian synonyms for the core trait>"],'
         '"slang_roots":["<4-6 everyday Indonesian colloquial/gaul synonyms, 2-syllable clipped slang roots, & -in/nge- verbs>"],'
@@ -550,6 +587,7 @@ def build_system_prompt(
     search_mode: str = "auto",
     json_mode: bool = True,
     ocr_text_mode: bool = False,
+    math_reason_first: bool = False,
 ) -> str:
     """Build a static, byte-identical zero-leakage system instruction for prompt caching."""
     mode = (search_mode or "auto").strip().lower()
@@ -561,18 +599,49 @@ def build_system_prompt(
         else "a live quiz card screenshot"
     )
 
+    if math_reason_first and json_mode:
+        output_rule = (
+            "5. REASON-FIRST COMPACT JSON (NO QUESTION/OPTIONS COPY): Emit 'reason' FIRST (1 concise calculation sentence in the exact language of the question, ending with the final assembled value, e.g. '... -> hasil akhir: <value>'; Return ONLY a valid JSON object starting with { and ending with }, NEVER a JSON array; "
+            "NEVER add fallback disclaimers like 'atau <other value> sesuai opsi X'). Keys in exact order: "
+            '{"reason": "<langkah hitung ringkas -> hasil akhir: X>", '
+            '"letter": "A|B|C|D", '
+            '"answer": "<exact option text>", '
+            f'"tier": "{"|".join(CONFIDENCE_TIERS)}", '
+            f'"domain": "{"|".join(DOMAIN_ENUM)}", '
+            f'"question_type": "{"|".join(QUESTION_TYPE_ENUM)}", "has_alt_interpretation": false, "alt_letter": "", '
+            '"backup_letter": "<strongest backup != letter if unsure, else empty>", '
+            '"backup_reason": "<=10 words in the question language or empty>"}. '
+            "Return ONLY valid JSON without markdown fences."
+        )
+        return (
+            f"Expert factual multiple-choice quiz solver analyzing {grounding_src} (ID/EN). Follow 6 rules:\n"
+            "1. VISUAL GROUNDING: Read question and options A-D silently (including faded spectator options). Ignore countdown timer, "
+            "'Detik Tersisa', 'Hanya pemain aktif yang bisa menjawab', player/coin counts, and chat. Match exact row letter A-D.\n"
+            "2. PRECISION, LOGIC & PUNS: Read digits, currency, units, negations ('BUKAN','KECUALI','TIDAK','NOT','EXCEPT'), and endpoint rules exactly. "
+            "For math word problems (intervals, spacing, endpoints, discounts, 2-variable systems), compute formula (intervals=length/step; inclusive=intervals+1) before choosing A-D. "
+            "For objective math/logic/science/trick-premise questions, set question_type='DEDUCTIVE_LOGIC', 'MATH_LOGIC', or 'FACTUAL' (NEVER 'PUN_JOKE_AMBIGUOUS'). "
+            "For humor/personification/state riddles with competing pun vs literal readings, test A-D for EN-ID phonetic puns, set question_type='PUN_JOKE_AMBIGUOUS', "
+            "has_alt_interpretation=true, put runner-up in alt_letter, and prefer a valid pun over a literal metaphor.\n"
+            "3. NEAR-MISS & CIPHERS: Compare near-miss options word-by-word; never pick solely on surface word overlap. Apply cipher/substitution inverse rules uniformly to EVERY word.\n"
+            "4. ANTI-HALLUCINATION: Keep internal reasoning concise. Never invent titles/facts; ground in [EXTERNAL VERIFICATION EVIDENCE] if present. "
+            "For songs/lyrics/pop-culture, set question_type='LYRIC_POP_CULTURE' and use VERIFIED_FACT only if 100% certain; otherwise use MODERATE_UNCERTAIN/LOW_GUESS, "
+            "backup_letter (!=letter), and 'Not sure / needs a screen check'.\n"
+            f"{output_rule}\n"
+            f"{search_rule}"
+        )
+
     output_rule = (
         "5. LETTER+REASON-FIRST COMPACT JSON (NO QUESTION/OPTIONS COPY): Emit 'letter' and 'reason' FIRST "
-        "(1 crisp, concrete natural English sentence of 6-14 words naming the exact fact, formula, cipher rule, or wordplay; "
+        "(1 crisp, concrete sentence in the exact language of the question (Indonesian for Indonesian questions) of 6-14 words naming the exact fact, formula, cipher rule, or wordplay; "
         "NEVER use generic boilerplate like 'directly matches the question clue'). Keys in exact order: "
         '{"letter": "A|B|C|D", '
-        '"reason": "<1 concrete English sentence, 6-14 words>", '
+        '"reason": "<1 concrete sentence in the question language, 6-14 words>", '
         '"answer": "<exact option text>", '
         f'"tier": "{"|".join(CONFIDENCE_TIERS)}", '
         f'"domain": "{"|".join(DOMAIN_ENUM)}", '
         f'"question_type": "{"|".join(QUESTION_TYPE_ENUM)}", "has_alt_interpretation": false, "alt_letter": "", '
         '"backup_letter": "<strongest backup != letter if unsure, else empty>", '
-        '"backup_reason": "<=10 English words or empty>"}. '
+        '"backup_reason": "<=10 words in the question language or empty>"}. '
         "Return ONLY valid JSON without markdown fences."
         if json_mode
         else "5. COMPACT OUTPUT: Output STRICTLY one line: LETTER. EXACT OPTION TEXT."
@@ -605,7 +674,7 @@ def build_presolve_system_prompt(search_mode: str = "off") -> str:
         "directly from exact reasoning and output STRICT JSON with these EXACT keys:\n"
         '{"canonical_answer": "<concise exact answer>", '
         '"aliases": ["<2 to 5 short equivalent phrasings, numeric/unit formats, synonyms, or ID/EN variants>"], '
-        '"reasoning": "<1 concise English sentence, MAX 18 words>", '
+        '"reasoning": "<1 concise sentence, MAX 18 words, in the SAME language as the question; NEVER scratchpad thinking, self-correction monologues (Wait / Let\'s recalculate / No,), or language switching>", '
         f'"confidence_tier": "{"|".join(CONFIDENCE_TIERS)}", '
         f'"question_type": "{"|".join(QUESTION_TYPE_ENUM)}", '
         '"option_dependent": false, '
@@ -622,6 +691,8 @@ def build_presolve_system_prompt(search_mode: str = "off") -> str:
         "for downstream matching; otherwise keep \"en_idioms\": [].\n"
         "5. HONEST CALIBRATION: Reserve VERIFIED_FACT for certain objective facts/calculations and HIGH_LOGIC for solid multi-step "
         "deductions; use MODERATE_UNCERTAIN or LOW_GUESS whenever uncertain.\n"
+        "6. SINGLE-SENTENCE REASON: 'reasoning' is exactly ONE crisp sentence (<= 18 words) strictly in the question language. "
+        "NEVER scratchpad thinking, self-correction monologues ('Wait', 'Let's recalculate', 'No,'), or language switching inside 'reasoning'.\n"
         "Output ONLY valid JSON (no markdown fences)."
     )
 
@@ -676,9 +747,27 @@ def build_vision_presolve_user_prompt(question_text: str) -> str:
     return (
         f"Question (options A-D not shown yet): {q_clean}\n"
         "The attached image is the cropped question block. First, literally list every emoji/icon/symbol "
-        "shown, in order, in 'visual_cue'. Then predict the exact target answer the visual sequence "
+        "shown, in order, in 'visual_cue', describing each with Indonesian-primary + English-secondary meanings "
+        "and listing BOTH common meanings for ambiguous icons (e.g. sun-over-horizon = pagi/terbit ATAU sore/terbenam; "
+        "walking person = pergi/jalan/berjalan; house = pulang/rumah; colored shapes by their Indonesian and English color names). "
+        "Never lock an ambiguous icon to a single misleading English word. Then predict the exact target answer the visual sequence "
         "points to (for example a song title, artist/group, idiom, or represented object) in "
-        "'canonical_answer' with 2-5 short 'aliases'. Output ONLY valid JSON with keys: "
+        "'canonical_answer' with 2-5 short 'aliases'. Write 'visual_cue', 'reasoning', and aliases in the question language. "
+        "Output ONLY valid JSON with keys: "
         "visual_cue, canonical_answer, aliases, reasoning, confidence_tier, question_type, "
         "option_dependent, en_idioms."
+    )
+
+
+def build_math_vision_presolve_user_prompt(question_text: str) -> str:
+    """Build Phase-1 math vision pre-solve user text for ambiguous small-font operator glyphs."""
+    q_clean = (question_text or "").strip()
+    return (
+        f"Question (options A-D not shown yet): {q_clean}\n"
+        "The attached image is the cropped question block. Read every operator (÷, ×, +, -, /, :) and number "
+        "directly from the image (small glyphs may be misread in OCR). Compute step-by-step and write ONE short "
+        "sentence in 'reasoning' in the question's language, ending with the final assembled answer/code "
+        "(e.g. '... -> hasil akhir: <value>'), BEFORE answering. Never scratchpad, self-correct, or switch languages inside 'reasoning'. "
+        "Return ONLY a valid JSON object starting with { and ending with }, NEVER a JSON array, with keys: canonical_answer, aliases, reasoning, confidence_tier, "
+        "question_type, option_dependent, en_idioms, visual_cue."
     )

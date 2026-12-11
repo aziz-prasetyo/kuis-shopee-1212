@@ -280,6 +280,276 @@ def _solve_percentage(q: str) -> tuple[str, float] | None:
     return None
 
 
+def _solve_missing_average(q: str) -> tuple[str, float] | None:
+    """Missing value from a mean: missing = mean * N - sum(known values)."""
+    ql = q.lower()
+    m_mean = re.search(r"rata(?:-)?rata[^.]{0,40}?\b(?:adalah|sebesar|=)\s*(\d+(?:[.,]\d+)?)", ql) or re.search(
+        r"rata(?:-)?rata\\s+(\\d+(?:[.,]\\d+)?)", ql
+    )
+    if not m_mean:
+        return None
+    mean = _parse_id_number(m_mean.group(1))
+    if mean is None:
+        return None
+    m_count = re.search(r"(?:dari|sebanyak|total)\s+(\d+)\s*(?:angka|data|nilai|ujian|test|mata pelajaran|pelajaran)?", ql)
+    nums = []
+    for tok in re.findall(r"\d+(?:[.,]\d+)?", ql):
+        v = _parse_id_number(tok)
+        if v is not None:
+            nums.append(v)
+    if m_count:
+        n_total = _parse_id_number(m_count.group(1))
+        if n_total is None or n_total < 2:
+            return None
+        known = [v for v in nums if v != mean]
+        # Drop the count token itself when it appears as a bare integer equal to N.
+        if known and float(n_total) in known:
+            known.remove(float(n_total))
+        if len(known) != int(n_total) - 1:
+            return None
+        missing = mean * float(n_total) - sum(known)
+        return f"{_fmt_num(mean)} * {_fmt_num(float(n_total))} - ({' + '.join(_fmt_num(v) for v in known)})", missing
+    # No explicit count: exactly N-1 known values plus the mean itself implies N = len(known)+1.
+    known = [v for v in nums if v != mean]
+    if len(known) >= 2 and nums.count(mean) == 1:
+        n_total = len(known) + 1
+        missing = mean * n_total - sum(known)
+        return f"{_fmt_num(mean)} * {n_total} - ({' + '.join(_fmt_num(v) for v in known)})", missing
+    return None
+
+
+def _solve_buy_get_free(q: str) -> tuple[str, float] | None:
+    """Buy-X-get-Y-free pricing: pay only for paid units in each (X+Y) group."""
+    ql = q.lower()
+    m_bg = re.search(r"beli\s+(\d+)\s+gratis\s+(\d+)", ql)
+    if not m_bg:
+        return None
+    buy_x = _parse_id_number(m_bg.group(1))
+    free_y = _parse_id_number(m_bg.group(2))
+    m_price = re.search(r"(?:harga|seharga|rp\.?\s*|per\s+\w+\s+)?(\d+(?:[.,]\d+)?)\s*(ribu|rb|juta|jt)?\b", ql)
+    m_need = re.search(r"(?:butuh|perlu|sebanyak|ingin\s+membeli|membeli|mengambil)\s+(\d+)", ql)
+    if buy_x is None or free_y is None or not m_need:
+        return None
+    need = _parse_id_number(m_need.group(1))
+    if need is None or need <= 0 or buy_x <= 0:
+        return None
+    # Price: prefer an explicit Rp/harga amount; otherwise the first bare number that is not X/Y/need.
+    price = None
+    m_rp = re.search(r"(?:rp\.?\s*|harga\s+|seharga\s+)(\d+(?:[.,]\d+)?)\s*(ribu|rb|juta|jt)?", ql)
+    if m_rp:
+        price = _parse_id_number(m_rp.group(1))
+        mult_s = m_rp.group(2) or ""
+        if price is not None:
+            if mult_s in ("ribu", "rb"):
+                price *= 1000.0
+            elif mult_s in ("juta", "jt"):
+                price *= 1_000_000.0
+    if price is None or price <= 0:
+        return None
+    group = buy_x + free_y
+    full_groups, rem = divmod(int(need), int(group))
+    paid = full_groups * buy_x + min(rem, buy_x)
+    total = paid * price
+    return f"ceil groups: {_fmt_num(float(need))} items, {_fmt_num(buy_x)}+{_fmt_num(free_y)} per group -> {_fmt_num(float(paid))} paid * {_fmt_num(price)}", total
+
+
+
+_ID_WORD_DIGITS = {
+    "nol": 0, "satu": 1, "dua": 2, "tiga": 3, "empat": 4,
+    "lima": 5, "enam": 6, "tujuh": 7, "delapan": 8, "sembilan": 9,
+}
+_ID_NUMWORDS = set(_ID_WORD_DIGITS) | {
+    "sepuluh", "sebelas", "belas", "puluh", "seratus", "ratus", "setengah",
+}
+
+
+def _parse_id_word_number(tokens: list[str], start: int) -> tuple[float | None, int]:
+    """Parse an Indonesian number-word span starting at tokens[start]; return (value, next_index)."""
+    n = len(tokens)
+
+    def _digit_at(i: int) -> int | None:
+        if i < n and tokens[i] in _ID_WORD_DIGITS:
+            return _ID_WORD_DIGITS[tokens[i]]
+        return None
+
+    def _plain_number_at(i: int) -> tuple[float | None, int]:
+        if i < n and re.fullmatch(r"\d+(?:[.,]\d+)?", tokens[i]):
+            return _parse_id_number(tokens[i]), i + 1
+        return None, i
+
+    val, nxt = _plain_number_at(start)
+    if val is not None:
+        return val, nxt
+    if start >= n:
+        return None, start
+    tok = tokens[start]
+    if tok == "setengah":
+        return 0.5, start + 1
+    if tok == "sepuluh":
+        return 10.0, start + 1
+    if tok == "sebelas":
+        return 11.0, start + 1
+    if tok == "seratus":
+        base, j = 100.0, start + 1
+        d2 = _digit_at(j)
+        if d2 is not None:
+            # "seratus lima" / "seratus dua puluh ..." handled by tail parse below.
+            tail, j2 = _parse_id_word_number(tokens, j)
+            if tail is not None and tail < 100:
+                return base + tail, j2
+        return base, j
+    d = _digit_at(start)
+    if d is None:
+        return None, start
+    j = start + 1
+    # X ratus [...]
+    if j < n and tokens[j] == "ratus":
+        base = float(d * 100)
+        j += 1
+        if j < n and tokens[j] == "puluh":
+            j += 1
+            d2 = _digit_at(j)
+            if d2 is not None:
+                return base + float(d2), j + 1
+            return base, j
+        tail, j2 = _parse_id_word_number(tokens, j) if j < n else (None, j)
+        if tail is not None and tail < 100:
+            return base + tail, j2
+        return base, j
+    # X belas
+    if j < n and tokens[j] == "belas":
+        return float(10 + d), j + 1
+    # X puluh [Y]
+    if j < n and tokens[j] == "puluh":
+        base = float(d * 10)
+        j += 1
+        d2 = _digit_at(j)
+        if d2 is not None:
+            return base + float(d2), j + 1
+        return base, j
+    return float(d), j
+
+
+def _solve_indonesian_word_math(q: str) -> tuple[str, float] | None:
+    """Relative/direct Indonesian word-number arithmetic with standard precedence.
+
+    Pattern 1: (turun|kurang|dikurangi|berkurang|lebih kecil) X dari A (dikali|kali|dibagi|bagi) B
+               -> (A op B) - X   (mirror naik/tambah/... -> (A op B) + X)
+    Pattern 2: A (dikali|kali|dibagi|bagi|ditambah|tambah|dikurangi|kurang) B [(op) C ...]
+               evaluated with multiplication/division before addition/subtraction.
+    """
+    ql = (q or "").lower().strip()
+    if not ql:
+        return None
+    tokens = re.findall(r"[a-z]+|\d+(?:[.,]\d+)?", ql)
+    if len(tokens) < 3:
+        return None
+    dec_words = {"turun", "kurang", "dikurangi", "berkurang"}
+    inc_words = {"naik", "tambah", "ditambah", "bertambah"}
+    mul_words = {"dikali", "kali"}
+    div_words = {"dibagi", "bagi"}
+
+    def _apply_op(op_tok: str, a: float, b: float, lg: list[str]) -> float | None:
+        if op_tok in mul_words:
+            lg.append(f"{_fmt_num(a)} * {_fmt_num(b)}")
+            return a * b
+        if op_tok in div_words:
+            if b == 0:
+                return None
+            lg.append(f"{_fmt_num(a)} / {_fmt_num(b)}")
+            return a / b
+        return None
+
+    # Pattern 1: relative offset from a product/quotient.
+    for i, tok in enumerate(tokens):
+        is_dec = tok in dec_words or (tok == "lebih" and i + 1 < len(tokens) and tokens[i + 1] == "kecil")
+        is_inc = tok in inc_words or (tok == "lebih" and i + 1 < len(tokens) and tokens[i + 1] == "besar")
+        if not (is_dec or is_inc):
+            continue
+        j = i + (2 if tok == "lebih" else 1)
+        x_val, j = _parse_id_word_number(tokens, j)
+        if x_val is None or j >= len(tokens) or tokens[j] != "dari":
+            continue
+        a_val, j2 = _parse_id_word_number(tokens, j + 1)
+        if a_val is None or j2 >= len(tokens) or tokens[j2] not in (mul_words | div_words):
+            continue
+        op_tok = tokens[j2]
+        b_val, _j3 = _parse_id_word_number(tokens, j2 + 1)
+        if b_val is None:
+            continue
+        lg: list[str] = []
+        base = _apply_op(op_tok, a_val, b_val, lg)
+        if base is None:
+            continue
+        if is_dec:
+            return f"{lg[0]} - {_fmt_num(x_val)}", base - x_val
+        return f"{lg[0]} + {_fmt_num(x_val)}", base + x_val
+
+    # Pattern 2: direct spoken expression with precedence.
+    # Strict adjacency: only immediately adjacent <num> <op> <num> token runs count;
+    # any foreign token (noun phrase, variable reference) breaks the run so operands
+    # never join across intervening words or sentence fragments.
+    _add_ops = {"ditambah", "tambah", "dikurangi", "kurang"}
+    runs: list[list[tuple]] = []
+    cur: list[tuple] = []
+    expect_num = True
+    i = 0
+    while i < len(tokens):
+        if expect_num:
+            v, j = _parse_id_word_number(tokens, i)
+            if v is not None and j > i:
+                cur.append(("num", v))
+                i = j
+                expect_num = False
+                continue
+        elif tokens[i] in (mul_words | div_words | _add_ops):
+            cur.append(("op", tokens[i]))
+            i += 1
+            expect_num = True
+            continue
+        if cur:
+            runs.append(cur)
+            cur = []
+        expect_num = True
+        i += 1
+    if cur:
+        runs.append(cur)
+    best: list[tuple] = []
+    for _run in runs:
+        if len(_run) >= 3 and _run[-1][0] == "num" and len(_run) > len(best):
+            best = _run
+    if len(best) < 3 or best[-1][0] != "num":
+        return None
+    # Evaluate with */ before +/-
+    work = list(best)
+    idx = 1
+    while idx < len(work) - 1:
+        kind, op_tok = work[idx]
+        if kind == "op" and op_tok in (mul_words | div_words):
+            a2, b2 = work[idx - 1][1], work[idx + 1][1]
+            if op_tok in div_words and b2 == 0:
+                return None
+            merged = a2 * b2 if op_tok in mul_words else a2 / b2
+            work = work[: idx - 1] + [("num", merged)] + work[idx + 2 :]
+            idx = max(1, idx - 1)
+        else:
+            idx += 1
+    total = work[0][1]
+    k = 1
+    while k < len(work) - 1:
+        op_tok = work[k][1]
+        rhs = work[k + 1][1]
+        if op_tok in ("ditambah", "tambah"):
+            total += rhs
+        elif op_tok in ("dikurangi", "kurang"):
+            total -= rhs
+        else:
+            return None
+        k += 2
+    expr_s = " ".join(_fmt_num(v) if kd == "num" else ("*" if v in mul_words else "/" if v in div_words else "+" if v in ("ditambah", "tambah") else "-") for kd, v in best)
+    return expr_s, total
+
+
 def _solve_rate_time_distance(q: str) -> tuple[str, float] | None:
     ql = q.lower()
     m_v = re.search(r"(\d+(?:[.,]\d+)?)\s*(km/jam|km\s*/\s*jam|m/detik|m/s)\b", ql)
@@ -363,11 +633,23 @@ def solve_math_word_deterministically(
         ("sequential_fraction", _solve_sequential_fraction),
         ("linear_mixture", _solve_linear_mixture),
         ("percentage", _solve_percentage),
+        ("missing_average", _solve_missing_average),
+        ("buy_get_free", _solve_buy_get_free),
+        ("indonesian_word_math", _solve_indonesian_word_math),
         ("rate_time_distance", _solve_rate_time_distance),
         ("geometry", _solve_geometry),
     )
+    # Clause-scoped word-math: operands must come from a single sentence/clause, never across boundaries.
+    _clauses = [c.strip() for c in re.split(r"[.?!\n;]+", q) if c.strip()] or [q]
     for arch, fn in solvers:
-        res = fn(q)
+        if arch == "indonesian_word_math":
+            res = None
+            for _clause in _clauses:
+                res = fn(_clause)
+                if res is not None:
+                    break
+        else:
+            res = fn(q)
         if res is None:
             continue
         formula, val = res
