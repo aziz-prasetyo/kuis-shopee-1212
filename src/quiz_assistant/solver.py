@@ -50,7 +50,10 @@ from .ocr_guard import (
     detect_lang_profile,
     detect_post_quiz_summary_visual,
     detect_tts_lang,
+    build_exclusion_search_query,
+    detect_playful_superlative_riddle,
     detect_white_card_bbox,
+    encode_vision_question_crop,
     extract_high_contrast_text,
     extract_ocr_options,
     extract_ocr_question_and_options,
@@ -490,6 +493,7 @@ class PreSolveResult:
     search_used: bool = False
     json_fallback: bool = False
     wordplay_seeds: dict[str, Any] = field(default_factory=dict)
+    visual_cue: str = ""
     created_at: float = field(default_factory=time.time)
 
 
@@ -538,6 +542,7 @@ class _PreSolveCacheEntry:
     result: PreSolveResult | None = None
     wordplay_seeds: dict[str, Any] = field(default_factory=dict)
     is_seed_job: bool = False
+    is_vision_job: bool = False
     _child_lock: threading.Lock = field(default_factory=threading.Lock)
     _child_events: list[threading.Event] = field(default_factory=list)
     _child_progs: list[CallProgress] = field(default_factory=list)
@@ -1183,10 +1188,31 @@ def arithmetic_mismatch_needs_vision(
     if not is_arith:
         return False
     # Presolve path: arithmetic question (kind gate or an explicit digit-operator expression).
-    if presolve_reason == "ambiguous_match" and (
+    if presolve_reason in ("ambiguous_match", "cache_miss") and (
         _is_arithmetic_question(question_type, risk_reason, question) or has_arithmetic_operator(question)
     ):
-        return True
+        _nums = re.findall(r"[+-]?\d+(?:[.,]\d+)?", question or "")
+        if presolve_reason == "cache_miss" and len(set(_nums)) < 2:
+            pass
+        else:
+            return True
+    # Classic division misread as addition: "a + b" where b divides a cleanly but a+b matches no option.
+    _m_add = re.search(r"(\d+(?:[.,]\d+)?)\s*\+\s*(\d+(?:[.,]\d+)?)", question or "")
+    if _m_add:
+        try:
+            _a_val = float(_m_add.group(1).replace(",", "."))
+            _b_val = float(_m_add.group(2).replace(",", "."))
+        except ValueError:
+            _a_val = _b_val = 0.0
+        if _b_val and abs(_a_val / _b_val - round(_a_val / _b_val)) < 1e-9:
+            _opt_nums = {
+                tok.replace(",", ".")
+                for opt_val in (options or {}).values()
+                for tok in re.findall(r"[+-]?\d+(?:[.,]\d+)?", str(opt_val or ""))
+            }
+            _sum_tok = ("%g" % (_a_val + _b_val))
+            if _sum_tok not in _opt_nums:
+                return True
     if phase2_result is not None:
         reasoning = str(phase2_result.get("reasoning") or "")
         result_text = str(phase2_result.get("text") or phase2_result.get("answer") or "")
@@ -2081,6 +2107,47 @@ class QuizSolver:
                 self._night_turbo_zero_stalls = 0
             return False
 
+    def _dedupe_seats(
+        self,
+        models: list[str],
+        fallback_pool: list[str],
+        *,
+        vision_required: bool = False,
+    ) -> list[str]:
+        """Guarantee no model ID repeats in a concurrent batch after cooldown substitution.
+
+        Duplicate or unhealthy seats are replaced by the first distinct healthy
+        vendor from ``fallback_pool`` (vision-capable when ``vision_required``).
+        Seats with no healthy substitute are dropped.
+        """
+
+        def _usable(mid: str) -> bool:
+            if not mid:
+                return False
+            caps = get_model_caps(mid)
+            if caps.disabled:
+                return False
+            if vision_required and not caps.vision:
+                return False
+            in_cd, _ = is_model_in_cooldown(mid)
+            return not in_cd and not self._is_model_in_cooldown(mid)
+
+        out: list[str] = []
+        seen: set[str] = set()
+        for raw_mid in models or []:
+            mid = str(raw_mid or "").strip()
+            if mid and mid.lower() not in seen and _usable(mid):
+                out.append(mid)
+                seen.add(mid.lower())
+                continue
+            for cand in fallback_pool or []:
+                cand_mid = str(cand or "").strip()
+                if cand_mid and cand_mid.lower() not in seen and _usable(cand_mid):
+                    out.append(cand_mid)
+                    seen.add(cand_mid.lower())
+                    break
+        return out
+
     def _record_model_success(self, model_id: str, bytes_received: int = 1) -> None:
         key = str(model_id or "").strip().lower()
         if not key or bytes_received <= 0:
@@ -2140,7 +2207,7 @@ class QuizSolver:
                 self._emit_event(
                     "log",
                     {
-                        "line": f"[MODEL-COOLDOWN] {model_id} stall 2x -> fallback sementara ke {fb_target} (90d).",
+                        "line": f"[MODEL-COOLDOWN] {model_id} stall 2x -> temporary fallback to {fb_target} (90s).",
                         "level": "warn",
                         "ts": time.time(),
                     },
@@ -2332,7 +2399,7 @@ class QuizSolver:
                 "ts": now_p,
                 "future": fut,
             }
-            print(f"[PRESEARCH-PREWARM] Started background search q='{(lrc_q or gen_q or clean_q)[:60]}' (0 kuota)", flush=True)
+            print(f"[PRESEARCH-PREWARM] Started background search q='{(lrc_q or gen_q or clean_q)[:60]}' (0 quota)", flush=True)
 
     def _pop_bg_presearch(self, question_text: str) -> tuple[str | None, dict[str, Any] | None]:
         """Retrieve pre-warmed Phase-1 background web search evidence at 0ms Phase-2 search latency."""
@@ -2597,7 +2664,7 @@ class QuizSolver:
             swapped_to_claude = False
             if (
                 payload_mode != "VISION"
-                and (is_riddle_pun or is_riddle_joke or risk_lower.startswith("lyric_translation:"))
+                and (is_riddle_pun or is_riddle_joke or risk_lower.startswith("lyric_translation:") or risk_lower.startswith("exclusion_odd_one_out:"))
                 and "luna" in mid.lower()
             ):
                 g35_ok = (not get_model_caps("gemini/gemini-3.5-flash-lite").disabled) and (not is_model_in_cooldown("gemini/gemini-3.5-flash-lite")[0]) and (not self._is_model_in_cooldown("gemini/gemini-3.5-flash-lite"))
@@ -2623,7 +2690,15 @@ class QuizSolver:
             spec = get_model_spec(mid)
             is_bad_vision_model = ("luna" in mid.lower()) or ("deepseek" in mid.lower()) or (not get_model_caps(mid).vision)
             if payload_mode == "VISION" and is_bad_vision_model:
-                if prof.get("_arithmetic_vision") and "luna" in mid.lower():
+                _lite_ok_v = (
+                    (not get_model_caps("gemini/gemini-3.5-flash-lite").disabled)
+                    and (not is_model_in_cooldown("gemini/gemini-3.5-flash-lite")[0])
+                    and (not self._is_model_in_cooldown("gemini/gemini-3.5-flash-lite"))
+                )
+                if "luna" in mid.lower() and _lite_ok_v:
+                    # Fast t=0 vision seat: lite replaces the non-vision Luna seat (arithmetic/emoji/all vision solves).
+                    mid = "gemini/gemini-3.5-flash-lite"
+                elif prof.get("_arithmetic_vision") and "luna" in mid.lower():
                     mid = "gemini/gemini-3.5-flash-lite"  # arithmetic escalation: lite re-reads the QUESTION BLOCK
                 else:
                     mid = vis_fb_mid or ("claude-haiku-5-5" if "haiku" not in mid.lower() else "gemini/gemini-3.8-flash")
@@ -2636,6 +2711,12 @@ class QuizSolver:
                 if "haiku" in mid.lower():
                     thinking_budget = 0
                 vis_fb_mid = ""
+                if "3.5-flash-lite" in mid.lower():
+                    label = "G3.5-Lite"
+                    code = "G3.5L"
+                    effort = None
+                    thinking_budget = 0
+                    max_tok = 240
             else:
                 if swapped_to_g35l:
                     label = "G3.5-Lite"
@@ -2873,6 +2954,31 @@ class QuizSolver:
             usable_slots = [s for s in (tie_slot, p1_slot, p2_slot) if not get_model_caps(s["model_id"]).disabled]
             slots = [tie_slot, p1_slot, p2_slot]
             slots_by_idx = {s["idx"]: s for s in slots}
+        # Strict dedupe: no model ID may occupy two concurrent tri seats after substitution.
+        _seen_tri_models: set[str] = set()
+        for _tslot in ([arbiter_slot] if arbiter_slot is not None else []) + [s for s in core_slots if s is not arbiter_slot]:
+            _tmid = str(_tslot.get("model_id") or "")
+            if _tmid.lower() in _seen_tri_models:
+                for _cand in ("gemini/gemini-3.5-flash-lite", "gemini/gemini-3.8-flash", "qwen4-max", "claude-haiku-5-5"):
+                    _ccaps = get_model_caps(_cand)
+                    _cin_cd, _ = is_model_in_cooldown(_cand)
+                    if _cand.lower() in _seen_tri_models or _ccaps.disabled or _cin_cd or self._is_model_in_cooldown(_cand):
+                        continue
+                    if payload_mode == "VISION" and not _ccaps.vision:
+                        continue
+                    _tslot["model_id"] = _cand
+                    _tslot["prog"] = CallProgress(model_id=_cand)
+                    _tspec = get_model_spec(_cand)
+                    _tslot["label"] = str(_tspec.get("short") or _cand)
+                    _tslot["code"] = str(_tspec.get("vote_label") or _tspec.get("provider_code") or _cand[0].upper())
+                    _tslot["provider"] = str(_tspec.get("provider") or "openai").lower()
+                    if "3.5-flash-lite" in _cand.lower():
+                        _tslot["effort"] = None
+                        _tslot["max_tokens"] = 240
+                        _tslot["thinking_budget"] = 0
+                    break
+            _seen_tri_models.add(str(_tslot.get("model_id") or "").lower())
+
         if arbiter_slot is not None and not is_high_complexity_risk:
             for s in core_slots:
                 _launch_slot(s)
@@ -3701,6 +3807,8 @@ class QuizSolver:
         is_emoji_visual_risk = str(risk_reason or "").lower().startswith("emoji_visual_puzzle:")
         is_pop_culture_risk = str(risk_reason or "").lower().startswith("pop_culture_media:")
         is_math_word_risk = str(risk_reason or "").lower().startswith("math_word:")
+        is_exclusion_risk = str(risk_reason or "").lower().startswith("exclusion_odd_one_out:")
+        is_playful_risk = bool(detect_playful_superlative_riddle(text_prompt or ""))
         is_deep_risk = (
             (r_kind in ("pun", "joke"))
             or is_cipher_decode_risk
@@ -3727,6 +3835,14 @@ class QuizSolver:
         if is_riddle_lateral and riddle_primary_m and _usable(riddle_primary_m):
             primary_m = riddle_primary_m
             using_riddle_lateral_duo = True
+
+        if is_exclusion_risk and payload_mode != "VISION":
+            # Exclusion/odd-one-out: multi-vendor consensus panel (Qwen primary + G3.8 verifier, lite third seat in Branch A).
+            if _usable("qwen4-max"):
+                primary_m = "qwen4-max"
+                using_riddle_lateral_duo = False
+            if _usable("gemini/gemini-3.8-flash"):
+                verifier_m = "gemini/gemini-3.8-flash"
 
         hedge_m = prof.get("fast_hedge_model") or "gemini/gemini-3.5-flash-lite"
         if "luna" in str(hedge_m).lower() and not _usable(hedge_m) and _usable("claude-haiku-5-5"):
@@ -3834,19 +3950,31 @@ class QuizSolver:
                 _apply_joke_caps(verifier_m, verifier_prof)
 
         if payload_mode == "VISION":
-            if prof.get("_arithmetic_vision") and _usable("gemini/gemini-3.5-flash-lite"):
-                # Arithmetic-mismatch escalation: lite re-reads operators from the BLOK SOAL crop.
+            # Fast t=0 vision seat: lite (non-thinking) paired with a distinct strong vision vendor.
+            if _usable("gemini/gemini-3.5-flash-lite"):
                 primary_m = "gemini/gemini-3.5-flash-lite"
+            elif _usable("gemini/gemini-3.8-flash"):
+                primary_m = "gemini/gemini-3.8-flash"
             else:
-                primary_m = "gemini/gemini-3.8-flash" if _usable("gemini/gemini-3.8-flash") else vision_fb_m
+                primary_m = vision_fb_m
             primary_prof = _role_profile(primary_m, None, "vision_fallback_max_tokens", 360)
-            primary_prof.update(thinking_enabled=True, thinking_budget=None, reasoning_effort="low", max_tokens=360, bypass_thinking_floor=True)
-            verifier_m = "claude-haiku-5-5"
+            if "3.5-flash-lite" in primary_m.lower():
+                primary_prof.update(thinking_enabled=False, thinking_budget=0, reasoning_effort=None, max_tokens=240, bypass_thinking_floor=True)
+            else:
+                primary_prof.update(thinking_enabled=True, thinking_budget=None, reasoning_effort="low", max_tokens=360, bypass_thinking_floor=True)
+            _vis_pool = ["gemini/gemini-3.8-flash", "qwen4-max", "claude-haiku-5-5", "gemini/gemini-3.5-flash-lite"]
+            _vis_seats = self._dedupe_seats([primary_m] + _vis_pool, _vis_pool, vision_required=True)
+            verifier_m = _vis_seats[1] if len(_vis_seats) > 1 else "claude-haiku-5-5"
             verifier_prof = _role_profile(verifier_m, None, "verifier_max_tokens", 640)
-            verifier_prof.update(thinking_enabled=False, thinking_budget=0, reasoning_effort=None, max_tokens=640, bypass_thinking_floor=True)
-            hedge_m = "claude-haiku-5-5"
-            hedge_prof = dict(verifier_prof)
-            vision_sec_fb_m = "qwen4-max" if _usable("qwen4-max") else vision_sec_fb_m
+            if "haiku" in verifier_m.lower() or "3.5-flash-lite" in verifier_m.lower():
+                verifier_prof.update(thinking_enabled=False, thinking_budget=0, reasoning_effort=None, max_tokens=640 if "haiku" in verifier_m.lower() else 240, bypass_thinking_floor=True)
+            else:
+                verifier_prof.update(thinking_enabled=True, thinking_budget=None, reasoning_effort="low", max_tokens=360, bypass_thinking_floor=True)
+            hedge_m = next((m for m in _vis_seats if m not in (primary_m, verifier_m)), verifier_m)
+            hedge_prof = _role_profile(hedge_m, None, "verifier_max_tokens", 640)
+            if hedge_m in (primary_m, verifier_m):
+                hedge_prof = dict(verifier_prof)
+            vision_sec_fb_m = next((m for m in _vis_seats if m not in (primary_m, verifier_m)), vision_sec_fb_m)
 
         primary_prog = CallProgress(model_id=primary_m)
         verifier_prog = CallProgress(model_id=verifier_m)
@@ -4130,6 +4258,13 @@ class QuizSolver:
             )
             use_verifier = _usable(verifier_m) and verifier_m != primary_m
             active_v_model = verifier_m if use_verifier else hedge_m
+            # Strict dedupe: never launch the same model in two concurrent seats (cooldown substitution guard).
+            if active_v_model == active_p_model or not _usable(active_v_model):
+                _seat_pool = ["gemini/gemini-3.5-flash-lite", "gemini/gemini-3.8-flash", "qwen4-max", "claude-haiku-5-5"]
+                _deduped = self._dedupe_seats([active_p_model, active_v_model], _seat_pool, vision_required=(payload_mode == "VISION"))
+                if len(_deduped) > 1:
+                    active_v_model = _deduped[1]
+                    use_verifier = True
             v_prof = verifier_prof if use_verifier else hedge_prof
             v_prog = verifier_prog if use_verifier else hedge_prog
             v_fut = (
@@ -4142,7 +4277,11 @@ class QuizSolver:
                 pending[p_fut] = "primary"
             if v_fut is not None:
                 pending[v_fut] = "verifier"
-            h3_mid = "claude-haiku-5-5" if _usable("claude-haiku-5-5") else "gemini/gemini-3.5-flash-lite"
+            h3_mid = (
+                "gemini/gemini-3.5-flash-lite"
+                if (is_exclusion_risk or is_playful_risk) and _usable("gemini/gemini-3.5-flash-lite")
+                else ("claude-haiku-5-5" if _usable("claude-haiku-5-5") else "gemini/gemini-3.5-flash-lite")
+            )
             h3_cancel = threading.Event()
             h3_prog = CallProgress(model_id=h3_mid)
             h3_res: dict[str, Any] | None = None
@@ -4152,7 +4291,7 @@ class QuizSolver:
             risky_emerg_launched = False
             launch_seats_desc = [active_p_model, active_v_model]
             if (
-                r_kind in ("pun", "joke")
+                (r_kind in ("pun", "joke") or is_exclusion_risk or is_playful_risk)
                 and payload_mode != "VISION"
                 and _usable(h3_mid)
                 and h3_mid != active_p_model
@@ -5278,6 +5417,13 @@ class QuizSolver:
             p_cancel, v_cancel, e_cancel = threading.Event(), threading.Event(), threading.Event()
             p_prog, v_prog, e_prog = CallProgress(ps_p_mid), CallProgress(ps_v_mid), CallProgress(emerg_m)
             active_v = ps_v_mid if (_usable(ps_v_mid) and ps_v_mid != ps_p_mid) else hedge_m
+            if active_v == ps_p_mid or not _usable(active_v):
+                _ps_seats = self._dedupe_seats(
+                    [ps_p_mid, active_v],
+                    ["gemini/gemini-3.5-flash-lite", "gemini/gemini-3.8-flash", "qwen4-max", "claude-haiku-5-5"],
+                )
+                if len(_ps_seats) > 1:
+                    active_v = _ps_seats[1]
             v_rprof = ps_v_prof if active_v == ps_v_mid else h_prof
             pending: dict[Future[dict[str, Any]], str] = {}
             if _usable(ps_p_mid):
@@ -5940,6 +6086,152 @@ class QuizSolver:
         )
         return ps_ok
 
+    def _execute_vision_presolve(
+        self,
+        *,
+        q_key: str,
+        clean_q: str,
+        prof_key: str,
+        risk_reason: str,
+        entry: _PreSolveCacheEntry,
+        img_bytes: bytes | None,
+        raw_card_img: Any,
+    ) -> PreSolveResult:
+        """Phase-1 fast vision pre-solve on the cropped QUESTION BLOCK (single lite seat, 2.4s)."""
+        t0 = time.time()
+        timeout_sec = 2.4
+        hard_deadline = t0 + timeout_sec
+
+        def _failed(reasoning_text: str) -> PreSolveResult:
+            res = PreSolveResult(
+                question_key=q_key,
+                question_text=clean_q,
+                profile_key=prof_key,
+                status="FAILED",
+                confidence_tier="LOW_GUESS",
+                question_type="PUN_JOKE_AMBIGUOUS",
+                option_dependent=True,
+                is_risky=True,
+                risk_reason=risk_reason,
+                reasoning=reasoning_text,
+                confidence_pct=0,
+                needs_check=True,
+                decision="VISION-PRESOLVE-FAILED",
+                llm_ms=int((time.time() - t0) * 1000),
+            )
+            entry.result = res
+            return res
+
+        crop_bytes: bytes | None = None
+        try:
+            src_img = raw_card_img if raw_card_img is not None else img_bytes
+            if src_img is not None:
+                crop_bytes = encode_vision_question_crop(src_img)
+        except Exception:
+            crop_bytes = None
+        if not crop_bytes:
+            return _failed("Vision pre-solve unavailable: no usable question-block image.")
+
+        def _usable_v(mid: str) -> bool:
+            in_cd, _ = is_model_in_cooldown(mid)
+            return bool(mid) and get_model_caps(mid).vision and not get_model_caps(mid).disabled and not in_cd and not self._is_model_in_cooldown(mid)
+
+        model = "gemini/gemini-3.5-flash-lite"
+        if not _usable_v(model):
+            for cand in ("gemini/gemini-3.8-flash", "qwen4-max", "claude-haiku-5-5"):
+                if _usable_v(cand):
+                    model = cand
+                    break
+        prog = CallProgress(model_id=model)
+        c_ev = threading.Event()
+        entry.register_seat(c_ev, prog)
+        vis_prof: dict[str, Any] = {
+            "thinking_enabled": False,
+            "thinking_budget": 0,
+            "reasoning_effort": None,
+            "max_tokens": 240,
+            "read_timeout_sec": timeout_sec,
+            "stream": True,
+            "use_json_schema": False,
+            "image_detail": "high",
+        }
+        try:
+            parsed = self.client.complete_vision_presolve(
+                model_id=model,
+                question_text=clean_q,
+                img_bytes=crop_bytes,
+                profile=vis_prof,
+                hard_deadline=hard_deadline,
+                progress=prog,
+                cancel_event=c_ev,
+            )
+        except Exception as exc:
+            if entry.cancel_event.is_set():
+                res_cancel = PreSolveResult(
+                    question_key=q_key,
+                    question_text=clean_q,
+                    profile_key=prof_key,
+                    status="CANCELLED",
+                    risk_reason=risk_reason,
+                    is_risky=True,
+                    option_dependent=True,
+                    decision="CANCELLED",
+                    llm_ms=int((time.time() - t0) * 1000),
+                )
+                entry.result = res_cancel
+                return res_cancel
+            print(f"[VISION-PRESOLVE-SKIP] {model} {type(exc).__name__}: {str(exc)[:80]}", flush=True)
+            return _failed("Vision pre-solve failed; Phase 2 will run full vision consensus.")
+
+        canonical = str((parsed or {}).get("canonical_answer") or "").strip()
+        visual_cue = str((parsed or {}).get("visual_cue") or "").strip()
+        if entry.cancel_event.is_set():
+            res_cancel = PreSolveResult(
+                question_key=q_key,
+                question_text=clean_q,
+                profile_key=prof_key,
+                status="CANCELLED",
+                risk_reason=risk_reason,
+                is_risky=True,
+                option_dependent=True,
+                decision="CANCELLED",
+                llm_ms=int((time.time() - t0) * 1000),
+            )
+            entry.result = res_cancel
+            return res_cancel
+        if not canonical and not visual_cue:
+            return _failed("Vision pre-solve returned no usable prediction.")
+        tier = str((parsed or {}).get("confidence_tier") or "HIGH_LOGIC").strip().upper()
+        if tier not in ("VERIFIED_FACT", "HIGH_LOGIC", "MODERATE_UNCERTAIN", "LOW_GUESS"):
+            tier = "HIGH_LOGIC"
+        res_ok = PreSolveResult(
+            question_key=q_key,
+            question_text=clean_q,
+            profile_key=prof_key,
+            status="PREDICTED" if canonical else "FAILED",
+            canonical_answer=canonical,
+            aliases=list((parsed or {}).get("aliases") or []),
+            reasoning=str((parsed or {}).get("reasoning") or "").strip(),
+            confidence_tier=tier,
+            question_type=str((parsed or {}).get("question_type") or "PUN_JOKE_AMBIGUOUS"),
+            option_dependent=bool((parsed or {}).get("option_dependent", False)),
+            en_idioms=list((parsed or {}).get("en_idioms") or []),
+            risk_reason=risk_reason,
+            is_risky=True,
+            model=model,
+            decision="VISION-PRESOLVE",
+            confidence_pct=int(TIER_SCORE_MAP.get(tier, 85)),
+            needs_check=tier in ("MODERATE_UNCERTAIN", "LOW_GUESS"),
+            llm_ms=int((time.time() - t0) * 1000),
+            visual_cue=visual_cue,
+        )
+        entry.result = res_ok
+        print(
+            f"[VISION-PRESOLVE | {prof_key}] {model} ({res_ok.llm_ms}ms) cue='{visual_cue[:60]}' -> '{canonical}'",
+            flush=True,
+        )
+        return res_ok
+
     def _execute_wordplay_seeds(
         self,
         *,
@@ -6078,6 +6370,9 @@ class QuizSolver:
         presearch_meta: dict[str, Any] | None = None,
         is_spectator: bool = False,
         allow_solved_dedup: bool = True,
+        img_bytes: bytes | None = None,
+        raw_card_img: Any = None,
+        has_embedded_graphic: bool = False,
     ) -> PreSolveResult:
         """Speculatively pre-solve Block-1 Question with solved-dedup, riddle deferral, and fuzzy atomic dedup."""
         prof_key = resolve_profile_key(profile_key)
@@ -6091,7 +6386,7 @@ class QuizSolver:
             solved_hit, solved_sim = self._find_solved_dedup(prof_key, clean_q)
             if solved_hit is not None:
                 print(
-                    f"[PRESOLVE-SOLVED-DEDUP] {prof_key} key={q_key} ({solved_sim:.2f}) -> 0 kuota",
+                    f"[PRESOLVE-SOLVED-DEDUP] {prof_key} key={q_key} ({solved_sim:.2f}) -> 0 quota",
                     flush=True,
                 )
                 return PreSolveResult(
@@ -6108,7 +6403,7 @@ class QuizSolver:
                 )
 
         if not is_clean_phase1_question_text(clean_q):
-            print(f"[PRESOLVE-NOISE-SKIP] {prof_key} key={q_key} (0 kuota)", flush=True)
+            print(f"[PRESOLVE-NOISE-SKIP] {prof_key} key={q_key} (0 quota)", flush=True)
             return PreSolveResult(
                 question_key=q_key,
                 question_text=clean_q,
@@ -6159,7 +6454,32 @@ class QuizSolver:
                 print(f"[PRESOLVE-DEDUP] {prof_key} key={entry.question_key} attached to in-flight Future", flush=True)
             else:
                 _, q_risk_reason = classify_card_risk(clean_q)
-                if str(q_risk_reason or "").lower().startswith("emoji_visual_puzzle:"):
+                _is_emoji_q = str(q_risk_reason or "").lower().startswith("emoji_visual_puzzle:") or bool(has_embedded_graphic)
+                vision_launched = False
+                if _is_emoji_q and (img_bytes is not None or raw_card_img is not None):
+                    entry = _PreSolveCacheEntry(
+                        question_key=q_key,
+                        profile_key=prof_key,
+                        created_at=time.time(),
+                        normalized_question=norm_q,
+                        is_spectator=bool(is_spectator),
+                        is_vision_job=True,
+                    )
+                    self._presolve_cache[cache_id] = entry
+                    fut = self._executor.submit(
+                        self._execute_vision_presolve,
+                        q_key=q_key,
+                        clean_q=clean_q,
+                        prof_key=prof_key,
+                        risk_reason=q_risk_reason,
+                        entry=entry,
+                        img_bytes=img_bytes,
+                        raw_card_img=raw_card_img,
+                    )
+                    entry.future = fut
+                    vision_launched = True
+                    print(f"[PRESOLVE-VISION] {prof_key} key={q_key} launching fast vision pre-solve (2.4s)", flush=True)
+                elif _is_emoji_q:
                     deferred_emoji = PreSolveResult(
                         question_key=q_key,
                         question_text=clean_q,
@@ -6170,7 +6490,7 @@ class QuizSolver:
                         option_dependent=True,
                         is_risky=True,
                         risk_reason=q_risk_reason,
-                        reasoning="Teka-teki emoji memerlukan visual gambar langsung di Phase 2.",
+                        reasoning="Emoji riddle needs the image directly in Phase 2.",
                         confidence_pct=0,
                         needs_check=True,
                         decision="SKIPPED_EMOJI",
@@ -6185,12 +6505,38 @@ class QuizSolver:
                     )
                     self._presolve_cache[cache_id] = entry
                     print(
-                        f"[PRESOLVE-DEFER] {prof_key} key={q_key} emoji={q_risk_reason} (0 kuota)",
+                        f"[PRESOLVE-DEFER] {prof_key} key={q_key} emoji={q_risk_reason} (0 quota)",
                         flush=True,
                     )
                     return deferred_emoji
+                if (not vision_launched) and str(q_risk_reason or "").lower().startswith("exclusion_odd_one_out:"):
+                    deferred_excl = PreSolveResult(
+                        question_key=q_key,
+                        question_text=clean_q,
+                        profile_key=prof_key,
+                        status="DEFERRED_OPTION_DEPENDENT",
+                        confidence_tier="LOW_GUESS",
+                        option_dependent=True,
+                        is_risky=True,
+                        risk_reason=q_risk_reason,
+                        reasoning="Exclusion/odd-one-out questions are verified option-by-option in Phase 2.",
+                        confidence_pct=0,
+                        needs_check=True,
+                        decision="SKIPPED_EXCLUSION",
+                    )
+                    entry = _PreSolveCacheEntry(
+                        question_key=q_key,
+                        profile_key=prof_key,
+                        created_at=time.time(),
+                        normalized_question=norm_q,
+                        is_spectator=bool(is_spectator),
+                        result=deferred_excl,
+                    )
+                    self._presolve_cache[cache_id] = entry
+                    print(f"[PRESOLVE-DEFER] {prof_key} key={q_key} exclusion={q_risk_reason} (0 quota)", flush=True)
+                    return deferred_excl
                 lyric_fill_p1 = is_lyric_fill_in_blank(clean_q)
-                if (not lyric_fill_p1) and is_option_dependent_question(clean_q):
+                if (not vision_launched) and (not lyric_fill_p1) and is_option_dependent_question(clean_q):
                     deferred = PreSolveResult(
                         question_key=q_key,
                         question_text=clean_q,
@@ -6212,11 +6558,11 @@ class QuizSolver:
                         result=deferred,
                     )
                     self._presolve_cache[cache_id] = entry
-                    print(f"[PRESOLVE-DEFER] {prof_key} key={q_key} option_dependent=True (0 kuota)", flush=True)
+                    print(f"[PRESOLVE-DEFER] {prof_key} key={q_key} option_dependent=True (0 quota)", flush=True)
                     return deferred
                 r_kind_p1 = _riddle_kind(q_risk_reason)
                 standalone_riddle_p1 = is_standalone_presolvable_riddle(clean_q, q_risk_reason)
-                if r_kind_p1 == "state":
+                if (not vision_launched) and r_kind_p1 == "state":
                     deferred_riddle = PreSolveResult(
                         question_key=q_key,
                         question_text=clean_q,
@@ -6242,11 +6588,11 @@ class QuizSolver:
                     )
                     self._presolve_cache[cache_id] = entry
                     print(
-                        f"[PRESOLVE-DEFER] {prof_key} key={q_key} riddle={q_risk_reason} (0 kuota)",
+                        f"[PRESOLVE-DEFER] {prof_key} key={q_key} riddle={q_risk_reason} (0 quota)",
                         flush=True,
                     )
                     return deferred_riddle
-                elif r_kind_p1 in ("joke", "pun") and not standalone_riddle_p1:
+                elif (not vision_launched) and r_kind_p1 in ("joke", "pun") and not standalone_riddle_p1:
                     # Register (entry, Future, cancel_event) BEFORE releasing the lock -> 0 duplicate seed calls
                     entry = _PreSolveCacheEntry(
                         question_key=q_key,
@@ -6270,6 +6616,8 @@ class QuizSolver:
                         f"[PRESOLVE-DEFER] {prof_key} key={q_key} riddle={q_risk_reason} -> wordplay seed pre-warm",
                         flush=True,
                     )
+                elif vision_launched:
+                    pass  # vision pre-solve already submitted above; shared wait handling below consumes it
                 else:
                     eff_ps_ev = presearch_evidence
                     if str(q_risk_reason or "").lower().startswith("cipher_decode:"):
@@ -6400,7 +6748,7 @@ class QuizSolver:
 
         if source == "auto" and phase_img is not None and is_answer_reveal_visual(phase_img):
             reveal_ms = int((time.time() - t_start) * 1000)
-            print(f"[SKIP-0KUOTA] Answer-reveal screen detected (ANSWER_REVEAL | Pre-OCR {reveal_ms}ms)", flush=True)
+            print(f"[SKIP-0QUOTA] Answer-reveal screen detected (ANSWER_REVEAL | Pre-OCR {reveal_ms}ms)", flush=True)
             return {
                 "phase": "ANSWER_REVEAL",
                 "skip": True,
@@ -6499,7 +6847,7 @@ class QuizSolver:
                 if session_phase == "PRE_QUIZ_LOBBY"
                 else "Quiz session finished."
             )
-            print(f"[SKIP-0KUOTA] {session_phase} detected (Guard {ocr_ms}ms)", flush=True)
+            print(f"[SKIP-0QUOTA] {session_phase} detected (Guard {ocr_ms}ms)", flush=True)
             out_sess = {
                 "phase": session_phase,
                 "skip": True,
@@ -6519,7 +6867,7 @@ class QuizSolver:
             is_answer_reveal_card(None, raw_text_for_reveal)
             or (phase_img is not None and run_local_ocr_guard is _DEFAULT_RUN_LOCAL_OCR_GUARD and is_answer_reveal_visual(phase_img))
         ):
-            print(f"[SKIP-0KUOTA] Answer-reveal screen detected (ANSWER_REVEAL | Guard {ocr_ms}ms)", flush=True)
+            print(f"[SKIP-0QUOTA] Answer-reveal screen detected (ANSWER_REVEAL | Guard {ocr_ms}ms)", flush=True)
             out_rev = {
                 "phase": "ANSWER_REVEAL",
                 "skip": True,
@@ -6540,7 +6888,7 @@ class QuizSolver:
         card_phase = detect_card_phase(ocr_meta, phase_img)
 
         if source == "auto" and is_spectator and effective_stop_on_spectator:
-            print(f"[SKIP-0KUOTA] Spectator Mode stopped (Guard {ocr_ms}ms)", flush=True)
+            print(f"[SKIP-0QUOTA] Spectator Mode stopped (Guard {ocr_ms}ms)", flush=True)
             self._emit_event("state", {"phase": "SPECTATOR_PAUSED", "spectator": True, "question_no": question_no, "night_turbo": self.is_night_turbo()})
             return {
                 "phase": "NOT_QUIZ",
@@ -6558,7 +6906,7 @@ class QuizSolver:
             }, 200
 
         if card_phase == "READY_NO_QUESTION" and source == "auto":
-            print(f"[SKIP-0KUOTA] Getting-ready card without question text (READY_NO_QUESTION | Guard {ocr_ms}ms)", flush=True)
+            print(f"[SKIP-0QUOTA] Getting-ready card without question text (READY_NO_QUESTION | Guard {ocr_ms}ms)", flush=True)
             self._emit_event("state", {"phase": "READY_NO_QUESTION", "spectator": is_spectator, "question_no": question_no, "night_turbo": self.is_night_turbo()})
             return {
                 "phase": "READY_NO_QUESTION",
@@ -6605,34 +6953,11 @@ class QuizSolver:
         if card_phase == "QUESTION_ONLY":
             clean_q = strip_spectator_banner_text(strip_ready_phase_lines(ocr_question or extract_ocr_question_and_options(ocr_text)[0]))
             if has_graphic or str(risk_reason or "").lower().startswith("emoji_visual_puzzle:"):
-                ps_key_em = normalize_question_key(clean_q)
+                # Fast Phase-1 vision pre-solve on the question block (falls through to pre_solve_question with image).
                 print(
-                    f"[PRESOLVE-DEFER] {prof_key} key={ps_key_em} embedded_graphic (0 kuota)",
+                    f"[PRESOLVE-VISION] {prof_key} key={normalize_question_key(clean_q)} embedded_graphic -> fast vision pre-solve",
                     flush=True,
                 )
-                self._emit_event("presolve", {"phase": "QUESTION_ONLY", "status": "DEFERRED_EMOJI", "question": clean_q})
-                return {
-                    "phase": "QUESTION_ONLY",
-                    "presolve_status": "DEFERRED_EMOJI",
-                    "predicted_answer": "",
-                    "solved": False,
-                    "skip": False,
-                    "speak_tts": False,
-                    "ignored": False,
-                    "spectator": is_spectator,
-                    "is_spectator": is_spectator,
-                    "spectator_stopped": bool(effective_stop_on_spectator),
-                    "question_key": ps_key_em,
-                    "question": clean_q,
-                    "reasoning": "Visual/emoji question waiting for options A-D for Vision.",
-                    "confidence_pct": 0,
-                    "needs_check": True,
-                    "ocr_ms": ocr_ms,
-                    "llm_ms": 0,
-                    "model": primary_m,
-                    "decision": "SKIPPED_EMOJI",
-                    "stats": self.get_stats_snapshot(prof_key),
-                }, 200
             lyric_fill_q1 = is_lyric_fill_in_blank(clean_q)
             if (
                 s_mode in ("auto", "always")
@@ -6679,6 +7004,9 @@ class QuizSolver:
                 presearch_meta=ps_presearch_meta,
                 is_spectator=is_spectator,
                 allow_solved_dedup=(source == "auto" and not bypass_cache),
+                img_bytes=img_bytes,
+                raw_card_img=raw_card_img,
+                has_embedded_graphic=bool(has_graphic),
             )
             if pre_res.status == "ALREADY_SOLVED":
                 hydrated, _ = self._find_solved_dedup(prof_key, clean_q)
@@ -6740,6 +7068,7 @@ class QuizSolver:
                 "option_dependent": pre_res.option_dependent,
                 "en_idioms": list(pre_res.en_idioms),
                 "wordplay_seeds": dict(pre_res.wordplay_seeds),
+                "visual_cue": pre_res.visual_cue,
                 "model": pre_res.model or primary_m,
                 "decision": pre_res.decision,
                 "votes": dict(pre_res.votes),
@@ -6759,7 +7088,7 @@ class QuizSolver:
 
         if source == "auto":
             if card_phase == "NOT_QUIZ" or is_non_quiz or (has_tesseract() and guard_len < 12 and card_phase != "FULL_CARD"):
-                print(f"[SKIP-0KUOTA] Lobby/non-question screen (Guard {ocr_ms}ms)", flush=True)
+                print(f"[SKIP-0QUOTA] Lobby/non-question screen (Guard {ocr_ms}ms)", flush=True)
                 return {
                     "phase": "NOT_QUIZ",
                     "speak_tts": False,
@@ -6776,7 +7105,7 @@ class QuizSolver:
                 if cached and (time.time() - cached["ts"]) < CACHE_TTL_SEC:
                     total_dt = time.time() - t_start
                     print(
-                        f"[CACHE {cached['lang'].upper()}] {cached['model']} (total {total_dt:.2f}d | Guard {ocr_ms}ms) "
+                        f"[CACHE {cached['lang'].upper()}] {cached['model']} (total {total_dt:.2f}s | Guard {ocr_ms}ms) "
                         f"-> {cached['answer']}",
                         flush=True,
                     )
@@ -6942,6 +7271,7 @@ class QuizSolver:
         complete_ocr = bool((ocr_question or "").strip()) and has_valid_four_options(ocr_options)
         arithmetic_vision_needed = False
         presolve_en_idioms: list[str] | None = None
+        visual_cue_hint = ""
         wordplay_seeds: dict[str, Any] | None = None
         if (ocr_question or "").strip():
             ps_entry, ps_q_sim = self._find_presolve_entry(prof_key, ocr_question)
@@ -7000,7 +7330,9 @@ class QuizSolver:
                 if ps_res is not None:
                     if ps_res.en_idioms:
                         presolve_en_idioms = list(ps_res.en_idioms)
-                    if complete_ocr and (not has_graphic) and (not force_vision):
+                    if getattr(ps_res, "visual_cue", ""):
+                        visual_cue_hint = str(ps_res.visual_cue)
+                    if complete_ocr and ((not has_graphic and not force_vision) or bool(getattr(ps_res, "visual_cue", ""))):
                         ps_match = match_presolve_to_options(ps_res, ocr_options)
                         if ps_match.matched:
                             lang = detect_lang_profile(f"{ocr_question} {format_options_line(ocr_options)}")
@@ -7086,7 +7418,7 @@ class QuizSolver:
                             print(
                                 f"[PRESOLVE-MATCH | TEXT-ONLY | Conf {ps_res.confidence_pct}% ({conf_detail_out}) | "
                                 f"{lang.upper()}->TTS:{tts_lang.upper()}] {payload_match['model']} "
-                                f"(total {total_dt:.2f}d | Guard {ocr_ms}ms + LLM 0ms | via={ps_match.matched_via} {ps_match.top_score:.2f} q={ps_q_sim:.2f})\n"
+                                f"(total {total_dt:.2f}s | Guard {ocr_ms}ms + LLM 0ms | via={ps_match.matched_via} {ps_match.top_score:.2f} q={ps_q_sim:.2f})\n"
                                 f"  Q: {ocr_question}\n"
                                 f"  Options: {format_options_line(ocr_options)}\n"
                                 f"  -> ANSWER: {full_ans}",
@@ -7199,6 +7531,11 @@ class QuizSolver:
         ):
             gen_q, lrc_q = extract_presearch_queries(ocr_text)
             cand_opts = extract_ocr_options(ocr_text)
+            if str(risk_reason or "").lower().startswith("exclusion_odd_one_out:") and cand_opts:
+                excl_q = build_exclusion_search_query(ocr_question, cand_opts)
+                if excl_q:
+                    gen_q = excl_q
+                    print(f"[PRE-SEARCH-EXCLUSION] option-targeted query q='{gen_q[:60]}'", flush=True)
             if gen_q or lrc_q:
                 presearch_cap_sec = min(float(WEB_SEARCH_TIMEOUT_SEC), 0.85)
                 search_budget = max(0.35, min(presearch_cap_sec, float(prof["hard_deadline_sec"]) - 2.2))
@@ -7228,6 +7565,12 @@ class QuizSolver:
                         f"{presearch_meta['elapsed_ms']}ms",
                         flush=True,
                     )
+
+        if visual_cue_hint:
+            presearch_evidence = (
+                f"[VISUAL_CUE] {visual_cue_hint}\n{presearch_evidence}" if presearch_evidence else f"[VISUAL_CUE] {visual_cue_hint}"
+            )
+            print(f"[VISION-CUE] injecting cached visual cue into Phase 2: '{visual_cue_hint[:60]}'", flush=True)
 
         llm_t_start = t_start + presearch_elapsed_sec
         hard_deadline = llm_t_start + float(prof["hard_deadline_sec"])
@@ -7304,7 +7647,7 @@ class QuizSolver:
             and is_spectator
             and (self.is_spectator_stopped() if stop_on_spectator is None else bool(stop_on_spectator))
         ):
-            print("[SKIP-0KUOTA] Spectator Mode stopped before LLM call", flush=True)
+            print("[SKIP-0QUOTA] Spectator Mode stopped before LLM call", flush=True)
             return {
                 "phase": "NOT_QUIZ",
                 "skip": True,
@@ -7463,7 +7806,7 @@ class QuizSolver:
                 options=ocr_options,
                 phase2_result=result,
             )
-            and (hard_deadline - time.time()) >= 1.2
+            and (hard_deadline - time.time()) >= 1.6
         ):
             try:
                 _vis_src = raw_card_img
@@ -7891,7 +8234,7 @@ class QuizSolver:
         type_tag = f" type={qtype}" if qtype else ""
         print(
             f"[{decision} | {payload_mode} | Conf {conf_pct}% ({conf_detail}) | {lang.upper()}->TTS:{tts_lang.upper()}]{check_tag} "
-            f"{result['model']} (total {total_dt:.2f}d | Guard {ocr_ms}ms + LLM {llm_ms}ms | think={payload_out['thoughts']}{type_tag}{web_tag}{ocr_tag}{votes_tag})\n"
+            f"{result['model']} (total {total_dt:.2f}s | Guard {ocr_ms}ms + LLM {llm_ms}ms | think={payload_out['thoughts']}{type_tag}{web_tag}{ocr_tag}{votes_tag})\n"
             f"  Q ({domain}): {question or '(not extracted)'}\n"
             f"  Options: {format_options_line(options)}\n"
             f"  Reason: {reasoning or '-'}\n"

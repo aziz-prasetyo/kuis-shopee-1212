@@ -56,6 +56,7 @@ from .prompts import (
     build_presolve_user_prompt,
     build_riddle_lateral_system_prompt,
     build_system_prompt,
+    build_vision_presolve_user_prompt,
     build_vision_user_prompt,
     build_wordplay_seeds_system_prompt,
     build_wordplay_seeds_user_prompt,
@@ -1246,6 +1247,7 @@ def parse_presolve_response(raw_text: str) -> dict[str, Any]:
     question_type = "FACTUAL"
     option_dependent = False
     en_idioms: list[str] = []
+    visual_cue = ""
 
     parsed_obj = _extract_balanced_json_object(raw)
     if parsed_obj is not None:
@@ -1260,6 +1262,7 @@ def parse_presolve_response(raw_text: str) -> dict[str, Any]:
         question_type = q_raw or "FACTUAL"
         option_dependent = _parse_bool_flag(parsed_obj.get("option_dependent", False))
         en_idioms = _normalize_idiom_variants(parsed_obj.get("en_idioms"))
+        visual_cue = _flatten_reasoning_text(parsed_obj.get("visual_cue", ""))[:240]
     elif raw:
         m_ans = re.search(r'"canonical_answer"\s*:\s*"((?:[^"\\]|\\.)*)', raw)
         if m_ans:
@@ -1276,6 +1279,9 @@ def parse_presolve_response(raw_text: str) -> dict[str, Any]:
         m_od = re.search(r'"option_dependent"\s*:\s*(true|false|"true"|"false")', raw, flags=re.I)
         if m_od:
             option_dependent = _parse_bool_flag(m_od.group(1).strip('"'))
+        m_vc = re.search(r'"visual_cue"\s*:\s*"((?:[^"\\]|\\.)*)', raw)
+        if m_vc:
+            visual_cue = _flatten_reasoning_text(m_vc.group(1))[:240]
 
     return {
         "canonical_answer": canonical_answer,
@@ -1286,6 +1292,7 @@ def parse_presolve_response(raw_text: str) -> dict[str, Any]:
         "question_type": question_type,
         "option_dependent": option_dependent,
         "en_idioms": en_idioms,
+        "visual_cue": visual_cue,
         "parsed_json": parsed_obj is not None,
     }
 
@@ -2896,6 +2903,108 @@ class SumoPodClient:
             return parsed
 
         raise RuntimeError(f"Exhausted HTTP 400 degradation retries for presolve {model_id}")
+
+    def complete_vision_presolve(
+        self,
+        model_id: str,
+        question_text: str,
+        img_bytes: bytes,
+        *,
+        profile: dict[str, Any],
+        hard_deadline: float | None = None,
+        progress: CallProgress | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        """Fast Phase-1 vision pre-solve on a cropped question block (visual_cue + predicted answer)."""
+        if not (img_bytes or b""):
+            raise ValueError("Empty img_bytes for complete_vision_presolve")
+        deadline = hard_deadline or (time.time() + 2.4)
+        b64_img = base64.b64encode(img_bytes).decode("ascii")
+        tried: set[str] = {model_id}
+        current_model = model_id
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise TimeoutError(f"Cancelled vision presolve {current_model}")
+            caps = get_model_caps(current_model)
+            if caps.disabled or not caps.vision:
+                fb_dis = MODEL_RUNTIME_FALLBACKS.get(current_model)
+                if fb_dis and fb_dis not in tried and (deadline - time.time()) > 0.8 and get_model_caps(fb_dis).vision:
+                    current_model = fb_dis
+                    tried.add(fb_dis)
+                    continue
+                raise RuntimeError(f"Model {current_model} has no usable vision capability")
+            remaining = deadline - time.time()
+            if remaining <= 0.35:
+                raise TimeoutError(f"Hard deadline reached before vision presolve {current_model}")
+            if current_model.lower().startswith("claude-"):
+                jpeg_b64 = self._encode_anthropic_jpeg_b64(img_bytes, b64_img)
+                img_url_obj: dict[str, Any] = {"url": f"data:image/jpeg;base64,{jpeg_b64}"}
+            else:
+                img_url_obj = {"url": f"data:image/jpeg;base64,{b64_img}", "detail": profile.get("image_detail", "high")}
+            messages = [
+                {"role": "system", "content": build_presolve_system_prompt(search_mode="off")},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": img_url_obj},
+                        {"type": "text", "text": build_vision_presolve_user_prompt(question_text)},
+                    ],
+                },
+            ]
+            read_to = min(float(profile.get("read_timeout_sec", 2.4)), max(0.8, remaining - 0.05))
+            if progress is not None:
+                progress.set_turn("turn1", model_id=current_model, reset_content=True)
+            kwargs, used_features, _ = self._build_request_kwargs(
+                model_id=current_model,
+                caps=caps,
+                img_bytes=img_bytes,
+                b64_img=b64_img,
+                mime_type="image/jpeg",
+                profile=profile,
+                search_mode="off",
+                read_timeout=read_to,
+                remaining=remaining,
+                allow_tools=False,
+                messages_override=messages,
+                ocr_fallback_override=False,
+                stream=bool(profile.get("stream", True)),
+            )
+            if used_features.get("json_schema"):
+                kwargs["response_format"] = RESPONSE_FORMAT_PRESOLVE_JSON_SCHEMA
+            t0 = time.time()
+            try:
+                parts = self._invoke_and_collect(
+                    kwargs=kwargs,
+                    model_id=current_model,
+                    fresh_connection=True,
+                    read_timeout=read_to,
+                    deadline=deadline,
+                    progress=progress,
+                    cancel_event=cancel_event,
+                )
+            except Exception as exc:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise TimeoutError(f"Cancelled vision presolve {current_model}") from exc
+                fb_next = self._fallback_candidate_for(current_model, exc, tried)
+                if fb_next and (deadline - time.time()) > 0.8 and get_model_caps(fb_next).vision:
+                    self._emit_client_warn("MODEL-FALLBACK", f"Vision presolve {current_model} -> falling back to {fb_next}")
+                    current_model = fb_next
+                    tried.add(fb_next)
+                    continue
+                raise
+            parsed = parse_presolve_response(parts["content"])
+            if not parsed.get("canonical_answer") and not parsed.get("visual_cue"):
+                raise RuntimeError(f"Empty/unparseable vision presolve completion from {current_model}")
+            parsed.update(
+                {
+                    "model": current_model,
+                    "dt": time.time() - t0,
+                    "thoughts": parts["thoughts"],
+                    "search_used": False,
+                    "json_fallback": not bool(used_features.get("json_schema") or used_features.get("json_object")),
+                }
+            )
+            return parsed
 
     def complete_wordplay_seeds(
         self,

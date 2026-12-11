@@ -945,6 +945,7 @@ MODEL_PROFILES: dict[str, dict[str, Any]] = {
             "riddle_state:",
             "riddle_joke:",
             "trick_logic:",
+            "exclusion_odd_one_out:",
         ),
         "arbiter_stall_trigger_sec": 2.0,
         "symmetric_stall_backup_sec": 3.0,

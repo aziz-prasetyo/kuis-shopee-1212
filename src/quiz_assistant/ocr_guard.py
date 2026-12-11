@@ -167,6 +167,8 @@ def _strip_repeated_option_badge(letter: str, text: str) -> str:
     s_glyph = re.sub(r"^\s*[©®@\(\[]+[)\]]*\s*(?:[a-dA-D]{2,3}\s+)?", "", s).strip()
     if s_glyph and re.search(r"[A-Za-z0-9]", s_glyph):
         s = _clean_leading_option_artifacts(s_glyph)
+    if re.match(r"^[A-Za-z]\.[A-Za-z]\.\s+", s):
+        return s  # dot-initial prefix (initials) is real option text, not a badge
     m = re.match(rf"^\s*(?:{ltr}{{1,3}}|{ltr}[\.\)\:\-])\s+", s, flags=re.I)
     if m:
         rem = _clean_leading_option_artifacts(s[m.end():].strip())
@@ -457,7 +459,7 @@ ID_CUES = {
 
 
 class PersistentTesseract:
-    """Wrapper libtesseract in-memory khusus guard 0-kuota (<75ms, 0 subprocess)."""
+    """In-memory libtesseract wrapper guarding the 0-quota path (<75ms, 0 subprocess)."""
 
     def __init__(self, lang: str) -> None:
         self.lib = None
@@ -1339,7 +1341,7 @@ def _find_interior_emoji_component(
     raw_card_rgb: Image.Image | None,
     question_box: tuple[int, int, int, int] | None,
 ) -> bool:
-    """Detect dense chromatic emoji/icon connected components strictly inside safe BLOK SOAL interior."""
+    """Detect dense chromatic emoji/icon connected components strictly inside safe QUESTION BLOCK interior."""
     if question_box is None or raw_card_rgb is None:
         return False
     x1, y1, x2, y2 = question_box
@@ -1351,7 +1353,7 @@ def _find_interior_emoji_component(
     if bw_box < 24 or bh_box < 14:
         return False
 
-    # Safe inward margin (>= 10px at normal card width) AND x restricted to 10%..85% of BLOK SOAL width (rejects confetti & timer chrome)
+    # Safe inward margin (>= 10px at normal card width) AND x restricted to 10%..85% of QUESTION BLOCK width (rejects confetti & timer chrome)
     pad_y = min(max(10, int(round(bh_box * 0.08))), max(2, bh_box // 5))
     pad_left = max(min(10, bw_box // 8), int(round(bw_box * 0.10)))
     pad_right = max(min(10, bw_box // 8), int(round(bw_box * 0.15)))
@@ -1425,7 +1427,7 @@ def question_has_emoji_clusters(
     raw_card_rgb: Image.Image | None,
     question_box: tuple[int, int, int, int] | None,
 ) -> bool:
-    """Detect genuine interior high-saturation emoji/icon components inside BLOK SOAL."""
+    """Detect genuine interior high-saturation emoji/icon components inside QUESTION BLOCK."""
     return _find_interior_emoji_component(raw_card_rgb, question_box)
 
 
@@ -1445,7 +1447,7 @@ def detect_embedded_graphic(
     question_box: tuple[int, int, int, int] | None = None,
     question_text: str = "",
 ) -> bool:
-    """Public wrapper checking explicit visual media cues or interior emoji/icon clusters in BLOK SOAL."""
+    """Public wrapper checking explicit visual media cues or interior emoji/icon clusters in QUESTION BLOCK."""
     if question_text and _VISUAL_MEDIA_TEXT_RE.search(question_text):
         return True
     if raw_card_rgb is None:
@@ -1483,16 +1485,16 @@ class StructuredCardOCR:
     is_practice: bool = False
 
 
-_BLOK_SOAL_CACHE_TTL_SEC = 12.0
-_BLOK_SOAL_CACHE_MAX = 6
-_BLOK_SOAL_OCR_CACHE: list[dict[str, Any]] = []
-_BLOK_SOAL_CACHE_LOCK = threading.Lock()
+_QUESTION_BLOCK_CACHE_TTL_SEC = 12.0
+_QUESTION_BLOCK_CACHE_MAX = 6
+_QUESTION_BLOCK_OCR_CACHE: list[dict[str, Any]] = []
+_QUESTION_BLOCK_CACHE_LOCK = threading.Lock()
 
 
 def clear_question_block_ocr_cache() -> None:
-    """Clear Phase-1 BLOK SOAL grayscale reuse cache (used in tests and resets)."""
-    with _BLOK_SOAL_CACHE_LOCK:
-        _BLOK_SOAL_OCR_CACHE.clear()
+    """Clear Phase-1 QUESTION BLOCK grayscale reuse cache (used in tests and resets)."""
+    with _QUESTION_BLOCK_CACHE_LOCK:
+        _QUESTION_BLOCK_OCR_CACHE.clear()
 
 
 def _cache_question_block_ocr(
@@ -1521,13 +1523,13 @@ def _cache_question_block_ocr(
         "raw_q_txt": q_raw,
         "clean_q_txt": q_clean,
     }
-    with _BLOK_SOAL_CACHE_LOCK:
-        _BLOK_SOAL_OCR_CACHE[:] = [
-            it for it in _BLOK_SOAL_OCR_CACHE if (now_t - float(it.get("created_at", 0.0))) <= _BLOK_SOAL_CACHE_TTL_SEC
+    with _QUESTION_BLOCK_CACHE_LOCK:
+        _QUESTION_BLOCK_OCR_CACHE[:] = [
+            it for it in _QUESTION_BLOCK_OCR_CACHE if (now_t - float(it.get("created_at", 0.0))) <= _QUESTION_BLOCK_CACHE_TTL_SEC
         ]
-        _BLOK_SOAL_OCR_CACHE.append(entry)
-        if len(_BLOK_SOAL_OCR_CACHE) > _BLOK_SOAL_CACHE_MAX:
-            del _BLOK_SOAL_OCR_CACHE[: len(_BLOK_SOAL_OCR_CACHE) - _BLOK_SOAL_CACHE_MAX]
+        _QUESTION_BLOCK_OCR_CACHE.append(entry)
+        if len(_QUESTION_BLOCK_OCR_CACHE) > _QUESTION_BLOCK_CACHE_MAX:
+            del _QUESTION_BLOCK_OCR_CACHE[: len(_QUESTION_BLOCK_OCR_CACHE) - _QUESTION_BLOCK_CACHE_MAX]
 
 
 def _lookup_reusable_question_block_ocr(
@@ -1535,18 +1537,18 @@ def _lookup_reusable_question_block_ocr(
     card_mode: str,
     q_box: tuple[int, int, int, int],
 ) -> tuple[str | None, float | None]:
-    """Return cached Phase-1 question text when BLOK SOAL pixel MAD <= 2.5 within 12s."""
+    """Return cached Phase-1 question text when QUESTION BLOCK pixel MAD <= 2.5 within 12s."""
     qx1, qy1, qx2, qy2 = q_box
     cw, ch = card_rgb.size
     if (qx2 - qx1) < 12 or (qy2 - qy1) < 8 or cw < 40 or ch < 40:
         return None, None
     now_t = time.time()
     mode_u = str(card_mode or "ACTIVE").upper()
-    with _BLOK_SOAL_CACHE_LOCK:
-        _BLOK_SOAL_OCR_CACHE[:] = [
-            it for it in _BLOK_SOAL_OCR_CACHE if (now_t - float(it.get("created_at", 0.0))) <= _BLOK_SOAL_CACHE_TTL_SEC
+    with _QUESTION_BLOCK_CACHE_LOCK:
+        _QUESTION_BLOCK_OCR_CACHE[:] = [
+            it for it in _QUESTION_BLOCK_OCR_CACHE if (now_t - float(it.get("created_at", 0.0))) <= _QUESTION_BLOCK_CACHE_TTL_SEC
         ]
-        candidates = list(reversed(_BLOK_SOAL_OCR_CACHE))
+        candidates = list(reversed(_QUESTION_BLOCK_OCR_CACHE))
     if not candidates:
         return None, None
     cur_thumb = np.asarray(
@@ -1580,6 +1582,140 @@ def _lookup_reusable_question_block_ocr(
     return None, best_mad
 
 
+
+_EXCLUSION_CUE_RE = re.compile(
+    r"\b(?:kecuali|yang\s+bukan|bukan\s+termasuk|tidak\s+termasuk|bukan\s+merupakan|bukanlah"
+    r"|di\s+antara\b[^?.!]{0,40}\bbukan|selain\b[^?.!]{0,40}\b(?:manakah|bukan))\b",
+    re.I,
+)
+_PLAYFUL_SUPERLATIVE_RE = re.compile(
+    r"\bsiapa\s+\w+(?:\s+\w+){0,2}\s+yang\s+paling\s+(?:suka|rajin|sering|jago|pintar|kuat|cepat|malas|bahagia|sedih|takut|mahal|murah|besar|kecil)\b",
+    re.I,
+)
+_INCONGRUOUS_RIDDLE_RE = re.compile(
+    r"\b(?:benda\b[^?.!]{0,60}\b(?:bukan|yang\s+bisa|punya\s+gelar|sarjana|menikah|tidur)\b"
+    r"|hewan\b[^?.!]{0,60}\b(?:paling|selalu|tidak\s+pernah|suka)\b)",
+    re.I,
+)
+_FACTUAL_RECORD_CUE_RE = re.compile(r"\b(?:pemenang|rekor|terbanyak|di\s+dunia|sejarah)\b", re.I)
+_ARITHMETIC_OP_CUE_RE = re.compile(r"\d\s*(?:\+|-|×|÷|/|=)\s*\d|\b(?:hasil\s+dari|digit|kode|hitung|berapakah)\b", re.I)
+
+
+def detect_exclusion_cue(question_text: str) -> str | None:
+    """Return the matched negation cue when a question asks for the exception / odd one out."""
+    flat = re.sub(r"\s+", " ", question_text or "").strip()
+    m = _EXCLUSION_CUE_RE.search(flat)
+    if not m:
+        return None
+    return re.sub(r"\s+", " ", m.group(0).lower()).strip()[:24]
+
+
+def detect_playful_superlative_riddle(question_text: str) -> str | None:
+    """Return a riddle_pun tag for playful superlative/incongruous riddles (before lyric/factual routing).
+
+    Factual record cues (winner/record/most-in-the-world/history) keep the question literal.
+    """
+    flat = re.sub(r"\s+", " ", question_text or "").strip()
+    if not flat or _FACTUAL_RECORD_CUE_RE.search(flat):
+        return None
+    m = _PLAYFUL_SUPERLATIVE_RE.search(flat) or _INCONGRUOUS_RIDDLE_RE.search(flat)
+    if not m:
+        return None
+    cue = re.sub(r"\s+", " ", m.group(0).lower()).strip()[:24]
+    return f"riddle_pun:{cue}"
+
+
+def build_exclusion_search_query(question_text: str, options: dict[str, str] | None) -> str:
+    """Build a compact option-entity verification query for exclusion questions (no full-stem Wikipedia dump)."""
+    flat = re.sub(r"\s+", " ", question_text or "").strip()
+    flat = _EXCLUSION_CUE_RE.sub(" ", flat)
+    stop = {
+        "manakah", "mana", "yang", "bukan", "berikut", "ini", "itu", "adalah", "merupakan",
+        "termasuk", "antara", "selain", "kecuali", "di", "ke", "dari", "pada", "dengan", "untuk",
+    }
+    core_words = [w for w in re.findall(r"[A-Za-z0-9][A-Za-z0-9.'-]*", flat) if len(w) >= 4 and w.lower() not in stop]
+    core = " ".join(core_words[:4])
+    opt_terms: list[str] = []
+    for k in ("A", "B", "C", "D"):
+        val = re.sub(r"\s+", " ", str((options or {}).get(k) or "")).strip()
+        if not val:
+            continue
+        caps = [w for w in re.findall(r"[A-Z][A-Za-z0-9.'-]*", val) if len(w) >= 3]
+        terms = caps[:2] if caps else val.split()[:2]
+        for tterm in terms:
+            if tterm not in opt_terms:
+                opt_terms.append(tterm)
+    query = f"{core} {' '.join(opt_terms[:6])}".strip()
+    return re.sub(r"\s+", " ", query)[:140]
+
+
+def _strip_leaked_next_option_prefix(val: str, next_letter: str, next_text: str) -> str:
+    """Strip a trailing leaked next-option fragment when it duplicates the next option's text."""
+    s = str(val or "").strip()
+    nxt = str(next_text or "").strip()
+    if not s or not nxt:
+        return s
+    pat = rf"\s+{re.escape(next_letter)}[._:\s]+{re.escape(nxt[:14])}.*$"
+    return re.sub(pat, "", s, flags=re.I | re.S).strip()
+
+
+def _is_dense_or_arithmetic_question(crop_rgb: Image.Image, text_hint: str = "") -> bool:
+    """True when QUESTION BLOCK crop is dense multi-line or carries arithmetic/code cues."""
+    if _ARITHMETIC_OP_CUE_RE.search(text_hint or ""):
+        return True
+    try:
+        gray = np.asarray(crop_rgb.convert("L"), dtype=np.float32)
+    except Exception:
+        return False
+    if gray.ndim != 2 or gray.size == 0:
+        return False
+    bg = float(np.percentile(gray, 85))
+    row_ink = (gray < (bg - 18.0)).mean(axis=1) > 0.015
+    bands = 0
+    in_band = False
+    for flg in row_ink:
+        if flg and not in_band:
+            bands += 1
+            in_band = True
+        elif not flg:
+            in_band = False
+    return bands >= 3
+
+
+def encode_vision_question_crop(
+    img_or_bytes: Image.Image | bytes,
+    q_box: tuple[int, int, int, int] | None = None,
+    min_width: int = 640,
+) -> bytes:
+    """Encode a sharp QUESTION BLOCK crop for Vision: card-crop, >=640px wide, JPEG quality 92 (4:4:4)."""
+    if isinstance(img_or_bytes, (bytes, bytearray)):
+        with Image.open(io.BytesIO(bytes(img_or_bytes))) as im:
+            rgb = im.convert("RGB")
+    else:
+        rgb = img_or_bytes if img_or_bytes.mode == "RGB" else img_or_bytes.convert("RGB")
+    w0, h0 = rgb.size
+    if h0 > int(w0 * 1.45):
+        det = detect_white_card_bbox(rgb)
+        if det.get("found") and det.get("bbox"):
+            rgb = rgb.crop(det["bbox"])
+    cw, ch = rgb.size
+    crop_box: tuple[int, int, int, int] | None = None
+    if q_box is not None:
+        qx1, qy1, qx2, qy2 = (int(v) for v in q_box)
+        if 0 <= qx1 < qx2 <= cw and 0 <= qy1 < qy2 <= ch and (qx2 - qx1) >= 40 and (qy2 - qy1) >= 16:
+            crop_box = (qx1, qy1, qx2, qy2)
+    if crop_box is None:
+        crop_box = (max(0, int(cw * 0.04)), int(ch * 0.08), min(cw, int(cw * 0.96)), max(int(ch * 0.08) + 8, int(ch * 0.48)))
+    crop = rgb.crop(crop_box)
+    if crop.width < min_width:
+        scale = float(min_width) / float(max(1, crop.width))
+        crop = crop.resize((min_width, max(1, int(round(crop.height * scale)))), Image.LANCZOS)
+    crop = crop.filter(ImageFilter.UnsharpMask(radius=2, percent=110, threshold=2))
+    buf = io.BytesIO()
+    crop.save(buf, format="JPEG", quality=92, subsampling=0)
+    return buf.getvalue()
+
+
 def classify_card_risk(
     ocr_text: str,
     structured: StructuredCardOCR | None = None,
@@ -1608,6 +1744,9 @@ def classify_card_risk(
         if m_ciph:
             cue = re.sub(r"\s+", " ", m_ciph.group(0).lower()).strip()[:24]
             return True, f"cipher_decode:{cue}"
+        playful_tag = detect_playful_superlative_riddle(q_clean)
+        if playful_tag:
+            return True, playful_tag
         m_ltrans = _LYRIC_TRANSLATION_RE.search(q_clean)
         if m_ltrans:
             cue = re.sub(r"\s+", " ", m_ltrans.group(0).lower()).strip()[:24]
@@ -1648,6 +1787,9 @@ def classify_card_risk(
         if m_niche:
             cue = re.sub(r"\s+", " ", m_niche.group(0).lower()).strip()[:24]
             return True, f"niche_local_trivia:{cue}"
+        excl_cue = detect_exclusion_cue(q_clean)
+        if excl_cue:
+            return True, f"exclusion_odd_one_out:{excl_cue}"
         m_kw = _RISK_KW_RE.search(re.sub(r"\s+", " ", combined_clean).strip())
         if m_kw:
             kw_label = re.sub(r"\s+", " ", m_kw.group(0).lower()).strip()
@@ -1690,6 +1832,9 @@ def classify_card_risk(
     if m_ltrans:
         cue = re.sub(r"\s+", " ", m_ltrans.group(0).lower()).strip()[:24]
         return True, f"lyric_translation:{cue}"
+    playful_tag = detect_playful_superlative_riddle(q_only_flat)
+    if playful_tag:
+        return True, playful_tag
     m_lyr = _LYRIC_POP_CUE_RE.search(flat_cleaned)
     if m_lyr:
         cue = re.sub(r"\s+", " ", m_lyr.group(0).lower()).strip()[:24]
@@ -1731,6 +1876,10 @@ def classify_card_risk(
     if m_niche:
         cue = re.sub(r"\s+", " ", m_niche.group(0).lower()).strip()[:24]
         return True, f"niche_local_trivia:{cue}"
+
+    excl_cue = detect_exclusion_cue(q_only_flat)
+    if excl_cue:
+        return True, f"exclusion_odd_one_out:{excl_cue}"
 
     m_kw = _RISK_KW_RE.search(flat_cleaned)
     if m_kw:
@@ -2031,7 +2180,7 @@ def _needs_multiline_psm(crop_rgb: Image.Image, card_h: int) -> bool:
 
 
 def find_option_badge_right_x(row_rgb: Image.Image) -> int | None:
-    """Locate the square letter-badge right edge within x in [4%..16%] of option-row width."""
+    """Locate the square letter-badge right edge within x in [3%..14%] of option-row width."""
     if row_rgb is None:
         return None
     rgb = row_rgb if row_rgb.mode == "RGB" else row_rgb.convert("RGB")
@@ -2043,7 +2192,7 @@ def find_option_badge_right_x(row_rgb: Image.Image) -> int | None:
     chroma = arr.max(axis=2) - arr.min(axis=2)
     # Badge fill: tinted/grey tile (not pure white card background), solid vertically.
     badge_fill = (((arr[:, :, 2] - arr[:, :, 0]) >= 4) & (gray < 248)) | ((chroma < 24) & (gray >= 195) & (gray <= 247)) | ((arr[:, :, 1] - arr[:, :, 0]) >= 10) | ((arr[:, :, 0] - arr[:, :, 1]) >= 12)
-    x_lo, x_hi = int(w * 0.04), max(int(w * 0.04) + 1, int(w * 0.16))
+    x_lo, x_hi = int(w * 0.03), max(int(w * 0.03) + 1, int(w * 0.14))
     col_ratio = badge_fill[:, x_lo:x_hi].mean(axis=0)
     solid = np.where(col_ratio >= 0.45)[0]
     if solid.size == 0:
@@ -2087,7 +2236,7 @@ def refine_option_text_crop(
         if fb is not None and (fb[3] - fb[1]) > 10:
             y0, y1 = fb[1] + 2, fb[3] - 2
         else:
-            y0, y1 = (2, h - 2) if h > 12 else (1, h - 1)
+            y0, y1 = (3, h - 3) if h > 14 else (1, h - 1)
         if (x1 - x0) >= 10 and (y1 - y0) >= 6:
             return rgb.crop((x0, y0, x1, y1))
     if fb is not None:
@@ -2095,8 +2244,8 @@ def refine_option_text_crop(
         y0 = min(fy0 + 2, fy1 - 6) if fy1 - fy0 > 10 else fy0
         y1 = max(y0 + 6, fy1 - 2) if fy1 - fy0 > 10 else fy1
         return rgb.crop((fx0, y0, fx1, y1))
-    y0, y1 = (2, h - 2) if h > 12 else (0, h)
-    x0 = int(w * 0.16)
+    y0, y1 = (3, h - 3) if h > 14 else (0, h)
+    x0 = int(w * 0.14)
     if w - x0 < 12:
         x0 = max(0, w - 12)
     return rgb.crop((x0, y0, w, y1))
@@ -2235,7 +2384,7 @@ def extract_structured_card_ocr(
             if reused_q_txt:
                 q_reused = True
                 print(
-                    f"[OCR-Q-REUSE] Phase-1 BLOK SOAL reused (q_mad={reused_q_mad:.2f} <= 2.5) -> OCR B2 only",
+                    f"[OCR-Q-REUSE] Phase-1 QUESTION BLOCK reused (q_mad={reused_q_mad:.2f} <= 2.5) -> OCR B2 only",
                     flush=True,
                 )
             else:
@@ -2252,6 +2401,15 @@ def extract_structured_card_ocr(
             out_by_slot = {slot: (raw_outs[idx] or "") for idx, slot in enumerate(task_slots)}
             raw_q_txt = reused_q_txt if q_reused else out_by_slot.get("Q", "")
             raw_b2_txt = out_by_slot.get("B2", "")
+            # Dense small-font / arithmetic QUESTION BLOCK: re-OCR sharpened so operators (÷, ×, −, /, =) separate cleanly.
+            if (not q_reused) and is_valid_ocr_crop(q_crop) and _is_dense_or_arithmetic_question(q_crop, raw_q_txt):
+                sharp_pre = _preprocess_ocr_strip(
+                    q_crop.filter(ImageFilter.UnsharpMask(radius=2, percent=120, threshold=2)),
+                    low_contrast_boost=is_spec_visual,
+                )
+                sharp_raw = _recognize_with_optional_psm(engine, sharp_pre, psm=6)
+                if sharp_raw and sharp_raw.strip():
+                    raw_q_txt = sharp_raw
 
             _, opts = extract_ocr_question_and_options(raw_b2_txt, options_only=True)
             # Upward expansion recovery (<50ms): if Option A missing or A==B or <4 distinct options, expand Block-2 upward +12% of card_h
@@ -2319,6 +2477,10 @@ def extract_structured_card_ocr(
             for k in ("A", "B", "C", "D"):
                 if k in opts:
                     opts[k] = _strip_repeated_option_badge(k, opts.get(k, ""))
+            # Strip any trailing leaked next-option fragment duplicated from the following row.
+            for cur_k, nxt_k in (("A", "B"), ("B", "C"), ("C", "D")):
+                if opts.get(cur_k) and opts.get(nxt_k):
+                    opts[cur_k] = _strip_leaked_next_option_prefix(opts[cur_k], nxt_k, opts[nxt_k])
             # Guard: never allow A == B duplicate shift to pass silently as complete 4 options
             if (
                 opts.get("A")

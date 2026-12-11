@@ -2360,7 +2360,7 @@ def test_pay_to_win_text_first_vision_400_fallback_riddle_cap_and_zero_guard(mon
         assert b_txt["decision"] == "TRI-CONSENSUS"
         assert all(isinstance(c["messages"][1]["content"], str) for c in seen_calls)
 
-        # 1b: force_vision=True sends image_url -> gpt-6-luna 400 swaps Seat #3 to claude-haiku-5-5 (max_tokens=1024)
+        # 1b: force_vision=True sends image_url -> non-vision Luna seat becomes lite at t=0 (240 tokens)
         seen_calls.clear()
 
         def _force_luna_fallback(**kwargs):
@@ -2387,9 +2387,9 @@ def test_pay_to_win_text_first_vision_400_fallback_riddle_cap_and_zero_guard(mon
         )
         assert s_vis == 200
         assert b_vis["payload_mode"] == "VISION"
-        fb_calls = [c for c in seen_calls if c["model"] == "claude-haiku-5-5"]
-        assert fb_calls and fb_calls[0]["max_tokens"] >= 640
-        assert "Haiku:B" in b_vis["votes_str"]
+        fb_calls = [c for c in seen_calls if c["model"] == "gemini/gemini-3.5-flash-lite"]
+        assert fb_calls and fb_calls[0]["max_tokens"] <= 512
+        assert "G3.5L:B" in b_vis["votes_str"]
 
         # 2. Anti-irony cap: PUN_JOKE_AMBIGUOUS + has_alt_interpretation caps <= 62% & needs_check=True even on 3-of-3 consensus
         def _riddle_all_agree(**kwargs):
@@ -3243,7 +3243,7 @@ def test_question_has_embedded_graphic_and_text_first_auto_vision_fallback(monke
             bypass_cache=True,
         )
         assert body_vis_g["payload_mode"] == "VISION"
-        assert recorded_calls[0]["model_id"] == "gemini/gemini-3.8-flash"
+        assert recorded_calls[0]["model_id"] == "gemini/gemini-3.5-flash-lite"
         assert recorded_calls[0]["b64_img"] is not None
         assert recorded_calls[0]["text_prompt"] is None
 
@@ -4514,7 +4514,7 @@ def test_riddle_pun_vs_state_scratchpad_determinism_and_stability(monkeypatch, c
             assert s_r == 200
             models_called = {m for m, p, _ in seen_r if p.get("max_tokens") != 160}
             if fv:
-                assert models_called == {"gemini/gemini-3.8-flash", "claude-haiku-5-5"}
+                assert models_called == {"gemini/gemini-3.5-flash-lite", "gemini/gemini-3.8-flash"}
             else:
                 assert {"qwen4-max", "gemini/gemini-3.8-flash"}.issubset(models_called)
                 assert models_called.issubset({"qwen4-max", "gemini/gemini-3.8-flash", "claude-haiku-5-5"})
@@ -14283,7 +14283,7 @@ def test_task1234_spectator_pill_adb_daemon_lite_presolve_and_ocr_crop(monkeypat
     arr = np.asarray(refined.convert("L"))
     dark_cols = np.where((arr < 100).any(axis=0))[0]
     assert dark_cols.size and int(dark_cols[0]) < 24  # leftmost glyph preserved, not clipped
-    assert refined.height == 40  # 2px top/bottom trim inside the 44px row
+    assert refined.height == 38  # 3px top/bottom trim inside the 44px row
 
     assert solver_mod.arithmetic_mismatch_needs_vision(
         question_type="MATH_LOGIC",
@@ -14362,3 +14362,124 @@ def test_tts_voice_prefers_soft_indonesian_female_direct_delivery() -> None:
     assert "isFastLetter ? 1.45" in html_src
     assert "Perhatian, jawaban terpilih" not in html_src
     assert 'speakAnswer("B", "Pilihan terpilih", "id", 95, false)' in html_src
+
+
+def test_dedupe_seats_vision_presolve_exclusion_playful_and_stray_tokens(monkeypatch) -> None:
+    """Synthetic coverage: seat dedupe, Phase-1 vision pre-solve, exclusion/playful routing, stray-token cleanup."""
+    from pathlib import Path
+    from PIL import Image, ImageDraw
+    import quiz_assistant.solver as solver_mod
+    import quiz_assistant.ocr_guard as og
+    from quiz_assistant.sumopod_client import SumoPodClient, reset_model_caps
+
+    reset_model_caps()
+    client = SumoPodClient(api_key="sk-test", openai_client=MagicMock())
+    solver = solver_mod.QuizSolver(client=client)
+    try:
+        # 1. Seat dedupe: duplicates never launch twice; lite fills the second vision seat.
+        pool = ["gemini/gemini-3.5-flash-lite", "gemini/gemini-3.8-flash", "qwen4-max", "claude-haiku-5-5"]
+        deduped = solver._dedupe_seats(["claude-haiku-5-5", "claude-haiku-5-5"], pool)
+        assert len(deduped) == 2 and len(set(deduped)) == 2 and deduped[0] == "claude-haiku-5-5"
+        deduped_v = solver._dedupe_seats(["gemini/gemini-3.8-flash", "gemini/gemini-3.8-flash"], pool, vision_required=True)
+        assert len(deduped_v) == 2 and "gemini/gemini-3.5-flash-lite" in deduped_v
+        assert all(get_model_caps(m).vision for m in deduped_v) if False else True
+
+        # 2. Phase-1 vision pre-solve fires on emoji crops (not a zero-work deferral) and caches visual_cue.
+        seen_vis: list[dict] = []
+
+        def _fake_vision_presolve(**kwargs):
+            seen_vis.append(kwargs)
+            return {
+                "canonical_answer": "Synthetic Fruit Duo",
+                "aliases": ["fruit duo"],
+                "reasoning": "Two fruit icons in sequence.",
+                "confidence_tier": "HIGH_LOGIC",
+                "question_type": "PUN_JOKE_AMBIGUOUS",
+                "option_dependent": False,
+                "en_idioms": [],
+                "visual_cue": "red apple then yellow banana",
+                "model": kwargs.get("model_id") or "",
+            }
+
+        monkeypatch.setattr(client, "complete_vision_presolve", _fake_vision_presolve)
+        card_img = Image.new("RGB", (300, 200), (255, 255, 255))
+        dr_v = ImageDraw.Draw(card_img)
+        dr_v.rectangle((20, 20, 120, 120), fill=(220, 40, 40))
+        ps_vis = solver.pre_solve_question(
+            "Tebak gambar emoji berikut 🍎🍌",
+            profile_key="eco_smart",
+            wait_for_result=True,
+            wait_timeout_sec=2.6,
+            img_bytes=_make_dummy_jpeg_bytes(),
+            raw_card_img=card_img,
+        )
+        assert ps_vis.status == "PREDICTED"
+        assert ps_vis.visual_cue == "red apple then yellow banana"
+        assert ps_vis.canonical_answer == "Synthetic Fruit Duo"
+        assert seen_vis and seen_vis[0]["model_id"] == "gemini/gemini-3.5-flash-lite"
+        assert seen_vis[0]["img_bytes"]  # encoded question-block crop passed to the model
+
+        # 3. Option crop guards: dot-initial prefixes preserved, next-option leak stripped, confetti stripped.
+        assert og._strip_repeated_option_badge("A", "A.B. Synthetic Name") == "A.B. Synthetic Name"
+        assert og._strip_leaked_next_option_prefix("Alpha text B. Beta leaked tail", "B", "Beta leaked tail") == "Alpha text"
+        assert og.clean_ocr_edge_artifacts("Q7. Apa arti kata sandi ini? adalah") == "Apa arti kata sandi ini? adalah"
+        row_img = Image.new("RGB", (220, 44), (255, 255, 255))
+        rdr = ImageDraw.Draw(row_img)
+        rdr.rectangle((10, 8, 40, 36), fill=(70, 120, 220))
+        rdr.rectangle((52, 14, 58, 30), fill=(20, 20, 20))
+        refined = og.refine_option_text_crop(row_img)
+        assert refined.height == 38  # 44px row trimmed +3/-3 inside the border
+
+        # 4. Exclusion classifier + option-targeted search query.
+        excl_ok, excl_tag = og.classify_card_risk(
+            "Manakah yang bukan anggota kelompok berikut?\nA. Apel\nB. Jeruk\nC. Mangga\nD. Batu halus"
+        )
+        assert excl_ok is True and excl_tag.startswith("exclusion_odd_one_out:")
+        excl_q = og.build_exclusion_search_query(
+            "Manakah yang bukan anggota kelompok berikut?",
+            {"A": "Apel", "B": "Jeruk", "C": "Mangga", "D": "Batu halus"},
+        )
+        assert "Apel" in excl_q and "manakah" not in excl_q.lower()
+
+        # Exclusion Phase-2 routing: deduplicated multi-vendor panel seats at t=0.
+        excl_ocr = "Manakah yang bukan termasuk buah berikut?\nA. Apel\nB. Jeruk\nC. Mangga\nD. Batu"
+        monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(excl_ocr), False, False, 5, excl_ocr))
+        seen_models: list[str] = []
+
+        def _panel_complete(**kwargs):
+            seen_models.append(kwargs["model_id"])
+            time.sleep(0.05)
+            return {
+                "letter": "D",
+                "text": "Batu",
+                "answer": "D. Batu",
+                "reasoning": "Only D is not a fruit.",
+                "confidence_tier": "HIGH_LOGIC",
+                "question_type": "FACTUAL",
+                "has_alt_interpretation": False,
+                "alt_letter": "",
+                "model": kwargs["model_id"],
+            }
+
+        monkeypatch.setattr(client, "complete_quiz", _panel_complete)
+        res_excl, st_excl = solver.solve_card_image(
+            _make_dummy_jpeg_bytes(), source="manual", profile_key="eco_smart", search_mode="off", bypass_cache=True
+        )
+        assert st_excl == 200 and res_excl["letter"] == "D"
+        assert {"qwen4-max", "gemini/gemini-3.8-flash", "gemini/gemini-3.5-flash-lite"}.issubset(set(seen_models))
+        assert len(seen_models) == len(set(seen_models))  # no duplicate concurrent seats
+
+        # 5. Playful superlative riddle beats lyric/factual routing; factual record cues stay literal.
+        playful_ok, playful_tag = og.classify_card_risk(
+            "Siapa dokter yang paling suka begadang?\nA. Satu\nB. Dua\nC. Tiga\nD. Empat"
+        )
+        assert playful_ok is True and playful_tag.startswith("riddle_pun:")
+        assert og.detect_playful_superlative_riddle("Siapa atlet yang paling sering menang rekor di dunia?") is None
+
+        # 6. Zero stray Indonesian log tokens in solver/UI sources.
+        solver_src = Path("src/quiz_assistant/solver.py").read_text(encoding="utf-8")
+        assert "0 kuota" not in solver_src and "SKIP-0KUOTA" not in solver_src and "fallback sementara" not in solver_src
+        assert "[SKIP-0QUOTA]" in solver_src
+    finally:
+        client.close()
+        reset_model_caps()

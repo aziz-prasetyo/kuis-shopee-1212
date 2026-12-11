@@ -94,6 +94,7 @@ PRESOLVE_JSON_SCHEMA: dict[str, Any] = {
         "question_type": {"type": "string", "enum": QUESTION_TYPE_ENUM},
         "option_dependent": {"type": "boolean"},
         "en_idioms": {"type": "array", "items": {"type": "string"}},
+        "visual_cue": {"type": "string"},
     },
     "required": [
         "canonical_answer",
@@ -219,6 +220,14 @@ TRICK_LOGIC_ADDENDUM = (
     "stated in the question as-is; reject habitual assumptions when the premise gives a firm boundary."
 )
 
+EXCLUSION_ADDENDUM = (
+    "[Exclusion / Odd-One-Out Verification]: Check EVERY option A, B, C, D explicitly before selecting the ONE exception: "
+    "(1) confirm whether 3 options are exact real members of the category and 1 is fabricated, slightly misspelled (1-2 altered letters), or from a different category; "
+    "(2) if the stem looks playful/incongruous, find the shared literal or ID/EN double-meaning trait held by 3 options and pick the 1 lacking it; "
+    "(3) STRICT NEGATION GUARD: your letter must be the ONE option that does NOT belong, never one of the 3 valid items. "
+    "Keep the audit inside the first 'reason' sentence (letter, reason first)."
+)
+
 NICHE_TRIVIA_ADDENDUM = (
     "[Specific/Local Fact Rule]: Prefer verification from [WEB_CONTEXT] / [EXTERNAL VERIFICATION EVIDENCE] when available. "
     "If no convincing external evidence exists or you are unsure, do NOT pick VERIFIED_FACT; set confidence_tier="
@@ -263,6 +272,8 @@ def _normalize_archetype_kind(riddle_mode: str | bool = "", archetype_tag: str =
             return "trick_logic"
         if raw.startswith(("niche_local_trivia:", "current_promo_trivia:")) or raw in ("niche_local_trivia", "current_promo_trivia"):
             return "niche_trivia"
+        if raw.startswith("exclusion_odd_one_out:") or raw == "exclusion_odd_one_out":
+            return "exclusion"
     return ""
 
 
@@ -301,6 +312,8 @@ def _append_archetype_addenda(
             NICHE_TRIVIA_OFFLINE_NOTE if (search_mode == "off" and not has_evidence) else ""
         )
         parts.append(note)
+    elif arch == "exclusion":
+        parts.append(EXCLUSION_ADDENDUM)
 
 _SEARCH_POLICY_RULES: dict[str, str] = {
     "auto": (
@@ -469,11 +482,9 @@ def build_riddle_lateral_system_prompt(
     if not json_mode:
         return "Indonesian lateral-joke solver. Think <=80 bullet words, output: LETTER. OPTION TEXT."
     return (
-        "Indonesian Shopee-quiz bidirectional lateral-joke solver. Indonesian quiz riddles use cheesy wordplay "
-        "(plesetan bunyi / tebak-tebakan receh / bapak-bapak): "
-        "(1) Forward EN trait idiom -> sounds like ID option; (2) Reverse ID option -> EN translation (or 'a '/'an ' + EN) -> sounds like ID trait synonym; "
-        "(3) _CHECK_ACTION_PUN: 1-hop Indonesian everyday action/attribute sound-alike wordplay -> option; "
-        "(4) ID wordplay, embedded syllables, or double-meaning dad-jokes, NOT serious metaphors.\n"
+        "Indonesian Shopee-quiz bidirectional lateral-joke solver (plesetan bunyi / tebak-tebakan receh). "
+        "4-WAY CHECK A-D: (1) phonetic scan: test each option for a genuine 1-consonant/1-syllable mutation of core-keyword words (sports/food/objects/places; forward EN idiom, reverse EN option, or _CHECK_ACTION_PUN everyday action phrases); NEVER invent sound-alikes without real phonetic overlap; "
+        "(2) homonym/double-meaning scan ID<->EN linking 3 options or 1 option to the clue; (3) shared-trait vs outlier comparison across A-D; (4) impossible-premise check ('None'/'Tidak ada' may be the punchline). NOT serious metaphors.\n"
         "ANTI-FABRICATION RULE: Check all 4 options aloud carefully; NEVER invent or force fake puns and NEVER copy raw Indonesian option words into 'idioms'.\n"
         "Think <=65 bullet words. Emit ONLY valid Letter+Reason-First JSON in this exact compact order:\n"
         '{"letter":"A|B|C|D",'
@@ -653,5 +664,21 @@ def build_presolve_user_prompt(
                 NICHE_TRIVIA_OFFLINE_NOTE if (search_mode == "off" and not ev) else ""
             )
             parts.append(note)
+        elif arch == "exclusion":
+            parts.append(EXCLUSION_ADDENDUM)
     parts.append("Output ONLY a valid pre-solve JSON object.")
     return "\n\n".join(parts)
+
+
+def build_vision_presolve_user_prompt(question_text: str) -> str:
+    """Build Phase-1 vision pre-solve user text: transcribe visual cues, then predict the target answer."""
+    q_clean = (question_text or "").strip()
+    return (
+        f"Question (options A-D not shown yet): {q_clean}\n"
+        "The attached image is the cropped question block. First, literally list every emoji/icon/symbol "
+        "shown, in order, in 'visual_cue'. Then predict the exact target answer the visual sequence "
+        "points to (for example a song title, artist/group, idiom, or represented object) in "
+        "'canonical_answer' with 2-5 short 'aliases'. Output ONLY valid JSON with keys: "
+        "visual_cue, canonical_answer, aliases, reasoning, confidence_tier, question_type, "
+        "option_dependent, en_idioms."
+    )
