@@ -189,6 +189,17 @@ class AdbClicker:
                 return str(p)
         return ""
 
+    def _adb_cmd_timeout(self, adb_bin: str, base: float = 1.2) -> float:
+        """Windows adb.exe via WSL can take seconds to cold-start; give it a longer budget."""
+        return 4.0 if self._is_windows_adb(adb_bin) else base
+
+    @staticmethod
+    def _short_subproc_error(prefix: str, exc: BaseException) -> str:
+        """Short sanitized subprocess error (never leak the full command/path into the UI)."""
+        if isinstance(exc, subprocess.TimeoutExpired):
+            return f"{prefix} timed out"
+        return f"{prefix} failed: {type(exc).__name__}"
+
     def resolve_device(self, adb_bin: str) -> tuple[str, str]:
         """Return (serial, error) for target or single connected online ADB device."""
         target = self._explicit_serial or str(os.getenv("QUIZ_ADB_SERIAL", "") or "").strip()
@@ -199,11 +210,11 @@ class AdbClicker:
                 [adb_bin, "devices"],
                 capture_output=True,
                 text=True,
-                timeout=1.2,
+                timeout=self._adb_cmd_timeout(adb_bin),
                 check=False,
             )
         except Exception as exc:
-            return "", f"adb devices failed: {exc}"
+            return "", self._short_subproc_error("adb devices", exc)
         online: list[str] = []
         for raw_ln in (res.stdout or "").splitlines():
             ln = raw_ln.strip()
@@ -232,10 +243,12 @@ class AdbClicker:
             if serial:
                 cmd.extend(["-s", serial])
             cmd.extend(["shell", "wm", "size"])
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=1.2, check=False)
+            res = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=self._adb_cmd_timeout(adb_bin), check=False
+            )
             out = f"{res.stdout or ''}\n{res.stderr or ''}"
         except Exception as exc:
-            return 0, 0, f"wm size failed: {exc}"
+            return 0, 0, self._short_subproc_error("wm size", exc)
 
         override_sz: tuple[int, int] | None = None
         physical_sz: tuple[int, int] | None = None
@@ -778,6 +791,8 @@ class AdbClicker:
                 return {"ok": True, "letter": str(letter).upper()[:1], "x": px, "y": py, "ms": ms, "serial": serial, "transport": "shell_pipe", "error": ""}
 
         # Tier 3: Direct adb shell input tap fallback (zero pipe buffering)
+        exec_timeout = self._adb_cmd_timeout(adb_bin)
+
         def _exec_tap() -> tuple[int, str]:
             cmd = [adb_bin, "-s", serial, "shell", "input", "tap", str(px), str(py)]
             proc = subprocess.run(
@@ -786,16 +801,17 @@ class AdbClicker:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
                 text=True,
-                timeout=1.2,
+                timeout=exec_timeout,
                 check=False,
             )
             return proc.returncode, (proc.stderr or "").strip()
 
         try:
-            rc, msg = self._executor.submit(_exec_tap).result(timeout=1.35)
+            rc, msg = self._executor.submit(_exec_tap).result(timeout=exec_timeout + 0.15)
         except Exception as exc:
             ms = int(round((time.perf_counter() - t0) * 1000))
-            return {"ok": False, "letter": letter, "x": px, "y": py, "ms": ms, "serial": serial, "transport": "exec", "error": str(exc)}
+            tap_err = "adb tap timed out" if isinstance(exc, (subprocess.TimeoutExpired, TimeoutError)) else self._short_subproc_error("adb tap", exc)
+            return {"ok": False, "letter": letter, "x": px, "y": py, "ms": ms, "serial": serial, "transport": "exec", "error": tap_err}
         ms = int(round((time.perf_counter() - t0) * 1000))
         if rc != 0:
             return {"ok": False, "letter": letter, "x": px, "y": py, "ms": ms, "serial": serial, "transport": "exec", "error": msg or f"adb exit {rc}"}

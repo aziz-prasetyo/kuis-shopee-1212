@@ -751,7 +751,7 @@
                 <div class="min-w-0 flex-1">
                   <div class="flex flex-wrap items-center gap-2">
                     <span class="text-xs font-bold text-slate-800">Auto-Click Answer</span>
-                    <span id="adbStatusText" class="text-[11px] text-slate-500">Checking connection...</span>
+                    <span id="adbStatusText" class="text-[11px] text-slate-500 truncate" title="">Checking connection...</span>
                   </div>
                   <div class="text-[11px] text-slate-500 mt-0.5">Automatically taps the phone (Active &amp; Practice modes; manual override still possible).</div>
                 </div>
@@ -1607,13 +1607,17 @@
         if (st && st.connected && st.width > 0 && st.height > 0) {
           const tMode = st.transport === 'monkey' ? 'Fast' : (st.transport === 'shell_pipe' ? 'Pipe' : 'Direct');
           adbStatusText.textContent = `Ready: ${st.width}×${st.height} (${st.serial || 'device'}) · ${tMode}`;
+          adbStatusText.title = '';
           adbStatusText.className = 'text-[11px] font-semibold text-emerald-700';
         } else {
-          adbStatusText.textContent = (st && st.error) ? st.error : 'No device detected';
-          adbStatusText.className = 'text-[11px] text-slate-500';
+          const errText = (st && st.error) ? String(st.error) : 'No device detected';
+          adbStatusText.textContent = errText.length > 48 ? 'No device detected' : errText;
+          adbStatusText.title = errText;
+          adbStatusText.className = 'text-[11px] text-slate-500 truncate';
         }
       } catch {
         adbStatusText.textContent = 'No device detected';
+        adbStatusText.title = '';
         adbStatusText.className = 'text-[11px] text-slate-500 truncate';
       }
     }

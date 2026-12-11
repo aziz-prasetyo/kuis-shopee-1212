@@ -14307,3 +14307,43 @@ def test_task1234_spectator_pill_adb_daemon_lite_presolve_and_ocr_crop(monkeypat
     ) is False
     # Edge-confetti fragment stripping keeps valid short Indonesian words.
     assert og.clean_ocr_edge_artifacts("x9. Apa arti kata ini? adalah") == "Apa arti kata ini? adalah"
+
+
+def test_adb_devices_timeout_sanitized_and_status_not_flooded(monkeypatch) -> None:
+    """Windows adb.exe cold-start timeout must surface as a short error, never the raw command/path."""
+    import subprocess as std_subprocess
+    from pathlib import Path
+    import quiz_assistant.adb_clicker as adb_clicker
+
+    win_adb = "/mnt/c/Users/U/AppData/Local/Microsoft/WinGet/Packages/Genymobile.scrcpy_x/adb.exe"
+    clicker = adb_clicker.AdbClicker(adb_path=win_adb, serial="", jitter_px=0)
+    try:
+        seen_timeouts: list[float] = []
+
+        def _raise_timeout(cmd, **kw):
+            seen_timeouts.append(float(kw.get("timeout") or 0))
+            raise std_subprocess.TimeoutExpired(cmd, kw.get("timeout"))
+
+        monkeypatch.setattr(adb_clicker.subprocess, "run", _raise_timeout)
+        serial, err = clicker.resolve_device(win_adb)
+        assert serial == ""
+        assert err == "adb devices timed out"
+        assert "WinGet" not in err and "Command" not in err and "[" not in err
+        assert seen_timeouts and seen_timeouts[0] >= 3.5  # Windows adb.exe cold-start budget
+
+        def _raise_oserror(cmd, **kw):
+            raise OSError("boom")
+
+        monkeypatch.setattr(adb_clicker.subprocess, "run", _raise_oserror)
+        serial2, err2 = clicker.resolve_device("/usr/bin/adb")
+        assert serial2 == "" and err2 == "adb devices failed: OSError"
+
+        monkeypatch.setattr(adb_clicker.subprocess, "run", _raise_timeout)
+        w2, h2, err3 = clicker.query_screen_size(win_adb, "DEVX")
+        assert (w2, h2) == (0, 0) and err3 == "wm size timed out"
+    finally:
+        clicker.close()
+
+    html_src = Path("src/quiz_assistant/templates/index.html").read_text(encoding="utf-8")
+    assert "adbStatusText.title = errText" in html_src
+    assert "errText.length > 48 ? 'No device detected' : errText" in html_src
