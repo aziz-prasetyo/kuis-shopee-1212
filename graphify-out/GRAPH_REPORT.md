@@ -1,7 +1,7 @@
 # Graph Report - kuis-shopee-1212  (2026-12-11)
 
 ## Corpus Check
-- 28 files · ~194,563 words
+- 28 files · ~194,591 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 5 file(s) not represented in the graph (top: (none) 3, .example 1, .ipynb 1)
 
@@ -11,7 +11,7 @@
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `0e7760d6`
+- Built from commit: `b8343493`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 

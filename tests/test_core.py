@@ -12135,7 +12135,8 @@ def test_night_turbo_time_gating_and_ui_craft(monkeypatch) -> None:
     assert "inline-flex items-center justify-center gap-2 h-10 px-3 rounded-lg" in html_src
     assert "focus:outline-none focus:ring-0" in html_src
     assert 'w-[96px] px-3 shrink-0' in html_src
-    assert 'w-[88px] px-3 shrink-0' in html_src
+    assert 'w-[116px] px-3 shrink-0 min-w-0 overflow-hidden' in html_src
+    assert 'id="healthBadge" class="text-sm font-bold text-[#1E293B] tabular-nums font-mono truncate' in html_src
     assert 'w-[118px] px-3 shrink-0' in html_src
     assert "healthBadge.textContent = `TLS " not in html_src
     assert 'id="shareHintAlert"' in html_src

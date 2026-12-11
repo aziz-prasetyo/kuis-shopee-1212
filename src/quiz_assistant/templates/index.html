@@ -511,13 +511,13 @@
 
       <!-- Center Zone: 3-Cell Stacked KPI Telemetry Grid (Fixed Widths, 0px Layout Shift) -->
       <div class="inline-flex items-center shrink-0 divide-x divide-slate-200 border-y lg:border-y-0 lg:border-x border-slate-200 py-2 lg:py-0">
-        <div id="balanceBadge" class="w-[96px] px-3 shrink-0 cursor-pointer" title="Click to refresh balance">
+        <div id="balanceBadge" class="w-[96px] px-3 shrink-0 min-w-0 overflow-hidden cursor-pointer" title="Click to refresh balance">
           <div class="text-[10px] font-semibold tracking-wider text-slate-400 uppercase leading-none">BALANCE</div>
-          <div id="balanceValText" class="text-sm font-bold text-[#059669] tabular-nums font-mono whitespace-nowrap leading-tight mt-1">--</div>
+          <div id="balanceValText" class="text-sm font-bold text-[#059669] tabular-nums font-mono truncate leading-tight mt-1">--</div>
         </div>
-        <div class="w-[88px] px-3 shrink-0">
+        <div class="w-[116px] px-3 shrink-0 min-w-0 overflow-hidden">
           <div class="text-[10px] font-semibold tracking-wider text-slate-400 uppercase leading-none">TLS</div>
-          <div id="healthBadge" class="text-sm font-bold text-[#1E293B] tabular-nums font-mono whitespace-nowrap leading-tight mt-1">-- ms</div>
+          <div id="healthBadge" class="text-sm font-bold text-[#1E293B] tabular-nums font-mono truncate leading-tight mt-1" title="">-- ms</div>
         </div>
         <div class="w-[118px] px-3 shrink-0 overflow-hidden whitespace-nowrap">
           <div class="text-[10px] font-semibold tracking-wider text-slate-400 uppercase leading-none">WIB</div>
@@ -2193,7 +2193,8 @@
       const val = Number(ms);
       if (!healthBadge || !Number.isFinite(val) || val <= 0) return;
       healthBadge.textContent = `${Math.round(val)} ms`;
-      healthBadge.className = "text-sm font-bold text-[#1E293B] tabular-nums font-mono whitespace-nowrap leading-tight mt-1";
+      healthBadge.title = "";
+      healthBadge.className = "text-sm font-bold text-[#1E293B] tabular-nums font-mono truncate leading-tight mt-1";
     }
 
     function updateBalanceUI(bal) {
@@ -2204,8 +2205,8 @@
         if (balanceValText) {
           balanceValText.textContent = formatted;
           balanceValText.className = bal.balance > 0.05
-            ? 'text-sm font-bold text-[#059669] tabular-nums font-mono whitespace-nowrap leading-tight mt-1'
-            : 'text-sm font-bold text-rose-600 tabular-nums font-mono whitespace-nowrap leading-tight mt-1';
+            ? 'text-sm font-bold text-[#059669] tabular-nums font-mono truncate leading-tight mt-1'
+            : 'text-sm font-bold text-rose-600 tabular-nums font-mono truncate leading-tight mt-1';
         } else if (balanceBadge) {
           balanceBadge.textContent = `Balance: ${formatted}`;
         }
@@ -2259,7 +2260,7 @@
     async function runWarmup(silent = false) {
       if (!silent) {
         btnWarmup.disabled = true;
-        btnWarmup.textContent = "Menghangatkan...";
+        btnWarmup.textContent = "Warming up...";
       }
       try {
         const r = await fetch('/warmup', {
@@ -2274,12 +2275,14 @@
           if (!silent) showToast(`TLS socket warm & API key valid (${d.ms}ms, 0 quota)`, 'success');
         } else {
           healthBadge.textContent = "Check Key";
-          healthBadge.className = "text-sm font-bold text-rose-600 tabular-nums font-mono whitespace-nowrap leading-tight mt-1";
+          healthBadge.title = "Check Key";
+          healthBadge.className = "text-sm font-bold text-rose-600 tabular-nums font-mono truncate leading-tight mt-1";
           if (!silent) showToast(d.error || "Warm-up failed", 'error');
         }
       } catch (e) {
         healthBadge.textContent = "Disconnected";
-        healthBadge.className = "text-sm font-bold text-rose-600 tabular-nums font-mono whitespace-nowrap leading-tight mt-1";
+        healthBadge.title = "Disconnected";
+        healthBadge.className = "text-sm font-bold text-rose-600 tabular-nums font-mono truncate leading-tight mt-1";
         if (!silent) showToast("Warm-up failed: " + e.message, 'error');
       } finally {
         if (!silent) {
