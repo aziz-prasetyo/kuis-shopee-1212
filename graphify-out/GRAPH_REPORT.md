@@ -6,12 +6,12 @@
 - Unclassified: 5 file(s) not represented in the graph (top: (none) 3, .example 1, .ipynb 1)
 
 ## Summary
-- 1697 nodes · 4449 edges · 80 communities (62 shown, 18 thin omitted)
-- Extraction: 82% EXTRACTED · 18% INFERRED · 0% AMBIGUOUS · INFERRED: 801 edges (avg confidence: 0.88)
+- 1697 nodes · 4453 edges · 79 communities (59 shown, 20 thin omitted)
+- Extraction: 84% EXTRACTED · 16% INFERRED · 0% AMBIGUOUS · INFERRED: 714 edges (avg confidence: 0.88)
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `d4c8ffe0`
+- Built from commit: `0a858731`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -26,7 +26,7 @@
 - ._presolve_eco_smart
 - Web Search & Snippets
 - QuizEventBus
-- _make_dummy_jpeg_bytes
+- test_resolve_authority_no_nameerror_and_vision_hold_releases_on_streaming_partner
 - TwoPhaseCardStateMachine
 - ._run_phase2_solve
 - sumopod_client.py
@@ -35,7 +35,7 @@
 - cli.py
 - _safe_ocr_crop
 - sumopod_client.py
-- test_wordplay_seed_prewarm_and_compact_joke_caps
+- scan_indonesian_pun_candidates
 - prompts.py
 - ._solve_eco_smart
 - .complete_presolve
@@ -46,7 +46,6 @@
 - re
 - scan_phonetic_puns
 - ._solve_tri_ensemble
-- test_tier_first_math_word_phonetic_pun_override_and_escalated_grace
 - AdbClicker
 - config.py
 - test_adb_clicker_spectator_pill_precision_vendor_pools_and_dynamic_phase_dot
@@ -110,19 +109,19 @@
 ## Surprising Connections (you probably didn't know these)
 - `_as_dict()` --indirect_call--> `model_dump()`  [INFERRED]
   src/quiz_assistant/sumopod_client.py → tests/test_core.py
-- `test_bidirectional_pun_promo_prewarm_anthropic_jpeg_presolve_typo_and_fraction_solver()` --uses--> `PreSolveResult`  [INFERRED]
-  tests/test_core.py → src/quiz_assistant/solver.py
-- `test_block2_bicubic_upscale_and_token_overlap_presolve_match()` --uses--> `PreSolveResult`  [INFERRED]
-  tests/test_core.py → src/quiz_assistant/solver.py
-- `test_numeric_unit_presolve_match_km_disambiguation()` --uses--> `PreSolveResult`  [INFERRED]
-  tests/test_core.py → src/quiz_assistant/solver.py
-- `test_practice_all_4_key_positions_skip_presearch_joke_presolve_g35l_cd_and_cleaners()` --uses--> `PreSolveResult`  [INFERRED]
-  tests/test_core.py → src/quiz_assistant/solver.py
+- `test_persistent_tesseract_close_is_idempotent()` --uses--> `PersistentTesseract`  [INFERRED]
+  tests/test_core.py → src/quiz_assistant/ocr_guard.py
+- `test_question_has_embedded_graphic_and_text_first_auto_vision_fallback()` --uses--> `StructuredCardOCR`  [INFERRED]
+  tests/test_core.py → src/quiz_assistant/ocr_guard.py
+- `test_relaxed_deadlines_asymmetric_grace_cipher_route_and_secondary_cap()` --uses--> `StructuredCardOCR`  [INFERRED]
+  tests/test_core.py → src/quiz_assistant/ocr_guard.py
+- `test_tier_first_math_word_phonetic_pun_override_and_escalated_grace()` --uses--> `StructuredCardOCR`  [INFERRED]
+  tests/test_core.py → src/quiz_assistant/ocr_guard.py
 
 ## Import Cycles
 - None detected.
 
-## Communities (80 total, 18 thin omitted)
+## Communities (79 total, 20 thin omitted)
 
 ### Community 0 - "benchmark.py"
 Cohesion: 0.06
@@ -142,7 +141,7 @@ Nodes (31): LayoutCalibration, classify_visual_screen_state(), count_visual_opti
 
 ### Community 4 - "Synthetic UI Test Suite"
 Cohesion: 0.04
-Nodes (34): render_synthetic_shopee_screen(), _make_blurry_four_pill_card(), _render_answer_reveal_screen(), _render_question_only_screen(), test_answer_reveal_card_and_waiting_next_question_lifecycle(), test_black_bar_auto_trim_pillarbox_letterbox_and_ui_hook(), test_blue_selection_vs_answer_key_reveal_and_pill_stillness(), test_chromatic_confetti_masking_and_bleed_strip() (+26 more)
+Nodes (35): render_synthetic_shopee_screen(), _make_blurry_four_pill_card(), _render_answer_reveal_screen(), _render_question_only_screen(), test_answer_reveal_card_and_waiting_next_question_lifecycle(), test_black_bar_auto_trim_pillarbox_letterbox_and_ui_hook(), test_blue_selection_vs_answer_key_reveal_and_pill_stillness(), test_chromatic_confetti_masking_and_bleed_strip() (+27 more)
 
 ### Community 5 - "is_model_in_cooldown"
 Cohesion: 0.14
@@ -164,10 +163,6 @@ Nodes (20): _run_bg(), _clean_text(), filter_relevant_results(), format_compact_
 Cohesion: 0.12
 Nodes (3): QuizEventBus, serve_app(), _StdoutEventTee
 
-### Community 10 - "_make_dummy_jpeg_bytes"
-Cohesion: 0.10
-Nodes (18): compute_calibrated_confidence(), _make_dummy_jpeg_bytes(), test_confidence_calibration(), test_consistent_low_effort_across_turn1_and_turn2(), test_g35_cold_socket_wordplay_seeds_and_punchline_strength_tiebreak(), test_sanitize_single_letter_reasoning(), test_search_mode_always_and_off(), test_spectator_force_stop_start_and_active_isolation() (+10 more)
-
 ### Community 11 - "TwoPhaseCardStateMachine"
 Cohesion: 0.09
 Nodes (9): analyze_masked_card_frame(), _build_interior_masks(), grid_diff(), luma_grid_diff(), _mask_has_cells(), MaskedFrameStabilityTracker, min_shifted_grid_diff(), _to_rgb_image() (+1 more)
@@ -186,7 +181,7 @@ Nodes (35): _make_fake_response(), model_dump(), _make_status_error(), test_alt_
 
 ### Community 15 - "QuizSolver"
 Cohesion: 0.06
-Nodes (10): QuizSolver, test_eco_smart_zero_result_guard_fast_hedge_grace_and_early_release(), test_niche_local_trivia_inapp_and_luna_uncertain_g35_escalate(), test_partner_grace_holds_for_reasoning_partner_on_uncertain_lite(), test_phase2_single_flight_dedup_coalesces_concurrent_calls(), test_practice_all_4_key_positions_skip_presearch_joke_presolve_g35l_cd_and_cleaners(), test_sequential_digit_math_fix_and_self_doubt_cap(), test_tri_ensemble_multi_buffer_stream_partial_and_benchmark_summary() (+2 more)
+Nodes (23): QuizSolver, _make_dummy_jpeg_bytes(), test_cipher_solver_emoji_lyric_translation_joke_pop_culture_and_opt_dep(), test_eco_smart_zero_overhead_and_adaptive_escalate(), test_eco_vision_qwen_pair_and_grace_hold_release(), test_emergency_rescue_promotes_high_logic_over_low_guess_survivor(), test_joke_arbitration_blocks_low_guess_plus_fast_backup_over_g35(), test_joke_partner_grace_5800ms_ceiling_and_2800ms_zero_byte_backup() (+15 more)
 
 ### Community 16 - "cli.py"
 Cohesion: 0.09
@@ -194,15 +189,11 @@ Nodes (10): build_local_url(), format_warmup_banner(), _is_addr_in_use(), _is_ws
 
 ### Community 17 - "_safe_ocr_crop"
 Cohesion: 0.10
-Nodes (11): _clean_foreground_specks(), get_ocr_engine(), has_tesseract(), OCRGuardEngine, _run_one(), _pad_white_border(), PersistentTesseract, _safe_ocr_crop() (+3 more)
+Nodes (11): _clean_foreground_specks(), get_ocr_engine(), OCRGuardEngine, _run_one(), _pad_white_border(), PersistentTesseract, _safe_ocr_crop(), test_persistent_tesseract_close_is_idempotent() (+3 more)
 
 ### Community 18 - "sumopod_client.py"
 Cohesion: 0.11
 Nodes (9): model_supports_vision(), _default_caps_for_model(), get_model_state_snapshot(), ModelCapabilities, ModelRuntimeState, record_call_start(), record_failover(), record_hedge() (+1 more)
-
-### Community 19 - "test_wordplay_seed_prewarm_and_compact_joke_caps"
-Cohesion: 0.40
-Nodes (3): test_night_turbo_manual_toggle_vision_exclusion_and_fallback_warning(), test_wordplay_seed_prewarm_and_compact_joke_caps(), _mock_quiz()
 
 ### Community 20 - "prompts.py"
 Cohesion: 0.08
@@ -240,10 +231,6 @@ Nodes (7): _extract_content_tokens(), generate_reverse_phonetic_forms(), _iter_o
 Cohesion: 0.11
 Nodes (21): _classify_punchline_mechanism(), _cancel_pending(), _consume_done(), _finalize_result(), _find_majority(), _format_votes(), _get_pun_auto(), _is_weak_joke_vote() (+13 more)
 
-### Community 30 - "test_tier_first_math_word_phonetic_pun_override_and_escalated_grace"
-Cohesion: 0.21
-Nodes (4): find_bilingual_phonetic_pun_matches(), find_bilingual_phonetic_pun_scored(), normalize_english_to_id_phonetic(), _normalize_id_option_word()
-
 ### Community 31 - "AdbClicker"
 Cohesion: 0.07
 Nodes (4): AdbClicker, get_adb_status(), get_default_adb_clicker(), _resolve_monkey_port()
@@ -273,8 +260,8 @@ Cohesion: 0.07
 Nodes (12): atbash_transform(), caesar_transform(), CipherResult, decode_a1z26(), decode_morse(), deduce_pair_rule(), extract_acrostic(), _match_decoded_to_options() (+4 more)
 
 ### Community 41 - "solver.py"
-Cohesion: 0.07
-Nodes (14): build_exclusion_search_query(), classify_ocr_text(), clear_question_block_ocr_cache(), compute_visual_cache_key(), detect_lang_profile(), detect_tts_lang(), extract_presearch_queries(), extract_question_number() (+6 more)
+Cohesion: 0.06
+Nodes (17): build_exclusion_search_query(), classify_ocr_text(), clear_question_block_ocr_cache(), compute_visual_cache_key(), detect_lang_profile(), detect_tts_lang(), extract_presearch_queries(), extract_question_number() (+9 more)
 
 ### Community 42 - "is_night_turbo_window"
 Cohesion: 0.11
@@ -282,7 +269,7 @@ Nodes (27): tap_option(), is_night_turbo_window(), create_app(), adb_status(), a
 
 ### Community 43 - "reset_model_caps"
 Cohesion: 0.06
-Nodes (15): reset_model_caps(), test_eco_smart_zero_overhead_and_adaptive_escalate(), test_eco_vision_qwen_pair_and_grace_hold_release(), test_footer_alignment_universal_stall_breaker_text_fallback_stopwords_and_autolock(), test_joke_safety_hedge_at_4s_rescue_and_authority_preference(), test_math_reasoning_escalate_excludes_dropped_and_respects_budget(), _setup(), test_phase2_inflight_grace_1400ms_and_math_fast_handoff() (+7 more)
+Nodes (15): reset_model_caps(), test_eco_smart_zero_result_guard_fast_hedge_grace_and_early_release(), test_footer_alignment_universal_stall_breaker_text_fallback_stopwords_and_autolock(), test_joke_safety_hedge_at_4s_rescue_and_authority_preference(), test_math_reasoning_escalate_excludes_dropped_and_respects_budget(), _setup(), test_niche_local_trivia_inapp_and_luna_uncertain_g35_escalate(), test_night_turbo_manual_toggle_vision_exclusion_and_fallback_warning() (+7 more)
 
 ### Community 44 - "Graphify Agent Instructions"
 Cohesion: 0.33
@@ -354,7 +341,7 @@ Nodes (4): test_concurrent_phase1_atomic_dedup_and_top_chrome_mask(), test_fuzzy
 
 ### Community 71 - "SumoPodClient"
 Cohesion: 0.08
-Nodes (25): SumoPodClient, _loop(), test_active_cv_mask_gate_opt_a_anchor_no_tools_haiku_floor_and_dynamic_phase_dot(), test_bidirectional_pun_promo_prewarm_anthropic_jpeg_presolve_typo_and_fraction_solver(), test_cipher_solver_emoji_lyric_translation_joke_pop_culture_and_opt_dep(), test_cli_warmup_banner_no_leakage_and_local_url_auth(), test_client_keepalive_heartbeat_and_pool(), test_dashscope_param_mutual_exclusion_starvation_guard_and_joke_hedge_fresh_socket() (+17 more)
+Nodes (30): compute_calibrated_confidence(), SumoPodClient, _loop(), test_active_cv_mask_gate_opt_a_anchor_no_tools_haiku_floor_and_dynamic_phase_dot(), test_bidirectional_pun_promo_prewarm_anthropic_jpeg_presolve_typo_and_fraction_solver(), test_cli_warmup_banner_no_leakage_and_local_url_auth(), test_client_keepalive_heartbeat_and_pool(), test_confidence_calibration() (+22 more)
 
 ### Community 73 - "Any"
 Cohesion: 0.10
@@ -374,22 +361,22 @@ Nodes (3): test_adb_devices_timeout_sanitized_and_status_not_flooded(), test_war
 
 ## Knowledge Gaps
 - **44 isolated node(s):** `AsyncDatabaseConnection`, `WebSocketServer`, `Coroutines and Tasks`, `asyncio Event Loop`, `Python Anti-Patterns Review Checklist` (+39 more)
-  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 734 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
-- **18 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
+  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 733 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
+- **20 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
 ## Suggested Questions
 _Questions this graph is uniquely positioned to answer:_
 
-- **Why does `QuizSolver` connect `QuizSolver` to `benchmark.py`, `.pre_solve_question`, `Synthetic UI Test Suite`, `is_model_in_cooldown`, `._presolve_eco_smart`, `Web Search & Snippets`, `QuizEventBus`, `_make_dummy_jpeg_bytes`, `._run_phase2_solve`, `_make_fake_response`, `cli.py`, `test_wordplay_seed_prewarm_and_compact_joke_caps`, `prompts.py`, `._solve_eco_smart`, `test_task1234_spectator_pill_adb_daemon_lite_presolve_and_ocr_crop`, `test_needs_math_vision_and_math_lock_confidence`, `test_eco_smart_solo_hedge_verify_and_risky_dual_routing`, `time`, `._solve_tri_ensemble`, `test_adb_clicker_spectator_pill_precision_vendor_pools_and_dynamic_phase_dot`, `Pay-to-Win Arbiter Tests`, `solve_cipher_deterministically`, `test_deterministic_exact_pun_promotion_single_survivor_calibration_and_2150ms_hedge`, `solver.py`, `is_night_turbo_window`, `reset_model_caps`, `test_dedupe_seats_vision_presolve_exclusion_playful_and_stray_tokens`, `test_relaxed_deadlines_asymmetric_grace_cipher_route_and_secondary_cap`, `argparse`, `CallProgress`, `test_concurrent_phase1_atomic_dedup_and_top_chrome_mask`, `SumoPodClient`, `Any`, `.pre_solve_cache_lock`, `test_tri_ensemble_early_lock_2_of_3_cancels_third`?**
-  _High betweenness centrality (0.123) - this node is a cross-community bridge._
+- **Why does `QuizSolver` connect `QuizSolver` to `benchmark.py`, `.pre_solve_question`, `Synthetic UI Test Suite`, `is_model_in_cooldown`, `._presolve_eco_smart`, `Web Search & Snippets`, `QuizEventBus`, `test_resolve_authority_no_nameerror_and_vision_hold_releases_on_streaming_partner`, `._run_phase2_solve`, `_make_fake_response`, `cli.py`, `prompts.py`, `._solve_eco_smart`, `test_task1234_spectator_pill_adb_daemon_lite_presolve_and_ocr_crop`, `test_needs_math_vision_and_math_lock_confidence`, `test_eco_smart_solo_hedge_verify_and_risky_dual_routing`, `time`, `._solve_tri_ensemble`, `test_adb_clicker_spectator_pill_precision_vendor_pools_and_dynamic_phase_dot`, `Pay-to-Win Arbiter Tests`, `solve_cipher_deterministically`, `test_deterministic_exact_pun_promotion_single_survivor_calibration_and_2150ms_hedge`, `solver.py`, `is_night_turbo_window`, `reset_model_caps`, `test_dedupe_seats_vision_presolve_exclusion_playful_and_stray_tokens`, `test_relaxed_deadlines_asymmetric_grace_cipher_route_and_secondary_cap`, `argparse`, `CallProgress`, `test_concurrent_phase1_atomic_dedup_and_top_chrome_mask`, `SumoPodClient`, `Any`, `.pre_solve_cache_lock`, `test_tri_ensemble_early_lock_2_of_3_cancels_third`?**
+  _High betweenness centrality (0.122) - this node is a cross-community bridge._
 - **Are the 97 inferred relationships involving `QuizSolver` (e.g. with `main()` and `main()`) actually correct?**
   _`QuizSolver` has 97 INFERRED edges - model-reasoned connections that need verification._
 - **What connects `AsyncDatabaseConnection`, `WebSocketServer`, `Coroutines and Tasks` to the rest of the system?**
   _44 weakly-connected nodes found - possible documentation gaps or missing edges._
 - **Should `benchmark.py` be split into smaller, more focused modules?**
   _Cohesion score 0.061569416498993966 - nodes in this community are weakly interconnected._
-- **Why does `SumoPodClient` connect `SumoPodClient` to `screen_layout.py`, `Synthetic UI Test Suite`, `QuizEventBus`, `_make_dummy_jpeg_bytes`, `._run_phase2_solve`, `sumopod_client.py`, `_make_fake_response`, `QuizSolver`, `cli.py`, `test_wordplay_seed_prewarm_and_compact_joke_caps`, `prompts.py`, `.complete_presolve`, `test_task1234_spectator_pill_adb_daemon_lite_presolve_and_ocr_crop`, `test_needs_math_vision_and_math_lock_confidence`, `test_eco_smart_solo_hedge_verify_and_risky_dual_routing`, `time`, `test_adb_clicker_spectator_pill_precision_vendor_pools_and_dynamic_phase_dot`, `Pay-to-Win Arbiter Tests`, `salvage_early_buffer_commit`, `solve_cipher_deterministically`, `test_deterministic_exact_pun_promotion_single_survivor_calibration_and_2150ms_hedge`, `solver.py`, `is_night_turbo_window`, `reset_model_caps`, `test_dedupe_seats_vision_presolve_exclusion_playful_and_stray_tokens`, `test_relaxed_deadlines_asymmetric_grace_cipher_route_and_secondary_cap`, `argparse`, `CallProgress`, `test_concurrent_phase1_atomic_dedup_and_top_chrome_mask`, `test_tri_ensemble_early_lock_2_of_3_cancels_third`, `run_probe_cheap_smart`, `test_warmup_pool_handles_read_timeout_and_partial_failures`?**
-  _High betweenness centrality (0.081) - this node is a cross-community bridge._
+- **Why does `SumoPodClient` connect `SumoPodClient` to `screen_layout.py`, `Synthetic UI Test Suite`, `QuizEventBus`, `test_resolve_authority_no_nameerror_and_vision_hold_releases_on_streaming_partner`, `._run_phase2_solve`, `sumopod_client.py`, `_make_fake_response`, `QuizSolver`, `cli.py`, `prompts.py`, `.complete_presolve`, `test_task1234_spectator_pill_adb_daemon_lite_presolve_and_ocr_crop`, `test_needs_math_vision_and_math_lock_confidence`, `test_eco_smart_solo_hedge_verify_and_risky_dual_routing`, `time`, `test_adb_clicker_spectator_pill_precision_vendor_pools_and_dynamic_phase_dot`, `Pay-to-Win Arbiter Tests`, `salvage_early_buffer_commit`, `solve_cipher_deterministically`, `test_deterministic_exact_pun_promotion_single_survivor_calibration_and_2150ms_hedge`, `solver.py`, `is_night_turbo_window`, `reset_model_caps`, `test_dedupe_seats_vision_presolve_exclusion_playful_and_stray_tokens`, `test_relaxed_deadlines_asymmetric_grace_cipher_route_and_secondary_cap`, `argparse`, `CallProgress`, `test_concurrent_phase1_atomic_dedup_and_top_chrome_mask`, `test_tri_ensemble_early_lock_2_of_3_cancels_third`, `run_probe_cheap_smart`, `test_warmup_pool_handles_read_timeout_and_partial_failures`?**
+  _High betweenness centrality (0.076) - this node is a cross-community bridge._
 - **Are the 109 inferred relationships involving `SumoPodClient` (e.g. with `run_probe_cheap_smart()` and `main()`) actually correct?**
   _`SumoPodClient` has 109 INFERRED edges - model-reasoned connections that need verification._
 - **Should `Frontend UI & Frame Pipeline` be split into smaller, more focused modules?**
