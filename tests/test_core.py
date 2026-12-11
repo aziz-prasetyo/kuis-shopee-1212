@@ -14349,13 +14349,15 @@ def test_adb_devices_timeout_sanitized_and_status_not_flooded(monkeypatch) -> No
     assert "errText.length > 48 ? 'No device detected' : errText" in html_src
 
 
-def test_tts_voice_prefers_soft_indonesian_female_announcement() -> None:
-    """Voice-over picks an Indonesian female voice with soft, measured announcement prosody."""
+def test_tts_voice_prefers_soft_indonesian_female_direct_delivery() -> None:
+    """Voice-over picks an Indonesian female voice and speaks briskly, straight to letter + answer."""
     from pathlib import Path
 
     html_src = Path("src/quiz_assistant/templates/index.html").read_text(encoding="utf-8")
     assert "gadis" in html_src.lower() and "femaleRe" in html_src
     assert "score -= 60" in html_src  # male voices deprioritized
     assert "utter.pitch = 0.95" in html_src
-    assert "langCode === 'en' ? 1.0 : 0.95" in html_src
-    assert '"Perhatian, jawaban terpilih adalah opsi B"' in html_src
+    assert "langCode === 'en' ? 1.2 : 1.25" in html_src
+    assert "isFastLetter ? 1.45" in html_src
+    assert "Perhatian, jawaban terpilih" not in html_src
+    assert 'speakAnswer("B", "Pilihan terpilih", "id", 95, false)' in html_src

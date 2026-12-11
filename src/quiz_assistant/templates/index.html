@@ -2171,10 +2171,10 @@
             utter.lang = langCode === 'en' ? 'en-US' : 'id-ID';
             const bestVoice = selectBestTtsVoice(langCode);
             if (bestVoice) utter.voice = bestVoice;
-            // Airport-announcement delivery: soft female tone, measured pace, falling intonation.
+            // Direct delivery: soft female tone, brisk pace, letter + answer with no preamble.
             utter.pitch = 0.95;
             utter.volume = 1.0;
-            utter.rate = isFastLetter ? 1.15 : (langCode === 'en' ? 1.0 : 0.95);
+            utter.rate = isFastLetter ? 1.45 : (langCode === 'en' ? 1.2 : 1.25);
             window.speechSynthesis.speak(utter);
           } catch {}
         }, 25);
@@ -2184,7 +2184,7 @@
     if (btnTestVoice) {
       btnTestVoice.onclick = () => {
         initAudio();
-        speakAnswer("", "Perhatian, jawaban terpilih adalah opsi B", "id", 95, false);
+        speakAnswer("B", "Pilihan terpilih", "id", 95, false);
         showToast('Testing voice over...', 'info', 2500);
       };
     }

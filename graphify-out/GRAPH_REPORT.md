@@ -1,7 +1,7 @@
 # Graph Report - kuis-shopee-1212  (2026-12-11)
 
 ## Corpus Check
-- 28 files · ~194,543 words
+- 28 files · ~194,563 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 5 file(s) not represented in the graph (top: (none) 3, .example 1, .ipynb 1)
 
@@ -11,7 +11,7 @@
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `9c0c19c2`
+- Built from commit: `0e7760d6`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -384,7 +384,7 @@ Nodes (4): build_standalone_notebook(), main(), load_live_session_cards(), load_
 _Questions this graph is uniquely positioned to answer:_
 
 - **Why does `SumoPodClient` connect `SumoPodClient` to `test_tri_ensemble_early_lock_2_of_3_cancels_third`, `screen_layout.py`, `Synthetic UI Test Suite`, `QuizSolver`, `.solve_card_image`, `JSON & Stream Recovery`, `_make_fake_response`, `CallProgress`, `Flask Waitress Server App`, `Quiz Prompt Templates`, `solver.py`, `test_adb_wsl2_monkey_bridge_pipe_demote_hedge_stall_and_cipher_verified`, `test_eco_smart_solo_hedge_verify_and_risky_dual_routing`, `main`, `test_tier_first_math_word_phonetic_pun_override_and_escalated_grace`, `resolve_force_ipv4`, `Pay-to-Win Arbiter Tests`, `run_probe_cheap_smart`, `server.py`, `.warmup_pool`, `CallProgress`, `test_latency_sla_early_salvage_ocr_reuse_and_fast_frontend`, `reset_model_caps`, `scan_phonetic_puns`, `test_concurrent_phase1_atomic_dedup_and_top_chrome_mask`, `test_fast_adb_monkey_reason_first_acrostic_practice_cv_and_stacked_ui`, `test_adb_clicker_spectator_pill_precision_vendor_pools_and_dynamic_phase_dot`, `test_relaxed_deadlines_asymmetric_grace_cipher_route_and_secondary_cap`, `test_phase2_single_flight_dedup_coalesces_concurrent_calls`, `test_warmup_pool_handles_read_timeout_and_partial_failures`, `test_truncation_recovery_lowers_calibrated_confidence`, `run_local.py`?**
-  _High betweenness centrality (0.116) - this node is a cross-community bridge._
+  _High betweenness centrality (0.126) - this node is a cross-community bridge._
 - **Are the 97 inferred relationships involving `SumoPodClient` (e.g. with `run_probe_cheap_smart()` and `main()`) actually correct?**
   _`SumoPodClient` has 97 INFERRED edges - model-reasoned connections that need verification._
 - **What connects `AsyncDatabaseConnection`, `WebSocketServer`, `Coroutines and Tasks` to the rest of the system?**
@@ -392,7 +392,7 @@ _Questions this graph is uniquely positioned to answer:_
 - **Should `get_profile` be split into smaller, more focused modules?**
   _Cohesion score 0.1471264367816092 - nodes in this community are weakly interconnected._
 - **Why does `QuizSolver` connect `QuizSolver` to `get_profile`, `test_tri_ensemble_early_lock_2_of_3_cancels_third`, `Synthetic UI Test Suite`, `SumoPodClient`, `.solve_card_image`, `_make_fake_response`, `Flask Waitress Server App`, `Quiz Prompt Templates`, `Model Routing & Partner Grace`, `solver.py`, `create_app`, `main`, `._solve_tri_ensemble`, `benchmark.py`, `server.py`, `CallProgress`, `reset_model_caps`, `get_model_spec`, `test_concurrent_phase1_atomic_dedup_and_top_chrome_mask`, `test_fast_adb_monkey_reason_first_acrostic_practice_cv_and_stacked_ui`, `test_adb_clicker_spectator_pill_precision_vendor_pools_and_dynamic_phase_dot`, `extract_presearch_queries`, `run_local.py`?**
-  _High betweenness centrality (0.083) - this node is a cross-community bridge._
+  _High betweenness centrality (0.075) - this node is a cross-community bridge._
 - **Are the 42 inferred relationships involving `QuizSolver` (e.g. with `main()` and `main()`) actually correct?**
   _`QuizSolver` has 42 INFERRED edges - model-reasoned connections that need verification._
 - **Should `Frontend UI & Frame Pipeline` be split into smaller, more focused modules?**
