@@ -1083,7 +1083,7 @@ def parse_quiz_response(raw_text: str) -> dict[str, Any]:
         reasoning = _flatten_reasoning_text(raw_rsn)
         raw_tier = parsed_obj.get("confidence_tier")
         if raw_tier in (None, ""):
-            raw_tier = parsed_obj.get("tier")
+            raw_tier = parsed_obj.get("tier") or parsed_obj.get("confidence")
         tier_name, self_conf = _tier_to_score(raw_tier, default="HIGH_LOGIC")
         ltr = str(parsed_obj.get("letter", "") or "").strip().upper()[:1]
         if ltr in ("A", "B", "C", "D"):
@@ -1096,7 +1096,7 @@ def parse_quiz_response(raw_text: str) -> dict[str, Any]:
             m_pref = re.match(r"^([A-D])\s*[\.\)\:\-]\s*(.+)$", body, re.I)
             if m_pref and m_pref.group(1).upper() == letter and not str(options.get(letter, "")).startswith(body[:2]):
                 body = m_pref.group(2).strip()
-        question_type = _normalize_question_type(parsed_obj.get("question_type"))
+        question_type = _normalize_question_type(parsed_obj.get("question_type") or parsed_obj.get("type"))
         punchline_type = _normalize_punchline_type(parsed_obj.get("punchline_type"))
         punchline_strength = _normalize_punchline_strength(parsed_obj.get("punchline_strength"))
         has_alt_interpretation = _parse_bool_flag(parsed_obj.get("has_alt_interpretation", False))
@@ -1278,7 +1278,7 @@ def parse_presolve_response(raw_text: str) -> dict[str, Any]:
         reasoning = _flatten_reasoning_text(parsed_obj.get("reasoning", ""))
         raw_tier = parsed_obj.get("confidence_tier")
         if raw_tier in (None, ""):
-            raw_tier = parsed_obj.get("tier")
+            raw_tier = parsed_obj.get("tier") or parsed_obj.get("confidence")
         tier_name, self_conf = _tier_to_score(raw_tier, default="HIGH_LOGIC")
         q_raw = _normalize_question_type(parsed_obj.get("question_type"))
         question_type = q_raw or "FACTUAL"
@@ -1347,7 +1347,11 @@ def parse_wordplay_seeds_response(raw_text: str) -> dict[str, Any]:
     syllable_puns: list[str] = []
     literal_traits: list[str] = []
     en_idioms: list[str] = []
+    related_words: list[str] = []
+    polysemy: list[str] = []
     if parsed_obj is not None:
+        related_words = _normalize_seed_list(parsed_obj.get("related_words"), limit=16, max_len=36)
+        polysemy = _normalize_seed_list(parsed_obj.get("polysemy"), limit=4, max_len=44)
         trait_id_synonyms = _normalize_seed_list(
             parsed_obj.get("trait_id_synonyms"),
             limit=6,
@@ -1367,6 +1371,8 @@ def parse_wordplay_seeds_response(raw_text: str) -> dict[str, Any]:
         en_idioms = _normalize_seed_list(parsed_obj.get("en_idioms"), limit=4, max_len=48)
     elif raw:
         for key_names, target_limit, max_c, dest in (
+            (("related_words",), 16, 36, related_words),
+            (("polysemy",), 4, 44, polysemy),
             (("slang_roots", "slang_synonyms"), 6, 36, slang_roots),
             (("syllable_puns", "syllable_splits"), 5, 44, syllable_puns),
             (("literal_traits",), 4, 44, literal_traits),
@@ -1379,7 +1385,13 @@ def parse_wordplay_seeds_response(raw_text: str) -> dict[str, Any]:
                     dest.extend(_normalize_seed_list(items, limit=target_limit, max_len=max_c))
                     if dest:
                         break
+    if related_words and not slang_roots:
+        slang_roots = related_words[:6]
+    if related_words and not trait_id_synonyms:
+        trait_id_synonyms = related_words[:6]
     return {
+        "related_words": related_words,
+        "polysemy": polysemy,
         "trait_id_synonyms": trait_id_synonyms,
         "slang_roots": slang_roots,
         "syllable_puns": syllable_puns,

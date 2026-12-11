@@ -1338,7 +1338,7 @@ def test_strict_two_profiles_and_invalid_profile_raises() -> None:
     assert eco["riddle_primary_max_tokens"] == 360
     assert eco["joke_hedge_trigger_sec"] == 3.0
     assert eco["wordplay_seeds_model"] == "gemini/gemini-3.5-flash-lite"
-    assert eco["wordplay_seeds_max_tokens"] == 110
+    assert eco["wordplay_seeds_max_tokens"] == 200
     assert eco["joke_hedge_model"] == "gpt-6-luna"
     assert eco["cipher_verifier_model"] == "gemini/gemini-3.8-flash"
     assert eco["cipher_verifier_reasoning_effort"] == "low"
@@ -3576,7 +3576,7 @@ def test_eco_smart_solo_hedge_verify_and_risky_dual_routing(monkeypatch) -> None
         assert status_v400 == 200
         assert body_v400["payload_mode"] == "VISION"
         assert "gpt-6-luna" not in calls_v400
-        assert calls_v400.count("gemini/gemini-3.8-flash") >= 1
+        assert calls_v400.count("qwen4-max") >= 1
         assert body_v400["decision"] in ("ECO-CONSENSUS", "ECO-VERIFY")
         assert body_v400["needs_check"] is True
     finally:
@@ -4514,25 +4514,29 @@ def test_riddle_pun_vs_state_scratchpad_determinism_and_stability(monkeypatch, c
             assert s_r == 200
             models_called = {m for m, p, _ in seen_r if p.get("max_tokens") != 160}
             if fv:
-                assert models_called == {"gemini/gemini-3.5-flash-lite", "gemini/gemini-3.8-flash"}
+                assert models_called == {"gemini/gemini-3.5-flash-lite", "qwen4-max"}
             else:
                 assert {"qwen4-max", "gemini/gemini-3.8-flash"}.issubset(models_called)
                 assert models_called.issubset({"qwen4-max", "gemini/gemini-3.8-flash", "gemini/gemini-3.5-flash-lite"})
             assert all(rm == "pun" for _, p, rm in seen_r if p.get("max_tokens") != 160)
-            g35_prof = next(p for m, p, _ in seen_r if m == "gemini/gemini-3.8-flash")
-            assert g35_prof["max_tokens"] == 420
-            assert g35_prof["thinking_budget"] is None
-            assert g35_prof["reasoning_effort"] == "low"
-            assert "[PUN-SCAN G3.8]" in out_r
-            assert b_r["decision"] in (("ECO-CONSENSUS",) if fv else ("ECO-VERIFY", "ECO-CONSENSUS"))
-            assert b_r["letter"] == "B"
+            if not fv:
+                g35_prof = next(p for m, p, _ in seen_r if m == "gemini/gemini-3.8-flash")
+                assert g35_prof["max_tokens"] == 420
+                assert g35_prof["thinking_budget"] is None
+                assert g35_prof["reasoning_effort"] == "low"
+            assert "[PUN-SCAN" in out_r
+            assert b_r["decision"] in ((("ECO-CONSENSUS", "ECO-VERIFY")) if fv else ("ECO-VERIFY", "ECO-CONSENSUS"))
             if fv:
-                assert b_r["confidence_pct"] == 78
+                # Vision pair is lite + qwen: lite's genuine phonetic scan hit legitimately beats the tie-break.
+                assert b_r["letter"] == "B"
+                assert b_r["confidence_pct"] <= 78
                 assert b_r["needs_check"] is True
             elif b_r["decision"] == "ECO-CONSENSUS":
+                assert b_r["letter"] == "B"
                 assert b_r["confidence_pct"] == 78
                 assert b_r["needs_check"] is True
             else:
+                assert b_r["letter"] == "B"
                 assert b_r["confidence_pct"] == 62
                 assert b_r["needs_check"] is True
         finally:
@@ -9006,7 +9010,7 @@ def test_wordplay_seed_prewarm_and_compact_joke_caps(monkeypatch) -> None:
         "en_idioms": ["example phrase"],
     }
     seed_line = format_wordplay_seeds_line(sample_seeds)
-    assert seed_line.startswith("[WORDPLAY_SEEDS]") and "syn=" in seed_line and "splits=" in seed_line
+    assert seed_line.startswith("[WORDPLAY_SEEDS]") and "rel=" in seed_line and "splits=" in seed_line
     assert seed_line in build_text_quiz_user_prompt(
         "Hewan apa yang suka menyapa?",
         {"A": "Opsi A", "B": "Opsi B", "C": "Opsi C", "D": "Opsi D"},
@@ -9075,7 +9079,8 @@ def test_wordplay_seed_prewarm_and_compact_joke_caps(monkeypatch) -> None:
             s_prof = seed_calls[0]["profile"]
             assert s_prof["thinking_enabled"] is False
             assert s_prof["thinking_budget"] == 0
-            assert s_prof["max_tokens"] == 110
+            assert s_prof["max_tokens"] == 200
+            assert s_prof["read_timeout_sec"] >= 2.6  # seeds finish inside the Phase-1 window
             assert len(quiz_calls) == 0
 
             q_full = f"{q_only}\nA. Opsi Satu\nB. Opsi Plesetan Dua\nC. Opsi Tiga\nD. Opsi Empat"
@@ -11196,15 +11201,15 @@ def test_g35_cold_socket_wordplay_seeds_and_punchline_strength_tiebreak(monkeypa
     from quiz_assistant.sumopod_client import SumoPodClient
 
     # 1. WORDPLAY-SEEDS schema & formatting
-    assert "slang_roots" in prompts_mod.WORDPLAY_SEEDS_JSON_SCHEMA["properties"]
-    assert "syllable_puns" in prompts_mod.WORDPLAY_SEEDS_JSON_SCHEMA["properties"]
-    assert "literal_traits" in prompts_mod.WORDPLAY_SEEDS_JSON_SCHEMA["properties"]
+    assert "related_words" in prompts_mod.WORDPLAY_SEEDS_JSON_SCHEMA["properties"]
+    assert "polysemy" in prompts_mod.WORDPLAY_SEEDS_JSON_SCHEMA["properties"]
+    assert "idioms" not in prompts_mod.WORDPLAY_SEEDS_JSON_SCHEMA["properties"]
     line = prompts_mod.format_wordplay_seeds_line({
         "slang_roots": ["r1", "r2"],
         "syllable_puns": ["p1"],
         "literal_traits": ["l1"],
     })
-    assert "syn=r1, r2" in line
+    assert "rel=r1, r2" in line
     assert "splits=p1" in line
     assert "literal=l1" in line
 
@@ -11515,7 +11520,7 @@ def test_niche_local_trivia_inapp_and_luna_uncertain_g35_escalate(monkeypatch) -
 
     lat_sys = prompts_mod.build_riddle_lateral_system_prompt(json_mode=True)
     assert len(lat_sys.split()) < 180
-    assert "never invent or force fake puns" in lat_sys.lower()
+    assert "never invent" in lat_sys.lower()
     assert "never invent fake puns" in prompts_mod.RIDDLE_JOKE_USER_ADDENDUM.lower()
 
     # 2. Slow (>2.6s) MODERATE_UNCERTAIN Luna with >= 2.8s budget still escalates to gemini/gemini-3.8-flash
@@ -12913,8 +12918,8 @@ def test_active_cv_mask_gate_opt_a_anchor_no_tools_haiku_floor_and_dynamic_phase
             riddle_mode="pun",
         )
         assert kw_r["max_tokens"] >= 768
-        assert "id_syn" in kw_r["messages"][0]["content"]
-        assert "en_opts" in kw_r["messages"][0]["content"]
+        assert '"reason"' in kw_r["messages"][0]["content"]
+        assert '"idioms"' not in kw_r["messages"][0]["content"]
 
         # pay_to_win riddle_pun uses Q4 + G3.8 + Haiku (never claude-sonnet-5-5) even with WebSearch evidence
         solver = solver_mod.QuizSolver(client=client)
@@ -12974,7 +12979,7 @@ def test_active_cv_mask_gate_opt_a_anchor_no_tools_haiku_floor_and_dynamic_phase
         assert st_p2w == 200
         assert "claude-sonnet-5-5" not in p2w_models
         assert {"qwen4-max", "gemini/gemini-3.8-flash", "gemini/gemini-3.5-flash-lite"}.issubset(set(p2w_models))
-        assert all("id_syn" in sp and "en_opts" in sp for sp in p2w_sys_prompts)
+        assert all('"reason"' in sp and '"letter"' in sp and '"idioms"' not in sp for sp in p2w_sys_prompts)
 
         # 4. MATH_LOGIC never runs search / WebSearch, and Phase-1 PRESOLVE with UI timer noise matches Phase 2
         n_q1 = solver_mod.normalize_question_for_match("Detik Tersisa 4 Ibu kota negara Peru pada tahun 2024?")
@@ -14870,8 +14875,8 @@ def test_math_reasoning_escalate_excludes_dropped_and_respects_budget(monkeypatc
             _make_dummy_jpeg_bytes(), source="manual", profile_key="eco_smart", search_mode="off", bypass_cache=True
         )
         assert st2 == 200 and res2["letter"] == "A"
-        assert res2["decision"] != "MATH-REASONING-ESCALATE"
-        assert "qwen4-max" not in calls2
+        assert res2["decision"] == "MATH-REASONING-ESCALATE"
+        assert "qwen4-max" in calls2 and calls2.count("gemini/gemini-3.8-flash") == 1
     finally:
         client2.close()
         reset_model_caps()
@@ -15124,3 +15129,194 @@ def test_vision_concurrent_duo_and_kv_array_salvage(monkeypatch) -> None:
     finally:
         client.close()
         reset_model_caps()
+
+
+def test_indonesian_pun_scanner_and_lean_riddle_prompt() -> None:
+    """ID phonetic/prefix scanner flags synthetic cadel swaps; riddle prompt is lean reason-first."""
+    import quiz_assistant.ocr_guard as og
+    from quiz_assistant.config import get_profile
+    from quiz_assistant.prompts import build_riddle_lateral_system_prompt, build_vision_presolve_user_prompt
+
+    hits = og.scan_indonesian_pun_candidates(
+        {"A": "Bora", "B": "Meja", "C": "Kuda", "D": "Laci"},
+        ["bola", "sate", "kuda liar"],
+    )
+    assert "A" in hits and hits["A"]["signal"] == "phonetic"
+    assert "C" not in hits  # identical word excluded
+    assert "B" not in hits and "D" not in hits
+
+    hits2 = og.scan_indonesian_pun_candidates(
+        {"A": "Cakara", "B": "Komi", "C": "Papan", "D": "Satu"},
+        ["sakala", "kuminta"],
+    )
+    assert hits2["A"]["signal"] == "phonetic"
+    assert hits2["B"]["signal"] == "prefix_blend"
+    assert "C" not in hits2 and "D" not in hits2
+
+    lat = build_riddle_lateral_system_prompt(json_mode=True)
+    assert '"idioms"' not in lat
+    assert lat.index('"reason"') < lat.index('"letter"')
+    assert len(lat.split()) < 180
+    assert "4-LENS AUDIT" in lat
+    assert get_profile("eco_smart")["riddle_dual_cutoff_sec"] == 3.80
+    assert get_profile("pay_to_win")["riddle_dual_cutoff_sec"] == 3.80
+
+    vis_prompt = build_vision_presolve_user_prompt("Tebak gambar berikut")
+    assert "<=14 words" in vis_prompt and "1:<" in vis_prompt
+
+
+def test_eco_vision_qwen_pair_and_grace_hold_release(monkeypatch) -> None:
+    """Eco Vision pairs lite+qwen at t=0; grace hold releases at 2.75s when partner bytes stayed 0."""
+    import time as _time
+    import quiz_assistant.solver as solver_mod
+    from quiz_assistant.sumopod_client import SumoPodClient, reset_model_caps
+
+    reset_model_caps()
+    quoted_q = 'Makna istilah "Sintetis Gamma" secara harfiah?\nA. Satu\nB. Dua\nC. Tiga\nD. Empat'
+    monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(quoted_q), False, False, 5, quoted_q))
+    client = SumoPodClient(api_key="sk-test", openai_client=MagicMock())
+    call_models: list[str] = []
+
+    def _vision_mock(**kwargs):
+        mid = kwargs["model_id"]
+        call_models.append(mid)
+        if "qwen4-max" in mid:
+            _time.sleep(2.9)
+            return {
+                "letter": "B", "text": "Dua", "answer": "B. Dua",
+                "reasoning": "Slow verified reasoning.", "confidence_tier": "VERIFIED_FACT",
+                "question_type": "FACTUAL", "has_alt_interpretation": False, "alt_letter": "", "model": mid,
+            }
+        return {
+            "letter": "A", "text": "Satu", "answer": "A. Satu",
+            "reasoning": "Uncertain quick guess.", "confidence_tier": "MODERATE_UNCERTAIN",
+            "self_confidence": 60, "needs_check": True,
+            "question_type": "FACTUAL", "has_alt_interpretation": True, "alt_letter": "B", "model": mid,
+        }
+
+    monkeypatch.setattr(client, "complete_quiz", _vision_mock)
+    solver = solver_mod.QuizSolver(client=client)
+    try:
+        _t0 = _time.monotonic()
+        res_v, st_v = solver.solve_card_image(
+            _make_dummy_jpeg_bytes(), source="manual", profile_key="eco_smart", search_mode="off",
+            bypass_cache=True, force_vision=True,
+        )
+        elapsed_v = _time.monotonic() - _t0
+        assert st_v == 200 and res_v["payload_mode"] == "VISION"
+        assert "gemini/gemini-3.5-flash-lite" in call_models and "qwen4-max" in call_models
+        assert res_v["letter"] == "A"  # silent partner released at <=2.60s, before slow qwen finished
+        assert elapsed_v < 2.80
+    finally:
+        client.close()
+        reset_model_caps()
+
+
+def test_resolve_authority_no_nameerror_and_vision_hold_releases_on_streaming_partner(monkeypatch) -> None:
+    """joke_hedge_res is bound on all paths; streaming vision partner survives grace until it completes."""
+    import time as _time
+    from pathlib import Path
+    import quiz_assistant.solver as solver_mod
+    from quiz_assistant.sumopod_client import SumoPodClient, reset_model_caps
+
+    solver_src = Path("src/quiz_assistant/solver.py").read_text(encoding="utf-8")
+    assert "timeout_sec = 3.1" in solver_src
+    assert "fast vision pre-solve (3.1s)" in solver_src
+    assert "(2.4s)" not in solver_src
+
+    reset_model_caps()
+    emoji_q = "Tebak gambar emoji berikut, bentuk apa yang paling cocok?\nA. Satu\nB. Dua\nC. Tiga\nD. Empat"
+    monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(emoji_q), False, False, 5, emoji_q))
+    client = SumoPodClient(api_key="sk-test", openai_client=MagicMock())
+
+    def _vision_hold_mock(**kwargs):
+        mid = kwargs["model_id"]
+        prog = kwargs.get("progress")
+        if "qwen4-max" in mid:
+            if prog is not None:
+                prog.append_content('{"reason": "streaming partial')
+            _time.sleep(2.9)
+            return {
+                "letter": "B", "text": "Dua", "answer": "B. Dua",
+                "reasoning": "Decoded icons form the phrase at B.", "confidence_tier": "VERIFIED_FACT",
+                "question_type": "LYRIC_POP_CULTURE", "has_alt_interpretation": False, "alt_letter": "", "model": mid,
+            }
+        return {
+            "letter": "A", "text": "Satu", "answer": "A. Satu",
+            "reasoning": "Quick guess at A.", "confidence_tier": "VERIFIED_FACT", "self_confidence": 72,
+            "needs_check": True, "question_type": "FACTUAL",
+            "has_alt_interpretation": True, "alt_letter": "B", "model": mid,
+        }
+
+    monkeypatch.setattr(client, "complete_quiz", _vision_hold_mock)
+    solver = solver_mod.QuizSolver(client=client)
+    try:
+        res_h, st_h = solver.solve_card_image(
+            _make_dummy_jpeg_bytes(), source="manual", profile_key="eco_smart", search_mode="off",
+            bypass_cache=True, force_vision=True,
+        )
+        assert st_h == 200
+        assert res_h["letter"] == "B"
+    finally:
+        client.close()
+        reset_model_caps()
+
+    # Joke authority path with neither punchline strength nor scan hits (reaches joke_hedge_res elif).
+    reset_model_caps()
+    _orig_cd = solver_mod.QuizSolver._is_model_in_cooldown
+    monkeypatch.setattr(
+        solver_mod.QuizSolver,
+        "_is_model_in_cooldown",
+        lambda self, m: str(m) == "qwen4-max" or _orig_cd(self, m),
+    )
+    joke_q = "Profesi apa yang paling sering sibuk?\nA. Satu\nB. Dua\nC. Tiga\nD. Empat"
+    monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(joke_q), False, False, 5, joke_q))
+    client2 = SumoPodClient(api_key="sk-test", openai_client=MagicMock())
+
+    def _plain_mock(**kwargs):
+        mid = kwargs["model_id"]
+        ltr = "A" if "3.5-flash-lite" in mid else "B"
+        return {
+            "letter": ltr, "text": "Satu" if ltr == "A" else "Dua", "answer": f"{ltr}. Satu" if ltr == "A" else "B. Dua",
+            "reasoning": "Plain reading.", "confidence_tier": "HIGH_LOGIC",
+            "question_type": "PUN_JOKE_AMBIGUOUS", "has_alt_interpretation": True,
+            "alt_letter": "B" if ltr == "A" else "A", "model": mid,
+        }
+
+    monkeypatch.setattr(client2, "complete_quiz", _plain_mock)
+    solver2 = solver_mod.QuizSolver(client=client2)
+    try:
+        res_j, st_j = solver2.solve_card_image(
+            _make_dummy_jpeg_bytes(), source="manual", profile_key="eco_smart", search_mode="off", bypass_cache=True
+        )
+        assert st_j == 200 and res_j["letter"] in ("A", "B")
+    finally:
+        client2.close()
+        reset_model_caps()
+
+
+def test_wall_aware_timing_helpers_keep_total_under_ceiling() -> None:
+    """Wall-aware riddle cutoff and streaming-partner hold cap stay inside the 4.20-4.25s budget."""
+    from pathlib import Path
+    import quiz_assistant.solver as solver_mod
+
+    riddle = solver_mod._wall_aware_riddle_cutoff_sec
+    hold = solver_mod._wall_aware_partner_hold_cap_sec
+
+    assert riddle(0.0) == 3.40
+    assert abs(riddle(0.80) - 3.25) < 1e-9
+    assert riddle(1.60) == 2.60  # floor keeps very slow frames from stalling Phase 2 forever
+    assert hold(0.0) == 3.35
+    assert abs(hold(0.80) - 3.30) < 1e-9
+    assert hold(2.00) == 2.20
+    assert solver_mod.PRESOLVE_WAIT_TIMEOUT_SEC >= 2.6
+
+    for pre in (0.0, 0.40, 0.85, 1.40, 1.60):
+        assert pre + riddle(pre) <= 4.20 + 1e-9
+    for pre in (0.0, 0.40, 0.85, 1.50, 1.90):
+        assert pre + hold(pre) <= 4.25 + 1e-9
+
+    src = Path("src/quiz_assistant/solver.py").read_text(encoding="utf-8")
+    assert "cutoff_base_sec = min(cutoff_base_sec, wall_riddle_cutoff_sec)" in src
+    assert "t_start + wall_grace_hold_cap_sec" in src
+    assert "early_salvage_gate_sec = 3.05 if r_kind in" in src

@@ -1763,6 +1763,116 @@ def build_exclusion_search_query(question_text: str, options: dict[str, str] | N
     return re.sub(r"\s+", " ", query)[:140]
 
 
+_ID_PHONETIC_SWAP_COSTS = {
+    frozenset(("r", "l")): 0.35,
+    frozenset(("s", "c")): 0.35,
+    frozenset(("m", "w")): 0.35,
+    frozenset(("f", "p")): 0.35,
+    frozenset(("f", "v")): 0.35,
+    frozenset(("p", "v")): 0.35,
+    frozenset(("d", "t")): 0.35,
+    frozenset(("k", "g")): 0.35,
+    frozenset(("z", "s")): 0.35,
+    frozenset(("o", "u")): 0.35,
+    frozenset(("e", "a")): 0.35,
+}
+
+
+def _id_weighted_edit_distance(a: str, b: str) -> float:
+    """Levenshtein distance with cheap Indonesian sound-swap substitutions (cadel pairs cost 0.35)."""
+    la, lb = len(a), len(b)
+    if la == 0:
+        return float(lb)
+    if lb == 0:
+        return float(la)
+    prev = [float(j) for j in range(lb + 1)]
+    for i in range(1, la + 1):
+        cur = [float(i)] + [0.0] * lb
+        ca = a[i - 1]
+        for j in range(1, lb + 1):
+            cb = b[j - 1]
+            if ca == cb:
+                cost = 0.0
+            elif frozenset((ca, cb)) in _ID_PHONETIC_SWAP_COSTS:
+                cost = 0.35
+            else:
+                cost = 1.0
+            cur[j] = min(prev[j] + 1.0, cur[j - 1] + 1.0, prev[j - 1] + cost)
+        prev = cur
+    return prev[lb]
+
+
+def scan_indonesian_pun_candidates(
+    options: dict[str, str] | None,
+    related_words: list[str] | None,
+) -> dict[str, dict[str, Any]]:
+    """Fast (<5ms) Indonesian phonetic & prefix-blend scan of options A-D against related words.
+
+    Signal 1: 1-phoneme/cadel edit similarity >= 0.76 on words of length >= 4 (identical excluded).
+    Signal 2: option word is a clean prefix (or one vowel-shift away) of a longer related word.
+    """
+    rel_words: list[str] = []
+    seen_rel: set[str] = set()
+    for raw_rel in related_words or []:
+        for tok in re.findall(r"[a-z]+", str(raw_rel or "").lower()):
+            if len(tok) >= 3 and tok not in seen_rel:
+                seen_rel.add(tok)
+                rel_words.append(tok)
+    if not rel_words or not options:
+        return {}
+    hits: dict[str, dict[str, Any]] = {}
+    for ltr in ("A", "B", "C", "D"):
+        opt_val = str((options or {}).get(ltr) or "").strip()
+        if not opt_val:
+            continue
+        best: dict[str, Any] | None = None
+        best_score = 0.0
+        for opt_word in re.findall(r"[a-z]+", opt_val.lower()):
+            if len(opt_word) < 3:
+                continue
+            for rel_word in rel_words:
+                if opt_word == rel_word:
+                    continue
+                # Signal 2: syllable prefix-blend (exact prefix or <=1 vowel-shift prefix).
+                if len(rel_word) >= len(opt_word) + 2 and rel_word.startswith(opt_word):
+                    cand = {"score": 0.9, "signal": "prefix_blend", "opt_word": opt_word, "related_word": rel_word}
+                    if cand["score"] > best_score:
+                        best, best_score = cand, cand["score"]
+                    continue
+                if len(opt_word) >= 4 and len(rel_word) >= len(opt_word) + 2:
+                    _pref = rel_word[: len(opt_word)]
+                    _vowel_shifts = sum(
+                        1
+                        for _ca, _cb in zip(opt_word, _pref)
+                        if _ca != _cb and frozenset((_ca, _cb)) in _ID_PHONETIC_SWAP_COSTS and _ca in "aeiou" and _cb in "aeiou"
+                    )
+                    _other_mismatch = any(
+                        _ca != _cb and not (_ca in "aeiou" and _cb in "aeiou" and frozenset((_ca, _cb)) in _ID_PHONETIC_SWAP_COSTS)
+                        for _ca, _cb in zip(opt_word, _pref)
+                    )
+                    if _vowel_shifts <= 1 and not _other_mismatch:
+                        cand = {"score": 0.88, "signal": "prefix_blend", "opt_word": opt_word, "related_word": rel_word}
+                        if cand["score"] > best_score:
+                            best, best_score = cand, cand["score"]
+                        continue
+                # Signal 1: weighted phonetic edit similarity.
+                if len(opt_word) < 4 or len(rel_word) < 4:
+                    continue
+                dist = _id_weighted_edit_distance(opt_word, rel_word)
+                sim = 1.0 - dist / float(max(len(opt_word), len(rel_word)))
+                if sim >= 0.76 and sim > best_score:
+                    best_score = sim
+                    best = {
+                        "score": round(sim, 4),
+                        "signal": "phonetic",
+                        "opt_word": opt_word,
+                        "related_word": rel_word,
+                    }
+        if best is not None and best_score >= 0.76:
+            hits[ltr] = best
+    return hits
+
+
 def _strip_leaked_next_option_prefix(val: str, next_letter: str, next_text: str) -> str:
     """Strip a trailing leaked next-option fragment when it duplicates the next option's text.
 

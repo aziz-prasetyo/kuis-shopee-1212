@@ -53,6 +53,7 @@ from .ocr_guard import (
     detect_tts_lang,
     build_exclusion_search_query,
     detect_playful_superlative_riddle,
+    scan_indonesian_pun_candidates,
     detect_white_card_bbox,
     encode_vision_question_crop,
     extract_high_contrast_text,
@@ -85,7 +86,7 @@ from .pun_matcher import scan_phonetic_puns
 
 PRESOLVE_CACHE_TTL_SEC = 30.0
 PRESOLVE_INFLIGHT_GRACE_SEC = 0.85
-PRESOLVE_WAIT_TIMEOUT_SEC = 2.6
+PRESOLVE_WAIT_TIMEOUT_SEC = 2.7
 PRESOLVE_FUZZY_THRESHOLD = 0.80
 SOLVED_DEDUP_TTL_SEC = 20.0
 
@@ -182,6 +183,16 @@ def _seat_alias(model_id: str) -> str:
     """Return short seat alias (e.g. 'Luna', 'G3.5', 'G3.1L') for concurrent logs."""
     spec = get_model_spec(model_id)
     return str(spec.get("vote_label") or spec.get("short") or model_id)
+
+
+def _wall_aware_riddle_cutoff_sec(pre_llm_s: float) -> float:
+    """Riddle LLM cutoff so wall-clock total (pre-LLM + LLM) stays <= ~4.20s."""
+    return min(3.40, max(2.60, 4.05 - max(0.0, float(pre_llm_s))))
+
+
+def _wall_aware_partner_hold_cap_sec(pre_llm_s: float) -> float:
+    """Partner-grace ceiling so wall-clock total stays <= ~4.25s even while a partner streams."""
+    return min(3.35, max(2.20, 4.10 - max(0.0, float(pre_llm_s))))
 
 
 def _compute_dynamic_partner_grace(
@@ -2801,6 +2812,9 @@ class QuizSolver:
         verified_match_letter: str = "",
     ) -> tuple[dict[str, Any] | None, str, bool]:
         """Run Cross-Provider Tri-Ensemble with Smart Arbiter Escalation, Domain-Aware Tie-Break, and Google-Stall Backup."""
+        pre_llm_s = max(0.0, time.time() - t_start)
+        wall_riddle_cutoff_sec = _wall_aware_riddle_cutoff_sec(pre_llm_s)
+        wall_vision_cutoff_sec = max(2.20, 4.10 - pre_llm_s)
         riddle_norm = str(riddle_mode or "").strip().lower()
         risk_lower = str(risk_reason or "").strip().lower()
         is_riddle_pun = (riddle_norm in ("pun", "true", "riddle_pun")) or risk_lower.startswith("riddle_pun:")
@@ -2843,9 +2857,13 @@ class QuizSolver:
             ]
         provider_priority = list(prof.get("ensemble_provider_priority") or ["alibaba", "google", "openai"])
         if is_riddle_pun or is_riddle_joke or is_riddle_state:
-            base_cutoff_sec = float(prof.get("riddle_dual_cutoff_sec", 4.25))
+            base_cutoff_sec = float(prof.get("riddle_dual_cutoff_sec", 3.80))
+            if is_riddle_pun or is_riddle_joke:
+                base_cutoff_sec = min(base_cutoff_sec, wall_riddle_cutoff_sec)
         elif is_high_complexity_risk:
             base_cutoff_sec = float(prof.get("risky_dual_cutoff_sec", 4.8))
+            if payload_mode == "VISION":
+                base_cutoff_sec = min(base_cutoff_sec, wall_vision_cutoff_sec)
         else:
             base_cutoff_sec = float(prof.get("ensemble_cutoff_sec", ENSEMBLE_CUTOFF_SEC))
         ensemble_cutoff = min(
@@ -3382,7 +3400,7 @@ class QuizSolver:
                         self._record_model_stall(sl["model_id"], snap_c["bytes_received"], elapsed_sec=elapsed_c)
                 self._turn_dropped_models.add(str(sl["model_id"] or "").strip().lower())
                 sl["cancel_event"].set()
-                sl["prog"].abort_stream()
+                threading.Thread(target=sl["prog"].abort_stream, daemon=True).start()
                 f_rem.cancel()
                 cancelled.append(sl["model_id"])
             if pending and hasattr(self.client, "mark_sibling_aborted"):
@@ -3697,9 +3715,11 @@ class QuizSolver:
         # escalating Qwen4-Max / fresh G3.5L backup symmetrically on 0B stalls, and cutting off 0B dead-waits.
         last_early_salvage_scan = 0.0
 
+        early_salvage_gate_sec = 3.05 if (is_riddle_pun or is_riddle_joke) else 3.40
+
         def _try_tri_early_salvage(now_s: float) -> tuple[dict[str, Any], str, bool] | None:
             nonlocal last_early_salvage_scan
-            if (now_s - t_start) < 3.85 or len(completed) > 0 or (now_s - last_early_salvage_scan) < 0.15:
+            if (now_s - t_start) < early_salvage_gate_sec or len(completed) > 0 or (now_s - last_early_salvage_scan) < 0.15:
                 return None
             last_early_salvage_scan = now_s
             for f_s, si_s in list(pending.items()):
@@ -3989,6 +4009,10 @@ class QuizSolver:
         verified_match_letter: str = "",
     ) -> tuple[dict[str, Any] | None, str, bool]:
         """Run Eco-Smart Text-First routing (1 call standard, 2 concurrent calls risky)."""
+        pre_llm_s = max(0.0, time.time() - t_start)
+        wall_riddle_cutoff_sec = _wall_aware_riddle_cutoff_sec(pre_llm_s)
+        wall_grace_hold_cap_sec = _wall_aware_partner_hold_cap_sec(pre_llm_s)
+        wall_vision_cutoff_sec = max(2.20, 4.10 - pre_llm_s)
         primary_m = prof["primary_model"]
         r_kind = _riddle_kind(risk_reason)
         if not r_kind and riddle_mode:
@@ -4165,7 +4189,7 @@ class QuizSolver:
                 primary_prof.update(thinking_enabled=False, thinking_budget=0, reasoning_effort=None, max_tokens=240, bypass_thinking_floor=True)
             else:
                 primary_prof.update(thinking_enabled=True, thinking_budget=None, reasoning_effort="low", max_tokens=360, bypass_thinking_floor=True)
-            _vis_pool = ["gemini/gemini-3.8-flash", "qwen4-max", "claude-haiku-5-5", "gemini/gemini-3.5-flash-lite"]
+            _vis_pool = ["qwen4-max", "gemini/gemini-3.8-flash", "claude-haiku-5-5", "gemini/gemini-3.5-flash-lite"]
             _vis_seats = self._dedupe_seats([primary_m] + _vis_pool, _vis_pool, vision_required=True)
             verifier_m = _vis_seats[1] if len(_vis_seats) > 1 else "claude-haiku-5-5"
             verifier_prof = _role_profile(verifier_m, None, "verifier_max_tokens", 640)
@@ -4173,10 +4197,8 @@ class QuizSolver:
                 verifier_prof.update(thinking_enabled=False, thinking_budget=0, reasoning_effort=None, max_tokens=640 if "haiku" in verifier_m.lower() else 240, bypass_thinking_floor=True)
             else:
                 verifier_prof.update(thinking_enabled=True, thinking_budget=None, reasoning_effort="low", max_tokens=360, bypass_thinking_floor=True)
-            hedge_m = next((m for m in _vis_seats if m not in (primary_m, verifier_m)), verifier_m)
-            hedge_prof = _role_profile(hedge_m, None, "verifier_max_tokens", 640)
-            if hedge_m in (primary_m, verifier_m):
-                hedge_prof = dict(verifier_prof)
+            hedge_m = verifier_m
+            hedge_prof = dict(verifier_prof)
             vision_sec_fb_m = next((m for m in _vis_seats if m not in (primary_m, verifier_m)), vision_sec_fb_m)
 
         primary_prog = CallProgress(model_id=primary_m)
@@ -4254,6 +4276,7 @@ class QuizSolver:
             p_mid: str = primary_m,
             v_mid: str = verifier_m,
         ) -> tuple[dict[str, Any], str, bool]:
+            joke_hedge_res = h3_res or emergency_res
             votes_map, votes_str = _format_two_votes(p_res, v_res, p_mid=p_mid, v_mid=v_mid)
             card_opts = {**(ocr_options or {}), **(p_res.get("options") or {}), **(v_res.get("options") or {})}
             auto_scored: dict[str, dict[str, Any]] = {}
@@ -4283,7 +4306,13 @@ class QuizSolver:
             tier_override = False
             # Tie-break guard: on PUN_JOKE_AMBIGUOUS disagreements, a reasoning model (G3.8/Qwen) beats the fast non-thinking lite seat.
             _tiebreak_win: str | None = None
-            if r_kind in ("joke", "pun") and p_res.get("letter") != v_res.get("letter"):
+            _vision_rebus_tb = payload_mode == "VISION" and (
+                is_emoji_visual_risk
+                or str(risk_reason or "").lower().startswith(("emoji_visual_puzzle:", "lyric_pop:", "lyric_translation:"))
+                or str(p_res.get("question_type") or "").strip().upper() == "LYRIC_POP_CULTURE"
+                or str(v_res.get("question_type") or "").strip().upper() == "LYRIC_POP_CULTURE"
+            )
+            if (r_kind in ("joke", "pun") or _vision_rebus_tb) and p_res.get("letter") != v_res.get("letter"):
                 _p_lite_tb = "3.5-flash-lite" in str(p_mid).lower()
                 _v_lite_tb = "3.5-flash-lite" in str(v_mid).lower()
                 _p_reason_tb = ("3.8-flash" in str(p_mid).lower()) or ("qwen4-max" in str(p_mid).lower())
@@ -4378,7 +4407,9 @@ class QuizSolver:
                 else:
                     winner_role = prio[0] if prio else "primary"
             else:
-                if p_rank > v_rank:
+                if _tiebreak_win:
+                    winner_role = _tiebreak_win
+                elif p_rank > v_rank:
                     winner_role = "primary"
                     tier_override = p_rank >= 4 and v_rank <= 2
                 elif v_rank > p_rank:
@@ -4400,10 +4431,14 @@ class QuizSolver:
             return chosen, "ECO-VERIFY", used_hedge
 
         cutoff_base_sec = float(
-            prof.get("riddle_dual_cutoff_sec", 4.25)
+            prof.get("riddle_dual_cutoff_sec", 3.80)
             if is_riddle_lateral
             else (prof.get("risky_dual_cutoff_sec", 4.8) if is_risky else prof.get("dual_cutoff_sec", 4.7))
         )
+        if is_riddle_lateral:
+            cutoff_base_sec = min(cutoff_base_sec, wall_riddle_cutoff_sec)
+        elif payload_mode == "VISION" and is_risky:
+            cutoff_base_sec = min(cutoff_base_sec, wall_vision_cutoff_sec)
         dual_cutoff = min(
             t_start + cutoff_base_sec,
             hard_deadline - 0.25,
@@ -4456,6 +4491,8 @@ class QuizSolver:
         lyric_cap_sec = float(prof.get("lyric_verifier_cap_sec", 4.8))
         verify_min_rem = float(prof.get("verify_min_remaining_sec", 2.4))
         hedge_launched = False
+        h3_res: dict[str, Any] | None = None
+        emergency_res: dict[str, Any] | None = None
 
         # Branch A: Risky card -> concurrent Primary + Verifier at t = 0.0s
         if is_risky:
@@ -4507,10 +4544,10 @@ class QuizSolver:
             )
             h3_cancel = threading.Event()
             h3_prog = CallProgress(model_id=h3_mid)
-            h3_res: dict[str, Any] | None = None
+            h3_res = None
             p_res: dict[str, Any] | None = None
             v_res: dict[str, Any] | None = None
-            emergency_res: dict[str, Any] | None = None
+            emergency_res = None
             risky_emerg_launched = False
             launch_seats_desc = [active_p_model, active_v_model]
             if (
@@ -4545,6 +4582,7 @@ class QuizSolver:
             )
             risky_emerg_at = t_start + risky_emerg_sec
             risky_hard_stop = max(zero_result_stop, hard_deadline - 0.15)
+            early_salvage_gate_sec = 3.05 if r_kind in ("joke", "pun") else 3.40
             early_release_at: float | None = None
             early_release_decision: str = "ECO-SINGLE"
             early_release_reason: str = "Timeout: missed partner-grace"
@@ -4567,7 +4605,7 @@ class QuizSolver:
                     primary_first_cap = min(primary_first_cap, float(prof["riddle_pun_partner_cap_sec"]))
                 secondary_first_cap = float(prof.get("deep_primary_protect_cap_sec", 4.9))
                 if r_kind == "joke":
-                    joke_cap = max(primary_first_cap, float(prof.get("riddle_dual_cutoff_sec", 4.25)) - 0.15)
+                    joke_cap = max(primary_first_cap, float(prof.get("riddle_dual_cutoff_sec", 3.80)) - 0.15)
                     primary_first_cap = joke_cap
                     secondary_first_cap = joke_cap
             else:
@@ -4769,7 +4807,8 @@ class QuizSolver:
                         _first_uncertain_h = (
                             _first_tier_h in ("MODERATE_UNCERTAIN", "LOW_GUESS")
                             or bool(res.get("needs_check"))
-                            or float(res.get("self_confidence") or 100) <= 68
+                            or bool(res.get("alt_letter") or res.get("backup_letter") or res.get("has_alt_interpretation"))
+                            or float(res.get("self_confidence") or 100) <= 72
                         )
                         _partner_reasoning_pending_h = any(
                             (r_name_h == "verifier" and ("3.8-flash" in active_v_model.lower() or "qwen4-max" in active_v_model.lower()))
@@ -4782,7 +4821,7 @@ class QuizSolver:
                             and _partner_reasoning_pending_h
                             and (dual_cutoff - now_done) >= 1.2
                         ):
-                            primary_partner_dl = min(partner_hard_cap, t_start + primary_first_cap)
+                            primary_partner_dl = min(partner_hard_cap, t_start + wall_grace_hold_cap_sec)
                             print(
                                 f"[PARTNER-GRACE-HOLD {_seat_alias(_first_mid_h)}] uncertain fast survivor; holding for reasoning partner",
                                 flush=True,
@@ -4938,7 +4977,7 @@ class QuizSolver:
 
             def _try_risky_early_salvage(now_s: float) -> tuple[dict[str, Any], str, bool] | None:
                 nonlocal last_risky_early_scan
-                if (now_s - t_start) < 3.85 or p_res is not None or v_res is not None or emergency_res is not None:
+                if (now_s - t_start) < early_salvage_gate_sec or p_res is not None or v_res is not None or emergency_res is not None:
                     return None
                 if (now_s - last_risky_early_scan) < 0.15:
                     return None
@@ -4991,23 +5030,49 @@ class QuizSolver:
                     # Hold: uncertain fast lite survivor must not kill a running reasoning partner early.
                     _surv_res_w = p_res if p_res is not None else v_res
                     _surv_mid_w = active_p_model if p_res is not None else active_v_model
-                    if (
+                    _partner_prog_w = active_v_model if p_res is not None else active_p_model
+                    _partner_prog_obj_w = v_prog if p_res is not None else active_p_prog
+                    _partner_bytes_w = int(_partner_prog_obj_w.snapshot()["bytes_received"] or 0)
+                    _vision_rebus_w = payload_mode == "VISION" and (
+                        is_emoji_visual_risk
+                        or str(risk_reason or "").lower().startswith(("emoji_visual_puzzle:", "lyric_pop:", "lyric_translation:"))
+                        or str((_surv_res_w or {}).get("question_type") or "").strip().upper() == "LYRIC_POP_CULTURE"
+                    )
+                    _hold_w = (
                         _surv_res_w is not None
                         and "3.5-flash-lite" in str(_surv_mid_w).lower()
                         and (
                             str(_surv_res_w.get("confidence_tier") or "").strip().upper() in ("MODERATE_UNCERTAIN", "LOW_GUESS")
                             or bool(_surv_res_w.get("needs_check"))
-                            or float(_surv_res_w.get("self_confidence") or 100) <= 68
+                            or bool(_surv_res_w.get("alt_letter") or _surv_res_w.get("backup_letter") or _surv_res_w.get("has_alt_interpretation"))
+                            or float(_surv_res_w.get("self_confidence") or 100) <= 72
+                            or (_vision_rebus_w and _partner_bytes_w > 0)
                         )
-                        and any(
-                            (r_n2 == "verifier" and ("3.8-flash" in active_v_model.lower() or "qwen4-max" in active_v_model.lower()))
-                            or (r_n2 == "primary" and ("3.8-flash" in active_p_model.lower() or "qwen4-max" in active_p_model.lower()))
-                            for r_n2 in pending.values()
+                        and _partner_prog_w not in (None, "")
+                        and (("3.8-flash" in str(_partner_prog_w).lower()) or ("qwen4-max" in str(_partner_prog_w).lower()))
+                        and (
+                            _partner_bytes_w > 0
+                            or (
+                                (dual_cutoff - now) >= 1.2
+                                and not (
+                                    (now - t_start) >= 2.60
+                                    and _partner_bytes_w == 0
+                                )
+                            )
                         )
-                        and (dual_cutoff - now) >= 1.2
-                    ):
-                        dyn_r_pg = max(dyn_r_pg, partner_hard_cap - first_risky_vote_at)
-                    early_release_at = min(early_release_at or dual_cutoff, first_risky_vote_at + dyn_r_pg, partner_hard_cap)
+                    )
+                    if _hold_w:
+                        dyn_r_pg = max(dyn_r_pg, min(partner_hard_cap, t_start + wall_grace_hold_cap_sec) - first_risky_vote_at)
+                        early_release_at = min(partner_hard_cap, t_start + wall_grace_hold_cap_sec)
+                    elif _partner_bytes_w == 0:
+                        early_release_at = min(
+                            early_release_at or dual_cutoff,
+                            first_risky_vote_at + dyn_r_pg,
+                            partner_hard_cap,
+                            t_start + 2.60,
+                        )
+                    else:
+                        early_release_at = min(early_release_at or dual_cutoff, first_risky_vote_at + dyn_r_pg, partner_hard_cap)
                 if (
                     early_release_at is not None
                     and (p_res is not None or v_res is not None)
@@ -5031,7 +5096,7 @@ class QuizSolver:
                             _drop_pending_partners("Q4 buffer salvaged", allow_salvage=False)
                             return _resolve_authority(salv_q4, v_res, False, p_mid=active_p_model, v_mid=active_v_model)
                         q4_salvage_grace_used = True
-                        early_release_at = min(dual_cutoff, partner_hard_cap, now + 0.45)
+                        early_release_at = min(dual_cutoff, partner_hard_cap, t_start + wall_grace_hold_cap_sec, now + 0.45)
                         continue
                     _harvest_scout_idioms()
                     _drop_pending_partners(early_release_reason, allow_salvage=True)
@@ -5194,7 +5259,7 @@ class QuizSolver:
                 )
                 return hedge_res, "HEDGE-RESCUE", hedge_launched
 
-            if (now - t_start) >= 3.85 and hedge_res is None and (now - last_b_early_scan) >= 0.15:
+            if (now - t_start) >= 3.40 and hedge_res is None and (now - last_b_early_scan) >= 0.15:
                 last_b_early_scan = now
                 for f_b, r_b in list(pending_s.items()):
                     mid_b = primary_m if r_b == "primary" else (hedge_m if r_b == "hedge" else emerg_m)
@@ -6408,9 +6473,9 @@ class QuizSolver:
         raw_card_img: Any,
         vision_kind: str = "emoji",
     ) -> PreSolveResult:
-        """Phase-1 fast vision pre-solve on the cropped QUESTION BLOCK (single lite seat, 2.4s)."""
+        """Phase-1 fast vision pre-solve on the cropped QUESTION BLOCK (single lite seat, 3.1s)."""
         t0 = time.time()
-        timeout_sec = 2.4
+        timeout_sec = 3.1
         hard_deadline = t0 + timeout_sec
 
         def _failed(reasoning_text: str) -> PreSolveResult:
@@ -6496,7 +6561,7 @@ class QuizSolver:
             return _failed("Vision pre-solve failed; Phase 2 will run full vision consensus.")
 
         canonical = str((parsed or {}).get("canonical_answer") or "").strip()
-        visual_cue = str((parsed or {}).get("visual_cue") or "").strip()
+        visual_cue = " ".join(str((parsed or {}).get("visual_cue") or "").split()[:14])
         if entry.cancel_event.is_set():
             res_cancel = PreSolveResult(
                 question_key=q_key,
@@ -6563,7 +6628,7 @@ class QuizSolver:
                     model = fb_seed_m
                     break
         seeds_spec = get_model_spec(model)
-        timeout = min(1.9, float(prof.get("wordplay_seeds_timeout_sec", 1.9)))
+        timeout = 2.7  # Phase-1 window (3.5-4.0s) lets Indonesian seeds finish before options appear.
         seeds: dict[str, list[str]] = {}
         in_cd, _ = is_model_in_cooldown(model)
         if not entry.cancel_event.is_set() and not get_model_caps(model).disabled and not in_cd and not self._is_model_in_cooldown(model):
@@ -6575,7 +6640,7 @@ class QuizSolver:
                 "thinking_enabled": False,
                 "thinking_budget": 0,
                 "reasoning_effort": seeds_spec.get("default_reasoning_effort"),
-                "max_tokens": min(110, int(prof.get("wordplay_seeds_max_tokens", 110))),
+                "max_tokens": min(200, int(prof.get("wordplay_seeds_max_tokens", 200))),
                 "read_timeout_sec": timeout,
                 "stream": True,
                 "use_json_schema": False,
@@ -6591,7 +6656,11 @@ class QuizSolver:
                     cancel_event=c_ev,
                     riddle_mode=_riddle_kind(risk_reason),
                 )
+                _rel_words = [str(x) for x in (res.get("related_words") or []) if str(x or "").strip()]
+                _poly_words = [str(x) for x in (res.get("polysemy") or []) if str(x or "").strip()]
                 seeds = {
+                    "related_words": _rel_words,
+                    "polysemy": _poly_words,
                     "trait_id_synonyms": [
                         str(x)
                         for x in (res.get("trait_id_synonyms") or [])
@@ -6805,7 +6874,7 @@ class QuizSolver:
                     )
                     entry.future = fut
                     vision_launched = True
-                    print(f"[PRESOLVE-VISION] {prof_key} key={q_key} ambiguous_math_symbol={bool(ambiguous_math_symbol)} -> fast vision pre-solve (2.4s)", flush=True)
+                    print(f"[PRESOLVE-VISION] {prof_key} key={q_key} ambiguous_math_symbol={bool(ambiguous_math_symbol)} -> fast vision pre-solve (3.1s)", flush=True)
                 elif _is_emoji_q:
                     deferred_emoji = PreSolveResult(
                         question_key=q_key,
@@ -6984,7 +7053,7 @@ class QuizSolver:
                             0.05,
                             min(
                                 float(wait_timeout_sec),
-                                float(get_profile(prof_key).get("wordplay_seeds_timeout_sec", 2.4)) + 0.25,
+                                max(2.7, float(get_profile(prof_key).get("wordplay_seeds_timeout_sec", 2.7))) + 0.25,
                             ),
                         )
                     )
@@ -7902,6 +7971,19 @@ class QuizSolver:
                         flush=True,
                     )
 
+        if wordplay_seeds and _riddle_kind(risk_reason) in ("pun", "joke"):
+            try:
+                _rel_bank = list((wordplay_seeds or {}).get("related_words") or (wordplay_seeds or {}).get("slang_roots") or [])
+                _id_hits = scan_indonesian_pun_candidates(ocr_options, _rel_bank)
+                if _id_hits:
+                    _id_hint = "; ".join(
+                        f"{_ltr}: '{_info['opt_word']}'~'{_info['related_word']}' ({_info['signal']} {_info['score']:.2f})"
+                        for _ltr, _info in sorted(_id_hits.items())
+                    )
+                    presearch_evidence = f"[ID_PUN_CANDIDATES] {_id_hint}\n{presearch_evidence}" if presearch_evidence else f"[ID_PUN_CANDIDATES] {_id_hint}"
+                    print(f"[ID-PUN-CANDIDATES] {_id_hint}", flush=True)
+            except Exception:
+                pass
         if visual_cue_hint:
             presearch_evidence = (
                 f"[VISUAL_CUE] {visual_cue_hint}\n{presearch_evidence}" if presearch_evidence else f"[VISUAL_CUE] {visual_cue_hint}"
@@ -7912,6 +7994,7 @@ class QuizSolver:
 
         llm_t_start = t_start + presearch_elapsed_sec
         hard_deadline = llm_t_start + float(prof["hard_deadline_sec"])
+        route_t_start = llm_t_start - max(0.0, float(lock_opt_ms or 0) / 1000.0)
 
         riddle_kind = _riddle_kind(risk_reason)
         if arithmetic_vision_needed:
@@ -8002,6 +8085,8 @@ class QuizSolver:
         result: dict[str, Any] | None = None
         decision = "PRIMARY"
         hedge_launched = False
+        h3_res: dict[str, Any] | None = None
+        emergency_res: dict[str, Any] | None = None
         errors: list[str] = []
 
         prof = self._effective_profile(prof_key, payload_mode=payload_mode, force_vision=force_vision)
@@ -8032,7 +8117,7 @@ class QuizSolver:
                     s_mode=s_mode,
                     mime_type=mime_type,
                     hard_deadline=hard_deadline,
-                    t_start=llm_t_start,
+                    t_start=route_t_start,
                     is_risky=is_risky,
                     risk_reason=risk_reason,
                     presearch_evidence=presearch_evidence,
@@ -8059,7 +8144,7 @@ class QuizSolver:
                     s_mode=s_mode,
                     mime_type=mime_type,
                     hard_deadline=hard_deadline,
-                    t_start=llm_t_start,
+                    t_start=route_t_start,
                     presearch_evidence=presearch_evidence,
                     presearch_meta=presearch_meta,
                     errors=errors,

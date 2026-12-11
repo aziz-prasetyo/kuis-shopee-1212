@@ -121,13 +121,10 @@ RESPONSE_FORMAT_PRESOLVE_JSON_SCHEMA: dict[str, Any] = {
 WORDPLAY_SEEDS_JSON_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
-        "trait_id_synonyms": {"type": "array", "items": {"type": "string"}},
-        "slang_roots": {"type": "array", "items": {"type": "string"}},
-        "syllable_puns": {"type": "array", "items": {"type": "string"}},
-        "literal_traits": {"type": "array", "items": {"type": "string"}},
-        "en_idioms": {"type": "array", "items": {"type": "string"}},
+        "related_words": {"type": "array", "items": {"type": "string"}},
+        "polysemy": {"type": "array", "items": {"type": "string"}},
     },
-    "required": ["slang_roots", "syllable_puns", "literal_traits", "en_idioms"],
+    "required": ["related_words"],
     "additionalProperties": False,
 }
 
@@ -345,9 +342,19 @@ def format_wordplay_seeds_line(wordplay_seeds: dict[str, Any] | str | None) -> s
     parts: list[str] = []
     syns = [
         str(x).strip()
-        for x in (wordplay_seeds.get("slang_roots") or wordplay_seeds.get("slang_synonyms") or [])
+        for x in (
+            wordplay_seeds.get("related_words")
+            or wordplay_seeds.get("slang_roots")
+            or wordplay_seeds.get("slang_synonyms")
+            or []
+        )
         if str(x or "").strip()
-    ][:6]
+    ][:12]
+    polys = [
+        str(x).strip()
+        for x in (wordplay_seeds.get("polysemy") or [])
+        if str(x or "").strip()
+    ][:4]
     splits = [
         str(x).strip()
         for x in (wordplay_seeds.get("syllable_puns") or wordplay_seeds.get("syllable_splits") or [])
@@ -356,7 +363,9 @@ def format_wordplay_seeds_line(wordplay_seeds: dict[str, Any] | str | None) -> s
     lits = [str(x).strip() for x in (wordplay_seeds.get("literal_traits") or []) if str(x or "").strip()][:3]
     idioms = [str(x).strip() for x in (wordplay_seeds.get("en_idioms") or []) if str(x or "").strip()][:3]
     if syns:
-        parts.append("syn=" + ", ".join(syns))
+        parts.append("rel=" + ", ".join(syns))
+    if polys:
+        parts.append("poly=" + ", ".join(polys))
     if splits:
         parts.append("splits=" + ", ".join(splits))
     if lits:
@@ -374,6 +383,13 @@ MATH_ORDER_NOTE = (
     "Indonesian relative phrases '<turun/kurang/naik/tambah> X dari <ekspresi>': evaluate <ekspresi> FIRST "
     "(multiplication/division before addition/subtraction), then apply -X or +X. "
     "NEVER add fallback disclaimers like 'atau <other value> sesuai opsi X' after finishing the calculation."
+)
+
+USER_VISION_EMOJI_PROMPT = (
+    "Decode EVERY visible icon/emoji left-to-right inside 'reason' FIRST (testing both common meanings of ambiguous "
+    "icons in Indonesian and English), form the complete phrase/title, verify which option A-D owns/matches it, "
+    "THEN emit 'letter'. Return ONLY a valid JSON object starting with { and ending with }, NEVER a JSON array: "
+    '{"reason": "<decoded icons -> phrase/title>", "letter": "A", "tier": "HIGH_LOGIC", "question_type": "PUN_JOKE_AMBIGUOUS"}'
 )
 
 USER_VISION_MATH_PROMPT = (
@@ -405,7 +421,9 @@ def build_vision_user_prompt(
     """Build Turn-1 Vision user prompt, optionally grounded with external evidence or archetype cues."""
     r_kind = _normalize_riddle_mode(riddle_mode)
     base = (
-        "Read the question + A-D in the image and fill the JSON per protocol directly."
+        USER_VISION_EMOJI_PROMPT
+        if str(archetype_tag or "").lower().startswith("emoji_visual_puzzle:")
+        else "Read the question + A-D in the image and fill the JSON per protocol directly."
         if r_kind == "joke"
         else USER_VISION_MATH_PROMPT
         if _is_math_prompt("", archetype_tag)
@@ -519,26 +537,20 @@ def build_riddle_lateral_system_prompt(
         return "Indonesian lateral-joke solver. Think <=80 bullet words, output: LETTER. OPTION TEXT."
     return (
         "Indonesian Shopee-quiz bidirectional lateral-joke solver (plesetan bunyi / tebak-tebakan receh). "
-        "4-WAY CHECK A-D (Indonesian links FIRST: ID slang/prefix puns, 1-consonant swaps; EN homonyms secondary): (1) phonetic scan: test each option for a genuine 1-consonant/1-syllable mutation of core-keyword words (sports/food/objects/places; forward EN idiom, reverse EN option, or _CHECK_ACTION_PUN everyday action phrases); NEVER invent sound-alikes without real phonetic overlap; "
-        "(2) homonym/double-meaning scan ID<->EN linking 3 options or 1 option to the clue; (3) shared-trait vs outlier comparison across A-D; (4) impossible-premise check ('None'/'Tidak ada' may be the punchline). NOT serious metaphors.\n"
-        "ANTI-FABRICATION RULE: Check all 4 options aloud carefully; NEVER invent or force fake puns and NEVER copy raw Indonesian option words into 'idioms'.\n"
-        "Think <=65 bullet words. Emit ONLY valid Letter+Reason-First JSON in this exact compact order:\n"
-        '{"letter":"A|B|C|D",'
-        '"reason":"<1 concrete sentence in the question language, 6-14 words: explain the pun sound/fact/logic; NO generic phrases>",'
-        '"tier":"HIGH_LOGIC|MODERATE_UNCERTAIN|LOW_GUESS",'
+        "4-LENS AUDIT A-D in Indonesian: (1) plesetan 1 huruf / lafal cadel: mutate 1 consonant/vowel or apply cadel pronunciation so an option word becomes a real ID slang word/sub-activity/opposite tied to the clue; "
+        "(2) sambung kata: an option word seamlessly starts a common ID verb or romantic/humorous phrase (allow 1 vowel shift o<->u / e<->a); "
+        "(3) pecah/gabung suku kata: split or re-read the option syllables aloud into a real ID phrase answering the clue; "
+        "(4) makna ganda/homonim (ID/EN) or impossible premise (a 'None'/'Tidak ada' option may be the punchline).\n"
+        "ANTI-FABRICATION RULE: compare ALL 4 options aloud; NEVER invent nonexistent Indonesian words or stretched English puns when a real Indonesian wordplay exists.\n"
+        "Think <=65 bullet words. Emit ONLY a valid JSON object with 'reason' FIRST in this exact compact order:\n"
+        '{"reason":"<1 kalimat singkat jelaskan plesetan nyatanya -> opsi>",'
+        '"letter":"A|B|C|D",'
+        '"confidence":"MODERATE_UNCERTAIN",'
+        '"type":"PUN_JOKE_AMBIGUOUS",'
         '"answer":"<exact option text>",'
-        '"id_syn":["<=3 ID synonyms of core trait>"],'
-        '"idioms":["<=3 pure EN idioms/phrases, NEVER raw ID options>"],'
-        '"en_opts":{"A":"<en>","B":"<en>","C":"<en>","D":"<en>"},'
-        '"pun_dir":"forward|reverse|action_pun|double|literal",'
-        '"pun_hits":{"<letter>":"<detected phonetic/action pun>"},'
-        '"is_literal_metaphor":false,'
-        '"punchline_strength":"EXACT_CLASSIC_PUN|PLAUSIBLE_PUN|STRETCHED_OR_LITERAL",'
-        '"punchline_type":"SYLLABLE_SYNONYM_PUN|LITERALIZED_COMPONENT|DOUBLE_MEANING|PHONETIC_PUN|LITERAL_OR_METAPHOR",'
-        '"question_type":"PUN_JOKE_AMBIGUOUS",'
         '"has_alt_interpretation":true,"alt_letter":"<competing letter or empty>",'
         '"backup_letter":"<second strongest option A-D != letter>",'
-        '"backup_reason":"<1 natural sentence in the question language <=10 words>"}'
+        '"backup_reason":"<1 kalimat singkat <=10 kata>"}'
     )
 
 
@@ -556,14 +568,11 @@ def build_phonetic_scout_prompt(question_text: str) -> str:
 def build_wordplay_seeds_system_prompt() -> str:
     """Build ultra-fast non-thinking Phase-1 linguistic cue extraction prompt (never guesses answer)."""
     return (
-        "Extract compact Indonesian/English wordplay cues for the question key predicate/trait. "
-        "Prioritize Indonesian slang/colloquialisms, syllable-prefix pickup-line puns (an option name forming the prefix of a common Indonesian verb/phrase), and 1-consonant Indonesian phonetic swaps FIRST; treat English homonyms/idioms only as secondary checks. "
-        "NEVER guess any quiz answer. Output ONLY valid JSON:\n"
-        '{"trait_id_synonyms":["<4-6 common Indonesian synonyms for the core trait>"],'
-        '"slang_roots":["<4-6 everyday Indonesian colloquial/gaul synonyms, 2-syllable clipped slang roots, & -in/nge- verbs>"],'
-        '"syllable_puns":["<4-5 phonetic splits or 2-word everyday Indonesian action phrases from those roots>"],'
-        '"literal_traits":["<2-3 literalized physical twists of the superlative/trait>"],'
-        '"en_idioms":["<2-3 pure English idioms if pun else []>"]}'
+        "Extract a compact Indonesian colloquial association bank for the question key theme/adjective/action/time clue. "
+        "Prioritize Indonesian slang, colloquialisms, syllable-prefix pickup-line puns (an option name forming the prefix of a common Indonesian verb/phrase), and 1-consonant Indonesian phonetic swaps FIRST; treat English homonyms/idioms only as secondary checks. "
+        "NEVER guess any quiz answer. Output ONLY a valid JSON object starting with { and ending with }, NEVER a JSON array:\n"
+        '{"related_words":["<12-16 single-word everyday Indonesian colloquialisms, slang, concrete sub-activities, common verbs, pickup-line words, and opposites/antonyms tied to the clue>"],'
+        '"polysemy":["<2-4 double-meaning words/units/shared traits, Indonesian primary + English secondary>"]}'
     )
 
 
@@ -746,10 +755,9 @@ def build_vision_presolve_user_prompt(question_text: str) -> str:
     q_clean = (question_text or "").strip()
     return (
         f"Question (options A-D not shown yet): {q_clean}\n"
-        "The attached image is the cropped question block. First, literally list every emoji/icon/symbol "
-        "shown, in order, in 'visual_cue', describing each with Indonesian-primary + English-secondary meanings "
-        "and listing BOTH common meanings for ambiguous icons (e.g. sun-over-horizon = pagi/terbit ATAU sore/terbenam; "
-        "walking person = pergi/jalan/berjalan; house = pulang/rumah; colored shapes by their Indonesian and English color names). "
+        "The attached image is the cropped question block. First, list every emoji/icon/symbol shown, in order, "
+        "in 'visual_cue' COMPACTLY as '1:<word1/word2>, 2:<word>, ...' (<=3 short words per icon, Indonesian-primary "
+        "with ONE slash alternative only when genuinely ambiguous; total visual_cue <=14 words). "
         "Never lock an ambiguous icon to a single misleading English word. Then predict the exact target answer the visual sequence "
         "points to (for example a song title, artist/group, idiom, or represented object) in "
         "'canonical_answer' with 2-5 short 'aliases'. Write 'visual_cue', 'reasoning', and aliases in the question language. "
