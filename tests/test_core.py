@@ -4517,7 +4517,7 @@ def test_riddle_pun_vs_state_scratchpad_determinism_and_stability(monkeypatch, c
                 assert models_called == {"gemini/gemini-3.5-flash-lite", "gemini/gemini-3.8-flash"}
             else:
                 assert {"qwen4-max", "gemini/gemini-3.8-flash"}.issubset(models_called)
-                assert models_called.issubset({"qwen4-max", "gemini/gemini-3.8-flash", "claude-haiku-5-5"})
+                assert models_called.issubset({"qwen4-max", "gemini/gemini-3.8-flash", "gemini/gemini-3.5-flash-lite"})
             assert all(rm == "pun" for _, p, rm in seen_r if p.get("max_tokens") != 160)
             g35_prof = next(p for m, p, _ in seen_r if m == "gemini/gemini-3.8-flash")
             assert g35_prof["max_tokens"] == 420
@@ -8363,8 +8363,8 @@ def test_riddle_joke_deferral_prompt_and_both_profile_escalation(monkeypatch) ->
         assert {"qwen4-max", "gemini/gemini-3.8-flash"}.issubset({c["model_id"] for c in seen_calls})
         assert any("qwen4-max" in c["model_id"] and c["max_tokens"] == 360 for c in seen_calls)
         assert any("gemini-3.8-flash" in c["model_id"] and c["max_tokens"] == 420 for c in seen_calls)
-        assert any("pronunciation aloud" in c["prompt"].lower() for c in seen_calls)
-        assert any("literalized components" in c["prompt"] for c in seen_calls)
+        assert any("real pun mechanisms" in c["prompt"] for c in seen_calls)
+        assert any("never invent fake puns" in c["prompt"].lower() for c in seen_calls)
     finally:
         client_e.close()
         reset_model_caps()
@@ -8435,7 +8435,7 @@ def test_riddle_joke_deferral_prompt_and_both_profile_escalation(monkeypatch) ->
         fired_models = {c["model_id"] for c in tri_calls}
         assert {"qwen4-max", "gemini/gemini-3.8-flash", "gemini/gemini-3.5-flash-lite"}.issubset(fired_models)
         assert any("gemini-3.8-flash" in c["model_id"] and c["max_tokens"] == 420 for c in tri_calls)
-        assert any("Bilingual Joke & Action Audit" in c["prompt"] for c in tri_calls)
+        assert any("Bilingual Pun & Action Audit" in c["prompt"] for c in tri_calls)
         assert r_p["letter"] == "B"
     finally:
         client_p.close()
@@ -8825,7 +8825,7 @@ def test_riddle_lateral_routing_eco_qwen_g35_and_punchline_tiebreak(monkeypatch)
         monkeypatch.setattr(client, "complete_quiz", _rescue_mock)
         res_rec, st_rec = solver.solve_card_image(_make_dummy_jpeg_bytes(), source="auto", profile_key="eco_smart", bypass_cache=True)
         assert st_rec == 200
-        assert "claude-haiku-5-5" in fired_rescue
+        assert "gemini/gemini-3.5-flash-lite" in fired_rescue
         assert res_rec["decision"] == "EMERGENCY-RESCUE"
         assert res_rec["letter"] == "C"
     finally:
@@ -14480,6 +14480,132 @@ def test_dedupe_seats_vision_presolve_exclusion_playful_and_stray_tokens(monkeyp
         solver_src = Path("src/quiz_assistant/solver.py").read_text(encoding="utf-8")
         assert "0 kuota" not in solver_src and "SKIP-0KUOTA" not in solver_src and "fallback sementara" not in solver_src
         assert "[SKIP-0QUOTA]" in solver_src
+    finally:
+        client.close()
+        reset_model_caps()
+
+
+def test_operator_geometry_and_vision_crop_encoding(monkeypatch) -> None:
+    """Synthetic glyph patches classify ÷/:/- collected correctly; vision crops stay RGB >=720px."""
+    import glob as _glob
+    import io as _io
+    import numpy as np
+    from PIL import Image, ImageDraw, ImageFont
+    import quiz_assistant.ocr_guard as og
+
+    # Drawn glyph patches (font-independent geometry checks).
+    def _patch(draw_fn):
+        im = Image.new("L", (48, 48), 255)
+        dr = ImageDraw.Draw(im)
+        draw_fn(dr)
+        return np.asarray(im, dtype=np.float32)
+
+    div_patch = _patch(lambda dr: (dr.ellipse([20, 6, 28, 14], fill=0), dr.rectangle([12, 22, 36, 28], fill=0), dr.ellipse([20, 34, 28, 42], fill=0)))
+    assert og._classify_operator_patch(div_patch) == "÷"
+    colon_patch = _patch(lambda dr: (dr.ellipse([20, 10, 28, 18], fill=0), dr.ellipse([20, 30, 28, 38], fill=0)))
+    assert og._classify_operator_patch(colon_patch) == ":"
+    minus_patch = _patch(lambda dr: dr.rectangle([8, 22, 40, 27], fill=0))
+    assert og._classify_operator_patch(minus_patch) == "-"
+    plus_patch = _patch(lambda dr: (dr.rectangle([21, 8, 27, 40], fill=0), dr.rectangle([8, 21, 40, 27], fill=0)))
+    assert og._classify_operator_patch(plus_patch) == "+"
+    times_patch = _patch(lambda dr: (dr.line([10, 10, 38, 38], fill=0, width=5), dr.line([38, 10, 10, 38], fill=0, width=5)))
+    assert og._classify_operator_patch(times_patch) == "×"
+
+    # Real-font render: Tesseract reads the division glyph as '+', geometry corrects it back to ÷.
+    font_path = next((fp for fp in _glob.glob('/usr/share/fonts/**/DejaVuSans*.ttf', recursive=True) if 'Bold' not in fp and 'Oblique' not in fp), None)
+    assert font_path, "DejaVu font expected on this host"
+    font = ImageFont.truetype(font_path, 40)
+    img = Image.new("RGB", (560, 110), (255, 255, 255))
+    dr = ImageDraw.Draw(img)
+    dr.text((20, 30), "36 ÷ 9", fill=(0, 0, 0), font=font)
+    corrected, ambiguous = og._correct_arithmetic_operators(img, "hasil dari 36 + 9 adalah 5")
+    assert "÷" in corrected and not ambiguous
+
+    # Vision crop encoding: full RGB, >=720px wide, PNG when compact.
+    small = Image.new("RGB", (300, 120), (255, 255, 255))
+    sdr = ImageDraw.Draw(small)
+    sdr.rectangle((20, 30, 60, 70), fill=(220, 40, 40))
+    enc = og.encode_vision_question_crop(small)
+    with Image.open(_io.BytesIO(enc)) as im2:
+        assert im2.mode == "RGB" and im2.width >= 720 and im2.format == "PNG"
+
+
+def test_dual_signal_emoji_detection_and_negation_riddle(monkeypatch) -> None:
+    """Colorful and dark inline blobs trigger graphic detection; plain text does not; negation riddles route to pun."""
+    import numpy as np
+    from PIL import Image, ImageDraw
+    import quiz_assistant.ocr_guard as og
+
+    q_box = (20, 20, 460, 90)
+    # (a) colorful inline blob, no cue words in text.
+    card_a = Image.new("RGB", (492, 240), (255, 255, 255))
+    da = ImageDraw.Draw(card_a)
+    da.ellipse([120, 35, 158, 73], fill=(230, 60, 90))
+    assert og.detect_embedded_graphic(card_a, q_box, question_text="Soal berikut ini") is True
+    # (b) dark monochrome filled circle inline + visual cue word.
+    card_b = Image.new("RGB", (492, 240), (255, 255, 255))
+    db = ImageDraw.Draw(card_b)
+    db.ellipse([120, 32, 158, 70], fill=(15, 15, 15))
+    assert og._find_dark_inline_blob(np.asarray(card_b.crop((20, 20, 460, 90)), dtype=np.float32)) is True
+    assert og.detect_embedded_graphic(card_b, q_box, question_text="Simbol apa yang berikut ini?") is True
+    # (c) plain text only -> no graphic.
+    card_c = Image.new("RGB", (492, 240), (255, 255, 255))
+    dc = ImageDraw.Draw(card_c)
+    dc.rectangle((30, 40, 300, 52), fill=(20, 20, 20))
+    dc.rectangle((30, 62, 220, 74), fill=(20, 20, 20))
+    assert og.detect_embedded_graphic(card_c, q_box, question_text="Apa ibu kota negara ini?") is False
+
+    ok_neg, tag_neg = og.classify_card_risk(
+        "Kue apa yang tidak bisa dimakan?\nA. Satu\nB. Dua\nC. Tiga\nD. Empat"
+    )
+    assert ok_neg is True and tag_neg.startswith("riddle_pun:")
+
+
+def test_pun_tiebreak_prefers_reasoning_model_over_lite(monkeypatch) -> None:
+    """On PUN_JOKE_AMBIGUOUS disagreement, reasoning G3.8 beats fast lite even when lite claims EXACT pun."""
+    import quiz_assistant.solver as solver_mod
+    from quiz_assistant.sumopod_client import SumoPodClient, reset_model_caps
+
+    reset_model_caps()
+    _orig_cooldown = solver_mod.QuizSolver._is_model_in_cooldown
+    monkeypatch.setattr(
+        solver_mod.QuizSolver,
+        "_is_model_in_cooldown",
+        lambda self, m: str(m) == "qwen4-max" or _orig_cooldown(self, m),
+    )
+    joke_ocr = (
+        "Profesi apa yang paling sering sibuk?\n"
+        "A. Pilihan literal pertama\nB. Pilihan plesetan kedua\nC. Pilihan netral ketiga\nD. Pilihan netral keempat"
+    )
+    monkeypatch.setattr(solver_mod, "run_local_ocr_guard", lambda b: (len(joke_ocr), False, False, 4, joke_ocr))
+    client = SumoPodClient(api_key="sk-test", openai_client=MagicMock())
+
+    def _tie_complete(**kwargs):
+        mid = kwargs["model_id"]
+        if "3.5-flash-lite" in mid:
+            return {
+                "letter": "A", "text": "Pilihan literal pertama", "answer": "A. Pilihan literal pertama",
+                "reasoning": "Exact pun claimed by the fast seat.", "confidence_tier": "HIGH_LOGIC",
+                "question_type": "PUN_JOKE_AMBIGUOUS", "punchline_strength": "EXACT_CLASSIC_PUN",
+                "has_alt_interpretation": True, "alt_letter": "B", "model": mid,
+            }
+        return {
+            "letter": "B", "text": "Pilihan plesetan kedua", "answer": "B. Pilihan plesetan kedua",
+            "reasoning": "Stretched reading from the reasoning seat.", "confidence_tier": "HIGH_LOGIC",
+            "question_type": "PUN_JOKE_AMBIGUOUS", "punchline_strength": "STRETCHED_OR_LITERAL",
+            "has_alt_interpretation": True, "alt_letter": "A", "model": mid,
+        }
+
+    monkeypatch.setattr(client, "complete_quiz", _tie_complete)
+    solver = solver_mod.QuizSolver(client=client)
+    try:
+        res, st = solver.solve_card_image(
+            _make_dummy_jpeg_bytes(), source="manual", profile_key="eco_smart", search_mode="off", bypass_cache=True
+        )
+        assert st == 200
+        assert res["letter"] == "B"
+        assert res["decision"] == "ECO-VERIFY"
+        assert res.get("alt_letter") == "A"
     finally:
         client.close()
         reset_model_caps()

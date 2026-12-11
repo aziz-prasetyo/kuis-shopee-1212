@@ -1337,6 +1337,89 @@ _VISUAL_MEDIA_TEXT_RE = re.compile(
 )
 
 
+def _label_ink_components(mask: np.ndarray) -> list[tuple[int, int, int, int, int]]:
+    """Label 8-connected ink components in a small binary patch; return (x0,y0,x1,y1,area) each."""
+    if mask.size == 0 or not mask.any():
+        return []
+    mh, mw = mask.shape
+    visited = np.zeros((mh, mw), dtype=bool)
+    comps: list[tuple[int, int, int, int, int]] = []
+    ys_all, xs_all = np.where(mask)
+    for sy0, sx0 in zip(ys_all.tolist(), xs_all.tolist()):
+        if visited[sy0, sx0]:
+            continue
+        stack = [(sy0, sx0)]
+        visited[sy0, sx0] = True
+        c_min_y = c_max_y = sy0
+        c_min_x = c_max_x = sx0
+        area = 0
+        while stack:
+            cy, cx = stack.pop()
+            area += 1
+            c_min_y = min(c_min_y, cy); c_max_y = max(c_max_y, cy)
+            c_min_x = min(c_min_x, cx); c_max_x = max(c_max_x, cx)
+            for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                ny, nx = cy + dy, cx + dx
+                if 0 <= ny < mh and 0 <= nx < mw and (not visited[ny, nx]) and mask[ny, nx]:
+                    visited[ny, nx] = True
+                    stack.append((ny, nx))
+        comps.append((c_min_x, c_min_y, c_max_x, c_max_y, area))
+    return comps
+
+
+def _find_dark_inline_blob(rgb_arr: np.ndarray) -> bool:
+    """Signal B: compact filled dark shape inline with text (solid circle/square/symbol emoji).
+
+    Requires a filled blob whose height matches the surrounding text line height; plain glyphs
+    (letters/digits) are narrower and far less filled, so they do not trigger.
+    """
+    try:
+        if rgb_arr.ndim != 3 or rgb_arr.size == 0:
+            return False
+        gray = 0.299 * rgb_arr[:, :, 0] + 0.587 * rgb_arr[:, :, 1] + 0.114 * rgb_arr[:, :, 2]
+        chroma = rgb_arr.max(axis=2) - rgb_arr.min(axis=2)
+        bg = float(np.percentile(gray, 85))
+        ink = (gray < min(180.0, bg - 35.0)) & (chroma <= 70.0)
+        if int(ink.sum()) < 40:
+            return False
+        row_ink = ink.any(axis=1)
+        # Line bands from ink projection; median band height = line height estimate.
+        bands: list[tuple[int, int]] = []
+        start: int | None = None
+        for yi, flg in enumerate(row_ink):
+            if flg and start is None:
+                start = yi
+            elif not flg and start is not None:
+                bands.append((start, yi))
+                start = None
+        if start is not None:
+            bands.append((start, len(row_ink)))
+        heights = [b1 - b0 for b0, b1 in bands if b1 - b0 >= 4]
+        if not heights:
+            return False
+        line_h = float(np.median(heights))
+        if line_h < 8:
+            return False
+        for by0, by1 in bands:
+            band_mask = ink[by0:by1, :]
+            for (cx0, cy0, cx1, cy1, area) in _label_ink_components(band_mask):
+                cw = cx1 - cx0 + 1
+                chh = cy1 - cy0 + 1
+                if chh < 18 or chh < 0.9 * line_h or chh > 1.7 * line_h:
+                    continue
+                if cw < 0.8 * line_h or cw > 1.8 * line_h:
+                    continue
+                if not (0.75 <= cw / float(max(1, chh)) <= 1.35):
+                    continue
+                fill = area / float(max(1, cw * chh))
+                if fill >= 0.72:
+                    return True
+        return False
+    except Exception:
+        return False
+
+
+
 def _find_interior_emoji_component(
     raw_card_rgb: Image.Image | None,
     question_box: tuple[int, int, int, int] | None,
@@ -1371,14 +1454,15 @@ def _find_interior_emoji_component(
     mx = arr.max(axis=2)
     mn = arr.min(axis=2)
     sat = np.where(mx > 0.0, ((mx - mn) / np.maximum(1.0, mx)) * 255.0, 0.0)
-    mask = (sat >= 100.0) & (mx >= 65.0)
+    chroma = mx - mn
+    mask = (sat >= 36.0) & (chroma >= 26.0) & (mx >= 50.0)
     scale = max(0.45, min(2.4, w / 520.0))
-    min_total_px = 120 if w >= 360 else max(48, int(round(120 * scale)))
+    min_total_px = max(18, int(round(18 * scale * scale)))
     if int(mask.sum()) < min_total_px:
-        return False
+        return _find_dark_inline_blob(arr)
 
     min_dim = max(6, int(round(12.0 * scale)))
-    max_dim = max(min_dim + 12, int(round(72.0 * scale)))
+    max_dim = max(min_dim + 12, int(round(95.0 * scale)))
     mh, mw = mask.shape
     max_w = max(max_dim, int(round(mw * 0.55)))
     max_h = max(max_dim, mh)
@@ -1420,7 +1504,7 @@ def _find_interior_emoji_component(
             and (area / float(max(1, comp_w * comp_h))) >= 0.22
         ):
             return True
-    return False
+    return _find_dark_inline_blob(arr)
 
 
 def question_has_emoji_clusters(
@@ -1479,6 +1563,7 @@ class StructuredCardOCR:
     raw_text: str = ""
     session_phase: str = ""
     embedded_graphic: bool = False
+    ambiguous_math_symbol: bool = False
     q_reused: bool = False
     q_mad: float | None = None
     session_mode: str = "ACTIVE"
@@ -1592,6 +1677,10 @@ _PLAYFUL_SUPERLATIVE_RE = re.compile(
     r"\bsiapa\s+\w+(?:\s+\w+){0,2}\s+yang\s+paling\s+(?:suka|rajin|sering|jago|pintar|kuat|cepat|malas|bahagia|sedih|takut|mahal|murah|besar|kecil)\b",
     re.I,
 )
+_PLAYFUL_NEGATION_RE = re.compile(
+    r"\b\w+\s+apa\s+yang\s+(?:tidak\s+bisa|tak\s+bisa|selalu|tidak\s+pernah|paling)\b",
+    re.I,
+)
 _INCONGRUOUS_RIDDLE_RE = re.compile(
     r"\b(?:benda\b[^?.!]{0,60}\b(?:bukan|yang\s+bisa|punya\s+gelar|sarjana|menikah|tidur)\b"
     r"|hewan\b[^?.!]{0,60}\b(?:paling|selalu|tidak\s+pernah|suka)\b)",
@@ -1618,7 +1707,7 @@ def detect_playful_superlative_riddle(question_text: str) -> str | None:
     flat = re.sub(r"\s+", " ", question_text or "").strip()
     if not flat or _FACTUAL_RECORD_CUE_RE.search(flat):
         return None
-    m = _PLAYFUL_SUPERLATIVE_RE.search(flat) or _INCONGRUOUS_RIDDLE_RE.search(flat)
+    m = _PLAYFUL_SUPERLATIVE_RE.search(flat) or _PLAYFUL_NEGATION_RE.search(flat) or _INCONGRUOUS_RIDDLE_RE.search(flat)
     if not m:
         return None
     cue = re.sub(r"\s+", " ", m.group(0).lower()).strip()[:24]
@@ -1682,6 +1771,203 @@ def _is_dense_or_arithmetic_question(crop_rgb: Image.Image, text_hint: str = "")
     return bands >= 3
 
 
+_ARITH_OP_PATTERN_RE = re.compile(r"(\d+(?:[.,]\d+)?)\s*([+\-\u2212xX*/:\u00f7%])\s*(\d+(?:[.,]\d+)?)")
+
+
+def _tesseract_word_boxes(img: Image.Image) -> list[dict[str, Any]]:
+    """Word boxes via the tesseract CLI TSV mode (dense-math path only; empty list when unavailable)."""
+    tesseract_bin = shutil.which("tesseract")
+    if not tesseract_bin:
+        return []
+    try:
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        proc = subprocess.run(
+            [tesseract_bin, "stdin", "stdout", "--psm", "6", "tsv"],
+            input=buf.getvalue(),
+            capture_output=True,
+            timeout=2.0,
+            check=False,
+        )
+        out = (proc.stdout or b"").decode("utf-8", errors="replace")
+    except Exception:
+        return []
+    boxes: list[dict[str, Any]] = []
+    lines = out.splitlines()
+    if len(lines) < 2:
+        return []
+    header = lines[0].split("\t")
+    try:
+        idx = {name: header.index(name) for name in ("level", "left", "top", "width", "height", "conf", "text")}
+    except ValueError:
+        return []
+    for ln in lines[1:]:
+        cols = ln.split("\t")
+        if len(cols) <= idx["text"]:
+            continue
+        try:
+            if int(cols[idx["level"]]) != 5:
+                continue
+            txt = cols[idx["text"]].strip()
+            if not txt:
+                continue
+            boxes.append(
+                {
+                    "text": txt,
+                    "left": int(cols[idx["left"]]),
+                    "top": int(cols[idx["top"]]),
+                    "width": int(cols[idx["width"]]),
+                    "height": int(cols[idx["height"]]),
+                    "conf": float(cols[idx["conf"]] or -1),
+                }
+            )
+        except (ValueError, IndexError):
+            continue
+    return boxes
+
+
+def _classify_operator_patch(patch_gray: np.ndarray) -> str | None:
+    """Classify an operator glyph patch by connected-component geometry (÷ / : / - / + / ×)."""
+    if patch_gray.size == 0:
+        return None
+    bg = float(np.percentile(patch_gray, 85))
+    ink = patch_gray < (bg - 35.0)
+    ink_n = int(ink.sum())
+    if ink_n < 6:
+        return None
+    comps = _label_ink_components(ink)
+    if not comps:
+        return None
+    comps_sorted = sorted(comps, key=lambda c: ((c[1] + c[3]) / 2.0, c[0]))
+    if len(comps_sorted) >= 3:
+        top_c = comps_sorted[0]
+        bot_c = comps_sorted[-1]
+        mid_c = max(comps_sorted[1:-1], key=lambda c: c[4])
+        top_w = top_c[2] - top_c[0] + 1
+        bot_w = bot_c[2] - bot_c[0] + 1
+        mid_w = mid_c[2] - mid_c[0] + 1
+        if mid_w >= 1.5 * max(top_w, bot_w) and top_c[3] < mid_c[1] and mid_c[3] < bot_c[1]:
+            return "\u00f7"  # 3 stacked blobs: dot / wide bar / dot
+    if len(comps_sorted) == 2:
+        a_c, b_c = comps_sorted[0], comps_sorted[1]
+        aw, ah = a_c[2] - a_c[0] + 1, a_c[3] - a_c[1] + 1
+        bw, bh = b_c[2] - b_c[0] + 1, b_c[3] - b_c[1] + 1
+        if a_c[3] < b_c[1] and ah <= 1.6 * aw and bh <= 1.6 * bw and max(aw, bw) <= 2.0 * max(1, min(aw, bw)):
+            return ":"  # 2 stacked dots, no central bar
+        return None
+    if len(comps_sorted) == 1:
+        x0, y0, x1, y1, _area = comps_sorted[0]
+        bw = x1 - x0 + 1
+        bh = y1 - y0 + 1
+        if bw >= 2.2 * bh:
+            return "-"  # single horizontal bar
+        sub = ink[y0 : y1 + 1, x0 : x1 + 1]
+        hh, ww = sub.shape
+        if hh >= 6 and ww >= 6:
+            ys, xs = np.where(sub)
+            rel_x = xs / float(max(1, ww - 1))
+            rel_y = ys / float(max(1, hh - 1))
+            corner_frac = float((((rel_x < 0.32) | (rel_x > 0.68)) & ((rel_y < 0.32) | (rel_y > 0.68))).mean()) if ys.size else 0.0
+            cross_frac = float((((rel_x >= 0.42) & (rel_x <= 0.58)) | ((rel_y >= 0.42) & (rel_y <= 0.58))).mean()) if ys.size else 0.0
+            top_center_frac = float((((rel_x >= 0.42) & (rel_x <= 0.58)) & (rel_y < 0.3)).mean()) if ys.size else 0.0
+            if corner_frac >= 0.30 and top_center_frac < 0.12:
+                return "\u00d7"  # diagonal-dominant crossing
+            if cross_frac >= 0.45:
+                return "+"  # center-axis-dominant crossing
+        return None
+    return None
+
+
+def _correct_arithmetic_operators(
+    q_crop_rgb: Image.Image, raw_text: str
+) -> tuple[str, bool]:
+    """Correct +, x, -, :, ÷ tokens between numbers using operator-patch geometry.
+
+    Returns (corrected_text, ambiguous). Ambiguous is True when an operator patch between
+    numbers cannot be classified confidently (caller escalates to Vision).
+    """
+    text = str(raw_text or "")
+    matches = list(_ARITH_OP_PATTERN_RE.finditer(text))
+    if not matches:
+        return text, False
+    try:
+        work = q_crop_rgb.resize(
+            (max(1, int(round(q_crop_rgb.width * 2.5))), max(1, int(round(q_crop_rgb.height * 2.5)))),
+            Image.LANCZOS,
+        ).filter(ImageFilter.UnsharpMask(radius=1.0, percent=120, threshold=3))
+        # NEAREST-neighbor upscale preserves the white gaps between ÷ dots and bar (Lanczos blur merges them into +).
+        work_patch = q_crop_rgb.resize(
+            (max(1, int(round(q_crop_rgb.width * 3.0))), max(1, int(round(q_crop_rgb.height * 3.0)))),
+            Image.NEAREST,
+        )
+    except Exception:
+        return text, True
+    boxes = _tesseract_word_boxes(work)
+    if not boxes:
+        return text, True
+    gray = np.asarray(work_patch.convert("L"), dtype=np.float32)
+    _patch_scale = 3.0 / 2.5
+    # Numeric word sequence (by reading order) to anchor operator words between numbers.
+    words = sorted(boxes, key=lambda b: (b["top"] // 24, b["left"]))
+    numeric_idx = [i for i, wb in enumerate(words) if re.fullmatch(r"\d+(?:[.,]\d+)?", wb["text"])]
+    ambiguous = False
+    edits: list[tuple[int, int, str]] = []
+    op_word_cursor = 0
+    for m in matches:
+        raw_op = m.group(2)
+        # Find the first numeric word pair straddling an operator-like word after cursor.
+        op_box = None
+        scan = numeric_idx[op_word_cursor:] if op_word_cursor < len(numeric_idx) else []
+        for pos in range(len(scan) - 1):
+            i0, i1 = scan[pos], scan[pos + 1]
+            wb0, wb1 = words[i0], words[i1]
+            same_line = abs(wb0["top"] - wb1["top"]) <= max(wb0["height"], wb1["height"])
+            if not same_line:
+                continue
+            for j in range(i0 + 1, i1):
+                cand = words[j]
+                if cand["left"] >= wb0["left"] and cand["left"] + cand["width"] <= wb1["left"] + wb1["width"]:
+                    op_box = cand
+                    op_word_cursor = pos + 1
+                    break
+            if op_box is not None:
+                break
+        if op_box is None:
+            ambiguous = True
+            continue
+        x0 = max(0, int(op_box["left"] * _patch_scale) - 2)
+        y0 = max(0, int(op_box["top"] * _patch_scale) - 2)
+        x1 = min(gray.shape[1], int((op_box["left"] + op_box["width"]) * _patch_scale) + 2)
+        y1 = min(gray.shape[0], int((op_box["top"] + op_box["height"]) * _patch_scale) + 2)
+        if x1 <= x0 or y1 <= y0:
+            ambiguous = True
+            continue
+        classified = _classify_operator_patch(gray[y0:y1, x0:x1])
+        if classified in ("+", "\u00d7") and (int(op_box["height"]) / 2.5) < 15:
+            # Tiny crossing glyphs (+ vs x vs merged division) are indistinguishable at this scale: escalate to Vision.
+            ambiguous = True
+            continue
+        if classified is None:
+            if raw_op in "+xX*\u00f7%:":
+                ambiguous = True
+            continue
+        norm_raw = "-" if raw_op == "\u2212" else raw_op
+        if classified != norm_raw:
+            edits.append((m.start(2), m.end(2), classified))
+            print(f"[OCR-OP-FIX] '{raw_op}' -> '{classified}' (operator patch geometry)", flush=True)
+    if not edits:
+        return text, ambiguous
+    out_parts: list[str] = []
+    last = 0
+    for st, en, new_op in edits:
+        out_parts.append(text[last:st])
+        out_parts.append(new_op)
+        last = en
+    out_parts.append(text[last:])
+    return "".join(out_parts), ambiguous
+
+
+
 def encode_vision_question_crop(
     img_or_bytes: Image.Image | bytes,
     q_box: tuple[int, int, int, int] | None = None,
@@ -1707,12 +1993,19 @@ def encode_vision_question_crop(
     if crop_box is None:
         crop_box = (max(0, int(cw * 0.04)), int(ch * 0.08), min(cw, int(cw * 0.96)), max(int(ch * 0.08) + 8, int(ch * 0.48)))
     crop = rgb.crop(crop_box)
-    if crop.width < min_width:
-        scale = float(min_width) / float(max(1, crop.width))
-        crop = crop.resize((min_width, max(1, int(round(crop.height * scale)))), Image.LANCZOS)
-    crop = crop.filter(ImageFilter.UnsharpMask(radius=2, percent=110, threshold=2))
+    target_w = max(720, int(min_width))
+    if crop.width < target_w:
+        scale = float(target_w) / float(max(1, crop.width))
+        crop = crop.resize((target_w, max(1, int(round(crop.height * scale)))), Image.LANCZOS)
+    crop = crop.filter(ImageFilter.UnsharpMask(radius=2, percent=100, threshold=2))
+    crop = ImageOps.expand(crop, border=8, fill=(255, 255, 255))
     buf = io.BytesIO()
-    crop.save(buf, format="JPEG", quality=92, subsampling=0)
+    crop.save(buf, format="PNG")
+    png_bytes = buf.getvalue()
+    if len(png_bytes) <= 140 * 1024:
+        return png_bytes
+    buf = io.BytesIO()
+    crop.save(buf, format="JPEG", quality=95, subsampling=0)
     return buf.getvalue()
 
 
@@ -2410,6 +2703,9 @@ def extract_structured_card_ocr(
                 sharp_raw = _recognize_with_optional_psm(engine, sharp_pre, psm=6)
                 if sharp_raw and sharp_raw.strip():
                     raw_q_txt = sharp_raw
+            ambiguous_math_symbol = False
+            if _ARITH_OP_PATTERN_RE.search(raw_q_txt or ""):
+                raw_q_txt, ambiguous_math_symbol = _correct_arithmetic_operators(q_crop, raw_q_txt)
 
             _, opts = extract_ocr_question_and_options(raw_b2_txt, options_only=True)
             # Upward expansion recovery (<50ms): if Option A missing or A==B or <4 distinct options, expand Block-2 upward +12% of card_h
@@ -2530,6 +2826,7 @@ def extract_structured_card_ocr(
                 raw_text=clean_text,
                 session_phase=session_phase,
                 embedded_graphic=emb_graphic,
+                ambiguous_math_symbol=bool(ambiguous_math_symbol),
                 q_reused=q_reused,
                 q_mad=reused_q_mad,
                 session_mode=card_mode,

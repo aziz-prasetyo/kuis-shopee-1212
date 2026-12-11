@@ -4078,6 +4078,22 @@ class QuizSolver:
             v_rank = _EPISTEMIC_TIER_RANK.get(str(v_res.get("confidence_tier") or "HIGH_LOGIC").strip().upper(), 3)
             pun_match_win = False
             tier_override = False
+            # Tie-break guard: on PUN_JOKE_AMBIGUOUS disagreements, a reasoning model (G3.8/Qwen) beats the fast non-thinking lite seat.
+            _tiebreak_win: str | None = None
+            if r_kind in ("joke", "pun") and p_res.get("letter") != v_res.get("letter"):
+                _p_lite_tb = "3.5-flash-lite" in str(p_mid).lower()
+                _v_lite_tb = "3.5-flash-lite" in str(v_mid).lower()
+                _p_reason_tb = ("3.8-flash" in str(p_mid).lower()) or ("qwen4-max" in str(p_mid).lower())
+                _v_reason_tb = ("3.8-flash" in str(v_mid).lower()) or ("qwen4-max" in str(v_mid).lower())
+                _scan_decided_tb = r_kind == "pun" and (
+                    str(p_res.get("letter") or "").strip().upper()[:1] in auto_scored
+                    or str(v_res.get("letter") or "").strip().upper()[:1] in auto_scored
+                )
+                if not _scan_decided_tb:
+                    if _p_lite_tb and _v_reason_tb:
+                        _tiebreak_win = "verifier"
+                    elif _v_lite_tb and _p_reason_tb:
+                        _tiebreak_win = "primary"
 
             if r_kind == "joke":
                 _ps_rank = {"EXACT_CLASSIC_PUN": 3, "PLAUSIBLE_PUN": 2, "STRETCHED_OR_LITERAL": 1}
@@ -4095,7 +4111,9 @@ class QuizSolver:
                 v_ambig = str(v_res.get("question_type") or "").strip().upper() == "PUN_JOKE_AMBIGUOUS"
                 v_is_g35 = _is_gemini_pro_flash(str(v_mid))
                 p_is_q4 = "qwen4-max" in str(p_mid).lower()
-                if v_strong and p_weak:
+                if _tiebreak_win:
+                    winner_role = _tiebreak_win
+                elif v_strong and p_weak:
                     winner_role = "verifier"
                     tier_override = True
                 elif p_strong and v_weak:
@@ -4130,7 +4148,9 @@ class QuizSolver:
                 v_concrete, _ = _classify_punchline_mechanism(v_res)
                 v_is_g35 = _is_gemini_pro_flash(str(v_mid))
                 p_is_q4 = "qwen4-max" in str(p_mid).lower()
-                if p_scan and not v_scan:
+                if _tiebreak_win and not p_scan and not v_scan:
+                    winner_role = _tiebreak_win
+                elif p_scan and not v_scan:
                     winner_role = "primary"
                     pun_match_win = True
                 elif v_scan and not p_scan:
@@ -7185,6 +7205,7 @@ class QuizSolver:
                 lock_opt_ms=lock_opt_ms,
                 question_no=question_no,
                 is_practice=is_practice,
+                ambiguous_math_symbol=bool(getattr(locals().get("struct"), "ambiguous_math_symbol", False)),
             )
         finally:
             self._release_phase2_inflight(p2_slot_key)
@@ -7267,9 +7288,10 @@ class QuizSolver:
         lock_opt_ms: int | None = None,
         question_no: int | None = None,
         is_practice: bool = False,
+        ambiguous_math_symbol: bool = False,
     ) -> tuple[dict[str, Any], int]:
         complete_ocr = bool((ocr_question or "").strip()) and has_valid_four_options(ocr_options)
-        arithmetic_vision_needed = False
+        arithmetic_vision_needed = bool(ambiguous_math_symbol)
         presolve_en_idioms: list[str] | None = None
         visual_cue_hint = ""
         wordplay_seeds: dict[str, Any] | None = None
