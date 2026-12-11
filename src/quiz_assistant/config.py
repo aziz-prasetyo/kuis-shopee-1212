@@ -987,7 +987,7 @@ def resolve_profile_key(profile_key: str | None = None) -> str:
     key = str(profile_key).strip()
     if key not in MODEL_PROFILES:
         valid = ", ".join(MODEL_PROFILES.keys())
-        raise ValueError(f"Profil kuis tidak valid: {profile_key!r}. Pilihan valid hanya: {valid}")
+        raise ValueError(f"Invalid quiz profile: {profile_key!r}. Valid choices only: {valid}")
     return key
 
 
@@ -1022,13 +1022,13 @@ def load_api_key(allow_interactive: bool = True) -> str:
 
     if not allow_interactive:
         raise RuntimeError(
-            "SUMOPOD_API_KEY tidak ditemukan di environment/.env atau Colab Secrets."
+            "SUMOPOD_API_KEY not found in environment/.env or Colab Secrets."
         )
 
-    print("[AUTH] SUMOPOD_API_KEY belum aktif di .env/env/Colab Secrets. Masukkan manual:", flush=True)
-    entered = getpass("Masukkan SumoPod API Key: ").strip()
+    print("[AUTH] SUMOPOD_API_KEY is not set in .env/env/Colab Secrets. Enter it manually:", flush=True)
+    entered = getpass("Enter SumoPod API Key: ").strip()
     if not entered:
-        raise RuntimeError("SUMOPOD_API_KEY kosong.")
+        raise RuntimeError("SUMOPOD_API_KEY is empty.")
     os.environ["SUMOPOD_API_KEY"] = entered
     return entered
 

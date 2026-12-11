@@ -694,7 +694,7 @@ def extract_partial_stream_answer(content_buf: str, reasoning_buf: str) -> dict[
 
     candidate["confidence_tier"] = "LOW_GUESS"
     candidate["self_confidence"] = TIER_SCORE_MAP["LOW_GUESS"]
-    candidate["reasoning"] = "Waktu hampir habis. Ragu, wajib cek layar!"
+    candidate["reasoning"] = "Time nearly up. Uncertain, must check the screen!"
     candidate["partial_stream"] = True
     candidate.setdefault("question_type", "")
     candidate.setdefault("has_alt_interpretation", False)
@@ -770,7 +770,7 @@ def salvage_early_buffer_commit(
     options: dict[str, str] | None = None,
     require_complete_reason: bool = True,
 ) -> dict[str, Any] | None:
-    """Late-stream commit when partial JSON has 'letter' + high 'tier'/'answer' (and complete 'alasan' before final 0.35s)."""
+    """Late-stream commit when partial JSON has 'letter' + high 'tier'/'answer' (and complete 'reason' before final 0.35s)."""
     c_raw = _strip_markdown_fences(content_buf or "").strip()
     if not c_raw:
         return None
@@ -778,9 +778,9 @@ def salvage_early_buffer_commit(
     if not m_ltr:
         return None
     ltr = m_ltr.group(1).upper()
-    m_alasan = re.search(r'"(?:alasan|reasoning)"\s*:\s*"((?:[^"\\]|\\.)*)"', c_raw)
-    alasan_val = m_alasan.group(1).strip() if m_alasan else ""
-    has_complete_reason = len(alasan_val) >= 12
+    m_reason = re.search(r'"(?:reason|reasoning)"\s*:\s*"((?:[^"\\]|\\.)*)"', c_raw)
+    reason_val = m_reason.group(1).strip() if m_reason else ""
+    has_complete_reason = len(reason_val) >= 12
     if require_complete_reason and not has_complete_reason:
         return None
     m_tier = re.search(r'"(?:confidence_tier|tier)"\s*:\s*"([A-Z_]+)"', c_raw)
@@ -805,8 +805,8 @@ def salvage_early_buffer_commit(
         parsed["text"] = ans_val
         parsed["answer"] = f"{ltr}. {ans_val}"
     if has_complete_reason and not str(parsed.get("reasoning") or "").strip():
-        parsed["reasoning"] = alasan_val
-    if "paling sesuai dengan petunjuk soal" in str(parsed.get("reasoning") or "").lower():
+        parsed["reasoning"] = reason_val
+    if "directly matches the question clue" in str(parsed.get("reasoning") or "").lower():
         parsed["reasoning"] = ""
     if tier_val in TIER_SCORE_MAP:
         parsed["confidence_tier"] = tier_val
@@ -860,7 +860,7 @@ def parse_answer_text(raw_text: str) -> tuple[str, str, str]:
         body = (m.group(2) or "").strip()
         full = f"{letter}. {body}" if body else letter
         return letter, body, full
-    return "", first_line, (first_line or "Tidak terbaca")
+    return "", first_line, (first_line or "Unreadable")
 
 
 def _tier_to_score(tier_raw: Any, default: str = "HIGH_LOGIC") -> tuple[str, int]:
@@ -1066,7 +1066,7 @@ def parse_quiz_response(raw_text: str) -> dict[str, Any]:
         domain = str(parsed_obj.get("domain", "") or "").strip()
         raw_rsn = parsed_obj.get("reasoning")
         if raw_rsn in (None, ""):
-            raw_rsn = parsed_obj.get("alasan", "")
+            raw_rsn = parsed_obj.get("reason", "")
         reasoning = _flatten_reasoning_text(raw_rsn)
         raw_tier = parsed_obj.get("confidence_tier")
         if raw_tier in (None, ""):
@@ -1142,7 +1142,7 @@ def parse_quiz_response(raw_text: str) -> dict[str, Any]:
             m_q = re.search(r'"question"\s*:\s*"((?:[^"\\]|\\.)*)', raw)
             if m_q:
                 question = m_q.group(1).strip()
-            m_r = re.search(r'"(?:reasoning|alasan)"\s*:\s*"((?:[^"\\]|\\.)*)', raw)
+            m_r = re.search(r'"(?:reasoning|reason)"\s*:\s*"((?:[^"\\]|\\.)*)', raw)
             if m_r:
                 reasoning = _flatten_reasoning_text(m_r.group(1))
             m_t = re.search(r'"(?:confidence_tier|tier)"\s*:\s*"([A-Z_]+)"', raw)
@@ -1180,10 +1180,10 @@ def parse_quiz_response(raw_text: str) -> dict[str, Any]:
     backup_letter = _normalize_alt_letter(backup_letter_raw, letter)
     backup_reason = _flatten_reasoning_text(backup_reason_raw)
     if reasoning and re.fullmatch(r"[A-Da-d][\.\)\:\-]?", reasoning.strip()):
-        reasoning = "Respons terpotong sebelum penjelasan lengkap, cek opsi di layar."
+        reasoning = "Response truncated before the full explanation; check the options on screen."
     if letter in options and not body:
         body = options[letter]
-    full = f"{letter}. {body}" if (letter and body) else (letter or body or "Tidak terbaca")
+    full = f"{letter}. {body}" if (letter and body) else (letter or body or "Unreadable")
     return {
         "question": question,
         "options": options,
@@ -2375,7 +2375,7 @@ class SumoPodClient:
                 fb_next = self._fallback_candidate_for(model_id, exc, tried_models)
                 if fb_next and (deadline - time.time()) > 0.9:
                     tag_fb = "NIGHT-TURBO-FALLBACK" if model_id == NIGHT_TURBO_MODEL else "MODEL-FALLBACK"
-                    self._emit_client_warn(tag_fb, f"{model_id} tidak tersedia ({extract_status_code(exc) or type(exc).__name__}) -> fallback ke {fb_next}")
+                    self._emit_client_warn(tag_fb, f"{model_id} unavailable ({extract_status_code(exc) or type(exc).__name__}) -> falling back to {fb_next}")
                     model_id = fb_next
                     tried_models.add(fb_next)
                     fresh_connection = True
@@ -2488,7 +2488,7 @@ class SumoPodClient:
                     tool_payload = (
                         f"{tool_summary}\n\n"
                         "Instruction: Evidence received. Do not deliberate further; emit the Letter-First JSON immediately "
-                        "(keys: letter, answer, tier, alasan, domain). Do not call any tools."
+                        "(keys: letter, answer, tier, reason, domain). Do not call any tools."
                     )
                 else:
                     tool_payload = tool_summary
@@ -2577,7 +2577,7 @@ class SumoPodClient:
                             "role": "user",
                             "content": (
                                 "Previous response was truncated or malformed. Output ONLY the valid Letter-First quiz JSON object "
-                                "immediately with keys: letter, answer, tier, alasan, domain."
+                                "immediately with keys: letter, answer, tier, reason, domain."
                             ),
                         }
                     ]

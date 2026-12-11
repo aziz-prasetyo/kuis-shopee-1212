@@ -608,7 +608,7 @@ def create_app(
                     "cancelled": 0,
                 }
             ), 200
-        return jsonify({"error": "action harus 'stop' atau 'start'"}), 400
+        return jsonify({"error": "action must be 'stop' or 'start'"}), 400
 
     @app.route("/cancel", methods=["POST"])
     def cancel_requests() -> tuple[Any, int]:
@@ -824,7 +824,7 @@ def create_app(
             if phase_b == "FULL_CARD":
                 _emit_route_log(
                     f"[{body.get('decision', 'SOLVED')} | {body.get('payload_mode', 'TEXT-ONLY')}] "
-                    f"{body.get('model', '')} -> JAWABAN: {body.get('answer', '')}",
+                    f"{body.get('model', '')} -> ANSWER: {body.get('answer', '')}",
                     "warn" if body.get("needs_check") else "info",
                 )
             elif phase_b == "QUESTION_ONLY":

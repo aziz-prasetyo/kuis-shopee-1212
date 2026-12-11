@@ -43,7 +43,7 @@ from .ocr_guard import (
     _detect_math_word_risk,
     classify_card_risk,
     classify_non_quiz_screen,
-    clear_blok_soal_ocr_cache,
+    clear_question_block_ocr_cache,
     compute_visual_cache_key,
     detect_card_phase,
     detect_embedded_graphic,
@@ -118,7 +118,7 @@ _QUOTED_TITLE_RE = re.compile(r"[\"'“‘][^\"'”’]{2,60}[\"'”’]")
 _WORK_TITLE_RE = re.compile(
     r"\b(?:lagu|album|film|novel|buku|karya|single|berjudul|judul(?:nya)?|song|titled|movie|series)\s+[A-Z0-9][^\.,;]{1,40}"
 )
-_UNCERTAIN_TITLE_RE = re.compile(r"\b(?:tidak\s+yakin|perlu\s+cek)\b", re.I)
+_UNCERTAIN_TITLE_RE = re.compile(r"\b(?:tidak\s+yakin|perlu\s+cek|not\s+sure|needs\s+a\s+screen\s+check)\b", re.I)
 
 
 def _reasoning_detects_phonetic_pun(reasoning: str) -> bool:
@@ -247,14 +247,14 @@ def _resolve_backup_reason(
     secondary_reasoning: str = "",
     backup_reason: str = "",
 ) -> str:
-    """Guarantee a concise Indonesian explanation for Opsi Cadangan whenever needs_check=True."""
+    """Guarantee a concise English explanation for the backup option whenever needs_check=True."""
     if not needs_check or not alt_letter:
         return ""
     for cand in (secondary_reasoning, backup_reason):
         s = re.sub(r"\s+", " ", str(cand or "")).strip()
         if s and len(s) > 4:
             return s
-    return f"Alternatif ke-2 paling kuat (opsi {alt_letter}) berdasarkan pembandingan A-D."
+    return f"Second-strongest alternative (option {alt_letter}) based on A-D comparison."
 
 
 def _resolve_backup_fields(
@@ -291,8 +291,8 @@ def _resolve_backup_fields(
     # 2. Explicit second-place / model backup letter (!= winner)
     for cand_ltr, src_lbl in (
         (str(sec_letter or "").strip().upper()[:1], "Vote Pembanding"),
-        (p_alt, "Opsi ke-2"),
-        (str(model_backup or "").strip().upper()[:1], "Cadangan AI"),
+        (p_alt, "Option #2"),
+        (str(model_backup or "").strip().upper()[:1], "AI Backup"),
     ):
         if cand_ltr in ("A", "B", "C", "D") and cand_ltr != win:
             return cand_ltr, clean_opts.get(cand_ltr, cand_ltr), src_lbl
@@ -300,10 +300,10 @@ def _resolve_backup_fields(
     # 3. Deterministic fallback runner-up option from options A-D (!= winner)
     for cand_ltr in ("A", "B", "C", "D"):
         if cand_ltr != win and cand_ltr in clean_opts:
-            return cand_ltr, clean_opts[cand_ltr], "Opsi ke-2"
+            return cand_ltr, clean_opts[cand_ltr], "Option #2"
     for cand_ltr in ("A", "B", "C", "D"):
         if cand_ltr != win:
-            return cand_ltr, cand_ltr, "Opsi ke-2"
+            return cand_ltr, cand_ltr, "Option #2"
     return "", "", ""
 
 
@@ -1238,12 +1238,12 @@ def _maybe_apply_phonetic_pun_override(
     out["has_alt_interpretation"] = True
     out["alt_letter"] = lit_ltr
     out["secondary_letter"] = lit_ltr
-    orig_reason_fb = str(fallback_chosen.get("reasoning") or fallback_chosen.get("alasan") or "").strip()
+    orig_reason_fb = str(fallback_chosen.get("reasoning") or "").strip()
     if orig_reason_fb and not out.get("backup_reason"):
         out["backup_reason"] = orig_reason_fb
     out["reasoning"] = (
-        f"Plesetan fonetik dwibahasa: '{auto_info.get('opt_word') or auto_info.get('option_part', '')}' mirip bunyi "
-        f"'{auto_info.get('en_word') or auto_info.get('token', '')}' (/{auto_info.get('phon') or auto_info.get('option_part', '')}/) dalam idiom '{auto_info.get('idiom', '')}'."
+        f"Bilingual phonetic pun: '{auto_info.get('opt_word') or auto_info.get('option_part', '')}' sounds like "
+        f"'{auto_info.get('en_word') or auto_info.get('token', '')}' (/{auto_info.get('phon') or auto_info.get('option_part', '')}/) in the idiom '{auto_info.get('idiom', '')}'."
     )
     return out
 
@@ -1384,7 +1384,7 @@ def _merge_epistemic_fields(
     chosen["alt_letter"] = merged_alt
     chosen["secondary_letter"] = other_letter if disagreed else ""
     if disagreed:
-        sec_r = str(other.get("reasoning") or other.get("alasan") or "").strip()
+        sec_r = str(other.get("reasoning") or "").strip()
         if sec_r:
             chosen["secondary_reasoning"] = sec_r
     return chosen
@@ -1872,7 +1872,7 @@ def extract_ocr_last_resort_answer(
         "question": " ".join(q_lines)[:180],
         "options": options,
         "domain": "-",
-        "reasoning": "Waktu habis tanpa respons model (fallback OCR, wajib cek layar!).",
+        "reasoning": "Timed out without a model response (OCR fallback, must check the screen!).",
         "confidence_tier": "LOW_GUESS",
         "self_confidence": 35,
         "letter": chosen_ltr,
@@ -1888,7 +1888,7 @@ def extract_ocr_last_resort_answer(
 def format_options_line(opts: dict[str, str]) -> str:
     """Format A-D options compactly for logs."""
     if not opts:
-        return "(tidak terdistilasi)"
+        return "(no options distilled)"
     return " | ".join(f"{k}. {opts[k]}" for k in ("A", "B", "C", "D") if k in opts)
 
 
@@ -2252,7 +2252,7 @@ class QuizSolver:
             for entry in self._presolve_cache.values():
                 entry.cancel_all()
             self._presolve_cache.clear()
-        clear_blok_soal_ocr_cache()
+        clear_question_block_ocr_cache()
 
     def _prune_presolve_cache_locked(self, now: float | None = None) -> None:
         ts_now = time.time() if now is None else now
@@ -2624,7 +2624,7 @@ class QuizSolver:
             is_bad_vision_model = ("luna" in mid.lower()) or ("deepseek" in mid.lower()) or (not get_model_caps(mid).vision)
             if payload_mode == "VISION" and is_bad_vision_model:
                 if prof.get("_arithmetic_vision") and "luna" in mid.lower():
-                    mid = "gemini/gemini-3.5-flash-lite"  # arithmetic escalation: lite re-reads BLOK SOAL
+                    mid = "gemini/gemini-3.5-flash-lite"  # arithmetic escalation: lite re-reads the QUESTION BLOCK
                 else:
                     mid = vis_fb_mid or ("claude-haiku-5-5" if "haiku" not in mid.lower() else "gemini/gemini-3.8-flash")
                 spec = get_model_spec(mid)
@@ -3339,7 +3339,7 @@ class QuizSolver:
                 out["secondary_letter"] = sec_letter
                 out["alt_letter"] = sec_letter
                 sec_reason = str(
-                    completed[dissenters[0]].get("reasoning") or completed[dissenters[0]].get("alasan") or ""
+                    completed[dissenters[0]].get("reasoning") or ""
                 ).strip()
                 if sec_reason and not out.get("secondary_reasoning"):
                     out["secondary_reasoning"] = sec_reason
@@ -4658,8 +4658,8 @@ class QuizSolver:
             guard_stop = risky_hard_stop if risky_emerg_launched else zero_result_stop
             if emergency_res is None and p_res is None and v_res is None and (pending or not risky_emerg_launched) and time.time() < guard_stop:
                 print(
-                    f"[ECO-ZERO-GUARD] 0 model selesai di {dual_cutoff - t_start:.2f}s -> "
-                    f"tunggu hingga {guard_stop - t_start:.2f}s",
+                    f"[ECO-ZERO-GUARD] 0 models finished within {dual_cutoff - t_start:.2f}s -> "
+                    f"waiting until {guard_stop - t_start:.2f}s",
                     flush=True,
                 )
                 while emergency_res is None and p_res is None and v_res is None and time.time() < guard_stop:
@@ -4772,7 +4772,7 @@ class QuizSolver:
             if hedge_res is not None and hedge_release_at is not None and now >= hedge_release_at:
                 _abort_branch_b_all()
                 print(
-                    f"[ECO-HEDGE-RELEASE] Hedge {hedge_m} selesai -> lepas cepat ({now - t_start:.2f}s)",
+                    f"[ECO-HEDGE-RELEASE] Hedge {hedge_m} done -> releasing fast ({now - t_start:.2f}s)",
                     flush=True,
                 )
                 return hedge_res, "HEDGE-RESCUE", hedge_launched
@@ -4985,7 +4985,7 @@ class QuizSolver:
                         adapt_prof["bypass_thinking_floor"] = True
                         print(
                             f"[ECO-ADAPTIVE-ESCALATE] {primary_m}={res['letter']} ({tier_p}, alt={bool(res.get('has_alt_interpretation'))}, "
-                            f"t={elapsed_b:.2f}s, sisa {rem_adapt:.2f}s) -> {adapt_m}",
+                            f"t={elapsed_b:.2f}s, remaining {rem_adapt:.2f}s) -> {adapt_m}",
                             flush=True,
                         )
                         try:
@@ -5041,7 +5041,7 @@ class QuizSolver:
                     esc_fresh_sock = True
                 if rem_budget >= verify_min_rem and _usable(esc_m) and esc_m != primary_m:
                     print(
-                        f"[ECO-ESCALATE] {primary_m}={res['letter']} ({tier_p}, sisa {rem_budget:.2f}s) -> {esc_m}",
+                        f"[ECO-ESCALATE] {primary_m}={res['letter']} ({tier_p}, remaining {rem_budget:.2f}s) -> {esc_m}",
                         flush=True,
                     )
                     try:
@@ -5861,7 +5861,7 @@ class QuizSolver:
                 status="FAILED",
                 confidence_tier="LOW_GUESS",
                 option_dependent=True,
-                reasoning="Pre-solve tidak selesai sebelum opsi muncul.",
+                reasoning="Pre-solve did not finish before options appeared.",
                 risk_reason=risk_reason,
                 is_risky=is_risky,
                 decision="FAILED",
@@ -6049,9 +6049,9 @@ class QuizSolver:
             confidence_pct=0,
             needs_check=True,
             reasoning=(
-                "Petunjuk kata permainan siap; menunggu opsi A-D."
+                "Wordplay cues ready; waiting for options A-D."
                 if has_seeds
-                else "Teka-teki/plesetan: menunggu opsi A-D."
+                else "Riddle/pun: waiting for options A-D."
             ),
             llm_ms=int((time.time() - t0) * 1000),
             wordplay_seeds=seeds if has_seeds else {},
@@ -6101,7 +6101,7 @@ class QuizSolver:
                     status="ALREADY_SOLVED",
                     canonical_answer=str(solved_hit.get("text") or solved_hit.get("answer") or ""),
                     confidence_tier="LOW_GUESS",
-                    reasoning="Soal ini sudah dijawab sebelumnya.",
+                    reasoning="This question was already answered earlier.",
                     confidence_pct=0,
                     needs_check=False,
                     decision="SOLVED-DEDUP",
@@ -6115,7 +6115,7 @@ class QuizSolver:
                 profile_key=prof_key,
                 status="SKIPPED_NOISE",
                 confidence_tier="LOW_GUESS",
-                reasoning="Fragmen teks OCR terlalu pendek untuk pre-solve.",
+                reasoning="OCR text fragment too short for pre-solve.",
                 confidence_pct=0,
                 needs_check=True,
                 decision="SKIPPED_NOISE",
@@ -6198,7 +6198,7 @@ class QuizSolver:
                         status="DEFERRED_OPTION_DEPENDENT",
                         confidence_tier="LOW_GUESS",
                         option_dependent=True,
-                        reasoning="Pertanyaan memerlukan membaca opsi A-D terlebih dahulu.",
+                        reasoning="The question requires reading options A-D first.",
                         confidence_pct=0,
                         needs_check=True,
                         decision="SKIPPED_OPTION_DEPENDENT",
@@ -6227,7 +6227,7 @@ class QuizSolver:
                         option_dependent=True,
                         is_risky=True,
                         risk_reason=q_risk_reason,
-                        reasoning="Teka-teki/plesetan memerlukan membaca opsi A-D terlebih dahulu.",
+                        reasoning="The riddle/pun requires reading options A-D first.",
                         confidence_pct=0,
                         needs_check=True,
                         decision="SKIPPED_RIDDLE",
@@ -6329,7 +6329,7 @@ class QuizSolver:
                     option_dependent=True,
                     is_risky=True,
                     risk_reason=q_risk_reason,
-                    reasoning="Teka-teki/plesetan: menunggu opsi A-D.",
+                    reasoning="Riddle/pun: waiting for options A-D.",
                     confidence_pct=0,
                     needs_check=True,
                     decision="SEEDS-PREWARM",
@@ -6346,7 +6346,7 @@ class QuizSolver:
                     profile_key=prof_key,
                     status="IN_FLIGHT",
                     confidence_tier="MODERATE_UNCERTAIN",
-                    reasoning="Prediksi sedang diproses di latar belakang...",
+                    reasoning="Prediction is being processed in the background...",
                     confidence_pct=0,
                     needs_check=True,
                     decision="IN_FLIGHT",
@@ -6359,7 +6359,7 @@ class QuizSolver:
             profile_key=prof_key,
             status="IN_FLIGHT",
             confidence_tier="MODERATE_UNCERTAIN",
-            reasoning="Prediksi sedang diproses di latar belakang...",
+            reasoning="Prediction is being processed in the background...",
             confidence_pct=0,
             needs_check=True,
             decision="IN_FLIGHT",
@@ -6400,7 +6400,7 @@ class QuizSolver:
 
         if source == "auto" and phase_img is not None and is_answer_reveal_visual(phase_img):
             reveal_ms = int((time.time() - t_start) * 1000)
-            print(f"[SKIP-0KUOTA] Layar Kunci Jawaban visual terdeteksi (ANSWER_REVEAL | Pre-OCR {reveal_ms}ms)", flush=True)
+            print(f"[SKIP-0KUOTA] Answer-reveal screen detected (ANSWER_REVEAL | Pre-OCR {reveal_ms}ms)", flush=True)
             return {
                 "phase": "ANSWER_REVEAL",
                 "skip": True,
@@ -6499,7 +6499,7 @@ class QuizSolver:
                 if session_phase == "PRE_QUIZ_LOBBY"
                 else "Quiz session finished."
             )
-            print(f"[SKIP-0KUOTA] {session_phase} terdeteksi (Guard {ocr_ms}ms)", flush=True)
+            print(f"[SKIP-0KUOTA] {session_phase} detected (Guard {ocr_ms}ms)", flush=True)
             out_sess = {
                 "phase": session_phase,
                 "skip": True,
@@ -6519,7 +6519,7 @@ class QuizSolver:
             is_answer_reveal_card(None, raw_text_for_reveal)
             or (phase_img is not None and run_local_ocr_guard is _DEFAULT_RUN_LOCAL_OCR_GUARD and is_answer_reveal_visual(phase_img))
         ):
-            print(f"[SKIP-0KUOTA] Layar Kunci Jawaban terdeteksi (ANSWER_REVEAL | Guard {ocr_ms}ms)", flush=True)
+            print(f"[SKIP-0KUOTA] Answer-reveal screen detected (ANSWER_REVEAL | Guard {ocr_ms}ms)", flush=True)
             out_rev = {
                 "phase": "ANSWER_REVEAL",
                 "skip": True,
@@ -6540,7 +6540,7 @@ class QuizSolver:
         card_phase = detect_card_phase(ocr_meta, phase_img)
 
         if source == "auto" and is_spectator and effective_stop_on_spectator:
-            print(f"[SKIP-0KUOTA] Mode Penonton dihentikan (Guard {ocr_ms}ms)", flush=True)
+            print(f"[SKIP-0KUOTA] Spectator Mode stopped (Guard {ocr_ms}ms)", flush=True)
             self._emit_event("state", {"phase": "SPECTATOR_PAUSED", "spectator": True, "question_no": question_no, "night_turbo": self.is_night_turbo()})
             return {
                 "phase": "NOT_QUIZ",
@@ -6558,7 +6558,7 @@ class QuizSolver:
             }, 200
 
         if card_phase == "READY_NO_QUESTION" and source == "auto":
-            print(f"[SKIP-0KUOTA] Kartu siap-siap tanpa teks pertanyaan (READY_NO_QUESTION | Guard {ocr_ms}ms)", flush=True)
+            print(f"[SKIP-0KUOTA] Getting-ready card without question text (READY_NO_QUESTION | Guard {ocr_ms}ms)", flush=True)
             self._emit_event("state", {"phase": "READY_NO_QUESTION", "spectator": is_spectator, "question_no": question_no, "night_turbo": self.is_night_turbo()})
             return {
                 "phase": "READY_NO_QUESTION",
@@ -6624,7 +6624,7 @@ class QuizSolver:
                     "spectator_stopped": bool(effective_stop_on_spectator),
                     "question_key": ps_key_em,
                     "question": clean_q,
-                    "reasoning": "Soal visual/emoji menunggu opsi A-D untuk Vision.",
+                    "reasoning": "Visual/emoji question waiting for options A-D for Vision.",
                     "confidence_pct": 0,
                     "needs_check": True,
                     "ocr_ms": ocr_ms,
@@ -6706,7 +6706,7 @@ class QuizSolver:
                     "ignored": True,
                     "spectator": False,
                     "speak_tts": False,
-                    "reason": "Fragmen teks OCR terlalu pendek",
+                    "reason": "OCR text fragment too short",
                     "stats": self.get_stats_snapshot(prof_key),
                 }, 200
             if pre_res.status == "CANCELLED":
@@ -6759,7 +6759,7 @@ class QuizSolver:
 
         if source == "auto":
             if card_phase == "NOT_QUIZ" or is_non_quiz or (has_tesseract() and guard_len < 12 and card_phase != "FULL_CARD"):
-                print(f"[SKIP-0KUOTA] Layar Lobby/Non-Soal (Guard {ocr_ms}ms)", flush=True)
+                print(f"[SKIP-0KUOTA] Lobby/non-question screen (Guard {ocr_ms}ms)", flush=True)
                 return {
                     "phase": "NOT_QUIZ",
                     "speak_tts": False,
@@ -6874,14 +6874,14 @@ class QuizSolver:
         if timeout_sec < 0.65 or get_model_caps("claude-haiku-5-5").disabled:
             return False, None
         tie_prompt = (
-            f"Soal: {question}\n"
-            f"Opsi: {format_options_line(options)}\n"
-            f"Kandidat harfiah: {literal_letter}. {options.get(literal_letter, '')}\n"
-            f"Kandidat pun fonetik: {pun_letter}. {options.get(pun_letter, '')} "
-            f"(cocok bunyi '{pun_hit.get('token')}' ~ '{pun_hit.get('option_part')}' dari '{pun_hit.get('idiom')}').\n"
-            'Apakah kandidat pun fonetik benar-benar plesetan Indonesia/dwibahasa yang valid? Jawab JSON saja: '
-            '{"prefer_pun": true|false, "letter": "A|B|C|D", "alasan": "<1 kalimat Indonesia>", '
-            '"backup_letter": "A|B|C|D", "backup_reason": "<1 kalimat Indonesia>"}'
+            f"Question: {question}\n"
+            f"Options: {format_options_line(options)}\n"
+            f"Literal candidate: {literal_letter}. {options.get(literal_letter, '')}\n"
+            f"Phonetic-pun candidate: {pun_letter}. {options.get(pun_letter, '')} "
+            f"(sound match '{pun_hit.get('token')}' ~ '{pun_hit.get('option_part')}' from '{pun_hit.get('idiom')}').\n"
+            'Is the phonetic-pun candidate a genuinely valid Indonesian/bilingual pun? Reply with JSON only: '
+            '{"prefer_pun": true|false, "letter": "A|B|C|D", "reason": "<1 English sentence>", '
+            '"backup_letter": "A|B|C|D", "backup_reason": "<1 English sentence>"}'
         )
         try:
             tie_res = self.client.complete_quiz(
@@ -7088,8 +7088,8 @@ class QuizSolver:
                                 f"{lang.upper()}->TTS:{tts_lang.upper()}] {payload_match['model']} "
                                 f"(total {total_dt:.2f}d | Guard {ocr_ms}ms + LLM 0ms | via={ps_match.matched_via} {ps_match.top_score:.2f} q={ps_q_sim:.2f})\n"
                                 f"  Q: {ocr_question}\n"
-                                f"  Opsi: {format_options_line(ocr_options)}\n"
-                                f"  -> JAWABAN: {full_ans}",
+                                f"  Options: {format_options_line(ocr_options)}\n"
+                                f"  -> ANSWER: {full_ans}",
                                 flush=True,
                             )
                             self._release_phase2_inflight(p2_slot_key, payload_match, 200)
@@ -7144,7 +7144,7 @@ class QuizSolver:
                             presolve_reason=_amb_reason,
                         ):
                             arithmetic_vision_needed = True
-                            print("[ARITHMETIC-VISION] Phase-1 PRESOLVE implausible (ambiguous_match) -> BLOK SOAL Vision escalation", flush=True)
+                            print("[ARITHMETIC-VISION] Phase-1 PRESOLVE implausible (ambiguous_match) -> QUESTION BLOCK Vision escalation", flush=True)
                         if canon_reason == "cache_miss":
                             print(f"[PHASE2-FALLBACK] reason=cache_miss (best_sim={ps_q_sim:.2f})", flush=True)
                         else:
@@ -7281,7 +7281,7 @@ class QuizSolver:
                         full_card_vis.save(v_buf, format="JPEG", quality=92, subsampling=0)
                         img_bytes = v_buf.getvalue()
                         if arithmetic_vision_needed:
-                            # Pass the cropped BLOK SOAL (question band) so Vision reads operators directly.
+                            # Pass the cropped QUESTION BLOCK (question band) so Vision reads operators directly.
                             _fcw, _fch = full_card_vis.size
                             _blok = full_card_vis.crop(
                                 (0, int(_fch * 0.08), _fcw, max(int(_fch * 0.08) + 8, int(_fch * 0.48)))
@@ -7304,7 +7304,7 @@ class QuizSolver:
             and is_spectator
             and (self.is_spectator_stopped() if stop_on_spectator is None else bool(stop_on_spectator))
         ):
-            print("[SKIP-0KUOTA] Mode Penonton dihentikan sebelum panggilan LLM", flush=True)
+            print("[SKIP-0KUOTA] Spectator Mode stopped before LLM call", flush=True)
             return {
                 "phase": "NOT_QUIZ",
                 "skip": True,
@@ -7328,14 +7328,14 @@ class QuizSolver:
             prof = {**prof, "_arithmetic_vision": True}
         if prof.get("_night_turbo_fallback"):
             print(
-                f"[NIGHT-TURBO-FALLBACK] {NIGHT_TURBO_MODEL} tidak tersedia -> fallback {prof['primary_model']}",
+                f"[NIGHT-TURBO-FALLBACK] {NIGHT_TURBO_MODEL} unavailable -> falling back to {prof['primary_model']}",
                 flush=True,
             )
             self._emit_event(
                 "state",
                 {
                     "night_turbo": self.is_night_turbo(),
-                    "night_turbo_warning": f"{NIGHT_TURBO_MODEL} tidak tersedia, dialihkan ke {prof['primary_model']}",
+                    "night_turbo_warning": f"{NIGHT_TURBO_MODEL} unavailable, switched to {prof['primary_model']}",
                 },
             )
         routing = prof.get("routing")
@@ -7395,13 +7395,13 @@ class QuizSolver:
                     ),
                 )
             else:
-                raise ValueError(f"Routing profil tidak didukung: {routing!r}")
+                raise ValueError(f"Unsupported quiz routing: {routing!r}")
         finally:
             self._unregister_inflight_handle(req_handle)
 
         if req_handle.cancel_event.is_set():
             total_dt = time.time() - t_start
-            print(f"[CANCEL-PHASE2] Request dibatalkan sebelum selesai ({total_dt:.2f}d)", flush=True)
+            print(f"[CANCEL-PHASE2] Request cancelled before completion ({total_dt:.2f}s)", flush=True)
             return {
                 "phase": "NOT_QUIZ",
                 "speak_tts": False,
@@ -7416,7 +7416,7 @@ class QuizSolver:
         # Zero-Option Vision Safety Net: if Vision sees no options A-D during auto Phase 1, downgrade cleanly to QUESTION_ONLY
         if source == "auto" and payload_mode == "VISION" and result is not None:
             no_opts_re = re.compile(
-                r"belum\s+tampil|tidak\s+(?:menampilkan|ada)\s+opsi|opsi.{0,20}(?:kosong|tidak\s+terlihat|belum\s+muncul)",
+                r"belum\s+tampil|tidak\s+(?:menampilkan|ada)\s+opsi|opsi.{0,20}(?:kosong|tidak\s+terlihat|belum\s+muncul)|not\s+(?:yet\s+)?(?:shown|displayed|visible)|no\s+options|cannot\s+see\s+(?:the\s+)?options",
                 re.I,
             )
             vision_opts = result.get("options") if isinstance(result.get("options"), dict) else {}
@@ -7451,7 +7451,7 @@ class QuizSolver:
                     "stats": self.get_stats_snapshot(prof_key),
                 }, 200
 
-        # Arithmetic-mismatch (b): TEXT-ONLY Phase-2 signalled mismatch -> re-read BLOK SOAL via lite Vision.
+        # Arithmetic-mismatch (b): TEXT-ONLY Phase-2 signalled mismatch -> re-read the QUESTION BLOCK via lite Vision.
         if (
             payload_mode == "TEXT-ONLY"
             and result is not None
@@ -7489,7 +7489,7 @@ class QuizSolver:
                     "stream": True,
                     "use_json_schema": bool(prof.get("use_json_schema", False)),
                 }
-                print("[ARITHMETIC-VISION] Phase-2 text mismatch -> BLOK SOAL Vision (gemini/gemini-3.5-flash-lite)", flush=True)
+                print("[ARITHMETIC-VISION] Phase-2 text mismatch -> QUESTION BLOCK Vision (gemini/gemini-3.5-flash-lite)", flush=True)
                 _vis_res = self.client.complete_quiz(
                     model_id="gemini/gemini-3.5-flash-lite",
                     img_bytes=_vis_bytes,
@@ -7562,7 +7562,7 @@ class QuizSolver:
         sec_letter = str(result.get("secondary_letter") or "").strip().upper()[:1]
         reasoning = str(result.get("reasoning") or "").strip()
         if reasoning and re.fullmatch(r"[A-Da-d][\.\)\:\-]?", reasoning):
-            reasoning = "Respons terpotong sebelum penjelasan lengkap, cek opsi di layar."
+            reasoning = "Response truncated before the full explanation; check the options on screen."
         letter = result["letter"]
         body = str(result.get("text") or "").strip()
         if letter in options and str(options[letter] or "").strip():
@@ -7577,22 +7577,22 @@ class QuizSolver:
         if (
             not reasoning
             or reasoning in ("-", "\u2014", "--", "n/a", "null")
-            or "paling sesuai dengan petunjuk soal" in reasoning.lower()
+            or "directly matches the question clue" in reasoning.lower()
         ):
             r_idioms = [str(x).strip() for x in (result.get("idioms") or []) if str(x).strip()]
             r_en_map = result.get("option_en_map") if isinstance(result.get("option_en_map"), dict) else {}
             if math_res is not None and math_res.verified_letter == letter:
-                reasoning = f"Hasil hitungan {math_res.formula} tepat menghasilkan {body or letter}."
+                reasoning = f"The calculation {math_res.formula} yields exactly {body or letter}."
             elif cipher_res is not None and cipher_res.verified_letter == letter:
                 reasoning = f"Aturan sandi {cipher_res.method} membentuk '{body or letter}'."
             elif r_idioms:
-                reasoning = f"Cocok dengan makna/bunyi '{r_idioms[0]}' terhadap opsi {letter} ({body or letter})."
+                reasoning = f"Matches the meaning/sound of '{r_idioms[0]}' for option {letter} ({body or letter})."
             elif letter in r_en_map and r_en_map.get(letter):
-                reasoning = f"Terjemahan '{r_en_map[letter]}' pada opsi {letter} cocok dengan predikat soal."
+                reasoning = f"The translation '{r_en_map[letter]}' for option {letter} matches the question predicate."
             elif body:
-                reasoning = f"Opsi {letter} ({body}) cocok langsung dengan fakta inti pertanyaan."
+                reasoning = f"Option {letter} ({body}) directly matches the core facts of the question."
             else:
-                reasoning = f"Opsi {letter} dipilih berdasarkan kecocokan fakta dan opsi layar."
+                reasoning = f"Option {letter} was chosen based on the fit between the facts and the on-screen options."
 
         # Bidirectional Deterministic Phonetic Rescue Against Literal Metaphor Decoys
         r_kind_cur = _riddle_kind(risk_reason)
@@ -7641,8 +7641,8 @@ class QuizSolver:
             letter = cand_p_ltr
             body = options.get(cand_p_ltr, body)
             reasoning = (
-                f"Plesetan fonetik cocok tepat ({cand_p_hit.get('token')} ~ {cand_p_hit.get('option_part')}) "
-                f"dari ungkapan '{cand_p_hit.get('idiom')}'."
+                f"Exact phonetic pun match ({cand_p_hit.get('token')} ~ {cand_p_hit.get('option_part')}) "
+                f"from the expression '{cand_p_hit.get('idiom')}'."
             )
             result["letter"] = cand_p_ltr
             result["text"] = body
@@ -7651,7 +7651,7 @@ class QuizSolver:
             result["alt_letter"] = orig_w
             raw_alt = orig_w
             has_alt = True
-            result["backup_reason"] = orig_reason or f"Opsi {orig_w} merupakan alternatif harfiah awal."
+            result["backup_reason"] = orig_reason or f"Option {orig_w} was the initial literal alternative."
             result["pun_match_win"] = True
             result["deterministic_pun_promoted"] = True
             deterministic_pun_promoted = True
@@ -7695,7 +7695,7 @@ class QuizSolver:
                 raw_alt = orig_w
                 has_alt = True
                 result["backup_reason"] = str(
-                    tie_res.get("backup_reason") or f"Opsi {orig_w} merupakan alternatif harfiah."
+                    tie_res.get("backup_reason") or f"Option {orig_w} is the literal alternative."
                 )
                 result["pun_match_win"] = True
                 pun_confirmed = True
@@ -7710,8 +7710,8 @@ class QuizSolver:
                 letter = cand_p_ltr
                 body = options.get(cand_p_ltr, body)
                 reasoning = (
-                    f"Plesetan fonetik cocok kuat ({cand_p_hit.get('token')} ~ {cand_p_hit.get('option_part')}) "
-                    f"dari ungkapan '{cand_p_hit.get('idiom')}'."
+                    f"Strong phonetic pun match ({cand_p_hit.get('token')} ~ {cand_p_hit.get('option_part')}) "
+                    f"from the expression '{cand_p_hit.get('idiom')}'."
                 )
                 result["letter"] = cand_p_ltr
                 result["text"] = body
@@ -7720,7 +7720,7 @@ class QuizSolver:
                 result["alt_letter"] = orig_w
                 raw_alt = orig_w
                 has_alt = True
-                result["backup_reason"] = orig_reason or f"Opsi {orig_w} merupakan alternatif harfiah awal."
+                result["backup_reason"] = orig_reason or f"Option {orig_w} was the initial literal alternative."
                 result["pun_match_win"] = True
                 result["deterministic_pun_promoted"] = True
                 deterministic_pun_promoted = True
@@ -7734,7 +7734,7 @@ class QuizSolver:
             if (not promoted) and (not deterministic_pun_promoted) and not result.get("backup_letter"):
                 result["backup_letter"] = cand_p_ltr
                 result["backup_reason"] = (
-                    f"Kemungkinan plesetan bunyi '{cand_p_hit.get('token')}' -> '{cand_p_hit.get('option_part')}'."
+                    f"Possible sound pun '{cand_p_hit.get('token')}' -> '{cand_p_hit.get('option_part')}'."
                 )
 
         full_ans = f"{letter}. {body}" if (letter and body) else (result.get("answer") or letter)
@@ -7887,15 +7887,15 @@ class QuizSolver:
         ocr_tag = " + OCR-Fallback" if result.get("ocr_fallback") else ""
         votes_tag = f" | votes={payload_out['votes_str']}" if payload_out["votes_str"] else ""
         alt_tag = f" | Alt: {final_alt}" if final_alt else ""
-        check_tag = f" [PERLU CEK{alt_tag}]" if needs_check else ""
+        check_tag = f" [NEEDS CHECK{alt_tag}]" if needs_check else ""
         type_tag = f" type={qtype}" if qtype else ""
         print(
             f"[{decision} | {payload_mode} | Conf {conf_pct}% ({conf_detail}) | {lang.upper()}->TTS:{tts_lang.upper()}]{check_tag} "
             f"{result['model']} (total {total_dt:.2f}d | Guard {ocr_ms}ms + LLM {llm_ms}ms | think={payload_out['thoughts']}{type_tag}{web_tag}{ocr_tag}{votes_tag})\n"
-            f"  Q ({domain}): {question or '(tidak terekstrak)'}\n"
-            f"  Opsi: {format_options_line(options)}\n"
-            f"  Alasan: {reasoning or '-'}\n"
-            f"  -> JAWABAN: {full_ans}",
+            f"  Q ({domain}): {question or '(not extracted)'}\n"
+            f"  Options: {format_options_line(options)}\n"
+            f"  Reason: {reasoning or '-'}\n"
+            f"  -> ANSWER: {full_ans}",
             flush=True,
         )
 

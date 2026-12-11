@@ -1489,13 +1489,13 @@ _BLOK_SOAL_OCR_CACHE: list[dict[str, Any]] = []
 _BLOK_SOAL_CACHE_LOCK = threading.Lock()
 
 
-def clear_blok_soal_ocr_cache() -> None:
+def clear_question_block_ocr_cache() -> None:
     """Clear Phase-1 BLOK SOAL grayscale reuse cache (used in tests and resets)."""
     with _BLOK_SOAL_CACHE_LOCK:
         _BLOK_SOAL_OCR_CACHE.clear()
 
 
-def _cache_blok_soal_ocr(
+def _cache_question_block_ocr(
     card_rgb: Image.Image,
     card_mode: str,
     raw_q_txt: str,
@@ -1530,7 +1530,7 @@ def _cache_blok_soal_ocr(
             del _BLOK_SOAL_OCR_CACHE[: len(_BLOK_SOAL_OCR_CACHE) - _BLOK_SOAL_CACHE_MAX]
 
 
-def _lookup_reusable_blok_soal_ocr(
+def _lookup_reusable_question_block_ocr(
     card_rgb: Image.Image,
     card_mode: str,
     q_box: tuple[int, int, int, int],
@@ -2228,7 +2228,7 @@ def extract_structured_card_ocr(
             b2_y2 = opt_boxes["D"][3]
             b2_crop = card_rgb.crop((b2_x1, b2_y1, b2_x2, b2_y2))
 
-            reused_q_txt, reused_q_mad = _lookup_reusable_blok_soal_ocr(card_rgb, card_mode, q_box)
+            reused_q_txt, reused_q_mad = _lookup_reusable_question_block_ocr(card_rgb, card_mode, q_box)
             q_reused = False
             tasks: list[tuple[Image.Image, int]] = []
             task_slots: list[str] = []
@@ -2350,7 +2350,7 @@ def extract_structured_card_ocr(
 
             emb_graphic = detect_embedded_graphic(card_rgb, q_box, question_text=q_txt)
             if (not q_reused) and (not is_non_quiz) and (not session_phase) and len(q_txt) >= 12:
-                _cache_blok_soal_ocr(card_rgb, card_mode, raw_q_txt, q_txt)
+                _cache_question_block_ocr(card_rgb, card_mode, raw_q_txt, q_txt)
             return StructuredCardOCR(
                 question=q_txt,
                 options=opts,
@@ -2409,7 +2409,7 @@ def extract_structured_card_ocr(
         q_box_fb = (int(cw * 0.06), int(ch * 0.14), int(cw * 0.94), int(ch * 0.40))
         emb_graphic_fb = detect_embedded_graphic(card_rgb, q_box_fb, question_text=q_fb)
         if (not is_non_quiz) and (not fb_phase) and len(q_fb) >= 12 and len(opts_fb) < 2:
-            _cache_blok_soal_ocr(card_rgb, card_mode, q_fb, q_fb)
+            _cache_question_block_ocr(card_rgb, card_mode, q_fb, q_fb)
         return StructuredCardOCR(
             question=q_fb,
             options=opts_fb,

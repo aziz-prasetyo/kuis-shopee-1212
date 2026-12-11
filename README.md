@@ -7,7 +7,7 @@ Live quiz assistant for **Kuis Shopee 12.12**, powered by **SumoPod Multi-Model 
 ## Architecture Highlights
 
 - **Strict 2-Profile Design (`eco_smart` | `pay_to_win`):**
-  - **`eco_smart` (Default — Murah, Cepat, & Tepat):** Text-First (`Soal + A-D`) with auto-Vision fallback when OCR is incomplete or graphics are detected, `2.6s` stall hedge (`0.5s` grace release), smart `3.6s` non-riddle early release, and `7.1s` zero-result cutoff guard.
+  - **`eco_smart` (Default — Cheap, Fast, & Accurate):** Text-First (`Question + A-D`) with auto-Vision fallback when OCR is incomplete or graphics are detected, `2.6s` stall hedge (`0.5s` grace release), smart `3.6s` non-riddle early release, and `7.1s` zero-result cutoff guard.
   - **`pay_to_win` (D-Day 3-Vendor: G3.5-Flash + GPT-5.6-Luna + Qwen4-Max):** Concurrent 3-provider Tri-Ensemble (`qwen4-max` Alibaba arbiter + `G3.5-Flash` Google + `GPT-5.6-Luna` OpenAI with `G3.1L`/`gpt-4o` Vision fallback) with Smart Arbiter Escalation, symmetric `3.6s` stall backup, `5.8s` split 0-byte cutoff, and 2-of-3 early lock.
 - **Epistemic Confidence Calibration & Zero-Leakage Reasoning:** Compact Reason-First JSON schema (`reasoning`, `letter`, `text`, `confidence_tier`, `domain`, `question_type`, `has_alt_interpretation`, `alt_letter`) with `temperature=0.0`, anti-irony confidence caps on riddles/puns (`<= 64%–72%`, `needs_check=True`), `alt_letter` surfacing, and `CONFIDENCE CALIBRATION AUDIT` scoreboard reporting.
 - **Zero-`ERR` Recovery & Isolated Capabilities (`MODEL_CAPS`):** 2-Block Structural Card OCR (`QUESTION_BOX` + `OPTION_BOXES[A..D]`), `min_max_tokens=1024` floor on default-thinking models, `STREAM-PARTIAL` reasoning extraction, and per-model HTTP 400 degradation.

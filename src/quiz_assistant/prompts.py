@@ -48,7 +48,7 @@ QUIZ_JSON_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
         "letter": {"type": "string", "enum": ["A", "B", "C", "D"]},
-        "alasan": {"type": "string"},
+        "reason": {"type": "string"},
         "answer": {"type": "string"},
         "tier": {"type": "string", "enum": CONFIDENCE_TIERS},
         "domain": {"type": "string", "enum": DOMAIN_ENUM},
@@ -60,7 +60,7 @@ QUIZ_JSON_SCHEMA: dict[str, Any] = {
     },
     "required": [
         "letter",
-        "alasan",
+        "reason",
         "answer",
         "tier",
         "domain",
@@ -162,72 +162,72 @@ WEB_SEARCH_TOOL: dict[str, Any] = {
 }
 
 USER_VISION_PROMPT = (
-    "Baca soal serta opsi A-D secara teliti, hitung/verifikasi secara mental, "
-    "lalu keluarkan JSON Letter-First ringkas dengan 'alasan' Bahasa Indonesia maks 12 kata "
-    "(letter, answer, tier, alasan, domain, question_type, has_alt_interpretation, alt_letter, backup_letter, backup_reason) "
-    "tanpa menyalin ulang soal/opsi."
+    "Read the question and options A-D carefully, compute/verify mentally, "
+    "then output compact Letter-First JSON with 'reason' in concise English (max 12 words) "
+    "(letter, answer, tier, reason, domain, question_type, has_alt_interpretation, alt_letter, backup_letter, backup_reason) "
+    "without copying the question/options."
 )
 
 RIDDLE_STATE_USER_ADDENDUM = (
-    "[Catatan Kondisi Fisik Langsung: Evaluasi keadaan fisik saat ini terlebih dahulu bila tidak ada "
-    "durasi waktu lanjutan yang disebutkan; bila opsi lain mengasumsikan kondisi lanjutan/habis, "
-    "set question_type='PUN_JOKE_AMBIGUOUS' dan taruh huruf alternatifnya di alt_letter dengan has_alt_interpretation=true.]"
+    "[Direct Physical-State Note: Evaluate the current physical state first when no follow-up duration is stated; "
+    "if another option assumes a continuing/depleted state, "
+    "set question_type='PUN_JOKE_AMBIGUOUS' and put the alternative letter in alt_letter with has_alt_interpretation=true.]"
 )
 
 RIDDLE_PUN_USER_ADDENDUM = (
-    "[Audit Plesetan Dwibahasa & Aksi A-D (pikir <=75 kata):]\n"
-    "1) Keluarkan DULU: letter, confidence_tier, alasan (<=12 kata Bahasa Indonesia) secepatnya.\n"
-    "2) Cek 3 mekanisme plesetan nyata (DILARANG menyalin opsi Indonesia ke idioms & DILARANG mengarang plesetan palsu): "
-    "(a) Forward idiom EN ~ opsi ID; (b) Reverse 'a '/'an '+EN opsi ~ sinonim sifat ID; "
-    "(c) _CHECK_ACTION_PUN: plesetan bunyi 1-hop frasa aksi/sifat sehari-hari Indonesia ~ opsi A-D.\n"
-    "3) Isi ringkas: letter, tier, alasan, id_syn (<=3 sinonim sifat), idioms (<=3 idiom EN murni), "
-    "en_opts (A-D Inggris singkat), pun_dir (forward|reverse|action_pun|double|literal), "
+    "[Bilingual Pun & Action Audit A-D (think <=75 words):]\n"
+    "1) Emit FIRST: letter, confidence_tier, reason (<=12 words in English) as fast as possible.\n"
+    "2) Check 3 real pun mechanisms (NEVER copy Indonesian options into idioms & NEVER invent fake puns): "
+    "(a) Forward EN idiom ~ ID option; (b) Reverse 'a '/'an '+EN option ~ ID trait synonym; "
+    "(c) _CHECK_ACTION_PUN: 1-hop sound-alike pun from an everyday Indonesian action/attribute phrase ~ options A-D.\n"
+    "3) Fill compactly: letter, tier, reason, id_syn (<=3 trait synonyms), idioms (<=3 pure EN idioms), "
+    "en_opts (brief English A-D), pun_dir (forward|reverse|action_pun|double|literal), "
     "is_literal_metaphor, punchline_strength (EXACT_CLASSIC_PUN|PLAUSIBLE_PUN|STRETCHED_OR_LITERAL), "
-    "question_type='PUN_JOKE_AMBIGUOUS', backup_letter (!=letter), backup_reason (<=10 kata)."
+    "question_type='PUN_JOKE_AMBIGUOUS', backup_letter (!=letter), backup_reason (<=10 words)."
 )
 
 RIDDLE_JOKE_USER_ADDENDUM = (
-    "[Audit Receh Dwibahasa & Aksi A-D (pikir <=75 kata):]\n"
-    "1) Keluarkan DULU: letter, confidence_tier, alasan (<=12 kata Bahasa Indonesia).\n"
-    "2) Uji pengucapan keras KEDUA arah (idiom EN ~ opsi ID, DAN 'a '/'an '+EN opsi ~ sinonim sifat ID), "
-    "_CHECK_ACTION_PUN (plesetan bunyi frasa aksi/sifat sehari-hari ID ~ opsi), serta makna ganda/komponen harfiah; DILARANG mengarang plesetan palsu.\n"
-    "3) Isi ringkas: letter, tier, alasan, id_syn (<=3 sinonim sifat), idioms (<=3 idiom EN murni), "
-    "en_opts (A-D Inggris singkat), pun_dir (forward|reverse|action_pun|double|literal), "
+    "[Bilingual Joke & Action Audit A-D (think <=75 words):]\n"
+    "1) Emit FIRST: letter, confidence_tier, reason (<=12 words in English).\n"
+    "2) Test pronunciation aloud in BOTH directions (EN idiom ~ ID option, AND 'a '/'an '+EN option ~ ID trait synonym), "
+    "_CHECK_ACTION_PUN (sound-alike pun from an everyday ID action/attribute phrase ~ option), plus double meaning/literalized components; NEVER invent fake puns.\n"
+    "3) Fill compactly: letter, tier, reason, id_syn (<=3 trait synonyms), idioms (<=3 pure EN idioms), "
+    "en_opts (brief English A-D), pun_dir (forward|reverse|action_pun|double|literal), "
     "is_literal_metaphor, punchline_strength (EXACT_CLASSIC_PUN|PLAUSIBLE_PUN|STRETCHED_OR_LITERAL), "
-    "question_type='PUN_JOKE_AMBIGUOUS', backup_letter (!=letter), backup_reason (<=10 kata)."
+    "question_type='PUN_JOKE_AMBIGUOUS', backup_letter (!=letter), backup_reason (<=10 words)."
 )
 
 EMOJI_VISUAL_ADDENDUM = (
-    "[Aturan Teka-Teki Emoji/Visual]: Baca SEMUA emoji dari kiri ke kanan secara cermat (ikon objek, ekspresi, aksi, latar, tempat); "
-    "rangkai makna visual atau plot yang terbentuk lalu petakan ke judul/istilah paling tepat pada opsi A-D tanpa menebak acak."
+    "[Emoji/Visual Riddle Rule]: Read ALL emojis carefully left to right (object icons, expressions, actions, background, place); "
+    "assemble the visual meaning or plot that forms, then map it to the best-fitting title/term among options A-D without random guessing."
 )
 
 LYRIC_TRANSLATION_ADDENDUM = (
-    "[Protokol Lirik Terjemahan Anti-Halusinasi]: 1) Terjemahkan balik kutipan lirik secara mental ke teks asli Indonesia/Inggris "
-    "(uji padanan harfiah maupun puitis); 2) Cocokkan HANYA dengan lagu hits nyata milik tiap opsi A-D. DILARANG keras mengarang judul lagu fiktif; "
-    "3) Verifikasi pasangan tepat penyanyi dan judul lagu sebelum memilih, dan isi backup_letter + backup_reason jika masih ragu."
+    "[Anti-Hallucination Lyric-Translation Protocol]: 1) Translate the lyric quote back mentally to its original Indonesian/English text "
+    "(test literal and poetic equivalents); 2) Match ONLY against real hit songs owned by each option A-D. NEVER invent fictional song titles; "
+    "3) Verify the exact singer-and-title pairing before choosing, and fill backup_letter + backup_reason if still unsure."
 )
 
 STRING_COUNT_PUZZLE_ADDENDUM = (
-    "[Aturan Hitung Karakter/Huruf]: Eja persis setiap huruf atau karakter target yang diminta langsung dari teks "
-    "asli soal (perhatikan ejaan baku serta pembedaan huruf kapital/kecil bila disebut), hitung satu per satu "
-    "secara eksak di 'reasoning' sebelum memilih A-D."
+    "[Character/Letter Counting Rule]: Spell out exactly every requested target letter or character from the original "
+    "question text (respect standard spelling and uppercase/lowercase distinctions when stated), count them one by one "
+    "exactly in 'reasoning' before choosing A-D."
 )
 
 TRICK_LOGIC_ADDENDUM = (
-    "[Aturan Logika Premis Ketat]: Evaluasi kondisi fisik, biologis, atau urutan posisi persis pada saat yang "
-    "disebutkan dalam soal apa adanya; tolak asumsi kebiasaan bila premis soal memberi batas yang tegas."
+    "[Strict Premise-Logic Rule]: Evaluate the physical/biological condition or exact positional order at the moment "
+    "stated in the question as-is; reject habitual assumptions when the premise gives a firm boundary."
 )
 
 NICHE_TRIVIA_ADDENDUM = (
-    "[Aturan Fakta Spesifik/Lokal]: Utamakan verifikasi dari [WEB_CONTEXT] / [EXTERNAL VERIFICATION EVIDENCE] bila tersedia. "
-    "Jika tidak ada bukti eksternal yang meyakinkan atau ragu, JANGAN pilih VERIFIED_FACT; set confidence_tier="
-    "'MODERATE_UNCERTAIN' atau 'LOW_GUESS', has_alt_interpretation=true, dan isi 'backup_letter' (!= letter)."
+    "[Specific/Local Fact Rule]: Prefer verification from [WEB_CONTEXT] / [EXTERNAL VERIFICATION EVIDENCE] when available. "
+    "If no convincing external evidence exists or you are unsure, do NOT pick VERIFIED_FACT; set confidence_tier="
+    "'MODERATE_UNCERTAIN' or 'LOW_GUESS', has_alt_interpretation=true, and fill 'backup_letter' (!= letter)."
 )
 
 NICHE_TRIVIA_OFFLINE_NOTE = (
-    " Karena pencarian web dimatikan (mode offline), wajib kalibrasi rendah (MODERATE_UNCERTAIN/LOW_GUESS) "
-    "jika fakta spesifik lokal tidak 100% pasti dan isi 'backup_letter'."
+    " Because web search is off (offline mode), stay low-calibration (MODERATE_UNCERTAIN/LOW_GUESS) "
+    "unless the specific local fact is 100% certain, and fill 'backup_letter'."
 )
 
 
@@ -306,11 +306,11 @@ _SEARCH_POLICY_RULES: dict[str, str] = {
     "auto": (
         "6. GROUNDED EVIDENCE USE: Keep internal thinking brief (target under ~250 tokens) and avoid long self-debates. "
         "Whenever [WEB_CONTEXT] or [EXTERNAL VERIFICATION EVIDENCE] is supplied, verify facts strictly from those snippets "
-        "(and always write your 'reasoning'/'alasan' in natural Bahasa Indonesia for Indonesian questions, even when snippets are English)."
+        "(and always write your 'reason' in concise English (6-14 words), even for Indonesian questions and English snippets)."
     ),
     "always": (
         "6. GROUNDED VERIFICATION: Keep internal thinking brief (under ~250 tokens). Verify factual trivia, lyrics, names, or dates "
-        "strictly from supplied [WEB_CONTEXT] / [EXTERNAL VERIFICATION EVIDENCE], and write 'reasoning' in natural Bahasa Indonesia."
+        "strictly from supplied [WEB_CONTEXT] / [EXTERNAL VERIFICATION EVIDENCE], and write 'reason' in concise English (6-14 words)."
     ),
     "off": (
         "6. NO EXTERNAL SEARCH: Keep internal thinking brief (under ~250 tokens) and solve directly from visual/text "
@@ -342,11 +342,11 @@ def format_wordplay_seeds_line(wordplay_seeds: dict[str, Any] | str | None) -> s
     lits = [str(x).strip() for x in (wordplay_seeds.get("literal_traits") or []) if str(x or "").strip()][:3]
     idioms = [str(x).strip() for x in (wordplay_seeds.get("en_idioms") or []) if str(x or "").strip()][:3]
     if syns:
-        parts.append("sinonim=" + ", ".join(syns))
+        parts.append("syn=" + ", ".join(syns))
     if splits:
-        parts.append("pecah=" + ", ".join(splits))
+        parts.append("splits=" + ", ".join(splits))
     if lits:
-        parts.append("harfiah=" + ", ".join(lits))
+        parts.append("literal=" + ", ".join(lits))
     if idioms:
         parts.append("en=" + ", ".join(idioms))
     return ("[WORDPLAY_SEEDS] " + " | ".join(parts)) if parts else ""
@@ -362,7 +362,7 @@ def build_vision_user_prompt(
     """Build Turn-1 Vision user prompt, optionally grounded with external evidence or archetype cues."""
     r_kind = _normalize_riddle_mode(riddle_mode)
     base = (
-        "Baca soal + A-D di gambar dan langsung isi JSON sesuai protokol."
+        "Read the question + A-D in the image and fill the JSON per protocol directly."
         if r_kind == "joke"
         else USER_VISION_PROMPT
     )
@@ -371,7 +371,7 @@ def build_vision_user_prompt(
     if ev:
         parts.append(
             f"[EXTERNAL VERIFICATION EVIDENCE]\n{ev}\n\n"
-            "Gunakan bukti di atas untuk memverifikasi judul lagu, artis, atau fakta secara ketat; jangan mengarang."
+            "Use the evidence above to strictly verify song titles, artists, or facts; never invent anything."
         )
     _append_archetype_addenda(
         parts,
@@ -395,7 +395,7 @@ def build_text_quiz_user_prompt(
 ) -> str:
     """Build compact Text-First user message (~70 tokens) reusing the static Reason-First system prompt."""
     base = (
-        f"Soal: {(question or '').strip()}\n"
+        f"Question: {(question or '').strip()}\n"
         f"A. {str(options.get('A', '') or '').strip()}\n"
         f"B. {str(options.get('B', '') or '').strip()}\n"
         f"C. {str(options.get('C', '') or '').strip()}\n"
@@ -406,7 +406,7 @@ def build_text_quiz_user_prompt(
     if ev:
         parts.append(
             f"[EXTERNAL VERIFICATION EVIDENCE]\n{ev}\n\n"
-            "Gunakan bukti di atas untuk memverifikasi judul lagu, artis, atau fakta secara ketat; jangan mengarang."
+            "Use the evidence above to strictly verify song titles, artists, or facts; never invent anything."
         )
     _append_archetype_addenda(
         parts,
@@ -429,24 +429,24 @@ def build_ocr_fallback_user_prompt(
 ) -> str:
     """Build user prompt when falling back from multimodal vision to OCR text."""
     r_kind = _normalize_riddle_mode(riddle_mode)
-    clean_text = (ocr_text or "").strip() or "(teks OCR kosong)"
+    clean_text = (ocr_text or "").strip() or "(empty OCR text)"
     ev = (evidence_text or "").strip()
-    word_lim = "maks 12 kata"
+    word_lim = "max 12 words"
     if r_kind == "joke":
-        parts = [f"Teks OCR kuis:\n```\n{clean_text}\n```"]
+        parts = [f"Quiz OCR text:\n```\n{clean_text}\n```"]
     else:
         parts = [
-            "Teks hasil OCR dari kartu soal kuis:\n"
+            "OCR text from the quiz card:\n"
             f"```\n{clean_text}\n```\n\n"
-            f"Baca soal serta opsi A-D dari teks OCR tersebut, verifikasi hitungan/aturan secara cepat, "
-            f"lalu keluarkan JSON ringkas urutan Letter-First ('alasan' Bahasa Indonesia {word_lim}) "
-            "(letter, answer, tier, alasan, domain, question_type, has_alt_interpretation, alt_letter, backup_letter, backup_reason) "
-            "tanpa menyalin ulang soal atau daftar opsi."
+            f"Read the question and options A-D from that OCR text, verify calculations/rules quickly, "
+            f"then output compact Letter-First JSON ('reason' in concise English {word_lim}) "
+            "(letter, answer, tier, reason, domain, question_type, has_alt_interpretation, alt_letter, backup_letter, backup_reason) "
+            "without copying the question or option list."
         ]
     if ev:
         parts.append(
             f"[EXTERNAL VERIFICATION EVIDENCE]\n{ev}\n\n"
-            "Gunakan bukti di atas untuk memverifikasi judul lagu, artis, atau fakta secara ketat; jangan mengarang."
+            "Use the evidence above to strictly verify song titles, artists, or facts; never invent anything."
         )
     _append_archetype_addenda(
         parts,
@@ -477,7 +477,7 @@ def build_riddle_lateral_system_prompt(
         "ANTI-FABRICATION RULE: Check all 4 options aloud carefully; NEVER invent or force fake puns and NEVER copy raw Indonesian option words into 'idioms'.\n"
         "Think <=65 bullet words. Emit ONLY valid Letter+Reason-First JSON in this exact compact order:\n"
         '{"letter":"A|B|C|D",'
-        '"alasan":"<1 kalimat konkret Bahasa Indonesia 6-14 kata: jelaskan bunyi plesetan/fakta/logika; DILARANG frasa generik>",'
+        '"reason":"<1 concrete English sentence, 6-14 words: explain the pun sound/fact/logic; NO generic phrases>",'
         '"tier":"HIGH_LOGIC|MODERATE_UNCERTAIN|LOW_GUESS",'
         '"answer":"<exact option text>",'
         '"id_syn":["<=3 ID synonyms of core trait>"],'
@@ -491,7 +491,7 @@ def build_riddle_lateral_system_prompt(
         '"question_type":"PUN_JOKE_AMBIGUOUS",'
         '"has_alt_interpretation":true,"alt_letter":"<competing letter or empty>",'
         '"backup_letter":"<second strongest option A-D != letter>",'
-        '"backup_reason":"<1 natural Indonesian sentence <=10 words>"}'
+        '"backup_reason":"<1 natural English sentence <=10 words>"}'
     )
 
 
@@ -499,8 +499,8 @@ def build_phonetic_scout_prompt(question_text: str) -> str:
     """Build ultra-fast non-thinking scout prompt returning idioms & slang for the core trait."""
     q_clean = (question_text or "").strip()
     return (
-        f"Soal: {q_clean}\n"
-        "Ekstrak 4-6 idiom/ekspresi Inggris dan sinonim gaul Indonesia untuk sifat/aksi utama soal (JANGAN menebak jawaban). "
+        f"Question: {q_clean}\n"
+        "Extract 4-6 English idioms/expressions and Indonesian slang synonyms for the question's key trait/action (do NOT guess the answer). "
         'Output ONLY JSON: {"idioms":["..."],"slang":["..."]}'
     )
 
@@ -527,11 +527,11 @@ def build_wordplay_seeds_user_prompt(
     r_kind = _normalize_riddle_mode(riddle_mode)
     q_clean = (question_text or "").strip()
     en_note = (
-        "Isi en_idioms dengan 2-3 idiom/terjemahan Inggris ringkas."
+        "Fill en_idioms with 2-3 concise English idioms/translations."
         if r_kind == "pun"
-        else "Isi en_idioms bila relevan atau []."
+        else "Fill en_idioms when relevant, or []."
     )
-    return f"Soal: {q_clean}\nEkstrak blok kata kunci predikat/sifat ke JSON (jangan menebak jawaban). {en_note}"
+    return f"Question: {q_clean}\nExtract the key predicate/trait keyword block into JSON (do not guess the answer). {en_note}"
 
 
 @lru_cache(maxsize=16)
@@ -551,17 +551,17 @@ def build_system_prompt(
     )
 
     output_rule = (
-        "5. LETTER+REASON-FIRST COMPACT JSON (NO QUESTION/OPTIONS COPY): Emit 'letter' and 'alasan' FIRST "
-        "(1 crisp, concrete natural Bahasa Indonesia sentence of 6-14 words naming the exact fact, formula, cipher rule, or wordplay; "
-        "NEVER use generic boilerplate like 'paling sesuai dengan petunjuk soal'). Keys in exact order: "
+        "5. LETTER+REASON-FIRST COMPACT JSON (NO QUESTION/OPTIONS COPY): Emit 'letter' and 'reason' FIRST "
+        "(1 crisp, concrete natural English sentence of 6-14 words naming the exact fact, formula, cipher rule, or wordplay; "
+        "NEVER use generic boilerplate like 'directly matches the question clue'). Keys in exact order: "
         '{"letter": "A|B|C|D", '
-        '"alasan": "<1 kalimat konkret Bahasa Indonesia 6-14 kata>", '
+        '"reason": "<1 concrete English sentence, 6-14 words>", '
         '"answer": "<exact option text>", '
         f'"tier": "{"|".join(CONFIDENCE_TIERS)}", '
         f'"domain": "{"|".join(DOMAIN_ENUM)}", '
         f'"question_type": "{"|".join(QUESTION_TYPE_ENUM)}", "has_alt_interpretation": false, "alt_letter": "", '
         '"backup_letter": "<strongest backup != letter if unsure, else empty>", '
-        '"backup_reason": "<=10 kata Indonesia or empty>"}. '
+        '"backup_reason": "<=10 English words or empty>"}. '
         "Return ONLY valid JSON without markdown fences."
         if json_mode
         else "5. COMPACT OUTPUT: Output STRICTLY one line: LETTER. EXACT OPTION TEXT."
@@ -579,7 +579,7 @@ def build_system_prompt(
         "3. NEAR-MISS & CIPHERS: Compare near-miss options word-by-word; never pick solely on surface word overlap. Apply cipher/substitution inverse rules uniformly to EVERY word.\n"
         "4. ANTI-HALLUCINATION: Keep internal reasoning concise. Never invent titles/facts; ground in [EXTERNAL VERIFICATION EVIDENCE] if present. "
         "For songs/lyrics/pop-culture, set question_type='LYRIC_POP_CULTURE' and use VERIFIED_FACT only if 100% certain; otherwise use MODERATE_UNCERTAIN/LOW_GUESS, "
-        "backup_letter (!=letter), and 'Tidak yakin / perlu cek layar'.\n"
+        "backup_letter (!=letter), and 'Not sure / needs a screen check'.\n"
         f"{output_rule}\n"
         f"{search_rule}"
     )
@@ -594,7 +594,7 @@ def build_presolve_system_prompt(search_mode: str = "off") -> str:
         "directly from exact reasoning and output STRICT JSON with these EXACT keys:\n"
         '{"canonical_answer": "<concise exact answer>", '
         '"aliases": ["<2 to 5 short equivalent phrasings, numeric/unit formats, synonyms, or ID/EN variants>"], '
-        '"reasoning": "<1 concise sentence MAX 18 words in the SAME language as the question>", '
+        '"reasoning": "<1 concise English sentence, MAX 18 words>", '
         f'"confidence_tier": "{"|".join(CONFIDENCE_TIERS)}", '
         f'"question_type": "{"|".join(QUESTION_TYPE_ENUM)}", '
         '"option_dependent": false, '
@@ -625,22 +625,22 @@ def build_presolve_user_prompt(
     """Build compact Question-Only pre-solve user prompt without exposing benchmark examples."""
     r_kind = _normalize_riddle_mode(riddle_mode)
     q_clean = (question_text or "").strip()
-    parts = [f"Soal (Opsi A-D belum muncul):\n{q_clean}"]
+    parts = [f"Question (options A-D not shown yet):\n{q_clean}"]
     ev = (evidence_text or "").strip()
     if ev:
         parts.append(
             f"[EXTERNAL VERIFICATION EVIDENCE]\n{ev}\n\n"
-            "Gunakan bukti di atas secara ketat; jangan mengarang."
+            "Use the evidence above strictly; never invent anything."
         )
     if r_kind == "pun":
         parts.append(
-            "[Mode Teka-Teki Plesetan]: Set question_type='PUN_JOKE_AMBIGUOUS' dan isi 'en_idioms' dengan tepat "
-            "3 frasa idiom bahasa Inggris MULTI-KATA yang relevan dengan premis soal agar fase berikutnya dapat memeriksa homofon."
+            "[Pun Riddle Mode]: Set question_type='PUN_JOKE_AMBIGUOUS' and fill 'en_idioms' with exactly "
+            "3 MULTI-WORD English idiom phrases relevant to the question premise so the next phase can check homophones."
         )
     elif r_kind == "state":
         parts.append(
-            "[Catatan Kondisi Fisik Langsung]: Evaluasi keadaan fisik saat ini secara harfiah jika tidak ada durasi lanjutan "
-            "dan set question_type='PUN_JOKE_AMBIGUOUS' jika ada potensi tafsiran ganda."
+            "[Direct Physical-State Note]: Evaluate the current physical state literally when no follow-up duration exists "
+            "and set question_type='PUN_JOKE_AMBIGUOUS' if a double reading is possible."
         )
     else:
         arch = _normalize_archetype_kind(riddle_mode, archetype_tag)
@@ -653,5 +653,5 @@ def build_presolve_user_prompt(
                 NICHE_TRIVIA_OFFLINE_NOTE if (search_mode == "off" and not ev) else ""
             )
             parts.append(note)
-    parts.append("Keluarkan HANYA objek JSON pre-solve yang valid.")
+    parts.append("Output ONLY a valid pre-solve JSON object.")
     return "\n\n".join(parts)

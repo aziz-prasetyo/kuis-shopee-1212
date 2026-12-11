@@ -1286,7 +1286,7 @@
       if (!txt) return;
       const d = ts ? new Date(ts * 1000) : new Date();
       const clock = [d.getHours(), d.getMinutes(), d.getSeconds()].map(v => String(v).padStart(2, '0')).join(':');
-      const isAnswer = txt.includes('JAWABAN:') || txt.startsWith('  -> JAWABAN:');
+      const isAnswer = txt.includes('ANSWER:') || txt.startsWith('  -> ANSWER:');
       terminalLogs.push({ line: txt, level: level || 'info', isAnswer, clock });
       if (terminalLogs.length > MAX_TERMINAL_LOGS) {
         terminalLogs.splice(0, terminalLogs.length - MAX_TERMINAL_LOGS);
@@ -3903,7 +3903,7 @@
         optPrevLumaGrid = info.optLumaGrid;
         optStableSince = 0;
         optStableFrames = 0;
-        autoStatusEl.textContent = `[#${solvedCount}/${getTotalQuestions()} ${lockTag}] OPSI_MUNCUL (${bandCount}/4) | lock_q=${lastLockQMs}ms`;
+        autoStatusEl.textContent = `[#${solvedCount}/${getTotalQuestions()} ${lockTag}] OPTIONS_APPEARING (${bandCount}/4) | lock_q=${lastLockQMs}ms`;
         return;
       }
 
@@ -3912,7 +3912,7 @@
         optPrevLumaGrid = info.optLumaGrid;
         optStableSince = now;
         optStableFrames = 0;
-        autoStatusEl.textContent = `[#${solvedCount}/${getTotalQuestions()} ${lockTag}] OPSI_MUNCUL 0/${optionSettleMs}ms (lock_q=${lastLockQMs}ms)`;
+        autoStatusEl.textContent = `[#${solvedCount}/${getTotalQuestions()} ${lockTag}] OPTIONS_APPEARING 0/${optionSettleMs}ms (lock_q=${lastLockQMs}ms)`;
         return;
       }
 
@@ -3957,7 +3957,7 @@
 
       optStableSince = now;
       optStableFrames = 0;
-      autoStatusEl.textContent = `[#${solvedCount}/${getTotalQuestions()} ${lockTag}] TRANSISI_OPSI | optMad:${optMad.toFixed(1)}`;
+      autoStatusEl.textContent = `[#${solvedCount}/${getTotalQuestions()} ${lockTag}] OPTION_TRANSITION | optMad:${optMad.toFixed(1)}`;
     }
 
     let scanTickMod = 0;

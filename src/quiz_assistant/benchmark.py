@@ -142,7 +142,7 @@ UNSEEN_SET_B: list[dict[str, Any]] = [
         "question": "Manakah pasangan kata berikut yang merupakan anagram sempurna (huruf penyusun persis sama)?",
         "options": {"A": "TERANG - TENANG", "B": "KASUR - RUSAK", "C": "MERAH - RAMAH", "D": "BULAN - LABUH"},
         "answer": "B",
-        "explanation": "KASUR dan RUSAK tersusun dari 5 huruf yang persis sama (A, K, R, S, U), sedangkan pasangan lain memiliki huruf berbeda.",
+        "explanation": "KASUR and RUSAK are made of exactly the same 5 letters (A, K, R, S, U), while the other pairs use different letters.",
     },
     {
         "id": "B07",
@@ -210,7 +210,7 @@ UNSEEN_SET_B: list[dict[str, Any]] = [
         "question": "Which of the following numbers is NOT a prime number?",
         "options": {"A": "29", "B": "37", "C": "51", "D": "61"},
         "answer": "C",
-        "explanation": "51 bukan bilangan prima karena habis dibagi 3 dan 17 (51 = 3 x 17), sedangkan 29, 37, dan 61 adalah bilangan prima.",
+        "explanation": "51 is not a prime number because it is divisible by 3 and 17 (51 = 3 x 17), while 29, 37, and 61 are prime.",
     },
     {
         "id": "B14",
@@ -428,7 +428,7 @@ def render_synthetic_shopee_screen(item: dict[str, Any]) -> Image.Image:
     if is_spec:
         # Spectator banner + white stats card + Soal X/10 dashes above card_y=26.5%
         draw.rounded_rectangle([card_x1, 102 * s, card_x2, 148 * s], radius=14 * s, fill=(255, 255, 255))
-        spec_msg = "Mode Penonton — Tonton sampai akhir kuis untuk dapat Koin/Voucher"
+        spec_msg = "Mode Penonton - Tonton sampai akhir kuis untuk dapat Koin/Voucher"
         msg_w = draw.textlength(spec_msg, font=f_banner)
         draw.text((card_x1 + max(12 * s, int((card_x2 - card_x1 - msg_w) / 2)), 117 * s), spec_msg, fill=(90, 90, 90), font=f_banner)
 
@@ -624,12 +624,12 @@ def print_benchmark_table(
     has_votes = any(bool(r.get("votes_str")) for r in rows)
     width = 150 if has_votes else 130
     print("\n" + "=" * width)
-    print(f"RAPOR {title}")
+    print(f"REPORT {title}")
     print("-" * width)
     votes_hdr = f" {'Votes':<19}" if has_votes else ""
     print(
-        f"{'#':<4} {'Item':<22} {'Crop':<14} {'Kunci':<5} {'AI':<4} {'Hasil':<5} "
-        f"{'Keputusan':<17} {'Conf%':<6} {'Think':<6} {'Web':<4} {'Waktu':<6}{votes_hdr} {'Jawaban'}"
+        f"{'#':<4} {'Item':<22} {'Crop':<14} {'Key':<5} {'AI':<4} {'Result':<5} "
+        f"{'Decision':<17} {'Conf%':<6} {'Think':<6} {'Web':<4} {'Time':<6}{votes_hdr} {'Answer'}"
     )
     print("-" * width)
     for r in rows:
@@ -639,7 +639,7 @@ def print_benchmark_table(
         print(
             f"{r['no']:<4} {r['label'][:21]:<22} {r['crop']:<14} {r['exp']:<5} {r['got']:<4} "
             f"{st:<5} {r['dec']:<17} {str(r['conf'])+'%':<6} {r['think']:<6} {web_flag:<4} "
-            f"{r['sec']:<5.2f}d{votes_col} {r['ans'][:28]}"
+            f"{r['sec']:<5.2f}s{votes_col} {r['ans'][:28]}"
         )
     print("=" * width)
 
@@ -698,19 +698,19 @@ def print_benchmark_table(
         f"Rata-rata Waktu = {avg_s:.2f}d | Maks = {max_s:.2f}d | Lolos <={deadline_sec:.1f}d = {under_b}/{len(secs)}"
     )
 
-    print(f"\n--- AUDIT PERBANDINGAN PENJELASAN ({title}) ---")
+    print(f"\n--- EXPLANATION COMPARISON AUDIT ({title}) ---")
     for r in rows:
         risk_tag = f" [RISK:{r.get('risk_reason', 'yes')}]" if r.get("is_risky") else ""
         votes_tag = f" | votes={r['votes_str']}" if r.get("votes_str") else ""
         alt_tag = f" | Alt: {r['alt_letter']}" if r.get("alt_letter") else ""
         is_flagged = (not r["ok"]) or (r["conf"] < 85) or bool(r.get("needs_check"))
-        flag = f" [PERLU CEK{alt_tag}]" if is_flagged else ""
+        flag = f" [NEEDS CHECK{alt_tag}]" if is_flagged else ""
         print(
-            f"• {r['no']} ({r['label']}) | Kunci={r['exp']} vs AI={r['got']} "
+            f"• {r['no']} ({r['label']}) | Key={r['exp']} vs AI={r['got']} "
             f"({r['dec']}, Conf {r['conf']}%{votes_tag}){risk_tag}{flag}"
         )
-        print(f"    Alasan AI    : {r['ai_reason'] or '-'}")
-        print(f"    Alasan Kunci : {r['gt_reason'] or '-'}")
+        print(f"    AI Reason    : {r['ai_reason'] or '-'}")
+        print(f"    Key Reason   : {r['gt_reason'] or '-'}")
     print("-" * width + "\n")
 
     return {
@@ -754,7 +754,7 @@ def print_benchmark_table(
 
 
 _DRY_CHROME_LEAK_RE = re.compile(
-    r"(?:(?:de?t)?ik\s+tersisa|hanya\s+pemain\s+aktif|pemain\s+aktif|mode\s+penonton|[-—–_=~]{4,})",
+    r"(?:(?:de?t)?ik\s+tersisa|hanya\s+pemain\s+aktif|pemain\s+aktif|mode\s+penonton|[--–_=~]{4,})",
     re.I,
 )
 
@@ -813,7 +813,7 @@ def _evaluate_items(
                 f"[DRY-CROP {section_tag} {no}] {crop_tag} | {cw}x{ch} ({len(img_bytes) / 1024:.1f}KB) "
                 f"| ocr={struct.ocr_ms}ms spec={struct.is_spectator} risk={risk_reason} | exp={exp}\n"
                 f"  Q: {q_txt or '(empty)'}\n"
-                f"  Opsi: {opts_line}",
+                f"  Options: {opts_line}",
                 flush=True,
             )
             rows.append(
@@ -984,7 +984,7 @@ def run_set_a(
         return None
 
     if not img_paths and not sessions and is_colab() and not dry_run_crops:
-        print(f"[SET A] Folder {target_dir} kosong. Unggah screenshot rekaman (atau Cancel untuk lewati):", flush=True)
+        print(f"[SET A] Folder {target_dir} is empty. Upload screenshots (or Cancel to skip):", flush=True)
         try:
             from google.colab import files  # type: ignore[import-not-found]
 
@@ -994,10 +994,10 @@ def run_set_a(
                     f.write(data)
             img_paths = [str(p) for p in _list_session_images(Path(target_dir))]
         except Exception as exc:
-            print(f"[SET A] Dilewati ({exc}).", flush=True)
+            print(f"[SET A] Skipped ({exc}).", flush=True)
 
     if not img_paths:
-        print(f"[SET A] Tidak ada gambar maupun sesi live di {target_dir}; Set A dilewati.", flush=True)
+        print(f"[SET A] No images or live sessions in {target_dir}; Set A skipped.", flush=True)
         return None
 
     items = []
@@ -1021,7 +1021,7 @@ def run_set_a(
     if dry_run_crops:
         return _summarize_dry_run_rows(rows)
     deadline_sec = float(get_profile(profile_key).get("hard_deadline_sec", HARD_DEADLINE_SEC))
-    return print_benchmark_table("SET A — 2026-11-30 (10 SOAL LIVE)", rows, deadline_sec=deadline_sec, profile_key=profile_key)
+    return print_benchmark_table("SET A - 2026-11-30 (10 LIVE QUESTIONS)", rows, deadline_sec=deadline_sec, profile_key=profile_key)
 
 
 def default_benchmark_dir() -> str:
@@ -1088,7 +1088,7 @@ def init_session_manifest(session_dir: str | Path) -> dict[str, Any]:
                         )
                         seen_files.add(fname)
         except Exception as exc:
-            print(f"[INIT-MANIFEST] WARNING: gagal membaca manifest lama ({exc}); membuat ulang.", flush=True)
+            print(f"[INIT-MANIFEST] WARNING: failed to read the old manifest ({exc}); recreating it.", flush=True)
 
     img_files = _list_session_images(s_dir)
     added: list[dict[str, Any]] = []
@@ -1119,7 +1119,7 @@ def init_session_manifest(session_dir: str | Path) -> dict[str, Any]:
     manifest_path.write_text(json.dumps(merged, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(
         f"[INIT-MANIFEST] {manifest_path}: total={len(merged)} "
-        f"(dipertahankan={len(existing)}, baru={len(added)})",
+        f"(kept={len(existing)}, new={len(added)})",
         flush=True,
     )
     return {
@@ -1141,8 +1141,8 @@ def load_live_session_items(
     manifest_path = s_dir / "manifest.json"
     if not manifest_path.is_file():
         print(
-            f"[SESSION {sess_name}] WARNING: manifest.json belum ada. "
-            f"Jalankan: python scripts/run_benchmark.py --init-manifest {s_dir}",
+            f"[SESSION {sess_name}] WARNING: manifest.json not found yet. "
+            f"Run: python scripts/run_benchmark.py --init-manifest {s_dir}",
             flush=True,
         )
         return []
@@ -1150,11 +1150,11 @@ def load_live_session_items(
     try:
         raw_entries = json.loads(manifest_path.read_text(encoding="utf-8"))
     except Exception as exc:
-        print(f"[SESSION {sess_name}] WARNING: gagal parse manifest.json ({exc}); dilewati.", flush=True)
+        print(f"[SESSION {sess_name}] WARNING: failed to parse manifest.json ({exc}); skipped.", flush=True)
         return []
 
     if not isinstance(raw_entries, list):
-        print(f"[SESSION {sess_name}] WARNING: format manifest.json harus JSON array; dilewati.", flush=True)
+        print(f"[SESSION {sess_name}] WARNING: manifest.json format must be a JSON array; skipped.", flush=True)
         return []
 
     items: list[tuple[str, str, Image.Image, str, str]] = []
@@ -1163,21 +1163,21 @@ def load_live_session_items(
             continue
         fname = str(entry.get("file") or "").strip()
         if not fname:
-            print(f"[SESSION {sess_name}] WARNING: entri #{idx} tidak punya 'file' (dilewati).", flush=True)
+            print(f"[SESSION {sess_name}] WARNING: entry #{idx} is missing 'file' (skipped).", flush=True)
             continue
         ans = str(entry.get("answer") or "").strip().upper()
         if not ans:
-            print(f"[SESSION {sess_name}] WARNING: skip {fname} — 'answer' masih kosong.", flush=True)
+            print(f"[SESSION {sess_name}] WARNING: skip {fname} - 'answer' is still empty.", flush=True)
             continue
         if ans not in ("A", "B", "C", "D"):
             print(
-                f"[SESSION {sess_name}] WARNING: skip {fname} — 'answer'={ans!r} tidak valid (harus A/B/C/D).",
+                f"[SESSION {sess_name}] WARNING: skip {fname} - 'answer'={ans!r} is invalid (must be A/B/C/D).",
                 flush=True,
             )
             continue
         img_path = s_dir / fname
         if not img_path.is_file():
-            print(f"[SESSION {sess_name}] WARNING: skip {fname} — file tidak ditemukan di {s_dir}.", flush=True)
+            print(f"[SESSION {sess_name}] WARNING: skip {fname} - file not found in {s_dir}.", flush=True)
             continue
         topic = str(entry.get("topic") or fname).strip()
         reason = str(entry.get("reason") or "-").strip() or "-"
@@ -1229,7 +1229,7 @@ def run_live_session(
             for i, p in enumerate(raw_imgs, start=1)
         ]
     if not items:
-        print(f"[SESSION {s_dir.name}] Tidak ada soal terlabel yang siap dijalankan; dilewati.", flush=True)
+        print(f"[SESSION {s_dir.name}] No labeled questions ready to run; skipped.", flush=True)
         return None
     rows = _evaluate_items(
         solver,
@@ -1247,7 +1247,7 @@ def run_live_session(
         return _summarize_dry_run_rows(rows)
     deadline_sec = float(get_profile(profile_key).get("hard_deadline_sec", HARD_DEADLINE_SEC))
     return print_benchmark_table(
-        f"LIVE SESSION — {s_dir.name} ({len(items)} SOAL)",
+        f"LIVE SESSION - {s_dir.name} ({len(items)} QUESTIONS)",
         rows,
         deadline_sec=deadline_sec,
         profile_key=profile_key,
@@ -1269,7 +1269,7 @@ def run_live_sessions(
     sessions = discover_live_sessions(benchmark_dir)
     if not sessions:
         print(
-            f"[LIVE-SESSIONS] Tidak ada subfolder sesi harian di {benchmark_dir or default_benchmark_dir()}.",
+            f"[LIVE-SESSIONS] No daily session subfolders under {benchmark_dir or default_benchmark_dir()}.",
             flush=True,
         )
         return {}
@@ -1593,7 +1593,7 @@ def run_set_b(
         return _summarize_dry_run_rows(rows)
     deadline_sec = float(get_profile(profile_key).get("hard_deadline_sec", HARD_DEADLINE_SEC))
     return print_benchmark_table(
-        "SET B — 15 SOAL BARU SINTETIS (UNSEEN 5 PILAR)",
+        "SET B - 15 NEW SYNTHETIC QUESTIONS (UNSEEN 5 PILLARS)",
         rows,
         deadline_sec=deadline_sec,
         profile_key=profile_key,
@@ -1633,8 +1633,8 @@ def run_dual_benchmark(
                 pass
         bal_str = f"${start_balance:.4f}" if start_balance is not None else "N/A"
         warm_status = "OK" if ok_w else f"WARN ({codes_w})"
-        print(f"[BENCHMARK] Warmup TLS: {warm_status} ({ms_w}ms) | Saldo SumoPod: {bal_str}")
-        print(f"[BENCHMARK] Profil: {profile_key} | Search Mode: {search_mode} | Set: {session_name or which}\n")
+        print(f"[BENCHMARK] Warmup TLS: {warm_status} ({ms_w}ms) | Balance: {bal_str}")
+        print(f"[BENCHMARK] Profile: {profile_key} | Search Mode: {search_mode} | Set: {session_name or which}\n")
     else:
         bal = None
         print(

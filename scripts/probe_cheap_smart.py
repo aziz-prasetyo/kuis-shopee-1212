@@ -356,7 +356,7 @@ def run_probe_cheap_smart(
             )
         print("=" * 140)
 
-        print("\n--- 1-LINE ALASAN AUDIT (B01, L08, L06, L10, + FAIL/ERR) ---")
+        print("\n--- 1-LINE REASON AUDIT (B01, L08, L06, L10, + FAIL/ERR) ---")
         for r in summary_rows:
             print(f"[{r['model']}] ({r['score']}/{r['total']}, avg={r['avg_ms']}ms):")
             for line in r["audits"]:

@@ -1760,7 +1760,7 @@ def test_reason_first_schema_and_partial_extraction() -> None:
 
     assert list(QUIZ_JSON_SCHEMA["properties"].keys()) == [
         "letter",
-        "alasan",
+        "reason",
         "answer",
         "tier",
         "domain",
@@ -1772,7 +1772,7 @@ def test_reason_first_schema_and_partial_extraction() -> None:
     ]
     assert QUIZ_JSON_SCHEMA["required"] == [
         "letter",
-        "alasan",
+        "reason",
         "answer",
         "tier",
         "domain",
@@ -1787,9 +1787,9 @@ def test_reason_first_schema_and_partial_extraction() -> None:
     sys_p = build_system_prompt(search_mode="off", json_mode=True, ocr_text_mode=False)
     assert ("letter+reason-first" in sys_p.lower() or "letter-first" in sys_p.lower())
     assert "anti-hallucination" in sys_p.lower()
-    assert "tidak yakin / perlu cek layar" in sys_p.lower()
+    assert "not sure / needs a screen check" in sys_p.lower()
     assert "letter-first" in USER_VISION_PROMPT.lower()
-    assert "tanpa menyalin ulang" in USER_VISION_PROMPT.lower()
+    assert "without copying" in USER_VISION_PROMPT.lower()
 
     # Partial stream 1: cut after "letter" + "text"
     partial = extract_partial_stream_answer('{"reasoning": "Canberra ibu kota.", "letter": "C", "text": "Canberr', "")
@@ -1797,7 +1797,7 @@ def test_reason_first_schema_and_partial_extraction() -> None:
     assert partial["letter"] == "C"
     assert partial["text"] == "Canberr"
     assert partial["confidence_tier"] == "LOW_GUESS"
-    assert partial["reasoning"] == "Waktu hampir habis. Ragu, wajib cek layar!"
+    assert partial["reasoning"] == "Time nearly up. Uncertain, must check the screen!"
 
     # Partial stream 2: cut inside "reasoning" before "letter" arrives -> tail conclusion regex rescues
     partial_rsn = extract_partial_stream_answer(
@@ -2530,9 +2530,9 @@ def test_multi_session_manifest_loading_and_grand_total_scoreboard(tmp_path, mon
         smoke_test=False,
     )
     out = capsys.readouterr().out
-    assert "SET A — 2026-11-30 (10 SOAL LIVE)" in out
-    assert "LIVE SESSION — 2026-12-01_2012 (1 SOAL)" in out
-    assert "LIVE SESSION — 2026-12-02_1212 (1 SOAL)" in out
+    assert "SET A - 2026-11-30 (10 LIVE QUESTIONS)" in out
+    assert "LIVE SESSION - 2026-12-01_2012 (1 QUESTIONS)" in out
+    assert "LIVE SESSION - 2026-12-02_1212 (1 QUESTIONS)" in out
     assert "GRAND TOTAL REGRESSION SCOREBOARD" in out
     assert list(res["sessions"].keys()) == ["2026-12-01_2012", "2026-12-02_1212"]
     gt = res["grand_total"]
@@ -3033,7 +3033,7 @@ def test_subfolder_only_set_a_resolver_and_hyphen_wrap(tmp_path, capsys) -> None
         dry_run_crops=True,
         smoke_test=False,
     )
-    assert "tidak ada gambar" in capsys.readouterr().out.lower()
+    assert "no images or live sessions" in capsys.readouterr().out.lower()
 
     # 2. Subfolder-aware resolve_live_card_path checks preferred_session -> root -> sorted subfolder
     resolved_pref = bm.resolve_live_card_path("08.png", benchmark_dir=sub_root)
@@ -3149,7 +3149,7 @@ def test_warmup_pool_handles_read_timeout_and_partial_failures(monkeypatch, tmp_
         smoke_test=False,
     )
     out = capsys.readouterr().out
-    assert "[BENCHMARK] Warmup TLS: WARN (['TO', 'TO', 'TO']) (5001ms) | Saldo SumoPod: N/A" in out
+    assert "[BENCHMARK] Warmup TLS: WARN (['TO', 'TO', 'TO']) (5001ms) | Balance: N/A" in out
     assert res["set_b"]["total"] == 15
 
 
@@ -3230,7 +3230,7 @@ def test_question_has_embedded_graphic_and_text_first_auto_vision_fallback(monke
         assert len(recorded_calls) == 1
         assert recorded_calls[0]["model_id"] == "gemini/gemini-3.5-flash-lite"
         assert recorded_calls[0]["b64_img"] is None
-        assert recorded_calls[0]["text_prompt"].startswith("Soal: Apa nama planet kedua dari Matahari?")
+        assert recorded_calls[0]["text_prompt"].startswith("Question: Apa nama planet kedua dari Matahari?")
 
         # Case B: Graphic in question_box -> auto VISION fallback (standard VISION -> gemini-haiku)
         recorded_calls.clear()
@@ -3327,7 +3327,7 @@ def test_eco_smart_solo_hedge_verify_and_risky_dual_routing(monkeypatch) -> None
 
     def _solo_complete(**kwargs):
         calls_solo.append(kwargs["model_id"])
-        assert kwargs.get("text_prompt", "").startswith("Soal: ")
+        assert kwargs.get("text_prompt", "").startswith("Question: ")
         assert kwargs["profile"]["reasoning_effort"] is None
         assert kwargs["profile"]["max_tokens"] == 768
         return {
@@ -4263,12 +4263,12 @@ def test_riddle_pun_vs_state_scratchpad_determinism_and_stability(monkeypatch, c
     std_vis = build_vision_user_prompt("", riddle_mode="")
     state_vis = build_vision_user_prompt("", riddle_mode="state")
     pun_vis = build_vision_user_prompt("", riddle_mode="pun")
-    assert "maks 12 kata" in std_vis
-    assert "maks 12 kata" in state_vis and RIDDLE_STATE_USER_ADDENDUM in state_vis and RIDDLE_PUN_USER_ADDENDUM not in state_vis
-    assert "maks 12 kata" in pun_vis and RIDDLE_PUN_USER_ADDENDUM in pun_vis
+    assert "max 12 words" in std_vis
+    assert "max 12 words" in state_vis and RIDDLE_STATE_USER_ADDENDUM in state_vis and RIDDLE_PUN_USER_ADDENDUM not in state_vis
+    assert "max 12 words" in pun_vis and RIDDLE_PUN_USER_ADDENDUM in pun_vis
 
     pun_ocr_fb = build_ocr_fallback_user_prompt("Soal: ...", riddle_mode="pun")
-    assert "maks 12 kata" in pun_ocr_fb and RIDDLE_PUN_USER_ADDENDUM in pun_ocr_fb
+    assert "max 12 words" in pun_ocr_fb and RIDDLE_PUN_USER_ADDENDUM in pun_ocr_fb
 
     # System prompt stays byte-identical across std / state / pun requests; gemini/* omits seed while gpt-6-luna sends seed=42
     reset_model_caps()
@@ -4312,7 +4312,7 @@ def test_riddle_pun_vs_state_scratchpad_determinism_and_stability(monkeypatch, c
         assert "seed" not in seen_kw_list[0] and seen_kw_list[0]["top_p"] == 1.0 and seen_kw_list[0]["temperature"] == 0.0
         assert RIDDLE_PUN_USER_ADDENDUM not in seen_user_contents[0][1]["text"]
         assert RIDDLE_PUN_USER_ADDENDUM in seen_user_contents[1][1]["text"]
-        assert "maks 12 kata" in seen_user_contents[1][1]["text"]
+        assert "max 12 words" in seen_user_contents[1][1]["text"]
 
         # seed=42 sent for gpt-6-luna and stripped cleanly on HTTP 400 while keeping top_p=1.0
         res_fb = client_kw.complete_quiz(
@@ -5097,8 +5097,8 @@ def test_tier_first_math_word_phonetic_pun_override_and_escalated_grace(monkeypa
     # Zero-leakage prompt checks for MATH_LOGIC interval formula & English/Indonesian language enforcement
     sys_p = build_system_prompt(search_mode="off", json_mode=True, ocr_text_mode=False)
     assert "intervals=length/step; inclusive=intervals+1" in sys_p.lower()
-    assert "natural bahasa indonesia" in sys_p.lower()
-    assert "dilarang mengarang plesetan palsu" in RIDDLE_PUN_USER_ADDENDUM.lower()
+    assert "natural english" in sys_p.lower()
+    assert "never invent fake puns" in RIDDLE_PUN_USER_ADDENDUM.lower()
 
     # 2. math_word: classification on multi-number calculation problems vs exclusions (single timestamp/year/bare expr)
     mw_ok1, mw_tag1 = classify_card_risk("Sebuah lorong sepanjang 40 meter dipasangi lampu setiap 10 meter dari ujung ke ujung. Berapa jumlah lampu?")
@@ -7053,7 +7053,7 @@ def test_two_phase_end_to_end_both_profiles(monkeypatch, capsys) -> None:
 
         def _fake_create(**kwargs):
             msgs = str(kwargs.get("messages") or "")
-            if "pre-solver" in msgs or "Opsi A-D belum muncul" in msgs:
+            if "pre-solver" in msgs or "options A-D not shown yet" in msgs:
                 presolve_calls["count"] += 1
                 payload = json.dumps(
                     {
@@ -7173,7 +7173,7 @@ def test_two_phase_end_to_end_both_profiles(monkeypatch, capsys) -> None:
 
     def _flask_create(**kwargs):
         msgs = str(kwargs.get("messages") or "")
-        if "Opsi A-D belum muncul" in msgs and "siku-siku" in msgs:
+        if "options A-D not shown yet" in msgs and "siku-siku" in msgs:
             return _make_fake_response(
                 json.dumps(
                     {
@@ -7187,7 +7187,7 @@ def test_two_phase_end_to_end_both_profiles(monkeypatch, capsys) -> None:
                     }
                 )
             )
-        if "Opsi A-D belum muncul" in msgs:
+        if "options A-D not shown yet" in msgs:
             return _make_fake_response(
                 json.dumps(
                     {
@@ -8363,8 +8363,8 @@ def test_riddle_joke_deferral_prompt_and_both_profile_escalation(monkeypatch) ->
         assert {"qwen4-max", "gemini/gemini-3.8-flash"}.issubset({c["model_id"] for c in seen_calls})
         assert any("qwen4-max" in c["model_id"] and c["max_tokens"] == 360 for c in seen_calls)
         assert any("gemini-3.8-flash" in c["model_id"] and c["max_tokens"] == 420 for c in seen_calls)
-        assert any("uji pengucapan keras" in c["prompt"].lower() for c in seen_calls)
-        assert any("komponen harfiah" in c["prompt"] for c in seen_calls)
+        assert any("pronunciation aloud" in c["prompt"].lower() for c in seen_calls)
+        assert any("literalized components" in c["prompt"] for c in seen_calls)
     finally:
         client_e.close()
         reset_model_caps()
@@ -8435,7 +8435,7 @@ def test_riddle_joke_deferral_prompt_and_both_profile_escalation(monkeypatch) ->
         fired_models = {c["model_id"] for c in tri_calls}
         assert {"qwen4-max", "gemini/gemini-3.8-flash", "gemini/gemini-3.5-flash-lite"}.issubset(fired_models)
         assert any("gemini-3.8-flash" in c["model_id"] and c["max_tokens"] == 420 for c in tri_calls)
-        assert any("Audit Receh Dwibahasa" in c["prompt"] for c in tri_calls)
+        assert any("Bilingual Joke & Action Audit" in c["prompt"] for c in tri_calls)
         assert r_p["letter"] == "B"
     finally:
         client_p.close()
@@ -8483,7 +8483,7 @@ def test_fuzzy_containment_cache_tiny_crop_and_phase1_noise_guards(monkeypatch, 
 
     def _fake_create(**kwargs):
         msgs = str(kwargs.get("messages") or "")
-        if "Opsi A-D belum muncul" in msgs:
+        if "options A-D not shown yet" in msgs:
             calls["pre"] += 1
             return _make_fake_response(
                 json.dumps(
@@ -8973,7 +8973,7 @@ def test_wordplay_seed_prewarm_and_compact_joke_caps(monkeypatch) -> None:
             {
                 "letter": "B",
                 "answer": "Pilihan Kata Kedua",
-                "alasan": "Sinonim kata sifat memecah suku kata ke opsi B.",
+                "reason": "Sinonim kata sifat memecah suku kata ke opsi B.",
                 "confidence_tier": "HIGH_LOGIC",
                 "punchline_type": "SYLLABLE_SYNONYM_PUN",
             }
@@ -8991,7 +8991,7 @@ def test_wordplay_seed_prewarm_and_compact_joke_caps(monkeypatch) -> None:
         "en_idioms": ["example phrase"],
     }
     seed_line = format_wordplay_seeds_line(sample_seeds)
-    assert seed_line.startswith("[WORDPLAY_SEEDS]") and "sinonim=" in seed_line and "pecah=" in seed_line
+    assert seed_line.startswith("[WORDPLAY_SEEDS]") and "syn=" in seed_line and "splits=" in seed_line
     assert seed_line in build_text_quiz_user_prompt(
         "Hewan apa yang suka menyapa?",
         {"A": "Opsi A", "B": "Opsi B", "C": "Opsi C", "D": "Opsi D"},
@@ -9676,7 +9676,7 @@ def test_black_bar_auto_trim_pillarbox_letterbox_and_ui_hook() -> None:
     assert "activeViewport" in html_src
 
 
-def test_backup_letter_parsing_opsi_cadangan_and_overlay_ui() -> None:
+def test_backup_letter_parsing_backup_option_and_overlay_ui() -> None:
     from pathlib import Path
     from quiz_assistant.sumopod_client import parse_quiz_response
     import quiz_assistant.solver as solver_mod
@@ -9711,7 +9711,7 @@ def test_backup_letter_parsing_opsi_cadangan_and_overlay_ui() -> None:
     assert ltr_b == "D" and ans_b == "Pilihan Empat" and src_b != ""
 
     ltr_f, ans_f, src_f = solver_mod._resolve_backup_fields("A", opts, True, votes={"Luna": "A"})
-    assert ltr_f in ("B", "C", "D") and bool(ans_f) and src_f == "Opsi ke-2"
+    assert ltr_f in ("B", "C", "D") and bool(ans_f) and src_f == "Option #2"
 
     # 3. Compact cockpit UI, collapsed settingsDrawer, backupOptionBar, and 6-color overlay exist
     html_src = (Path(__file__).resolve().parents[1] / "src" / "quiz_assistant" / "templates" / "index.html").read_text(encoding="utf-8")
@@ -10459,7 +10459,7 @@ def test_spectator_stacked_cards_and_inner_lock_pill_detection() -> None:
     assert opt_boxes is not None and len(opt_boxes) == 4
     q_box, excluded, has_lock = og.detect_question_box(card_crop, opt_boxes)
     assert has_lock is True
-    # Ensure MASK PENONTON / lock exclusion & Q box never slice Option A top
+    # Ensure SPECTATOR MASK / lock exclusion & Q box never slice Option A top
     assert q_box[3] < opt_boxes["A"][1]
     assert any(ex[3] <= opt_boxes["A"][1] + 2 for ex in excluded)
 
@@ -10584,7 +10584,7 @@ def test_frontend_no_manual_fallback_scrcpy_guard_and_unified_viewport() -> None
     assert "scrcpyWarningBanner" in html
     assert "Screen warning: window too small" in html
     assert "Screen warning: phone aspect ratio mismatch" in html
-    # 3. Spectator detection badge + MASK PENONTON overlay exist
+    # 3. Spectator detection badge + SPECTATOR MASK overlay exist
     assert "Spectator Mode" in html
     assert "SPECTATOR MASK" in html
     # 4. Unified full-height Active Android Screen upload (no y=14%..82% pre-crop mismatch)
@@ -11089,7 +11089,7 @@ def test_options_top_bounds_active_spectator_and_mask_penonton_clearance() -> No
     assert slots_act is not None
     assert 0.35 <= (slots_act[0][1] / 500.0) <= 0.415
 
-    # Spectator muted-grey card + lock pill -> MASK PENONTON strictly above Option A
+    # Spectator muted-grey card + lock pill -> SPECTATOR MASK strictly above Option A
     spec = Image.new("RGB", (360, 500), (255, 255, 255))
     ds = ImageDraw.Draw(spec)
     ds.rectangle((24, 90, 320, 110), fill=(40, 40, 40))
@@ -11189,9 +11189,9 @@ def test_g35_cold_socket_wordplay_seeds_and_punchline_strength_tiebreak(monkeypa
         "syllable_puns": ["p1"],
         "literal_traits": ["l1"],
     })
-    assert "sinonim=r1, r2" in line
-    assert "pecah=p1" in line
-    assert "harfiah=l1" in line
+    assert "syn=r1, r2" in line
+    assert "splits=p1" in line
+    assert "literal=l1" in line
 
     # 2. G3.8-Flash forces fresh_connection=True when idle > 20s
     fake_openai = MagicMock()
@@ -11438,20 +11438,20 @@ def test_zero_gap_flex_stack_geometry_and_reveal_stability() -> None:
     sb_r = inspect_screen_layout(spec_r)["sub_blocks"]
     for sb in (sb_n, sb_r):
         assert sb is not None
-        assert sb.mask_timer_bottom_frac == sb.blok_soal_top_frac
-        assert sb.blok_soal_bot_frac == sb.spectator_mask_top_frac
+        assert sb.mask_timer_bottom_frac == sb.question_block_top_frac
+        assert sb.question_block_bottom_frac == sb.spectator_mask_top_frac
         assert abs(sb.spectator_mask_bot_frac - sb.options_top_frac) <= 0.002
         assert sb.options_top_frac < sb.option_a_top_frac
         assert sb.mask_timer_bottom_frac < sb.question_first_ink_frac
     # MASK TIMER/INFO must never drift/shrink on reveal
     assert abs(sb_n.mask_timer_bottom_frac - sb_r.mask_timer_bottom_frac) <= 0.002
 
-    # Active normal vs Active reveal: zero-gap flex stack & padded BLOK OPSI A-D
+    # Active normal vs Active reveal: zero-gap flex stack & padded OPTIONS BLOCK A-D
     for kind in ("act_normal", "act_reveal"):
         sb_a = inspect_screen_layout(_build_synthetic_1080x2400_fixture(kind))["sub_blocks"]
         assert sb_a is not None
-        assert sb_a.mask_timer_bottom_frac == sb_a.blok_soal_top_frac
-        assert sb_a.blok_soal_bot_frac == sb_a.options_top_frac
+        assert sb_a.mask_timer_bottom_frac == sb_a.question_block_top_frac
+        assert sb_a.question_block_bottom_frac == sb_a.options_top_frac
         assert sb_a.options_top_frac < sb_a.option_a_top_frac
 
 
@@ -11501,7 +11501,7 @@ def test_niche_local_trivia_inapp_and_luna_uncertain_g35_escalate(monkeypatch) -
     lat_sys = prompts_mod.build_riddle_lateral_system_prompt(json_mode=True)
     assert len(lat_sys.split()) < 180
     assert "never invent or force fake puns" in lat_sys.lower()
-    assert "dilarang mengarang plesetan palsu" in prompts_mod.RIDDLE_JOKE_USER_ADDENDUM.lower()
+    assert "never invent fake puns" in prompts_mod.RIDDLE_JOKE_USER_ADDENDUM.lower()
 
     # 2. Slow (>2.6s) MODERATE_UNCERTAIN Luna with >= 2.8s budget still escalates to gemini/gemini-3.8-flash
     reset_model_caps()
@@ -11952,7 +11952,7 @@ def test_alt_reason_guaranteed_and_clean_verified_eco_single(monkeypatch) -> Non
         client.close()
         reset_model_caps()
 
-    # Uncertain payload -> PERLU CEK always carries non-empty alt_reason
+    # Uncertain payload -> NEEDS CHECK always carries non-empty alt_reason
     fake_openai_u = MagicMock()
     fake_openai_u.chat.completions.create.return_value = _make_fake_response(
         '{"reasoning": "Masih ragu antara C dan D.", "letter": "C", "text": "Bandung", "confidence_tier": "MODERATE_UNCERTAIN", "question_type": "PUN_JOKE_AMBIGUOUS", "has_alt_interpretation": true, "alt_letter": "D", "backup_letter": "D", "backup_reason": "Opsi D juga memiliki makna ganda."}'
@@ -12832,7 +12832,7 @@ def test_active_cv_mask_gate_opt_a_anchor_no_tools_haiku_floor_and_dynamic_phase
     from quiz_assistant.server import create_app
     from quiz_assistant.sumopod_client import SumoPodClient, get_model_caps, reset_model_caps
 
-    # 1. Active Player Mode strictly disables MASK PENONTON and preserves Option-A top across blue/green/red highlights
+    # 1. Active Player Mode strictly disables SPECTATOR MASK and preserves Option-A top across blue/green/red highlights
     scr = render_synthetic_shopee_screen(UNSEEN_SET_B[0])
     det_act = sl.detect_white_card_bbox(scr)
     assert det_act["mode"] == "ACTIVE"
@@ -12991,7 +12991,7 @@ def test_active_cv_mask_gate_opt_a_anchor_no_tools_haiku_floor_and_dynamic_phase
         )
         assert st_m == 200 and ws_calls == [] and r_m["search_used"] is False
 
-        # 5. Frontend JS: Active gate stops MASK PENONTON, dynamic phase dot updates cleanly, and stays static
+        # 5. Frontend JS: Active gate stops SPECTATOR MASK, dynamic phase dot updates cleanly, and stays static
         app, tok, _ = create_app(solver=solver)
         rendered = app.test_client().get(f"/?t={tok}").get_data(as_text=True)
         for phrase in (
@@ -13068,12 +13068,12 @@ def test_latency_sla_early_salvage_ocr_reuse_and_fast_frontend(monkeypatch, caps
     p0 = CallProgress(model_id="gemini/gemini-3.8-flash")
     assert solver_mod._compute_dynamic_partner_grace([p0], configured_pg=2.6) == 0.40
     p60 = CallProgress(model_id="gemini/gemini-3.8-flash")
-    p60.append_content('{"letter": "B", "answer": "Planet Sintetis", "tier": "VERIFIED_FACT", "alasan": ')
+    p60.append_content('{"letter": "B", "answer": "Planet Sintetis", "tier": "VERIFIED_FACT", "reason": ')
     assert solver_mod._compute_dynamic_partner_grace([p60], configured_pg=2.6) == 0.75
 
     # 3. Late-stream [EARLY-BUFFER-SALVAGE] commits mid-string Letter-First JSON at t >= 3.60s
     salv = salvage_early_buffer_commit(
-        '{"letter": "C", "alasan": "Ibu kota negara sintetis ini resmi.", "answer": "Kota X", "tier": "VERIFIED_FACT"',
+        '{"letter": "C", "reason": "Ibu kota negara sintetis ini resmi.", "answer": "Kota X", "tier": "VERIFIED_FACT"',
         model_id="gpt-6-luna",
         options={"A": "Kota W", "B": "Kota Y", "C": "Kota X", "D": "Kota Z"},
     )
@@ -13091,7 +13091,7 @@ def test_latency_sla_early_salvage_ocr_reuse_and_fast_frontend(monkeypatch, caps
         prog = kw.get("progress")
         cancel_ev = kw.get("cancel_event")
         if prog is not None:
-            prog.append_content('{"letter": "C", "answer": "Kota X", "tier": "VERIFIED_FACT", "alasan": "Penjelasan masih berjalan')
+            prog.append_content('{"letter": "C", "answer": "Kota X", "tier": "VERIFIED_FACT", "reason": "Penjelasan masih berjalan')
             fake_clock["shift"] = 3.70
         deadline = orig_time() + 1.5
         while orig_time() < deadline:
@@ -13121,10 +13121,10 @@ def test_latency_sla_early_salvage_ocr_reuse_and_fast_frontend(monkeypatch, caps
         client.close()
         reset_model_caps()
 
-    # 4. Phase-2 BLOK SOAL OCR reuse skips Q OCR (1 task B2 only) when MAD <= 2.5, falls back when changed
+    # 4. Phase-2 QUESTION BLOCK OCR reuse skips Q OCR (1 task B2 only) when MAD <= 2.5, falls back when changed
     from PIL import ImageDraw
     from quiz_assistant import screen_layout as sl
-    og.clear_blok_soal_ocr_cache()
+    og.clear_question_block_ocr_cache()
     p2_scr = render_synthetic_shopee_screen(UNSEEN_SET_B[0])
     det_p1 = sl.detect_white_card_bbox(p2_scr)
     p1_scr = p2_scr.copy()
@@ -13159,7 +13159,7 @@ def test_latency_sla_early_salvage_ocr_reuse_and_fast_frontend(monkeypatch, caps
     s_p2_diff = og.extract_structured_card_ocr(p2_changed)
     assert s_p2_diff.q_reused is False
     assert batch_sizes[-1] == 2  # Full Q + B2 OCR when changed!
-    og.clear_blok_soal_ocr_cache()
+    og.clear_question_block_ocr_cache()
 
     # 5. Frontend HTML uses 400ms max optMad cap and speaks TTS immediately before refreshBalance
     app, tok, _ = create_app()
@@ -13295,7 +13295,7 @@ def test_adb_clicker_spectator_pill_precision_vendor_pools_and_dynamic_phase_dot
     assert og.is_standalone_presolvable_riddle("Kenapa sungai selalu mengalir ke laut?", "riddle_joke:kenapa") is True
     assert og.is_standalone_presolvable_riddle("Hewan apa yang paling ramah saat bertemu?", "riddle_joke:hewan") is False
 
-    parsed_compact = parse_quiz_response('{"letter":"B","tier":"HIGH_LOGIC","alasan":"Cocok.","id_syn":["cepat"],"idioms":["quick fix"],"en_opts":{"A":"stone","B":"fast"},"pun_dir":"action_pun"}')
+    parsed_compact = parse_quiz_response('{"letter":"B","tier":"HIGH_LOGIC","reason":"Cocok.","id_syn":["cepat"],"idioms":["quick fix"],"en_opts":{"A":"stone","B":"fast"},"pun_dir":"action_pun"}')
     assert parsed_compact["trait_id_synonyms"] == ["cepat"]
     assert parsed_compact["option_en_map"] == {"A": "stone", "B": "fast"}
     assert parsed_compact["pun_direction"] == "action_pun"
@@ -13305,7 +13305,7 @@ def test_adb_clicker_spectator_pill_precision_vendor_pools_and_dynamic_phase_dot
         options={"C": "Gunung Tinggi"},
         require_complete_reason=False,
     )
-    assert salv_nc is not None and "paling sesuai dengan petunjuk soal" not in (salv_nc.get("reasoning") or "").lower()
+    assert salv_nc is not None and "directly matches the question clue" not in (salv_nc.get("reasoning") or "").lower()
 
     html_src = app.test_client().get(f"/?t={tok}").get_data(as_text=True)
     assert "autoClickToggle" in html_src and "scanFineSpectatorPill" in html_src and "uiPhaseState" in html_src
@@ -13417,7 +13417,7 @@ def test_practice_mode_detection_geometry_and_ui(monkeypatch):
     finally:
         client.close()
 
-    # 4. Header 5-question progress + Mode Latihan badge + lobby auto-reset UI hooks + zero em-dash
+    # 4. Header 5-question progress + Practice Mode badge + lobby auto-reset UI hooks + zero em-dash
     html_src = tc.get(f"/?t={tok}").get_data(as_text=True)
     assert "getTotalQuestions" in html_src
     assert "Practice Mode" in html_src
@@ -13579,12 +13579,12 @@ def test_fast_adb_monkey_reason_first_acrostic_practice_cv_and_stacked_ui(monkey
     finally:
         client_s.close()
 
-    # 2. Salvage waits for complete 'alasan' before cutoff & never uses boilerplate
+    # 2. Salvage waits for complete 'reason' before cutoff & never uses boilerplate
     no_reason_buf = '{"letter":"B","answer":"Bintang","tier":"VERIFIED_FACT"'
     assert salvage_early_buffer_commit(no_reason_buf, options={"B": "Bintang"}, require_complete_reason=True) is None
     final_salv = salvage_early_buffer_commit(no_reason_buf, options={"B": "Bintang"}, require_complete_reason=False)
     assert final_salv is not None
-    assert "paling sesuai dengan petunjuk soal" not in (final_salv.get("reasoning") or "").lower()
+    assert "directly matches the question clue" not in (final_salv.get("reasoning") or "").lower()
 
     # 3. General Acrostic cipher deterministic solver
     c_first = solve_cipher_deterministically(
@@ -13613,7 +13613,7 @@ def test_fast_adb_monkey_reason_first_acrostic_practice_cv_and_stacked_ui(monkey
         dr.rectangle((66, oy1 + 22, 300, oy1 + 38), fill=(38, 38, 38))
     lay_rev = sl.inspect_screen_layout(prac_rev)
     assert lay_rev["sub_blocks"].options_top_frac < lay_rev["sub_blocks"].option_a_top_frac
-    assert lay_rev["sub_blocks"].blok_soal_bot_frac <= lay_rev["sub_blocks"].options_top_frac
+    assert lay_rev["sub_blocks"].question_block_bottom_frac <= lay_rev["sub_blocks"].options_top_frac
 
     # 5. Frontend JS Lobby/NO-CARD flicker guard, disconnect reset, & stacked settings list
     html_src = tc_s.get(f"/?t={tok_s}").get_data(as_text=True)
@@ -13672,7 +13672,7 @@ def test_viewport_bar_trim_flush_card_and_adb_invariant():
     assert abs(cx1_vp - cx1) <= 6
     assert abs(cx2_vp - cx2) <= 6
     assert lay["sub_blocks"].options_top_frac < lay["sub_blocks"].option_a_top_frac
-    assert lay["sub_blocks"].blok_soal_bot_frac <= lay["sub_blocks"].options_top_frac
+    assert lay["sub_blocks"].question_block_bottom_frac <= lay["sub_blocks"].options_top_frac
 
     # ADB coordinate invariant: mapping through viewport_norm relative to phone_frame lands on physical row A center
     vpx, vpy, vpw, vph = lay["viewport"]
@@ -13722,7 +13722,7 @@ def test_viewport_bar_trim_flush_card_and_adb_invariant():
         dr2.rectangle((100, oy1 + 22, 300, oy1 + 38), fill=(42, 42, 42))
     lay_sel = sl.inspect_screen_layout(sel_img)
     assert lay_sel["sub_blocks"].options_top_frac < lay_sel["sub_blocks"].option_a_top_frac
-    assert lay_sel["sub_blocks"].blok_soal_bot_frac <= lay_sel["sub_blocks"].options_top_frac
+    assert lay_sel["sub_blocks"].question_block_bottom_frac <= lay_sel["sub_blocks"].options_top_frac
 
 
 def test_adb_wsl2_monkey_bridge_pipe_demote_hedge_stall_and_cipher_verified(monkeypatch, capsys):
@@ -13852,7 +13852,7 @@ def test_adb_wsl2_monkey_bridge_pipe_demote_hedge_stall_and_cipher_verified(monk
                         raise TimeoutError("cancelled")
                     _time.sleep(0.05)
                 raise TimeoutError("timeout")
-            payload = {"letter": "B", "alasan": "Fakta langsung terverifikasi.", "tier": "VERIFIED_FACT", "answer": "Pilihan Dua"}
+            payload = {"letter": "B", "reason": "Fakta langsung terverifikasi.", "tier": "VERIFIED_FACT", "answer": "Pilihan Dua"}
             raw = json.dumps(payload)
             if progress is not None:
                 progress.append_content(raw)
@@ -14011,9 +14011,9 @@ def test_practice_all_4_key_positions_skip_presearch_joke_presolve_g35l_cd_and_c
         sb = lay["sub_blocks"]
         assert sb.is_answer_reveal is True
         assert sb.options_top_frac < sb.option_a_top_frac
-        assert sb.blok_soal_bot_frac <= sb.options_top_frac
-        # Question line 2 bottom (y=346 -> rel=(346-282)/454=0.141) must stay strictly inside BLOK SOAL
-        assert sb.blok_soal_bot_frac > 0.141
+        assert sb.question_block_bottom_frac <= sb.options_top_frac
+        # Question line 2 bottom (y=346 -> rel=(346-282)/454=0.141) must stay strictly inside QUESTION BLOCK
+        assert sb.question_block_bottom_frac > 0.141
 
     # 2. Standalone riddle_joke PRESOLVE with unique exact match hits PRESOLVE-MATCH
     ps_joke = solver_mod.PreSolveResult(
@@ -14081,7 +14081,7 @@ def test_practice_all_4_key_positions_skip_presearch_joke_presolve_g35l_cd_and_c
         s_skip.client.close()
 
     # 4. parse_quiz_response unescapes \" and OCR cleaner strips edge artifacts without hurting ellipses/quotes
-    parsed_q = parse_quiz_response('{"letter":"C","alasan":"Kata \\"bintang\\" cocok.","tier":"VERIFIED_FACT"}')
+    parsed_q = parse_quiz_response('{"letter":"C","reason":"Kata \\"bintang\\" cocok.","tier":"VERIFIED_FACT"}')
     assert parsed_q["reasoning"] == 'Kata "bintang" cocok.'
     assert og.normalize_ocr_whitespace(',:,. e@e Apa arti kata "following" ... eee ;,') == 'Apa arti kata "following" ...'
     assert og.is_option_dependent_question('Apa arti kata "following" dalam bahasa Indonesia?') is False
@@ -14120,7 +14120,7 @@ def test_task1234_spectator_pill_adb_daemon_lite_presolve_and_ocr_crop(monkeypat
 
     reset_model_caps()
 
-    # 1. Spectator grey pill restores MASK PENONTON; Active/Practice stay null.
+    # 1. Spectator grey pill restores SPECTATOR MASK; Active/Practice stay null.
     card = Image.new("RGB", (360, 540), (255, 255, 255))
     dr = ImageDraw.Draw(card)
     dr.rectangle((24, 90, 310, 115), fill=(35, 35, 35))  # synthetic question ink

@@ -193,7 +193,7 @@ class AdbClicker:
         """Return (serial, error) for target or single connected online ADB device."""
         target = self._explicit_serial or str(os.getenv("QUIZ_ADB_SERIAL", "") or "").strip()
         if not adb_bin:
-            return "", "ADB binary tidak ditemukan"
+            return "", "ADB binary not found"
         try:
             res = subprocess.run(
                 [adb_bin, "devices"],
@@ -203,7 +203,7 @@ class AdbClicker:
                 check=False,
             )
         except Exception as exc:
-            return "", f"adb devices gagal: {exc}"
+            return "", f"adb devices failed: {exc}"
         online: list[str] = []
         for raw_ln in (res.stdout or "").splitlines():
             ln = raw_ln.strip()
@@ -215,9 +215,9 @@ class AdbClicker:
         if target:
             if target in online or ":" in target:
                 return target, ""
-            return "", f"Perangkat ADB '{target}' tidak online"
+            return "", f"ADB device '{target}' is not online"
         if not online:
-            return "", "Tidak ada perangkat ADB terhubung"
+            return "", "No ADB device connected"
         return online[0], ""
 
     def query_screen_size(self, adb_bin: str, serial: str) -> tuple[int, int, str]:
@@ -235,7 +235,7 @@ class AdbClicker:
             res = subprocess.run(cmd, capture_output=True, text=True, timeout=1.2, check=False)
             out = f"{res.stdout or ''}\n{res.stderr or ''}"
         except Exception as exc:
-            return 0, 0, f"wm size gagal: {exc}"
+            return 0, 0, f"wm size failed: {exc}"
 
         override_sz: tuple[int, int] | None = None
         physical_sz: tuple[int, int] | None = None
@@ -255,7 +255,7 @@ class AdbClicker:
                 physical_sz = (w_val, h_val)
         chosen = override_sz or physical_sz
         if not chosen:
-            return 0, 0, "Resolusi wm size tidak terbaca"
+            return 0, 0, "Screen resolution (wm size) unreadable"
         with self._lock:
             self._cached_sizes[key] = chosen
         return chosen[0], chosen[1], ""
@@ -563,7 +563,7 @@ class AdbClicker:
                 "height": 0,
                 "adb_path": "",
                 "transport": "exec",
-                "error": "ADB tidak terdeteksi di sistem",
+                "error": "ADB not detected on this system",
             }
         serial, dev_err = self.resolve_device(adb_bin)
         if dev_err or not serial:
@@ -575,7 +575,7 @@ class AdbClicker:
                 "height": 0,
                 "adb_path": adb_bin,
                 "transport": self._active_transport,
-                "error": dev_err or "Tidak ada HP ADB aktif",
+                "error": dev_err or "No active ADB phone",
             }
         w_px, h_px, sz_err = self.query_screen_size(adb_bin, serial)
         if (
@@ -742,13 +742,13 @@ class AdbClicker:
         t0 = time.perf_counter()
         adb_bin = self.discover_adb_binary()
         if not adb_bin:
-            return {"ok": False, "letter": letter, "x": 0, "y": 0, "ms": 0, "transport": "exec", "error": "ADB tidak terdeteksi"}
+            return {"ok": False, "letter": letter, "x": 0, "y": 0, "ms": 0, "transport": "exec", "error": "ADB not detected"}
         serial, dev_err = self.resolve_device(adb_bin)
         if dev_err or not serial:
-            return {"ok": False, "letter": letter, "x": 0, "y": 0, "ms": 0, "transport": "exec", "error": dev_err or "Perangkat ADB tidak siap"}
+            return {"ok": False, "letter": letter, "x": 0, "y": 0, "ms": 0, "transport": "exec", "error": dev_err or "ADB device not ready"}
         w_px, h_px, sz_err = self.query_screen_size(adb_bin, serial)
         if sz_err or w_px <= 0 or h_px <= 0:
-            return {"ok": False, "letter": letter, "x": 0, "y": 0, "ms": 0, "serial": serial, "transport": "exec", "error": sz_err or "wm size tidak valid"}
+            return {"ok": False, "letter": letter, "x": 0, "y": 0, "ms": 0, "serial": serial, "transport": "exec", "error": sz_err or "invalid wm size"}
         px, py = self.compute_option_pixel_coords(
             letter,
             option_norm_boxes,

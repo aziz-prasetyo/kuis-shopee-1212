@@ -30,8 +30,8 @@ class SubBlockBounds:
     has_visible_options: bool
     is_answer_reveal: bool
     opt_blue_ratio: float
-    blok_soal_top_frac: float = 0.0
-    blok_soal_bot_frac: float = 0.0
+    question_block_top_frac: float = 0.0
+    question_block_bottom_frac: float = 0.0
     option_a_top_frac: float = 0.0
     session_mode: str = "ACTIVE"
     is_practice: bool = False
@@ -1177,7 +1177,7 @@ def detect_question_box(
     cal: LayoutCalibration = LAYOUT_CALIBRATION,
     is_practice_hint: bool = False,
 ) -> tuple[tuple[int, int, int, int], list[tuple[int, int, int, int]], bool]:
-    """Detect chrome-free QUESTION_BOX with fixed-height MASK TIMER/INFO & exact MASK PENONTON bounds."""
+    """Detect chrome-free QUESTION_BOX with fixed-height MASK TIMER/INFO & exact SPECTATOR MASK bounds."""
     if is_practice_hint:
         is_spectator_hint = False
     rgb = card_rgb if card_rgb.mode == "RGB" else card_rgb.convert("RGB")
@@ -1198,7 +1198,7 @@ def detect_question_box(
         if spec_bot > spec_top + 3 and (spec_bot + min_pill_opt_gap) <= opt_a_y1:
             excluded.append((int(w * 0.05), spec_top, int(w * 0.95), spec_bot))
             has_lock_banner = True
-            # spectatorBox.top == spec_top; BLOK SOAL stops 2px above it.
+            # spectatorBox.top == spec_top; QUESTION BLOCK stops 2px above it.
             q_y2 = max(12, spec_top - 2)
 
     # Top boundary q_y1: chrome bottom vs first dark bold Question Line 1 ink
@@ -1503,23 +1503,23 @@ def inspect_screen_layout(
 
     spectator_pill_found = bool(has_lock)
     if is_spec:
-        # Enforce exact pill scan even on Empty frames and attach BLOK OPSI A-D flush to MASK PENONTON bottom.
-        # When the pill is absent (delayed slide-in), spectatorBox stays None: no fabricated MASK PENONTON.
+        # Enforce exact pill scan even on Empty frames and attach OPTIONS BLOCK A-D flush to SPECTATOR MASK bottom.
+        # When the pill is absent (delayed slide-in), spectatorBox stays None: no fabricated SPECTATOR MASK.
         pill_direct = detect_spectator_lock_pill(card, opt_a_y1=(opt_boxes["A"][1] if has_opts_boxes else None), cal=cal)
         if pill_direct is not None:
             spectator_pill_found = True
             spec_top_frac = pill_direct[0] / float(ch)
             spec_bot_frac = pill_direct[1] / float(ch)
-            blok_soal_bot_frac = spec_top_frac
+            question_block_bottom_frac = spec_top_frac
             options_stack_top_frac = spec_bot_frac
         else:
             spectator_pill_found = False
             spec_top_frac = opt_a_top
             spec_bot_frac = opt_a_top
-            blok_soal_bot_frac = opt_a_top
+            question_block_bottom_frac = opt_a_top
             options_stack_top_frac = opt_a_top
     else:
-        # Mode Aktif & Mode Latihan: anchor BLOK OPSI A-D cleanly via 4-row pitch (yA - 0.50*pitch)
+        # Active Mode & Practice Mode: anchor OPTIONS BLOCK A-D cleanly via 4-row pitch (yA - 0.50*pitch)
         if has_opts_boxes:
             y_a_ctr = 0.5 * (opt_boxes["A"][1] + opt_boxes["A"][3])
             y_d_ctr = 0.5 * (opt_boxes["D"][1] + opt_boxes["D"][3])
@@ -1531,9 +1531,9 @@ def inspect_screen_layout(
             opt_gap_px = int(round(ch * cal.active_opt_gap_default))
             options_stack_top_px = max(int(round(mask_end_frac * ch)) + 8, opt_boxes["A"][1] - opt_gap_px)
         options_stack_top_frac = options_stack_top_px / float(ch)
-        blok_soal_bot_frac = options_stack_top_frac
+        question_block_bottom_frac = options_stack_top_frac
 
-    blok_soal_top_frac = mask_end_frac
+    question_block_top_frac = mask_end_frac
     out["sub_blocks"] = SubBlockBounds(
         mask_timer_bottom_frac=round(mask_end_frac, 4),
         question_first_ink_frac=round(q_box[1] / float(max(1, ch)), 4),
@@ -1546,8 +1546,8 @@ def inspect_screen_layout(
         has_visible_options=bool(has_opts_boxes and max(badge_q, vis_text_q) >= 3),
         is_answer_reveal=is_reveal,
         opt_blue_ratio=round(opt_blue_ratio, 4),
-        blok_soal_top_frac=round(blok_soal_top_frac, 4),
-        blok_soal_bot_frac=round(blok_soal_bot_frac, 4),
+        question_block_top_frac=round(question_block_top_frac, 4),
+        question_block_bottom_frac=round(question_block_bottom_frac, 4),
         option_a_top_frac=round(opt_a_top, 4),
         session_mode=session_mode,
         is_practice=is_practice,
