@@ -2123,10 +2123,28 @@
     function selectBestTtsVoice(lang = 'id') {
       if (!cachedTtsVoices.length) refreshTtsVoices();
       const targetPrefix = lang === 'en' ? 'en' : 'id';
+      const exactLangCode = targetPrefix === 'en' ? 'en-us' : 'id-id';
+      const exactLang = cachedTtsVoices.filter(v => (v.lang || '').toLowerCase() === exactLangCode);
       const matching = cachedTtsVoices.filter(v => (v.lang || '').toLowerCase().startsWith(targetPrefix));
-      const pool = matching.length ? matching : cachedTtsVoices;
-      const preferred = pool.find(v => /google|natural|neural|microsoft|gadis|ardi/i.test(v.name || ''));
-      return preferred || pool[0] || null;
+      const pool = exactLang.length ? exactLang : (matching.length ? matching : cachedTtsVoices);
+      // Prefer a soft Indonesian female announcement voice: known female/native voices first, male names last.
+      const femaleRe = /gadis|female|wanita|putri|ayu|sari|dewi|rina|indah/i;
+      const maleRe = /microsoft\s+(andi|ardi)|google\s+(andi|ardi)|\b(andi|ardi|budi|joko|bagus|dedi)\b|male|pria/i;
+      let best = null;
+      let bestScore = -Infinity;
+      for (const v of pool) {
+        const name = v.name || '';
+        let score = 0;
+        if (/gadis/i.test(name)) score += 42;
+        if (femaleRe.test(name)) score += 30;
+        if (/google/i.test(name)) score += 18;
+        if (/natural|neural|premium|enhanced/i.test(name)) score += 12;
+        if (targetPrefix === 'id' && /indonesia|bahasa/i.test(name)) score += 10;
+        if (v.localService) score += 6;
+        if (maleRe.test(name)) score -= 60;
+        if (score > bestScore) { bestScore = score; best = v; }
+      }
+      return best || pool[0] || null;
     }
 
     function speakAnswer(letter, text, ttsLang = "id", confPct = 90, needsCheck = false) {
@@ -2142,9 +2160,10 @@
         window.speechSynthesis.resume();
         const isFastLetter = (mode === "fast_letter" && letter);
         const cleanText = String(text || '').replace(/[\r\n]+/g, ' ').trim();
+        const bodyText = cleanText && !/[.!?…]$/.test(cleanText) ? `${cleanText}.` : cleanText;
         const phrase = isFastLetter
           ? `${letter}!`
-          : (letter ? `${letter}, ${cleanText}` : cleanText);
+          : (letter ? `${letter}, ${bodyText}` : bodyText);
         setTimeout(() => {
           try {
             const utter = new SpeechSynthesisUtterance(phrase);
@@ -2152,8 +2171,10 @@
             utter.lang = langCode === 'en' ? 'en-US' : 'id-ID';
             const bestVoice = selectBestTtsVoice(langCode);
             if (bestVoice) utter.voice = bestVoice;
-            utter.pitch = 1.02;
-            utter.rate = isFastLetter ? 1.34 : (langCode === 'en' ? 1.15 : 1.28);
+            // Airport-announcement delivery: soft female tone, measured pace, falling intonation.
+            utter.pitch = 0.95;
+            utter.volume = 1.0;
+            utter.rate = isFastLetter ? 1.15 : (langCode === 'en' ? 1.0 : 0.95);
             window.speechSynthesis.speak(utter);
           } catch {}
         }, 25);
@@ -2163,7 +2184,7 @@
     if (btnTestVoice) {
       btnTestVoice.onclick = () => {
         initAudio();
-        speakAnswer("B", "Clear voice test answer", "id", 95, false);
+        speakAnswer("", "Perhatian, jawaban terpilih adalah opsi B", "id", 95, false);
         showToast('Testing voice over...', 'info', 2500);
       };
     }
