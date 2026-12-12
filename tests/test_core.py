@@ -1874,11 +1874,13 @@ def test_colab_run_git_safe_token_redaction() -> None:
     nb_path = Path(__file__).resolve().parents[1] / "notebooks" / "colab_runner.ipynb"
     nb = json.loads(nb_path.read_text(encoding="utf-8"))
     assert nb["nbformat"] == 4
-    assert len(nb["cells"]) == 3
-    for cell in nb["cells"]:
+    assert nb["cells"][0]["cell_type"] == "markdown"  # plain-language intro cell first
+    code_cells = [c for c in nb["cells"] if c["cell_type"] == "code"]
+    assert len(code_cells) == 3
+    for cell in code_cells:
         ast.parse("".join(cell["source"]))
 
-    cell1_src = "".join(nb["cells"][0]["source"])
+    cell1_src = "".join(code_cells[0]["source"])
     ns: dict = {}
     import subprocess as sp
     ns["subprocess"] = SimpleNamespace(
@@ -3059,7 +3061,11 @@ def test_subfolder_only_set_a_resolver_and_hyphen_wrap(tmp_path, capsys) -> None
     assert bm.has_live_benchmark_data(sub_root) is True
     assert bm.has_live_benchmark_data(empty_root) is False
     nb_path = repo_root / "notebooks" / "colab_runner.ipynb"
-    cell2_src = "".join(json.loads(nb_path.read_text(encoding="utf-8"))["cells"][1]["source"])
+    cell2_src = "".join(
+        "".join(c["source"])
+        for c in json.loads(nb_path.read_text(encoding="utf-8"))["cells"]
+        if c["cell_type"] == "code" and "".join(c["source"]).startswith("# Cell 2")
+    )
     assert "has_live_benchmark_data" in cell2_src and "manifest.json" in cell2_src
 
 

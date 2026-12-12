@@ -1,68 +1,113 @@
-# Kuis Shopee 12.12
+# Kuis Shopee 12.12 Assistant
 
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/aziz-prasetyo/kuis-shopee-1212/blob/main/notebooks/colab_runner.ipynb)
+> **Unofficial, at your own risk.** Independent helper for the Kuis Shopee 12.12 quiz, using SumoPod AI models. Not affiliated with Shopee, SumoPod, or any other platform or brand. **We - the authors, contributors, and maintainers - will not be held responsible for any actions taken by the relevant platforms or brands, including the imposition of sanctions against you** (warnings, restrictions, suspensions, or penalties on your accounts), or for any loss from using this tool. Follow each platform's rules.
 
-Live quiz assistant for **Kuis Shopee 12.12**, powered by **SumoPod Multi-Model AI** with strictly two validated quiz profiles — **`eco_smart`** (default: `gpt-5.6-luna` + `gemini/gemini-3.1-flash-lite`) and **`pay_to_win`** (Pay-to-Win (D-Day 3-Vendor: `G3.5-Flash` + `GPT-5.6-Luna` + `Qwen4-Max`) with automatic Vision fallback) — engineered to run identically on both **local machines** and **Google Colab** runtimes.
+**Reads the quiz on your phone screen and shows the best answer - big, fast, with voice.**
 
-## Architecture Highlights
+![Illustration of the assistant screen with a sample (made-up) answer](docs/images/screen-example.png)
 
-- **Strict 2-Profile Design (`eco_smart` | `pay_to_win`):**
-  - **`eco_smart` (Default — Cheap, Fast, & Accurate):** Text-First (`Question + A-D`) with auto-Vision fallback when OCR is incomplete or graphics are detected, `2.6s` stall hedge (`0.5s` grace release), smart `3.6s` non-riddle early release, and `7.1s` zero-result cutoff guard.
-  - **`pay_to_win` (D-Day 3-Vendor: G3.5-Flash + GPT-5.6-Luna + Qwen4-Max):** Concurrent 3-provider Tri-Ensemble (`qwen4-max` Alibaba arbiter + `G3.5-Flash` Google + `GPT-5.6-Luna` OpenAI with `G3.1L`/`gpt-4o` Vision fallback) with Smart Arbiter Escalation, symmetric `3.6s` stall backup, `5.8s` split 0-byte cutoff, and 2-of-3 early lock.
-- **Epistemic Confidence Calibration & Zero-Leakage Reasoning:** Compact Reason-First JSON schema (`reasoning`, `letter`, `text`, `confidence_tier`, `domain`, `question_type`, `has_alt_interpretation`, `alt_letter`) with `temperature=0.0`, anti-irony confidence caps on riddles/puns (`<= 64%–72%`, `needs_check=True`), `alt_letter` surfacing, and `CONFIDENCE CALIBRATION AUDIT` scoreboard reporting.
-- **Zero-`ERR` Recovery & Isolated Capabilities (`MODEL_CAPS`):** 2-Block Structural Card OCR (`QUESTION_BOX` + `OPTION_BOXES[A..D]`), `min_max_tokens=1024` floor on default-thinking models, `STREAM-PARTIAL` reasoning extraction, and per-model HTTP 400 degradation.
+## How it works
 
-## Environment Setup
+![Four steps: share phone screen, app reads question, AI models answer, big answer shown](docs/images/how-it-works.png)
 
-1. Copy `.env.example` to `.env` (or set Colab Secrets):
-   ```bash
-   cp .env.example .env
-   ```
-   Set `SUMOPOD_API_KEY` (and optionally `GITHUB_TOKEN` in Colab Secrets if the repository is private).
-2. Local installation:
-   ```bash
-   python3 -m venv .venv
-   source .venv/bin/activate
-   pip install -r requirements.txt
-   pip install -e .
-   ```
+1. Mirror your phone to your computer. Share that window with the app.
+2. The app reads question + choices A-D.
+3. AI models answer and check each other.
+4. You get a big answer: letter, text, confidence %, backup option, voice.
 
-## Quick Start (Local / D-Day / scrcpy)
+Handles text, maths, picture/emoji puzzles, lyrics, and Indonesian wordplay jokes.
 
-| Use Case | Command | Notes |
+## Quick start
+
+Need: computer with Python 3.10+, phone with the quiz, SumoPod API key (below).
+
+```bash
+git clone <address-of-this-repository>
+cd <repository-folder-name>
+python3 -m venv .venv
+# Windows: .venv\Scripts\activate    Mac/Linux: source .venv/bin/activate
+pip install -r requirements.txt
+pip install -e .
+cp .env.example .env   # then paste your key (see API key below)
+quiz --open
+```
+
+Then:
+
+1. Click **Warm-up**.
+2. Mirror the phone. Click **Select Phone Screen**, pick the phone window, move the cursor out of it.
+3. Mode **Auto** answers by itself. **Semi**: press `Space`. **Manual**: adjust sliders yourself.
+4. Tap the shown choice - or enable **Auto-Click Answer** in Settings.
+
+No-install option: open `notebooks/colab_runner.ipynb` in a browser notebook service, run Cells 1-3, open the printed address in your computer browser, then follow the steps above.
+
+Full guide: [User Guide](docs/USER_GUIDE.md)
+
+## API key (required)
+
+No key, no answers. Get it from your SumoPod account ([sumopod.com](https://sumopod.com)). Each question uses a little balance - see **BALANCE** at the top of the app.
+
+- Own computer: set `SUMOPOD_API_KEY=<your-key>` in `.env`.
+- Browser notebook: add it in the service's secret store, using the exact name in the notebook - or type it when asked.
+- Never share the key or commit `.env`.
+
+## Eco-Smart or Pay-to-Win?
+
+| | Eco-Smart (default) | Pay-to-Win |
 | --- | --- | --- |
-| Local server (`eco_smart`) | `quiz` | Opens `http://localhost:5000/?t=...` (add `--open` to auto-open browser) |
-| Live D-Day (`pay_to_win`) | `quiz --dday` | Shortcut for `--profile pay_to_win` (3-Vendor Ensemble) |
-| Cloudflare HTTPS tunnel | `quiz --tunnel` | Public `https://...trycloudflare.com/?t=...` URL |
-| Module / wrapper fallback | `python -m quiz_assistant` | Or `python scripts/run_server.py` without editable install |
-| Windows `scrcpy` mirror | `.\scripts\scrcpy_quiz.ps1` | Supports `-Audio both\|hp\|pc`, `-Snap`, `-MaxSize 0` |
+| Answers | 1 fast model; a 2nd checks hard questions | 3 models vote at once |
+| Cost | Lower | Higher |
+| Start | `quiz` | `quiz --dday` |
 
-## Commands
+Switch any time in Settings -> AI Profile.
 
-### 1. Multi-Session Benchmark Suite (`eco_smart` & `pay_to_win`)
+## Features
+
+| Feature | Note |
+| --- | --- |
+| Confidence % / NEEDS CHECK | Low confidence = check the backup option |
+| Backup option | 2nd choice + short reason, under the answer |
+| Voice | Letter + answer, letter only, or ding only (Settings) |
+| Auto-Click (off default) | Taps the answer on your phone; needs USB debugging |
+| Night Turbo | Fast night model, text only, 8 PM-8 AM local |
+| Web Search | Off (fast, default) / Auto / Always (slow) |
+| Spectator pause | Stop/Start buttons save balance while watching |
+| Warm-up, Reset | Pre-connect before a game; fresh counter between games |
+
+## Problems?
+
+| Problem | Fix |
+| --- | --- |
+| No answers / key missing | Set `SUMOPOD_API_KEY` in `.env`, restart |
+| Balance low/zero | Top up SumoPod, click **Warm-up** |
+| Question not read | Bigger mirror window, cursor out, Manual sliders |
+| Slow | Web Search **Off**, check internet, **Warm-up** |
+| No voice | Click the page once, then **Test Voice** |
+| Page won't open | Open the printed `localhost:5000` address, or `--port 5050` |
+
+## Good to know
+
+- Only the screen you share is read and sent to SumoPod. Nothing else on your phone.
+- AI answers can be wrong - trust **NEEDS CHECK** + backup option on joke/trick questions.
+- Platform/brand actions (including sanctions against you) are outside our control - see the note at the top.
+
+---
+
+<details>
+<summary>Developers: commands and layout</summary>
+
 ```bash
+quiz --dday                 # Pay-to-Win
+quiz --tunnel               # public HTTPS tunnel URL too
+quiz --profile eco_smart --search auto --open
+python -m quiz_assistant    # same flags
+.venv/bin/pytest -q --tb=short
 python scripts/run_benchmark.py --set all --profile eco_smart --search-mode off
-python scripts/run_benchmark.py --set all --profile pay_to_win --search-mode off
 ```
 
-### 2. Low-Cost 15-Model Shootout Probe
-```bash
-python scripts/probe_cheap_smart.py
-```
-
-### 3. Local D-Day Server
-```bash
-python scripts/run_local.py --port 5000
-# Optional HTTPS public tunnel:
-python scripts/run_local.py --port 5000 --tunnel
-```
-
-### 4. Google Colab Runner
-Open [`notebooks/colab_runner.ipynb`](notebooks/colab_runner.ipynb) (or click the **Open in Colab** badge above) and run Cells 1 -> 2 -> 3 sequentially.
-
-## Project Structure
-
-- `src/quiz_assistant/` — Modular package (`cli.py`, `__main__.py`, `config.py`, `prompts.py`, `ocr_guard.py`, `frame_stability.py`, `sumopod_client.py`, `solver.py`, `benchmark.py`, `server.py`, `tunnel.py`, `templates/index.html`)
-- `scripts/` — CLI entrypoints (`run_server.py`, `scrcpy_quiz.ps1`, `run_benchmark.py`, `probe_cheap_smart.py`, `run_local.py`, `export_standalone_ipynb.py`)
-- `notebooks/colab_runner.ipynb` — Thin 3-cell Google Colab runner synced from GitHub
-- `tests/test_core.py` — Unit tests for parsing, capability isolation, epistemic calibration, Text-First/Vision routing, 2-block OCR, and 2-profile validation
+- `src/quiz_assistant/` - app code and page (`templates/index.html`)
+- `scripts/` - helpers, incl. the Windows mirroring script
+- `notebooks/colab_runner.ipynb` - browser notebook runner
+- `docs/USER_GUIDE.md`, `tests/test_core.py` - guide and tests
+- Optional `.env` keys: see `.env.example`
+</details>
