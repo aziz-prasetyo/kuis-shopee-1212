@@ -25,7 +25,7 @@ def build_standalone_notebook() -> dict:
         "from getpass import getpass\n"
         "from pathlib import Path\n\n"
         "subprocess.check_call([sys.executable, '-m', 'pip', 'install', '-q', "
-        "'openai>=1.50.0', 'httpx>=0.27.0', 'flask>=3.0.0', 'waitress>=3.0.0', 'pillow>=10.0.0', 'numpy>=1.24.0', 'python-dotenv>=1.0.0', 'ddgs>=7.0.0'])\n"
+        "'openai>=3.68.0', 'httpx>=0.29.0', 'flask>=3.1.3', 'waitress>=3.0.2', 'pillow>=13.0.0', 'numpy>=2.5.5', 'python-dotenv>=1.2.4', 'ddgs>=9.16.1'])\n"
         "subprocess.run('apt-get update -qq && apt-get install -y -qq tesseract-ocr tesseract-ocr-ind tesseract-ocr-eng', "
         "shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n\n"
         f"EMBEDDED_FILES = {json.dumps(embedded_files, indent=2)}\n"

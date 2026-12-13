@@ -24,7 +24,7 @@ Put it in `.env` as `SUMOPOD_API_KEY=<your-key>`, or in your browser notebook's 
 
 ## Setup (own computer, one time)
 
-Need Python 3.10+ ([official downloads page](https://www.python.org/downloads/), tick "Add to PATH" on Windows).
+Need Python 3.12+ ([official downloads page](https://www.python.org/downloads/), tick "Add to PATH" on Windows).
 
 ```bash
 git clone <address-of-this-repository>

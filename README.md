@@ -19,7 +19,7 @@ Handles text, maths, picture/emoji puzzles, lyrics, and Indonesian wordplay joke
 
 ## Quick start
 
-Need: computer with Python 3.10+, phone with the quiz, SumoPod API key (below).
+Need: computer with Python 3.12+, phone with the quiz, SumoPod API key (below).
 
 ```bash
 git clone <address-of-this-repository>

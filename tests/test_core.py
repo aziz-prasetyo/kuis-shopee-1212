@@ -10209,8 +10209,8 @@ def test_waitress_quic_tunnel_and_binary_webp_solve(monkeypatch) -> None:
     from quiz_assistant.sumopod_client import SumoPodClient
 
     root = Path(__file__).resolve().parents[1]
-    assert "waitress>=3.0.0" in (root / "pyproject.toml").read_text(encoding="utf-8")
-    assert "waitress>=3.0.0" in (root / "requirements.txt").read_text(encoding="utf-8")
+    assert "waitress>=3.0.2" in (root / "pyproject.toml").read_text(encoding="utf-8")
+    assert "waitress>=3.0.2" in (root / "requirements.txt").read_text(encoding="utf-8")
     assert importlib.util.find_spec("waitress") is not None
 
     # Tunnel QUIC-first protocol selection & exact profile banner
